@@ -13,8 +13,10 @@ on:
 
 permissions: {}
 
+# A newer push to a pull request cancels its older run. Other events are keyed on
+# the commit, so every main commit and every nightly run gets its own run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -49,6 +51,9 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache; pull requests read it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
@@ -69,9 +74,15 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache; pull requests read it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
+          # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
+          # the 7-day cooldown until 2026-11-04; see testing.md, tool versions.
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0
+          fallback: none
       # `cargo insta test` deletes stale pending files before it runs, so a
       # committed one would pass silently. Reject it here.
       - name: No pending snapshots committed
@@ -90,6 +101,14 @@ jobs:
         run: cargo insta test --workspace --test-runner nextest --check --unreferenced=reject
         env:
           NEXTEST_PROFILE: ci
+      - name: Upload the JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-${{ matrix.os }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 14
 
   deny:
     name: cargo-deny
@@ -106,6 +125,7 @@ jobs:
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
         with:
           tool: cargo-deny@0.20.2
+          fallback: none
       - run: cargo deny --locked check
 
   bench:
@@ -152,7 +172,8 @@ jobs:
 
   dco:
     name: dco
-    if: github.event_name == 'pull_request'
+    # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
