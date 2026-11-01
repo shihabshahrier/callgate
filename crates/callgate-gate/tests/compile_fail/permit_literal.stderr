@@ -1,0 +1,5 @@
+error: cannot construct `Permit` with struct literal syntax due to private fields
+ --> tests/compile_fail/permit_literal.rs:3:19
+  |
+3 |     let _permit = callgate_gate::Permit {};
+  |                   ^^^^^^^^^^^^^^^^^^^^^
