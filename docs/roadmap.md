@@ -27,7 +27,7 @@ Phase 5  Depth and 1.0                week 25 onward
 - Reserve the `callgate` name on crates.io, PyPI and npm with minimal real packages ([release.md](engineering/release.md)).
 - Threat model v1 (TRU-001): [threat-model.md](security/threat-model.md).
 - Benchmark harness skeleton (BEN-001) and a baseline: direct tool calls vs an existing code-mode runtime on a small MCPMark and MCP-Universe subset, 2 frontier and 2 open models.
-- Conformance suite draft (BEN-005): the list of checks, with expected behaviour.
+- Conformance suite specification (BEN-005): 33 checks with setup, steps and machine-decidable pass conditions ([conformance/SPEC.md](../conformance/SPEC.md)).
 - Test product: start the BikroyBuddy rebuild in its own repository (spec, MCP tool surface with labels, seeded data, simulated channels) and write the scenarios we will run against it (including the customer-message-to-data-leak trifecta).
 - Outside evidence: at least 3 conversations with teams outside Shahriar Labs (platform teams or products with customer-facing agents). Optional but strongly recommended.
 
@@ -62,7 +62,7 @@ Phase 5  Depth and 1.0                week 25 onward
 
 **Gate**
 
-- Zero bypasses in the red-team and conformance suites.
+- Zero bypasses in the red-team suite and in the conformance suite run against callgate itself (BEN-005 is built in this phase; third-party runs and publication follow in Phase 3).
 - AgentDojo wrapped as MCP: attack success ≤ 2% with the `no-trifecta` preset; task success no more than 5 points below the same setup without policy.
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
 - BikroyBuddy: the customer-message-to-data-leak scenario is blocked or asks for approval (terminal, MCP elicitation in a real client, and BikroyBuddy's own approval screen through the callback channel), and the legitimate version of the same task still completes.
