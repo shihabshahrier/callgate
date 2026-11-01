@@ -72,3 +72,51 @@ proptest! {
         prop_assert_eq!(args_hash(&a) == args_hash(&b), a == b);
     }
 }
+
+/// The worked example in data.md, "Canonical arguments" (#55), verified
+/// independently of the implementation.
+#[test]
+fn gat_001_args_hash_matches_the_worked_example() {
+    let args: Value = serde_json::from_str(
+        r#"{"reason": "duplicate charge", "order_id": 1234567890123456789, "notify": true, "amount": 450.5}"#,
+    )
+    .expect("json");
+    let neighbour: Value = serde_json::from_str(
+        r#"{"reason": "duplicate charge", "order_id": 1234567890123456788, "notify": true, "amount": 450.5}"#,
+    )
+    .expect("json");
+
+    assert_eq!(
+        args_hash(&args).to_string(),
+        "2dd724a2555df653770700ac266b1e90c447ff0d2287b2f563bacae964438122"
+    );
+    assert_eq!(
+        args_hash(&neighbour).to_string(),
+        "866ac4ff5f17eece6c97b587197b13c031138fc8fabb95c6164446aef6f448e1"
+    );
+}
+
+#[test]
+fn gat_001_args_hash_is_exact_for_integers_beyond_64_bits() {
+    // "Integers of any size are written exactly": these must survive parsing
+    // and canonicalization without rounding.
+    let a: Value = serde_json::from_str(r#"{"id": 123456789012345678901234567890}"#).expect("json");
+    let b: Value = serde_json::from_str(r#"{"id": 123456789012345678901234567891}"#).expect("json");
+
+    assert_ne!(args_hash(&a), args_hash(&b));
+}
+
+#[test]
+fn gat_001_args_hash_follows_jcs_for_non_integers() {
+    // RFC 8785 number formatting for numbers with a fraction or exponent.
+    let pairs = [
+        (r#"{"n": 1.0}"#, r#"{"n": 1}"#),
+        (r#"{"n": 1e2}"#, r#"{"n": 100}"#),
+        (r#"{"n": 4.50}"#, r#"{"n": 4.5}"#),
+    ];
+    for (a, b) in pairs {
+        let a: Value = serde_json::from_str(a).expect("json");
+        let b: Value = serde_json::from_str(b).expect("json");
+        assert_eq!(args_hash(&a), args_hash(&b), "{a} vs {b}");
+    }
+}
