@@ -83,11 +83,29 @@ The redactor holds the set of secret values currently loaded (and their common e
 
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 
+### Canonical arguments
+
+One definition serves every hash of arguments: the `args_hash` bound into a `Permit` (gate.md; invariant I3) and the idempotency key below.
+
+- **Canonical JSON** is RFC 8785 (JCS) with one deviation: an integer (a JSON number with no fraction and no exponent, of any size) is written as its exact decimal digits. RFC 8785 writes every number as an IEEE-754 double would print, which rounds integers beyond ±(2^53 − 1), so two different 64-bit ids would collide. Other numbers keep JCS formatting (`1.0` → `1`, `1e2` → `100`).
+- **`args_hash`** is the lowercase hex SHA-256 of the canonical JSON of the arguments after schema validation.
+
+Worked example:
+
+```text
+arguments          {"reason": "duplicate charge", "order_id": 1234567890123456789, "notify": true, "amount": 450.5}
+canonical          {"amount":450.5,"notify":true,"order_id":1234567890123456789,"reason":"duplicate charge"}
+args_hash          2dd724a2555df653770700ac266b1e90c447ff0d2287b2f563bacae964438122
+key input          ["run_01JBX7Q2W9",3,"shop.refunds_issue","2dd724a2555df653770700ac266b1e90c447ff0d2287b2f563bacae964438122"]
+idempotency key    02879dae10fdda5eb3cbdffd7391edee9c52f60bcf1c03d4628aed4f9448abd0
+order_id - 1       args_hash 866ac4ff5f17eece6c97b587197b13c031138fc8fabb95c6164446aef6f448e1   (differs; plain RFC 8785 would not)
+```
+
 ### Idempotency (JRN-004)
 
 `idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded, it is returned without contacting the server. This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. Calls whose results were never recorded (crash between dispatch and record) are reported to the operator as "unknown outcome" rather than silently retried.
 
-The dispatcher sends the key downstream on every call as `_meta["io.callgate/idempotency-key"]` (hex), so a server that honours it can deduplicate a call that callgate dispatched but never saw complete. The key identifies one call: it is the lowercase hex SHA-256 (64 characters) of the run id, the call's sequence number, the tool and the arguments hash, so the same call gets the same key on replay or resume, and every other call (later calls in the same run, or any call in another run) gets a different key.
+The dispatcher sends the key downstream on every call as `_meta["io.callgate/idempotency-key"]` (hex), so a server that honours it can deduplicate a call that callgate dispatched but never saw complete. The key identifies one call: it is the lowercase hex SHA-256 (64 characters) of the canonical JSON (see [Canonical arguments](#canonical-arguments)) of the array `[run_id, sequence, tool, args_hash]`, which makes field boundaries unambiguous (`sequence` is an integer, the others strings; `tool` is the namespaced name). The same call gets the same key on replay or resume, and every other call (later calls in the same run, or any call in another run) gets a different key.
 
 ### Partial-failure report (JRN-003)
 
