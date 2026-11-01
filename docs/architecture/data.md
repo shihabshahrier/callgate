@@ -53,6 +53,14 @@ pub trait SecretStore: Send + Sync {
 
 Secret values are held as `secrecy::SecretString` and zeroized on drop. Config files reference secrets by name (`secret:github-readonly`), never by value.
 
+How the store is chosen and what the backends accept (CRD-001):
+- **Configuration.** `[secrets] backend` is `keychain` (the default), `env` or `file`. `file = "<path>"` sets the `file` backend's file, where `~/` is the home directory; the default is `callgate/secrets.toml` in the user config directory. `callgate check` validates both keys.
+- **Names** match `^[a-z0-9][a-z0-9_.-]{0,63}$`. `callgate check` applies the same rule (`SecretName::parse`) to every `secret:` reference.
+- **`env`** reads `CALLGATE_SECRET_<NAME>`: the name in upper case, with `-` and `.` as `_`, so `callgate.journal-mac` is `CALLGATE_SECRET_CALLGATE_JOURNAL_MAC`. Variables without the prefix are ignored. It is read-only.
+- **`file`** is a TOML file of `name = "value"` pairs. It is refused unless only its owner can access it (no group or other bits; the fix is `chmod 600`). A malformed file is refused with the file and the line, never quoting a value. It is read-only.
+- **Short values.** A value shorter than 4 characters is refused when it is loaded, with an error that names the secret and never the value.
+- **`callgate secrets set <name>`** reads the value from stdin, never from the command line. **`list`** shows names (for `env`, the variable names), never values.
+
 ### OAuth to downstream servers (CRD-004)
 
 rmcp's `auth` feature provides the OAuth client (protected-resource metadata discovery, PKCE, dynamic client registration, client ID metadata documents, RFC 8707 `resource`). We implement rmcp's `CredentialStore` and `StateStore` traits on top of `SecretStore`, keyed by (user, issuer, resource). Rules from the MCP authorization spec:

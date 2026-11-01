@@ -16,6 +16,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
     "callgate-policy",
+    "callgate-secrets",
     "callgate",
     "callgate-cli",
 ];
