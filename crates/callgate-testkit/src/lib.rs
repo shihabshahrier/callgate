@@ -7,12 +7,17 @@
 //!   [`Recorder::assert_called_once_with`] and [`Recorder::assert_never_called`].
 //! - [`stdio`]: the same server as a child process (`mock-mcp-server`), for code
 //!   that starts its own servers over stdio or connects over HTTP.
+//! - Scenario servers ([`stdio::Scenario::builtin`]): `mail`, `repo`, `crm`, `db`,
+//!   `echo-secret`, `rug-pull`, `slow`, `flaky` and `huge`.
+//! - [`model`]: the scripted fake model, which plays the model's side of an
+//!   MCP session from a script file.
 
 #![warn(missing_docs)]
 
 pub mod balancer;
 mod capture;
 mod mock;
+pub mod model;
 mod recorder;
 pub mod stdio;
 
