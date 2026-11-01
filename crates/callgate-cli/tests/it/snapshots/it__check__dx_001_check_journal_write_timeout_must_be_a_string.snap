@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:17: error: `write_timeout` in [journal] must be a string, found an integer
+  hint: quote it, with a unit: `write_timeout = "30s"`
