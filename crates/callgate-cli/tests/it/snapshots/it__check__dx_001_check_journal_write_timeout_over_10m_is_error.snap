@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:17: error: `write_timeout` in [journal] is `11m`, outside the allowed range of 1s to 10m

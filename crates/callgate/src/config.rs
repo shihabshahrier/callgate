@@ -13,6 +13,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
@@ -62,9 +63,36 @@ const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
 const INCLUDED_KEYS: &[&str] = &["label", "label_kinds", "rule"];
 const TAINT_KEYS: &[&str] = &["conversation_ttl"];
 
-/// Bounds of `[taint] conversation_ttl`, in seconds (1 minute to 30 days).
-const TTL_MIN_SECONDS: u64 = 60;
-const TTL_MAX_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// A duration setting: `<n><unit>` with no leading zero, within a range.
+struct DurationRule {
+    /// Whether `ms` is a unit (not for long settings such as a TTL).
+    millis: bool,
+    /// Inclusive bounds, in milliseconds.
+    min_ms: u64,
+    max_ms: u64,
+    /// The bounds as messages write them.
+    range: &'static str,
+    /// A valid setting, for hints.
+    example: &'static str,
+}
+
+/// `[taint] conversation_ttl`: 1 minute to 30 days.
+const CONVERSATION_TTL: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 60 * 1000,
+    max_ms: 30 * 24 * 60 * 60 * 1000,
+    range: "1m to 30d",
+    example: "conversation_ttl = \"24h\"",
+};
+
+/// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
+const WRITE_TIMEOUT: DurationRule = DurationRule {
+    millis: true,
+    min_ms: 1000,
+    max_ms: 10 * 60 * 1000,
+    range: "1s to 10m",
+    example: "write_timeout = \"30s\"",
+};
 
 /// The labels callgate knows (gate.md, "Concepts"). Any other label must be
 /// declared in `[label_kinds]` as a source or a sink.
@@ -85,7 +113,9 @@ const LIMITS_KEYS: &[&str] = &[
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
-const JOURNAL_KEYS: &[&str] = &["store", "redact"];
+const JOURNAL_KEYS: &[&str] = &["store", "redact", "queue_capacity", "write_timeout"];
+/// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
+const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
 
 /// What a valid config contains.
@@ -95,6 +125,9 @@ pub struct Summary {
     pub servers: usize,
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
+    /// Problems that do not make the config invalid, such as a rule whose
+    /// condition evaluates fail-closed until taint and labels arrive.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// A 1-based line and column (in characters) in the config file.
@@ -267,7 +300,12 @@ pub fn check_with(
         checker.enter(text, Some((*path).clone()), *order);
         summary.rules += checker.included_file(table.get_ref());
     }
-    checker.finish().map(|()| summary)
+    checker.policy();
+    let warnings = checker.take_warnings();
+    checker.finish().map(|()| Summary {
+        warnings,
+        ..summary
+    })
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -346,6 +384,10 @@ struct Checker {
     label_kinds: HashMap<String, (&'static str, Option<PathBuf>, String)>,
     /// Each tool pattern given labels by an entry without `when`, and where.
     operator_labels: HashMap<String, String>,
+    /// Every complete `[[rule]]`, across files, for the gate's compiler.
+    policy_rules: Vec<Rule>,
+    /// Warnings, by file order like the errors.
+    warnings: Vec<(usize, Diagnostic)>,
 }
 
 impl Checker {
@@ -359,6 +401,8 @@ impl Checker {
             rule_ids: HashMap::new(),
             label_kinds: HashMap::new(),
             operator_labels: HashMap::new(),
+            policy_rules: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -384,6 +428,13 @@ impl Checker {
     }
 
     /// The diagnostics in file order, then by position.
+    /// The warnings, ordered by file and position.
+    fn take_warnings(&mut self) -> Vec<Diagnostic> {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.sort_by_key(|(order, d)| (*order, d.position.map(|p| (p.line, p.column))));
+        warnings.into_iter().map(|(_, d)| d).collect()
+    }
+
     fn finish(self) -> Result<(), Vec<Diagnostic>> {
         if self.diagnostics.is_empty() {
             return Ok(());
@@ -530,6 +581,7 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            warnings: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
             summary.servers = self.servers(servers);
@@ -565,7 +617,7 @@ impl Checker {
         {
             self.unknown_keys(table, "in [taint]", TAINT_KEYS);
             if let Some(ttl) = table.get("conversation_ttl") {
-                self.conversation_ttl(ttl);
+                self.bounded_duration(ttl, "`conversation_ttl` in [taint]", &CONVERSATION_TTL);
             }
         }
         if let Some(value) = root.get("limits")
@@ -600,6 +652,13 @@ impl Checker {
             self.optional_string(table, "store", "[journal]");
             if let Some(redact) = table.get("redact") {
                 self.strings(redact, "`redact` in [journal]");
+            }
+            if let Some(v) = table.get("queue_capacity") {
+                let (min, max) = QUEUE_CAPACITY_RANGE;
+                self.bounded(v, "`queue_capacity` in [journal]", min, max);
+            }
+            if let Some(v) = table.get("write_timeout") {
+                self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
             }
         }
         if let Some(value) = root.get("telemetry")
@@ -1032,8 +1091,10 @@ impl Checker {
                 None => format!("[[rule]] number {number}"),
             };
             self.unknown_keys(table, &format!("in {ctx}"), RULE_KEYS);
+            let errors_before = self.diagnostics.len();
 
-            match self.optional_string(table, "id", &ctx) {
+            let id = self.optional_string(table, "id", &ctx);
+            match id.clone() {
                 None if !table.contains_key("id") => self.error(
                     Some(rule.span()),
                     format!("{ctx} has no `id`"),
@@ -1072,37 +1133,119 @@ impl Checker {
                 }
                 self.tool_patterns(tools, &what);
             }
-            if let Some((when, span)) = self.optional_string(table, "when", &ctx)
-                && when.trim().is_empty()
-            {
-                self.error(
-                    Some(span),
-                    format!("`when` in {ctx} is empty"),
-                    Some("leave `when` out to match every call".into()),
-                );
+            let when = self.optional_string(table, "when", &ctx);
+            if let Some((when, span)) = &when {
+                if when.trim().is_empty() {
+                    self.error(
+                        Some(span.clone()),
+                        format!("`when` in {ctx} is empty"),
+                        Some("leave `when` out to match every call".into()),
+                    );
+                } else {
+                    // The gate's own compiler (#31): CEL syntax, variables,
+                    // functions, `matches()` patterns.
+                    match Policy::new(vec![Rule::new("check", Verdict::Allow).when(when)]) {
+                        Err(error) => {
+                            self.error(
+                                Some(span.clone()),
+                                format!("{ctx}: {}", error.message),
+                                None,
+                            );
+                        }
+                        Ok(policy) => {
+                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
+                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            }
+                        }
+                    }
+                }
             }
-            self.optional_string(table, "reason", &ctx);
+            let reason = self.optional_string(table, "reason", &ctx);
+            let mut verdict = None;
             match table.get("verdict") {
                 None => self.error(
                     Some(rule.span()),
                     format!("{ctx} has no `verdict`"),
                     Some(format!("add a `verdict`: one of {}", list(VERDICTS))),
                 ),
-                Some(verdict) => {
+                Some(value) => {
                     let what = format!("`verdict` in {ctx}");
-                    if let Some(text) = self.string(verdict, &what)
-                        && !VERDICTS.contains(&text)
-                    {
-                        self.error(
-                            Some(verdict.span()),
-                            format!("unknown verdict `{text}` in {ctx}"),
-                            Some(format!("`verdict` is one of {}", list(VERDICTS))),
-                        );
+                    if let Some(text) = self.string(value, &what) {
+                        verdict = parse_verdict(text);
+                        if verdict.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown verdict `{text}` in {ctx}"),
+                                Some(format!("`verdict` is one of {}", list(VERDICTS))),
+                            );
+                        }
                     }
                 }
             }
+            // A rule with no problem so far goes to the gate's compiler
+            // with the others, once every file is read.
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(verdict)) = (id, verdict)
+            {
+                let mut rule = Rule::new(id, verdict);
+                if let Some(tools) = table.get("tools").and_then(|t| t.get_ref().as_array()) {
+                    rule = rule.tools(tools.iter().filter_map(|t| t.get_ref().as_str()));
+                }
+                if let Some((when, _)) = when {
+                    rule = rule.when(when);
+                }
+                if let Some((reason, _)) = reason {
+                    rule = rule.reason(reason);
+                }
+                self.policy_rules.push(rule);
+            }
         }
         rules.len()
+    }
+
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
+        let what = match (needs.taint, needs.labels) {
+            (true, true) => {
+                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
+            }
+            (true, false) => "taint (`run.seen`, `conv.seen`)",
+            _ => "labels (`tool.sources`, `tool.sinks`)",
+        };
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} uses {what}, which callgate does not track until taint and approvals \
+                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+            ),
+            hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Compiles every rule together with the gate's `Policy::new`, so a
+    /// config `check` accepts is one the gate loads (#31). Each rule already
+    /// compiled on its own; this catches anything only the whole set shows.
+    fn policy(&mut self) {
+        if !self.diagnostics.is_empty() {
+            return;
+        }
+        if let Err(error) = Policy::new(std::mem::take(&mut self.policy_rules)) {
+            let at = self
+                .rule_ids
+                .get(&error.rule)
+                .map(|at| format!(" (at {at})"))
+                .unwrap_or_default();
+            let diagnostic = Diagnostic {
+                file: None,
+                position: None,
+                message: format!("the gate cannot load the policy{at}: {error}"),
+                hint: None,
+            };
+            self.push(0, diagnostic);
+        }
     }
 
     // --- values --------------------------------------------------------------------
@@ -1136,27 +1279,36 @@ impl Checker {
         }
     }
 
-    /// How long conversation taint lasts: `<n><s|m|h|d>`, from 1m to 30d.
-    fn conversation_ttl(&mut self, value: &Value<'_>) {
-        let what = "`conversation_ttl` in [taint]";
+    /// A duration string such as `30s` within `rule`'s range.
+    fn bounded_duration(&mut self, value: &Value<'_>, what: &str, rule: &DurationRule) {
         let Some(text) = value.get_ref().as_str() else {
             let found = value.get_ref().type_str();
             self.error(
                 Some(value.span()),
                 format!("{what} must be a string, found {} {found}", article(found)),
-                Some("quote it, with a unit: `conversation_ttl = \"24h\"`".into()),
+                Some(format!("quote it, with a unit: `{}`", rule.example)),
             );
             return;
         };
-        match ttl_seconds(text) {
+        let units = if rule.millis {
+            "`ms`, `s`, `m`, `h` or `d`"
+        } else {
+            "`s`, `m`, `h` or `d`"
+        };
+        match duration_ms(text, rule.millis) {
             None => self.error(
                 Some(value.span()),
-                format!("{what} must be a positive whole number with a unit (`s`, `m`, `h` or `d`), found `{text}`"),
-                Some("for example `conversation_ttl = \"24h\"`".into()),
+                format!(
+                    "{what} must be a positive whole number with a unit ({units}), found `{text}`"
+                ),
+                Some(format!("for example `{}`", rule.example)),
             ),
-            Some(seconds) if !(TTL_MIN_SECONDS..=TTL_MAX_SECONDS).contains(&seconds) => self.error(
+            Some(ms) if !(rule.min_ms..=rule.max_ms).contains(&ms) => self.error(
                 Some(value.span()),
-                format!("{what} is `{text}`, outside the allowed range of 1m to 30d"),
+                format!(
+                    "{what} is `{text}`, outside the allowed range of {}",
+                    rule.range
+                ),
                 None,
             ),
             Some(_) => {}
@@ -1321,36 +1473,6 @@ impl Checker {
 const TOOL_PATTERN_HINT: &str = "a tool pattern is `*` or `<server>.<tool>`, using letters, \
      digits, `_` and `-` (and `.` in the tool part), with `*` as the only wildcard";
 
-/// `*`, or `<server>.<tool>` where `*` is the only wildcard.
-fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
-    if pattern.is_empty() {
-        return Err("the pattern is empty");
-    }
-    if pattern == "*" {
-        return Ok(());
-    }
-    let Some((server, tool)) = pattern.split_once('.') else {
-        return Err("expected `<server>.<tool>`");
-    };
-    let part = |s: &str, extra: char| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || c == extra)
-    };
-    if server.is_empty() {
-        return Err("the server part is empty");
-    }
-    if tool.is_empty() {
-        return Err("the tool part is empty");
-    }
-    if !part(server, '*') {
-        return Err("the server part may use only letters, digits, `_`, `-` and `*`");
-    }
-    if !part(tool, '.') {
-        return Err("the tool part may use only letters, digits, `_`, `-`, `.` and `*`");
-    }
-    Ok(())
-}
-
 fn pattern_message(pattern: &str, place: &str, why: &str) -> String {
     if pattern.is_empty() {
         format!("empty tool pattern {place}")
@@ -1395,24 +1517,41 @@ fn is_duration(text: &str) -> bool {
     digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
 }
 
-/// Seconds in `^[1-9][0-9]*(s|m|h|d)$`; `None` when the text does not match
-/// (or is too large to count).
-fn ttl_seconds(text: &str) -> Option<u64> {
-    let unit = text.chars().last()?;
-    let scale = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 60 * 60,
-        'd' => 24 * 60 * 60,
-        _ => return None,
+/// Milliseconds in `^[1-9][0-9]*(ms|s|m|h|d)$`, where `ms` counts only when
+/// `millis` is set; `None` when the text does not match (or is too large to
+/// count).
+fn duration_ms(text: &str, millis: bool) -> Option<u64> {
+    let (digits, scale) = if let Some(digits) = text.strip_suffix("ms") {
+        if !millis {
+            return None;
+        }
+        (digits, 1)
+    } else {
+        let scale = match text.chars().last()? {
+            's' => 1000,
+            'm' => 60 * 1000,
+            'h' => 60 * 60 * 1000,
+            'd' => 24 * 60 * 60 * 1000,
+            _ => return None,
+        };
+        (&text[..text.len() - 1], scale)
     };
-    let digits = &text[..text.len() - 1];
     if !digits.starts_with(|c: char| ('1'..='9').contains(&c))
         || !digits.chars().all(|c| c.is_ascii_digit())
     {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// `allow`, `ask` or `deny` ([`VERDICTS`]).
+fn parse_verdict(text: &str) -> Option<Verdict> {
+    match text {
+        "allow" => Some(Verdict::Allow),
+        "ask" => Some(Verdict::Ask),
+        "deny" => Some(Verdict::Deny),
+        _ => None,
+    }
 }
 
 fn integer(value: &toml::de::DeInteger<'_>) -> Option<i64> {
@@ -1544,6 +1683,126 @@ mod tests {
         );
     }
 
+    /// Whether the gate loads the `[[rule]]` entries of `text` as a policy:
+    /// read naively (every field as written), then `Policy::new`.
+    fn gate_loads(text: &str) -> bool {
+        let Ok(root) = DeTable::parse(text) else {
+            return false;
+        };
+        let Some(entries) = root.get_ref().get("rule") else {
+            return Policy::new(Vec::new()).is_ok();
+        };
+        let Some(entries) = entries.get_ref().as_array() else {
+            return false;
+        };
+        let mut rules = Vec::new();
+        for entry in entries {
+            let Some(table) = entry.get_ref().as_table() else {
+                return false;
+            };
+            let text = |key: &str| table.get(key).and_then(|v| v.get_ref().as_str());
+            let (Some(id), Some(verdict)) = (text("id"), text("verdict").and_then(parse_verdict))
+            else {
+                return false;
+            };
+            let mut rule = Rule::new(id, verdict);
+            if let Some(tools) = table.get("tools") {
+                let Some(tools) = tools.get_ref().as_array() else {
+                    return false;
+                };
+                let Some(tools) = tools
+                    .iter()
+                    .map(|t| t.get_ref().as_str())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                rule = rule.tools(tools);
+            }
+            if let Some(when) = text("when") {
+                rule = rule.when(when);
+            }
+            rules.push(rule);
+        }
+        Policy::new(rules).is_ok()
+    }
+
+    fn check_accepts(text: &str) -> bool {
+        check(Path::new("callgate.toml"), text.as_bytes()).is_ok()
+    }
+
+    /// #31: one validator. For every `callgate check` fixture, a config that
+    /// `check` accepts loads in the gate, and a policy the gate refuses is
+    /// refused by `check`.
+    #[test]
+    fn gat_002_check_and_the_gate_agree_on_every_fixture() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../callgate-cli/tests/fixtures/check");
+        let mut seen = 0;
+        for kind in ["valid", "invalid"] {
+            for entry in fs::read_dir(fixtures.join(kind)).expect("the fixtures directory") {
+                let path = entry.expect("an entry").path();
+                if path.extension().is_none_or(|e| e != "toml") {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).expect("a UTF-8 fixture");
+                let (checked, loaded) = (check_accepts(&text), gate_loads(&text));
+                assert!(
+                    !checked || loaded,
+                    "check accepts {path:?}, the gate refuses it"
+                );
+                assert!(
+                    loaded || !checked,
+                    "the gate refuses {path:?}, check accepts it"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 20, "only {seen} fixtures found");
+    }
+
+    /// #31: a config that differs only in one rule is accepted by `check`
+    /// exactly when the gate loads that rule.
+    #[test]
+    fn gat_002_check_accepts_exactly_the_rules_the_gate_loads() {
+        let config = |tools: &str, when: &str| {
+            format!(
+                "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [{tools}]\nwhen = '{when}'\nverdict = \"allow\"\n"
+            )
+        };
+        let conditions = [
+            "args.owner == \"acme\"",
+            "tool.sinks.size() == 0",
+            "\"public\" in tool.sinks && caller == \"code\"",
+            "run.calls < 10",
+            "args.url.matches(\"^https://[a-z.]+/\")",
+            "matches(args.url, \"^https://\")",
+            "now() > 0",
+            "args.list.exists(x, x == 1)",
+            "unknown.field == 1",
+            "args.url.matches(args.pattern)",
+            "args.url.matches(\"(\")",
+            "run.seen(\"untrusted\")",
+            "args.owner ==",
+        ];
+        for when in conditions {
+            let text = config("\"github.*\"", when);
+            assert_eq!(check_accepts(&text), gate_loads(&text), "when = {when}");
+        }
+        for tools in [
+            "\"*\"",
+            "\"github.*\"",
+            "\"*.delete_*\"",
+            "\"github.[x\"",
+            "\"x.\"",
+            "\".x\"",
+            "\"github\"",
+        ] {
+            let text = config(tools, "true");
+            assert_eq!(check_accepts(&text), gate_loads(&text), "tools = [{tools}]");
+        }
+    }
+
     #[test]
     fn dx_001_tool_patterns() {
         for ok in ["*", "github.*", "github.get_issue", "*.delete_*", "a-b.c.d"] {
@@ -1596,18 +1855,24 @@ mod tests {
     }
 
     #[test]
-    fn dx_001_taint_ttl_seconds() {
-        assert_eq!(ttl_seconds("60s"), Some(60));
-        assert_eq!(ttl_seconds("24h"), Some(86_400));
-        assert_eq!(ttl_seconds("30d"), Some(TTL_MAX_SECONDS));
+    fn dx_001_duration_ms() {
+        assert_eq!(duration_ms("60s", false), Some(60_000));
+        assert_eq!(duration_ms("24h", false), Some(86_400_000));
+        assert_eq!(duration_ms("30d", false), Some(CONVERSATION_TTL.max_ms));
+        assert_eq!(duration_ms("1500ms", true), Some(1_500));
+        assert_eq!(duration_ms("10m", true), Some(WRITE_TIMEOUT.max_ms));
+        // `ms` is a unit only where the setting allows it.
+        assert_eq!(duration_ms("1500ms", false), None);
         for bad in [
-            "", "h", "0h", "01h", "24", "1w", "24H", "-1h", "1.5h", "24 h", "é",
+            "", "h", "ms", "0h", "0ms", "01h", "24", "1w", "24H", "-1h", "1.5h", "24 h", "é",
         ] {
-            assert_eq!(ttl_seconds(bad), None, "{bad}");
+            for millis in [false, true] {
+                assert_eq!(duration_ms(bad, millis), None, "{bad}");
+            }
         }
         // Too large to count is not a match, never a wrap-around.
-        assert_eq!(ttl_seconds("99999999999999999999d"), None);
-        assert_eq!(ttl_seconds("999999999999999999d"), None);
+        assert_eq!(duration_ms("99999999999999999999d", true), None);
+        assert_eq!(duration_ms("999999999999999d", true), None);
     }
 
     #[test]

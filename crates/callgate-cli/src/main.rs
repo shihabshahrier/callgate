@@ -143,7 +143,12 @@ fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
         }
     };
     match config::check(path, &bytes) {
-        Ok(summary) => Some(summary),
+        Ok(summary) => {
+            for warning in &summary.warnings {
+                eprint!("{}", render(&name, warning, "warning"));
+            }
+            Some(summary)
+        }
         Err(diagnostics) => {
             eprint!("{}", render_all(&name, &diagnostics));
             None
@@ -225,7 +230,7 @@ fn render_all(name: &str, diagnostics: &[Diagnostic]) -> String {
     let mut out: String = diagnostics
         .iter()
         .take(MAX_SHOWN)
-        .map(|d| render(name, d))
+        .map(|d| render(name, d, "error"))
         .collect();
     if diagnostics.len() > MAX_SHOWN {
         let more = diagnostics.len() - MAX_SHOWN;
@@ -235,17 +240,17 @@ fn render_all(name: &str, diagnostics: &[Diagnostic]) -> String {
     out
 }
 
-/// `<file>:<line>:<column>: error: <message>`, then the hint on its own line.
-/// `<file>` is the included file the problem is in, or else `name`.
-fn render(name: &str, diagnostic: &Diagnostic) -> String {
+/// `<file>:<line>:<column>: <severity>: <message>`, then the hint on its own
+/// line. `<file>` is the included file the problem is in, or else `name`.
+fn render(name: &str, diagnostic: &Diagnostic, severity: &str) -> String {
     let included = diagnostic.file.as_ref().map(|f| f.display().to_string());
     let name = included.as_deref().unwrap_or(name);
     let mut out = match diagnostic.position {
         Some(at) => format!(
-            "{name}:{}:{}: error: {}\n",
+            "{name}:{}:{}: {severity}: {}\n",
             at.line, at.column, diagnostic.message
         ),
-        None => format!("{name}: error: {}\n", diagnostic.message),
+        None => format!("{name}: {severity}: {}\n", diagnostic.message),
     };
     if let Some(hint) = &diagnostic.hint {
         let _ = writeln!(out, "  hint: {hint}");

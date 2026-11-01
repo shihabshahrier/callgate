@@ -24,20 +24,30 @@ callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
+async-trait = "0.1.92"
 fs4 = { version = "1.1.0", default-features = false }
 base64 = "0.23.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
-# CEL without chrono (no clock functions: decisions are deterministic) or regex.
+# CEL without chrono (no clock functions: decisions are deterministic) or its
+# regex feature: policies get their own matches(), with literal patterns
+# compiled once at load (#31).
 cel = { version = "0.15.0", default-features = false }
+# Linear-time regular expressions (no backtracking, so no ReDoS) for matches().
+regex = "1.13.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 rmcp = { version = "3.8.0", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+hmac = "0.13.0"
+# SQLite only, bundled; no macros, no extension loading.
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
 tokio = "1.54.1"
 tokio-util = "0.7.20"
+# Structured logs (data.md, "Telemetry"); no default features, no macros crate.
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 
@@ -47,6 +57,7 @@ insta = "1.49.0"
 proptest = "1.12.0"
 rstest = "0.28.0"
 tempfile = "3.27.0"
+trybuild = "1.0.122"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

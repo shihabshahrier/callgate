@@ -97,7 +97,7 @@ A pull request is done when:
 - Snapshot changes are intentional and explained in the description.
 - User-facing behaviour is documented; architecture docs updated if the design changed.
 - Security-relevant changes cite the threat they address or update [threat-model.md](../security/threat-model.md).
-- `CHANGELOG.md` has an entry under "Unreleased".
+- A change to `crates/` adds a changelog fragment, `changelog.d/<issue>-<slug>.md`, in the format [changelog.d/README.md](../../changelog.d/README.md) describes; CI checks it. Pull requests do not edit `CHANGELOG.md` itself.
 
 ## Rules for agents on the box
 

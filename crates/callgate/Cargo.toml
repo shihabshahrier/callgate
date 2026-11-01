@@ -14,6 +14,9 @@ categories = ["development-tools", "config"]
 # features land (crates.io needs every dependency published, so unused ones
 # would have to be published empty).
 [dependencies]
+# The gate's policy compiler: `check` validates rules with the same
+# `Policy::new` the gate loads them with (#31).
+callgate-policy.workspace = true
 # The MCP front end, for `callgate serve` (EXP-001).
 callgate-mcp.workspace = true
 toml.workspace = true

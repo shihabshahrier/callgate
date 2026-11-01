@@ -10,7 +10,21 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+async-trait.workspace = true
 callgate-gate.workspace = true
+hmac.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+callgate-policy.workspace = true
+insta.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

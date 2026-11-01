@@ -22,8 +22,8 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, callgate, check_fixture, fixture_dir,
-    names_position, run,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings, callgate,
+    check_fixture, fixture_dir, names_position, run,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -55,8 +55,19 @@ fn dx_001_check_accepts_minimal_config() {
 
 #[test]
 fn dx_001_check_accepts_policy_example() {
-    // The policy example from docs/architecture/gate.md, verbatim, plus its servers.
-    assert_valid(&check_fixture("valid", "policy.toml"), "policy.toml");
+    // The policy example from docs/architecture/gate.md, verbatim, plus its
+    // servers. Its label and taint conditions load, with a fail-closed
+    // warning each (#31): `read-anything`, `no-public-after-untrusted`,
+    // `never-delete-prod`.
+    assert_valid_with_warnings(
+        &check_fixture("valid", "policy.toml"),
+        "policy.toml",
+        &[
+            ("policy.toml", 17),
+            ("policy.toml", 28),
+            ("policy.toml", 35),
+        ],
+    );
 }
 
 #[test]
@@ -802,7 +813,9 @@ fn dx_001_check_include_accepts_a_split_config() {
         ("policy/shop.toml", POLICY),
     ]);
 
-    assert_valid(&result, "callgate.toml");
+    // `shop-reads` uses labels, so it loads with a fail-closed warning (#31),
+    // reported in the included file.
+    assert_valid_with_warnings(&result, "callgate.toml", &[("policy/shop.toml", 4)]);
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
 }
@@ -821,7 +834,7 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    assert_valid(&result, "conf/callgate.toml");
+    assert_valid_with_warnings(&result, "conf/callgate.toml", &[("policy/shop.toml", 4)]);
 }
 
 #[test]
@@ -1114,6 +1127,139 @@ fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
         assert_invalid(&result, "callgate.toml", Some(7));
         assert_mentions(&result.stderr, &["denials_per_run"]);
     }
+}
+
+// --- [journal]: queue capacity and write timeout (#60) --------------------------------
+
+/// `[journal]` with `key = value`; the value is on line 7.
+fn config_with_journal(key: &str, value: &str) -> String {
+    config_with(&format!("[journal]\n{key} = {value}\n"))
+}
+
+/// Each of `values` is an error at line 7 that names `key`; returns a report of
+/// the ones that are not.
+fn not_reported(key: &str, values: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for value in values {
+        let result = check_text(&config_with_journal(key, value));
+        let reported = result.code == Some(1)
+            && crate::support::names_position(&result.stderr, "callgate.toml", 7)
+            && crate::support::mentions(&result.stderr, key);
+        if !reported {
+            wrong.push(format!(
+                "{value}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_accepts_100_to_1000000() {
+    for value in ["100", "10000", "1000000", "1_000_000"] {
+        let result = check_text(&config_with_journal("queue_capacity", value));
+        assert_valid(&result, "callgate.toml");
+    }
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_rejects_other_values() {
+    let wrong = not_reported(
+        "queue_capacity",
+        &["99", "0", "-1", "1000001", "\"10000\"", "10000.0", "true"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_below_100_is_error() {
+    let result = check_text(&config_with_journal("queue_capacity", "99"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result.stderr.contains("100")
+            && (result.stderr.contains("1000000") || result.stderr.contains("1,000,000")),
+        "states the range:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_accepts_1s_to_10m() {
+    let mut wrong = Vec::new();
+    for value in ["1s", "30s", "1000ms", "1500ms", "90s", "600s", "10m"] {
+        let result = check_text(&config_with_journal("write_timeout", &format!("{value:?}")));
+        if result.code != Some(0) {
+            wrong.push(format!(
+                "{value:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "valid timeouts rejected:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_rejects_other_values() {
+    let wrong = not_reported(
+        "write_timeout",
+        &[
+            "\"999ms\"",
+            "\"0s\"",
+            "\"601s\"",
+            "\"11m\"",
+            "\"1h\"",
+            "\"1d\"",
+            "\"30\"",
+            "\"\"",
+            "\"-1s\"",
+            "\"1.5s\"",
+            "\"30S\"",
+            "\"1w\"",
+            "30",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_over_10m_is_error() {
+    let result = check_text(&config_with_journal("write_timeout", "\"11m\""));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["write_timeout", "11m", "10m"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_must_be_a_string() {
+    let result = check_text(&config_with_journal("write_timeout", "30"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["write_timeout", "string"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_unknown_key_names_the_known_ones() {
+    let result = check_text(&config_with_journal("queue_capacty", "10000"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["queue_capacty", "queue_capacity"]);
 }
 
 #[test]

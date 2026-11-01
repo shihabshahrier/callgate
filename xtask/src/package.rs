@@ -10,6 +10,18 @@ use serde_json::{Value, json};
 /// The workspace version, which every package carries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The crates published to crates.io: `callgate`, `callgate-cli` and the
+/// workspace crates they depend on (decisions.md). Every other workspace
+/// crate has `publish = false`.
+pub const PUBLISHED_CRATES: &[&str] = &[
+    "callgate-proto",
+    "callgate-policy",
+    "callgate-gate",
+    "callgate-mcp",
+    "callgate",
+    "callgate-cli",
+];
+
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
 /// maturin version used when `maturin` is not on the PATH (release.md).
@@ -229,17 +241,19 @@ pub fn check(root: &Path) -> ExitCode {
 
     let scratch = root.join("target/package-check");
     let _ = fs::remove_dir_all(&scratch);
+    clear_extracted_packages();
+    let mut package = Command::new("cargo");
+    package.current_dir(root).arg("package");
+    for name in PUBLISHED_CRATES {
+        package.args(["-p", name]);
+    }
+    // A fresh target directory: the verify builds see our crates as registry
+    // crates, which Cargo never rebuilds at the same version, so a shared
+    // target/ would verify against an old build of them.
+    package.arg("--target-dir").arg(scratch.join("cargo"));
     step(
-        "cargo package -p callgate -p callgate-cli",
-        run(Command::new("cargo").current_dir(root).args([
-            "package",
-            "-p",
-            "callgate",
-            "-p",
-            "callgate-cli",
-            "--locked",
-            "--allow-dirty",
-        ])),
+        "cargo package (the published crates)",
+        run(package.args(["--locked", "--allow-dirty"])),
     );
     let manifest = root.join("crates/callgate-cli/Cargo.toml");
     let wheels = scratch.join("wheels");
@@ -322,14 +336,43 @@ fn npm_root_ok(root: &Path) -> bool {
     }
 }
 
+/// `cargo package` verifies each crate against the others through a local
+/// registry. Cargo extracts that registry's sources once per name and
+/// version, under `$CARGO_HOME/registry/src/<id>/`, and reuses them, so
+/// changed code packaged at the same version would be verified against the
+/// old copy. This removes our crates' copies from local registries first
+/// (never from `index.crates.io-*`, which holds what crates.io served).
+fn clear_extracted_packages() {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        });
+    let Some(home) = home else {
+        return;
+    };
+    let Ok(sources) = fs::read_dir(home.join("registry/src")) else {
+        return;
+    };
+    for source in sources.flatten() {
+        if source.file_name().to_string_lossy().starts_with("index.") {
+            continue;
+        }
+        for name in PUBLISHED_CRATES {
+            let _ = fs::remove_dir_all(source.path().join(format!("{name}-{VERSION}")));
+        }
+    }
+}
+
 fn readmes_ok(root: &Path) -> bool {
     let mut ok = true;
-    for readme in [
-        "crates/callgate/README.md",
-        "crates/callgate-cli/README.md",
-        "packaging/npm/callgate/README.md",
-    ] {
-        let text = fs::read_to_string(root.join(readme)).unwrap_or_default();
+    let crates = PUBLISHED_CRATES
+        .iter()
+        .map(|name| format!("crates/{name}/README.md"));
+    for readme in crates.chain(["packaging/npm/callgate/README.md".to_owned()]) {
+        let text = fs::read_to_string(root.join(&readme)).unwrap_or_default();
         if !text.contains("Pre-alpha") {
             eprintln!("  {readme}: missing, or not marked pre-alpha");
             ok = false;
