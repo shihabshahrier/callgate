@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml: error: there is no callgate.toml in the current directory
+  hint: run `callgate check <FILE>` to check a config elsewhere

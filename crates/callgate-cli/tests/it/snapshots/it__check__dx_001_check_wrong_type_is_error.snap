@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+wrong-type.toml:6:11: error: `args` in [server.github] must be an array of strings, found a string
+  hint: put the value in square brackets to make it an array

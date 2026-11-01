@@ -13,6 +13,7 @@ callgate-exec.workspace = true
 callgate-journal.workspace = true
 callgate-mcp.workspace = true
 callgate-secrets.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

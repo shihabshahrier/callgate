@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-empty-add-with-when.toml:10:9: error: `add` in [[label]] number 1 is empty, but an entry with `when` must add at least one label
+  hint: name the labels the condition adds, or leave out `when` to say these tools have no labels

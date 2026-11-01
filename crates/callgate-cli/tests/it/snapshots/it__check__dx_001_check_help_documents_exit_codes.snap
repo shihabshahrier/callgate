@@ -1,0 +1,18 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stdout
+---
+Validate a callgate.toml; starts no servers and resolves no secrets
+
+Usage: callgate check [FILE]
+
+Arguments:
+  [FILE]  The config file to check [default: ./callgate.toml]
+
+Options:
+  -h, --help  Print help
+
+Exit status:
+  0  the file is a valid config
+  1  the file is not a valid config, or cannot be read
+  2  usage error
