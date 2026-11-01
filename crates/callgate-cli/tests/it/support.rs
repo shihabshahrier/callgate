@@ -49,15 +49,36 @@ pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
 /// [`run`] with its own time limit.
 pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration) -> Run {
     let home = tempfile::tempdir().expect("create a temporary home directory");
+    run_at_home(command, cwd, home.path(), limit)
+}
+
+/// `callgate <args>` with `home` as the home directory, for tests that put
+/// files there first (client configs, `~/.config/callgate`).
+pub fn callgate_at_home(cwd: &Path, home: &Path, args: &[&str]) -> Run {
+    run_at_home(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+        home,
+        TIMEOUT,
+    )
+}
+
+/// [`run_within`] with a given home directory.
+pub fn run_at_home(
+    command: &mut assert_cmd::Command,
+    cwd: &Path,
+    home: &Path,
+    limit: Duration,
+) -> Run {
     let output = command
         .current_dir(cwd)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
         .timeout(limit)
         .output()
         .expect("start the process");

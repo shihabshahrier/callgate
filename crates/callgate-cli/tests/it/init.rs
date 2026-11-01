@@ -1,0 +1,509 @@
+//! CON-002: `callgate init` imports servers from Claude Code and Cursor
+//! (Phase 1), writes `callgate.toml`, rewires the client to a single
+//! callgate entry with a timestamped backup, and `--undo` restores the
+//! client config byte for byte. Sources, output, backups and idempotency as
+//! proposed on #17. The fixtures hold no literal secrets: how `init` moves
+//! secrets into the secret store waits on #17 and #32.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use toml::de::{DeTable, DeValue};
+
+use crate::support::{Run, assert_valid, callgate, callgate_at_home};
+
+/// A project directory and a home directory, with each client's files.
+struct Machine {
+    home: tempfile::TempDir,
+    project: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        Machine {
+            home: tempfile::tempdir().expect("home"),
+            project: tempfile::tempdir().expect("project"),
+        }
+    }
+
+    /// The project directory as callgate sees it (canonical, for macOS's
+    /// `/private/var`).
+    fn project_path(&self) -> PathBuf {
+        self.project.path().canonicalize().expect("canonical")
+    }
+
+    fn claude_user(&self) -> PathBuf {
+        self.home.path().join(".claude.json")
+    }
+
+    fn claude_project(&self) -> PathBuf {
+        self.project.path().join(".mcp.json")
+    }
+
+    fn cursor_user(&self) -> PathBuf {
+        self.home.path().join(".cursor/mcp.json")
+    }
+
+    fn cursor_project(&self) -> PathBuf {
+        self.project.path().join(".cursor/mcp.json")
+    }
+
+    fn callgate_toml(&self) -> PathBuf {
+        self.project.path().join("callgate.toml")
+    }
+
+    /// Claude Code: a user-scope server, a local-scope server for this
+    /// project, another project's server (never touched) and unrelated state;
+    /// plus a project `.mcp.json` with a stdio and an HTTP server.
+    fn with_claude_code(self) -> Machine {
+        let user = json!({
+            "numStartups": 42,
+            "theme": "dark",
+            "mcpServers": {
+                "filesystem": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/srv/notes"],
+                    "env": {}
+                }
+            },
+            "projects": {
+                self.project_path().display().to_string(): {
+                    "allowedTools": ["Bash"],
+                    "mcpServers": {"shop-local": {"command": "bikroy-mcp", "args": ["--stdio"]}}
+                },
+                "/some/other/project": {"mcpServers": {"untouched": {"command": "other-mcp"}}}
+            }
+        });
+        let project = json!({"mcpServers": {
+            "github": {"command": "github-mcp-server", "args": ["stdio"]},
+            "linear": {"type": "http", "url": "https://mcp.linear.app/mcp"}
+        }});
+        write_json(&self.claude_user(), &user);
+        write_json(&self.claude_project(), &project);
+        self
+    }
+
+    /// Cursor: a global file with a stdio and a URL server, and a project file.
+    fn with_cursor(self) -> Machine {
+        write_json(
+            &self.cursor_user(),
+            &json!({"mcpServers": {
+                "slack": {"command": "slack-mcp", "args": []},
+                "docs": {"url": "https://docs.example/mcp"}
+            }}),
+        );
+        write_json(
+            &self.cursor_project(),
+            &json!({"mcpServers": {"db": {"command": "db-mcp", "args": ["--readonly"]}}}),
+        );
+        self
+    }
+
+    fn init(&self, args: &[&str]) -> Run {
+        let mut all = vec!["init"];
+        all.extend_from_slice(args);
+        callgate_at_home(self.project.path(), self.home.path(), &all)
+    }
+
+    /// Every client file that exists, with its bytes.
+    fn client_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        [
+            self.claude_user(),
+            self.claude_project(),
+            self.cursor_user(),
+            self.cursor_project(),
+        ]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| {
+            let bytes = std::fs::read(&p).expect("read");
+            (p, bytes)
+        })
+        .collect()
+    }
+
+    /// Backup files next to `file`.
+    fn backups(&self, file: &Path) -> Vec<PathBuf> {
+        let name = file
+            .file_name()
+            .expect("a file name")
+            .to_string_lossy()
+            .into_owned();
+        let mut found: Vec<PathBuf> = std::fs::read_dir(file.parent().expect("a parent"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| {
+                let n = p.file_name().expect("name").to_string_lossy().into_owned();
+                n != name && n.starts_with(&format!("{name}.callgate-")) && n.ends_with(".bak")
+            })
+            .collect();
+        found.sort();
+        found
+    }
+}
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).expect("read")).expect("JSON")
+}
+
+fn toml_value(value: &DeValue<'_>) -> Value {
+    match value {
+        DeValue::String(s) => json!(s),
+        DeValue::Boolean(b) => json!(b),
+        DeValue::Array(items) => {
+            Value::Array(items.iter().map(|i| toml_value(i.get_ref())).collect())
+        }
+        DeValue::Table(table) => Value::Object(
+            table
+                .iter()
+                .map(|(k, v)| (k.get_ref().to_string(), toml_value(v.get_ref())))
+                .collect(),
+        ),
+        other => json!(format!("{other:?}")),
+    }
+}
+
+/// The `[server.*]` tables of a `callgate.toml`, as JSON.
+fn servers(path: &Path) -> BTreeMap<String, Value> {
+    let text = std::fs::read_to_string(path).expect("read callgate.toml");
+    let root = DeTable::parse(&text).expect("callgate.toml is TOML");
+    let Some(server) = root.get_ref().get("server") else {
+        return BTreeMap::new();
+    };
+    let Value::Object(map) = toml_value(server.get_ref()) else {
+        panic!("[server] is not a table");
+    };
+    map.into_iter().collect()
+}
+
+/// The entry `init` puts in a client config.
+fn assert_callgate_entry(servers: &Value) {
+    let Value::Object(map) = servers else {
+        panic!("mcpServers is not an object: {servers}");
+    };
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["callgate"], "{servers}");
+    let entry = &map["callgate"];
+    let command = PathBuf::from(entry["command"].as_str().expect("a command"));
+    let expected = PathBuf::from(env!("CARGO_BIN_EXE_callgate"));
+    assert_eq!(
+        command.canonicalize().expect("the command exists"),
+        expected.canonicalize().expect("callgate exists"),
+        "{entry}"
+    );
+    assert_eq!(entry["args"], json!(["serve", "--stdio"]), "{entry}");
+}
+
+#[test]
+fn con_002_dry_run_lists_servers_and_files_and_changes_nothing() {
+    let machine = Machine::new().with_claude_code().with_cursor();
+    let before = machine.client_files();
+
+    let result = machine.init(&["--dry-run"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    for server in [
+        "filesystem",
+        "shop-local",
+        "github",
+        "linear",
+        "slack",
+        "docs",
+        "db",
+    ] {
+        assert!(
+            result.stdout.contains(server),
+            "{server} not listed:\n{}",
+            result.stdout
+        );
+    }
+    assert!(
+        !result.stdout.contains("untouched"),
+        "another project's server:\n{}",
+        result.stdout
+    );
+    for file in [
+        ".claude.json",
+        ".mcp.json",
+        ".cursor/mcp.json",
+        "callgate.toml",
+    ] {
+        assert!(
+            result.stdout.contains(file),
+            "{file} not named:\n{}",
+            result.stdout
+        );
+    }
+    assert_eq!(
+        machine.client_files(),
+        before,
+        "a dry run changed a client file"
+    );
+    assert!(
+        !machine.callgate_toml().exists(),
+        "a dry run wrote callgate.toml"
+    );
+    for file in before.keys() {
+        assert!(
+            machine.backups(file).is_empty(),
+            "a dry run made a backup of {}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn con_002_imports_claude_code_servers_into_a_valid_callgate_toml() {
+    let machine = Machine::new().with_claude_code();
+
+    let result = machine.init(&["--client", "claude-code"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["filesystem", "github", "linear", "shop-local"]
+    );
+    assert_eq!(servers["filesystem"]["command"], "npx");
+    assert_eq!(
+        servers["filesystem"]["args"],
+        json!([
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "/srv/notes"
+        ])
+    );
+    assert_eq!(servers["github"]["command"], "github-mcp-server");
+    assert_eq!(servers["github"]["args"], json!(["stdio"]));
+    assert_eq!(servers["linear"]["url"], "https://mcp.linear.app/mcp");
+    assert_eq!(servers["shop-local"]["command"], "bikroy-mcp");
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn con_002_imports_cursor_servers() {
+    let machine = Machine::new().with_cursor();
+
+    let result = machine.init(&["--client", "cursor"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["db", "docs", "slack"]
+    );
+    assert_eq!(servers["db"]["args"], json!(["--readonly"]));
+    assert_eq!(servers["docs"]["url"], "https://docs.example/mcp");
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn con_002_rewires_each_client_to_a_single_callgate_entry_and_keeps_the_rest() {
+    let machine = Machine::new().with_claude_code().with_cursor();
+    let user_before = read_json(&machine.claude_user());
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let user = read_json(&machine.claude_user());
+    let project_key = machine.project_path().display().to_string();
+    assert_callgate_entry(&user["mcpServers"]);
+    assert_callgate_entry(&user["projects"][&project_key]["mcpServers"]);
+    assert_callgate_entry(&read_json(&machine.claude_project())["mcpServers"]);
+    assert_callgate_entry(&read_json(&machine.cursor_user())["mcpServers"]);
+    assert_callgate_entry(&read_json(&machine.cursor_project())["mcpServers"]);
+    // Everything else in ~/.claude.json keeps its content.
+    assert_eq!(user["numStartups"], user_before["numStartups"]);
+    assert_eq!(user["theme"], user_before["theme"]);
+    assert_eq!(
+        user["projects"][&project_key]["allowedTools"],
+        user_before["projects"][&project_key]["allowedTools"]
+    );
+    assert_eq!(
+        user["projects"]["/some/other/project"], user_before["projects"]["/some/other/project"],
+        "another project was changed"
+    );
+}
+
+#[test]
+fn con_002_each_changed_file_gets_a_timestamped_byte_identical_backup() {
+    let machine = Machine::new().with_claude_code().with_cursor();
+    let before = machine.client_files();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    for (file, bytes) in &before {
+        let backups = machine.backups(file);
+        assert_eq!(backups.len(), 1, "{}: {backups:?}", file.display());
+        let name = backups[0]
+            .file_name()
+            .expect("name")
+            .to_string_lossy()
+            .into_owned();
+        let stamp = name
+            .rsplit_once(".callgate-")
+            .and_then(|(_, rest)| rest.strip_suffix(".bak"))
+            .expect("<file>.callgate-<timestamp>.bak");
+        assert!(
+            stamp.len() == 16
+                && stamp.as_bytes()[8] == b'T'
+                && stamp.ends_with('Z')
+                && stamp[..8].bytes().all(|b| b.is_ascii_digit())
+                && stamp[9..15].bytes().all(|b| b.is_ascii_digit()),
+            "the timestamp is YYYYmmddTHHMMSSZ: {stamp}"
+        );
+        assert_eq!(
+            &std::fs::read(&backups[0]).expect("read"),
+            bytes,
+            "{}",
+            file.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode(&backups[0]), mode(file), "{}", file.display());
+        }
+    }
+}
+
+#[test]
+fn con_002_undo_restores_every_client_file_byte_for_byte() {
+    let machine = Machine::new().with_claude_code().with_cursor();
+    let before = machine.client_files();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    assert_ne!(machine.client_files(), before, "init changed nothing");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        machine.client_files(),
+        before,
+        "undo did not restore every byte"
+    );
+    for file in [".claude.json", ".mcp.json", ".cursor/mcp.json"] {
+        assert!(
+            undone.stdout.contains(file),
+            "{file} not reported:\n{}",
+            undone.stdout
+        );
+    }
+}
+
+#[test]
+fn con_002_undo_without_a_previous_init_fails_and_changes_nothing() {
+    let machine = Machine::new().with_claude_code();
+    let before = machine.client_files();
+
+    let result = machine.init(&["--undo"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(!result.stderr.is_empty(), "says why");
+    assert_eq!(machine.client_files(), before);
+}
+
+#[test]
+fn con_002_an_existing_callgate_toml_is_not_overwritten() {
+    let machine = Machine::new().with_claude_code();
+    std::fs::write(machine.callgate_toml(), "version = 1\n# mine\n").expect("write");
+    let before = machine.client_files();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(result.stderr.contains("callgate.toml"), "{}", result.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.callgate_toml()).expect("read"),
+        "version = 1\n# mine\n"
+    );
+    assert_eq!(
+        machine.client_files(),
+        before,
+        "a client was rewired anyway"
+    );
+    for file in before.keys() {
+        assert!(machine.backups(file).is_empty(), "{}", file.display());
+    }
+}
+
+#[test]
+fn con_002_a_second_init_changes_nothing() {
+    let machine = Machine::new().with_claude_code();
+    let first = machine.init(&[]);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let after_first = machine.client_files();
+    let toml_after_first = std::fs::read(machine.callgate_toml()).expect("read");
+
+    machine.init(&[]);
+
+    assert_eq!(
+        machine.client_files(),
+        after_first,
+        "the second init changed a client file"
+    );
+    assert_eq!(
+        std::fs::read(machine.callgate_toml()).expect("read"),
+        toml_after_first
+    );
+    for file in after_first.keys() {
+        assert_eq!(
+            machine.backups(file).len(),
+            1,
+            "a second backup of {}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn con_002_server_names_are_made_valid_and_collisions_get_a_suffix() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {"My Notes": {"command": "notes-mcp"}}}),
+    );
+    write_json(
+        &machine.cursor_project(),
+        &json!({"mcpServers": {"My-Notes": {"command": "other-notes-mcp"}}}),
+    );
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(servers.len(), 2, "{servers:?}");
+    let commands: Vec<&Value> = servers.values().map(|s| &s["command"]).collect();
+    assert!(
+        commands.contains(&&json!("notes-mcp")) && commands.contains(&&json!("other-notes-mcp"))
+    );
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn con_002_with_no_client_config_there_is_nothing_to_import() {
+    let machine = Machine::new();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(!machine.callgate_toml().exists());
+}
