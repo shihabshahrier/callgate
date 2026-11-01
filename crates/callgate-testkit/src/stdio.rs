@@ -52,6 +52,9 @@ pub struct Scenario {
     /// Environment variables whose SHA-256 (or absence) is recorded at start.
     #[serde(default)]
     pub record_env: Vec<String>,
+    /// Speak only the 2025-era protocol ([`MockServerBuilder::legacy_only`](crate::MockServerBuilder::legacy_only)).
+    #[serde(default)]
+    pub legacy_only: bool,
 }
 
 /// A crash: after `after_calls` calls have been answered, the next
@@ -133,9 +136,12 @@ impl Scenario {
         if self.name.is_empty() {
             return Err("scenario: `name` is empty".into());
         }
-        let builder = MockServer::builder(self.name.clone())
+        let mut builder = MockServer::builder(self.name.clone())
             .tools_from_json(Value::Array(self.tools.clone()))
             .map_err(|e| format!("scenario: tools: {e}"))?;
+        if self.legacy_only {
+            builder = builder.legacy_only();
+        }
         let mut tools = Vec::new();
         for tool in &self.tools {
             if let Some(name) = tool.get("name").and_then(Value::as_str) {

@@ -13,7 +13,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use rmcp::RoleServer;
-use rmcp::model::{GetExtensions, JsonRpcMessage};
+use rmcp::model::{ErrorCode, GetExtensions, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use serde_json::Value;
@@ -53,6 +53,8 @@ pub(crate) struct RecordingTransport<T> {
     session_protocol: Option<String>,
     calls: u64,
     on_call: Option<CallHook>,
+    /// Answer `server/discover` as a 2025-era server does: method not found.
+    legacy_only: bool,
 }
 
 impl<T> RecordingTransport<T> {
@@ -64,7 +66,15 @@ impl<T> RecordingTransport<T> {
             session_protocol: None,
             calls: 0,
             on_call,
+            legacy_only: false,
         }
+    }
+
+    /// Makes the transport answer `server/discover` itself with "method not
+    /// found", as a server written before 2026-07-28 does.
+    pub(crate) fn legacy_only(mut self, legacy_only: bool) -> Self {
+        self.legacy_only = legacy_only;
+        self
     }
 
     fn observe_incoming(&mut self, message: &mut RxJsonRpcMessage<RoleServer>) {
@@ -142,9 +152,24 @@ where
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let mut message = self.inner.receive().await?;
-        self.observe_incoming(&mut message);
-        Some(message)
+        loop {
+            let mut message = self.inner.receive().await?;
+            self.observe_incoming(&mut message);
+            let JsonRpcMessage::Request(request) = &message else {
+                return Some(message);
+            };
+            if !self.legacy_only || request.request.method() != "server/discover" {
+                return Some(message);
+            }
+            let refusal = ServerJsonRpcMessage::error(
+                rmcp::ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None),
+                Some(request.id.clone()),
+            );
+            self.observe_outgoing(&refusal);
+            if self.inner.send(refusal).await.is_err() {
+                return None;
+            }
+        }
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
@@ -348,6 +373,43 @@ pub(crate) async fn record_http(
         }
     }
     Response::from_parts(response_parts, Body::from(response_bytes))
+}
+
+/// axum middleware for a 2025-era-only server: a POST without a session that
+/// is not `initialize` (so also `server/discover` and stateless 2026-07-28
+/// requests) gets HTTP 400, worded as the TypeScript SDK words it.
+pub(crate) async fn legacy_http(request: axum::extract::Request, next: Next) -> Response {
+    if request.method() != Method::POST || request.headers().contains_key("mcp-session-id") {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let messages = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Array(items)) => items,
+        Ok(item) => vec![item],
+        Err(_) => Vec::new(),
+    };
+    let initialize = messages
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some("initialize"));
+    if initialize || messages.is_empty() {
+        return next
+            .run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+            .await;
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {"code": -32000, "message": "Bad Request: No valid session ID provided"},
+        "id": null
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// For requests that still have no outcome: an error from an error status.

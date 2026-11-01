@@ -345,3 +345,52 @@ async fn serves_http_as_a_process(#[case] revision: Revision) {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].channel, callgate_testkit::Channel::Http);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_only_process_falls_back_to_initialize() {
+    let mut scenario = github_scenario();
+    scenario.legacy_only = true;
+    let mock = StdioMock::new(&scenario);
+    let mut child = mock
+        .command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let auto = rmcp::service::ClientLifecycleMode::Auto {
+        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(rmcp::model::ProtocolVersion::V_2025_11_25),
+    };
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, auto),
+    )
+    .await
+    .expect("within the limit")
+    .expect("fallback to initialize");
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 7}),
+    )
+    .await;
+    stop(&mut child, client).await;
+
+    let methods: Vec<String> = mock.requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(
+        methods,
+        [
+            START_METHOD,
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/call"
+        ]
+    );
+}

@@ -39,7 +39,7 @@ use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capture::{CallHook, RecordId, RecordIds, RecordingTransport, record_http};
+use crate::capture::{CallHook, RecordId, RecordIds, RecordingTransport, legacy_http, record_http};
 use crate::recorder::Recorder;
 
 /// A client connected to a mock server (or to anything else), as returned by
@@ -212,6 +212,7 @@ fn into_object(value: Value, what: &str) -> Map<String, Value> {
 pub struct MockServerBuilder {
     name: String,
     tools: Vec<MockTool>,
+    legacy_only: bool,
 }
 
 impl MockServerBuilder {
@@ -261,6 +262,16 @@ impl MockServerBuilder {
         self
     }
 
+    /// Speaks only the 2025-era protocol, like a server written before
+    /// 2026-07-28. On the pipe and over stdio, `server/discover` is an unknown
+    /// method (`-32601`). Over HTTP, a POST without a session that is not
+    /// `initialize` gets HTTP 400, as the TypeScript SDK answers it. A client
+    /// that probes with `server/discover` must fall back to `initialize`.
+    pub fn legacy_only(mut self) -> Self {
+        self.legacy_only = true;
+        self
+    }
+
     /// The server.
     pub fn build(self) -> MockServer {
         let server = MockServer {
@@ -268,6 +279,7 @@ impl MockServerBuilder {
                 name: self.name,
                 state: Mutex::new(State::default()),
                 recorder: Recorder::new(),
+                legacy_only: self.legacy_only,
             }),
         };
         for tool in self.tools {
@@ -303,6 +315,7 @@ struct Inner {
     name: String,
     state: Mutex<State>,
     recorder: Recorder,
+    legacy_only: bool,
 }
 
 #[derive(Debug, Default)]
@@ -325,6 +338,7 @@ impl MockServer {
         MockServerBuilder {
             name: name.into(),
             tools: Vec::new(),
+            legacy_only: false,
         }
     }
 
@@ -396,7 +410,8 @@ impl MockServer {
     where
         T: Transport<RoleServer, Error = std::io::Error> + 'static,
     {
-        let transport = RecordingTransport::new(transport, self.inner.recorder.clone(), on_call);
+        let transport = RecordingTransport::new(transport, self.inner.recorder.clone(), on_call)
+            .legacy_only(self.inner.legacy_only);
         let recorder = self.inner.recorder.clone();
         let name = self.inner.name.clone();
         match self.clone().serve(transport).await {
@@ -423,22 +438,29 @@ impl MockServer {
     /// are served statelessly and must carry their protocol metadata (a
     /// request with no version and no session is rejected, not served as
     /// 2025-03-26). Responses are JSON, not SSE, so the recorder sees every
-    /// outcome.
+    /// outcome. A [`legacy_only`](MockServerBuilder::legacy_only) server
+    /// serves sessions only.
     pub async fn serve_http(&self) -> std::io::Result<HttpServer> {
         let cancel = CancellationToken::new();
         let server = self.clone();
+        let sessions = Arc::new(LocalSessionManager::default());
         let service: StreamableHttpService<MockServer, LocalSessionManager> =
             StreamableHttpService::new(
                 move || Ok(server.clone()),
-                Arc::default(),
+                sessions.clone(),
                 StreamableHttpServerConfig::default()
                     .with_json_response(true)
                     .with_stateless_protocol_metadata_required(true)
                     .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new().nest_service("/mcp", service).layer(
-            axum::middleware::from_fn_with_state(self.inner.recorder.clone(), record_http),
-        );
+        let mut router = axum::Router::new().nest_service("/mcp", service);
+        if self.inner.legacy_only {
+            router = router.layer(axum::middleware::from_fn(legacy_http));
+        }
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            self.inner.recorder.clone(),
+            record_http,
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let stop = cancel.clone();
@@ -447,7 +469,12 @@ impl MockServer {
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await;
         });
-        Ok(HttpServer { url, cancel, task })
+        Ok(HttpServer {
+            url,
+            cancel,
+            task,
+            sessions,
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -502,12 +529,36 @@ pub struct HttpServer {
     url: String,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    sessions: Arc<LocalSessionManager>,
 }
 
 impl HttpServer {
     /// The MCP endpoint, for example `http://127.0.0.1:41234/mcp`.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Ends every 2025-era session, as a server does when sessions expire.
+    /// A later request with one of their ids gets HTTP 404, and the client
+    /// must start a new session. Returns how many sessions ended.
+    pub async fn expire_sessions(&self) -> usize {
+        let ids: Vec<_> = self
+            .sessions
+            .sessions
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        for id in &ids {
+            let _ =
+                rmcp::transport::streamable_http_server::session::SessionManager::close_session(
+                    self.sessions.as_ref(),
+                    id,
+                )
+                .await;
+        }
+        ids.len()
     }
 
     /// Stops the server and waits for it to finish.
