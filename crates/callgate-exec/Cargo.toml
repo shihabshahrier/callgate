@@ -1,0 +1,14 @@
+[package]
+name = "callgate-exec"
+description = "Executor trait, worker pool, OS sandbox setup and tier drivers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+callgate-gate.workspace = true
+
+[lints]
+workspace = true

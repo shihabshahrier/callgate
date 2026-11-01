@@ -1,0 +1,9 @@
+# Changelog
+
+All notable changes to callgate are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+
+### Added
+
+- Cargo workspace skeleton: every crate from the architecture overview as an empty library (`callgate-cli` and `callgate-worker` as binaries), pinned toolchain, workspace lints, dev build profile, `deny.toml`, nextest profiles, and `cargo xtask disk`.

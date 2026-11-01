@@ -1,0 +1,14 @@
+[package]
+name = "callgate-policy"
+description = "Policy model, parser, evaluator, presets and labels. Pure: no I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+callgate-proto.workspace = true
+
+[lints]
+workspace = true
