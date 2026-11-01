@@ -7,10 +7,16 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+base64.workspace = true
+schemars.workspace = true
+serde.workspace = true
+# Exact float parsing: a number decodes to the f64 it was encoded from.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

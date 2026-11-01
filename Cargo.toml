@@ -25,6 +25,9 @@ callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.0" }
 
 # External crates. Each one arrives with the feature that needs it.
 fs4 = { version = "1.1.0", default-features = false }
+base64 = "0.23.1"
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 rmcp = { version = "3.8.0", default-features = false }

@@ -1,1 +1,811 @@
-//! Shared types and the sandbox protocol messages.
+//! Shared types and the sandbox protocol between the host and a worker
+//! (docs/architecture/runtime.md, "Sandbox protocol"; EXE-001).
+//!
+//! Each message is a frame: a 4-byte big-endian length, then that many bytes
+//! of one JSON object. The object is tagged by `"type"` (snake_case), its
+//! fields are snake_case, and bytes travel as standard base64. The first
+//! message from each side carries [`PROTOCOL_VERSION`].
+//!
+//! The host-side decoder ([`decode_worker_message`]) reads what a sandboxed
+//! script can influence, so it is strict and bounded:
+//! - a length over [`MAX_MESSAGE_BYTES`] is refused from the header alone;
+//! - nesting over [`MAX_NESTING_DEPTH`] is refused before parsing, so deep
+//!   input cannot overflow the stack;
+//! - unknown, missing or duplicate fields (also inside tool arguments and
+//!   values), wrong types, bad base64 and trailing bytes are errors.
+
+use std::fmt;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// The protocol version both sides must agree on.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Largest payload of one frame, in bytes (after the 4-byte length).
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Deepest nesting of arrays and objects in one message, the message object
+/// itself included.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
+const HEADER_BYTES: usize = 4;
+
+/// Longest piece of a parser error kept in [`ProtocolError::Malformed`]: the
+/// error can quote input, and the input comes from a sandboxed script.
+const MAX_REASON_CHARS: usize = 200;
+
+/// A message from a worker to the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerMessage {
+    /// The worker's first message: its protocol version and the script
+    /// languages it can run.
+    Ready {
+        /// Must equal [`PROTOCOL_VERSION`].
+        protocol: u32,
+        /// Engines available in this worker.
+        engines: Vec<Language>,
+    },
+    /// The script calls a tool; the worker blocks until the matching `result`.
+    Call {
+        /// Sequence number, echoed by the host's `result`.
+        seq: u64,
+        /// The tool, as `server.tool`.
+        tool: String,
+        /// The call's arguments (a JSON object).
+        #[serde(deserialize_with = "strict::object")]
+        arguments: Map<String, Value>,
+        /// Where in the script the call is.
+        position: Position,
+    },
+    /// A chunk the script printed (bounded by the worker).
+    Log {
+        /// Which stream the chunk was printed to.
+        stream: Stream,
+        /// The printed text.
+        chunk: String,
+    },
+    /// The interpreter state, answering `snapshot_request`. Opaque; the host
+    /// seals it before storing it.
+    Snapshot {
+        /// Snapshot bytes (base64 on the wire).
+        #[serde(with = "base64_bytes")]
+        #[schemars(with = "String", extend("contentEncoding" = "base64"))]
+        data: Vec<u8>,
+    },
+    /// The script finished.
+    Done {
+        /// Everything the script printed.
+        output: String,
+        /// The script's final value.
+        #[serde(deserialize_with = "strict::value")]
+        value: Value,
+        /// Interpreter statistics.
+        stats: Stats,
+    },
+    /// The script failed.
+    Failed {
+        /// What kind of failure.
+        kind: FailureKind,
+        /// What went wrong.
+        message: String,
+        /// The script line, when known (`null` otherwise; never omitted).
+        #[serde(deserialize_with = "strict::required")]
+        #[schemars(required, schema_with = "nullable_line")]
+        line: Option<u32>,
+        /// What the script printed before it failed.
+        partial_output: String,
+    },
+}
+
+/// A message from the host to a worker.
+// Deserialize is implemented through `wire::HostMessage`: serde lets an
+// internally tagged unit variant (`snapshot_request`) carry unknown fields,
+// and the mirror does not.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HostMessage {
+    /// The host's first message: run one script.
+    Start {
+        /// Must equal [`PROTOCOL_VERSION`].
+        protocol: u32,
+        /// The run this script belongs to.
+        run_id: String,
+        /// The script's language.
+        language: Language,
+        /// The script.
+        code: String,
+        /// Generated stubs for the tools the script may call.
+        stubs: String,
+        /// Resource limits for this run.
+        limits: Limits,
+        /// Seed for any randomness the interpreter needs, so runs replay.
+        seed: u64,
+    },
+    /// The outcome of the tool call with this sequence number.
+    Result {
+        /// The `seq` of the worker's `call`.
+        seq: u64,
+        /// The tool's value, or why there is none.
+        outcome: CallOutcome,
+    },
+    /// Ask the worker for its interpreter state.
+    SnapshotRequest,
+    /// Continue from a snapshot the host has verified.
+    Restore {
+        /// Snapshot bytes (base64 on the wire).
+        #[serde(with = "base64_bytes")]
+        #[schemars(with = "String", extend("contentEncoding" = "base64"))]
+        data: Vec<u8>,
+    },
+}
+
+/// A script language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    /// Python (Tier 0: Monty).
+    Python,
+    /// JavaScript (Tier 0: QuickJS).
+    Javascript,
+}
+
+/// An output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// A place in a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    /// Line, from 1.
+    pub line: u32,
+    /// Column, from 1.
+    pub column: u32,
+}
+
+/// Resource limits for one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// Interpreter memory.
+    pub memory_bytes: u64,
+    /// Deepest call stack.
+    pub recursion_depth: u32,
+    /// Wall-clock time for the run.
+    pub duration_ms: u64,
+    /// Most suspensions (tool calls waiting on the host).
+    pub suspensions: u32,
+}
+
+/// Interpreter statistics for a finished run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stats {
+    /// Time the run took.
+    pub duration_ms: u64,
+    /// Tool calls the script made.
+    pub calls: u32,
+    /// Peak interpreter memory.
+    pub peak_memory_bytes: u64,
+}
+
+/// Why a script failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    /// The script does not parse.
+    Syntax,
+    /// The script uses a feature the interpreter does not support.
+    UnsupportedFeature,
+    /// The script raised an error while running.
+    Runtime,
+    /// The script hit a resource limit.
+    Limit,
+    /// The worker itself failed.
+    Internal,
+}
+
+/// The outcome of one tool call: `{"value": ...}` or
+/// `{"error": {"kind": ..., "message": ...}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CallOutcome {
+    /// The tool's result.
+    Value(#[serde(deserialize_with = "strict::value")] Value),
+    /// No result; the script sees an exception.
+    Error {
+        /// Why there is no result.
+        kind: CallErrorKind,
+        /// A message for the script.
+        message: String,
+    },
+}
+
+/// Why a tool call has no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CallErrorKind {
+    /// The gate denied the call.
+    Denied,
+    /// The tool returned an error.
+    ToolError,
+    /// The tool did not answer in time.
+    Timeout,
+    /// The approval the call needed expired.
+    ApprovalExpired,
+}
+
+/// A frame or message the protocol does not allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// The frame's length is over [`MAX_MESSAGE_BYTES`].
+    TooLarge {
+        /// The length the frame claims (or the encoded size).
+        length: usize,
+        /// [`MAX_MESSAGE_BYTES`].
+        max: usize,
+    },
+    /// Arrays and objects nest deeper than [`MAX_NESTING_DEPTH`].
+    TooDeep {
+        /// [`MAX_NESTING_DEPTH`].
+        max: usize,
+    },
+    /// The peer speaks another protocol version.
+    VersionMismatch {
+        /// [`PROTOCOL_VERSION`].
+        expected: u32,
+        /// The version the peer sent.
+        found: u32,
+    },
+    /// The first message is not the handshake message.
+    UnexpectedMessage {
+        /// The message type that was required.
+        expected: &'static str,
+        /// The message type that arrived.
+        found: &'static str,
+    },
+    /// The frame's length is 0.
+    EmptyFrame,
+    /// The payload is not one valid message (not UTF-8, not JSON, wrong
+    /// shape, unknown or duplicate field, trailing bytes, and so on).
+    Malformed {
+        /// What the parser said, shortened.
+        reason: String,
+    },
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge { length, max } => {
+                write!(f, "frame of {length} bytes is over the {max}-byte limit")
+            }
+            Self::TooDeep { max } => write!(f, "message nests deeper than {max} levels"),
+            Self::VersionMismatch { expected, found } => {
+                write!(f, "protocol version {found}, expected {expected}")
+            }
+            Self::UnexpectedMessage { expected, found } => {
+                write!(f, "first message is `{found}`, expected `{expected}`")
+            }
+            Self::EmptyFrame => f.write_str("empty frame"),
+            Self::Malformed { reason } => write!(f, "malformed message: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+impl WorkerMessage {
+    /// This message as one frame.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode(self)
+    }
+
+    /// The message's `"type"`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Ready { .. } => "ready",
+            Self::Call { .. } => "call",
+            Self::Log { .. } => "log",
+            Self::Snapshot { .. } => "snapshot",
+            Self::Done { .. } => "done",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+impl HostMessage {
+    /// This message as one frame.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        encode(self)
+    }
+
+    /// The message's `"type"`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Start { .. } => "start",
+            Self::Result { .. } => "result",
+            Self::SnapshotRequest => "snapshot_request",
+            Self::Restore { .. } => "restore",
+        }
+    }
+}
+
+/// Decodes one worker message from the start of `buf` (the host side).
+///
+/// `Ok(None)` while the frame is incomplete; `Ok(Some((message, bytes
+/// used)))` for a complete one.
+pub fn decode_worker_message(buf: &[u8]) -> Result<Option<(WorkerMessage, usize)>, ProtocolError> {
+    decode(buf)
+}
+
+/// Decodes one host message from the start of `buf` (the worker side).
+pub fn decode_host_message(buf: &[u8]) -> Result<Option<(HostMessage, usize)>, ProtocolError> {
+    decode(buf)
+}
+
+/// Checks the worker's first message: a `ready` of this protocol version.
+pub fn check_ready(first: &WorkerMessage) -> Result<(), ProtocolError> {
+    match first {
+        WorkerMessage::Ready { protocol, .. } => check_version(*protocol),
+        other => Err(ProtocolError::UnexpectedMessage {
+            expected: "ready",
+            found: other.kind(),
+        }),
+    }
+}
+
+/// Checks the host's first message: a `start` of this protocol version.
+pub fn check_start(first: &HostMessage) -> Result<(), ProtocolError> {
+    match first {
+        HostMessage::Start { protocol, .. } => check_version(*protocol),
+        other => Err(ProtocolError::UnexpectedMessage {
+            expected: "start",
+            found: other.kind(),
+        }),
+    }
+}
+
+fn check_version(found: u32) -> Result<(), ProtocolError> {
+    if found == PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(ProtocolError::VersionMismatch {
+            expected: PROTOCOL_VERSION,
+            found,
+        })
+    }
+}
+
+/// The protocol's JSON Schema (draft 2020-12), generated from the message
+/// types, with the version as `x-protocol-version`.
+pub fn protocol_schema() -> Value {
+    let mut generator = SchemaSettings::draft2020_12().into_generator();
+    let worker = generator.subschema_for::<WorkerMessage>();
+    let host = generator.subschema_for::<HostMessage>();
+    let definitions = generator.take_definitions(true);
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "callgate sandbox protocol",
+        "description": "One message per frame: a 4-byte big-endian length, then that many bytes \
+                        of JSON. Worker to host: WorkerMessage; host to worker: HostMessage. \
+                        Bytes are standard base64.",
+        "x-protocol-version": PROTOCOL_VERSION,
+        "x-max-message-bytes": MAX_MESSAGE_BYTES,
+        "x-max-nesting-depth": MAX_NESTING_DEPTH,
+        "oneOf": [worker, host],
+        "$defs": definitions,
+    })
+}
+
+/// `failed.line`: an integer or `null`, and always present.
+fn nullable_line(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "The script line, when known (`null` otherwise; never omitted).",
+        "type": ["integer", "null"],
+        "format": "uint32",
+        "minimum": 0
+    })
+}
+
+fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+    let payload = serde_json::to_vec(message).map_err(malformed)?;
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return Err(ProtocolError::TooLarge {
+            length: payload.len(),
+            max: MAX_MESSAGE_BYTES,
+        });
+    }
+    let length = u32::try_from(payload.len()).expect("MAX_MESSAGE_BYTES fits in a u32");
+    let mut frame = Vec::with_capacity(HEADER_BYTES + payload.len());
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+    let Some(header) = buf.first_chunk::<HEADER_BYTES>() else {
+        return Ok(None);
+    };
+    // Decided from the header alone: nothing is read or allocated for the body first.
+    let length = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
+    if length > MAX_MESSAGE_BYTES {
+        return Err(ProtocolError::TooLarge {
+            length,
+            max: MAX_MESSAGE_BYTES,
+        });
+    }
+    if length == 0 {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    let Some(payload) = buf.get(HEADER_BYTES..HEADER_BYTES + length) else {
+        return Ok(None);
+    };
+    let message = parse(payload)?;
+    Ok(Some((message, HEADER_BYTES + length)))
+}
+
+fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
+    std::str::from_utf8(payload).map_err(|_| ProtocolError::Malformed {
+        reason: "the payload is not UTF-8".into(),
+    })?;
+    check_nesting(payload)?;
+    let mut values = serde_json::Deserializer::from_slice(payload).into_iter::<T>();
+    let message = match values.next() {
+        Some(message) => message.map_err(malformed)?,
+        None => {
+            return Err(ProtocolError::Malformed {
+                reason: "no JSON value".into(),
+            });
+        }
+    };
+    // One JSON value and nothing after it, not even whitespace.
+    if values.byte_offset() != payload.len() {
+        return Err(ProtocolError::Malformed {
+            reason: "bytes after the JSON value".into(),
+        });
+    }
+    Ok(message)
+}
+
+/// Counts open arrays and objects outside strings, without recursion, so
+/// a million nested brackets cost a loop rather than a stack overflow.
+fn check_nesting(payload: &[u8]) -> Result<(), ProtocolError> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in payload {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_NESTING_DEPTH {
+                    return Err(ProtocolError::TooDeep {
+                        max: MAX_NESTING_DEPTH,
+                    });
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn malformed(error: serde_json::Error) -> ProtocolError {
+    let mut reason: String = error.to_string().chars().take(MAX_REASON_CHARS).collect();
+    if reason.len() < error.to_string().len() {
+        reason.push('…');
+    }
+    ProtocolError::Malformed { reason }
+}
+
+/// What a host message looks like on the wire, for decoding only.
+mod wire {
+    use serde::Deserialize;
+
+    use super::{CallOutcome, Language, Limits};
+
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum HostMessage {
+        Start {
+            protocol: u32,
+            run_id: String,
+            language: Language,
+            code: String,
+            stubs: String,
+            limits: Limits,
+            seed: u64,
+        },
+        Result {
+            seq: u64,
+            outcome: CallOutcome,
+        },
+        SnapshotRequest {},
+        Restore {
+            #[serde(with = "super::base64_bytes")]
+            data: Vec<u8>,
+        },
+    }
+
+    impl<'de> Deserialize<'de> for super::HostMessage {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            HostMessage::deserialize(deserializer).map(Into::into)
+        }
+    }
+
+    impl From<HostMessage> for super::HostMessage {
+        fn from(message: HostMessage) -> Self {
+            match message {
+                HostMessage::Start {
+                    protocol,
+                    run_id,
+                    language,
+                    code,
+                    stubs,
+                    limits,
+                    seed,
+                } => Self::Start {
+                    protocol,
+                    run_id,
+                    language,
+                    code,
+                    stubs,
+                    limits,
+                    seed,
+                },
+                HostMessage::Result { seq, outcome } => Self::Result { seq, outcome },
+                HostMessage::SnapshotRequest {} => Self::SnapshotRequest,
+                HostMessage::Restore { data } => Self::Restore { data },
+            }
+        }
+    }
+}
+
+/// `Vec<u8>` as standard base64 (with padding), strictly decoded.
+mod base64_bytes {
+    use super::BASE64;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        BASE64
+            .decode(text.as_bytes())
+            .map_err(|e| D::Error::custom(format_args!("invalid base64: {e}")))
+    }
+}
+
+/// JSON values that, unlike `serde_json::Value`, refuse duplicate object keys
+/// (the last one would otherwise win silently) and non-finite numbers.
+mod strict {
+    use std::fmt;
+
+    use serde::de::{
+        self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
+    };
+    use serde_json::{Map, Number, Value};
+
+    pub fn value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor)
+    }
+
+    pub fn object<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Map<String, Value>, D::Error> {
+        match deserializer.deserialize_any(ValueVisitor)? {
+            Value::Object(map) => Ok(map),
+            other => Err(de::Error::invalid_type(
+                unexpected(&other),
+                &"a JSON object",
+            )),
+        }
+    }
+
+    /// An `Option` that must be present (as `null` or a value), not omitted.
+    pub fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        Option::<T>::deserialize(deserializer)
+    }
+
+    fn unexpected(value: &Value) -> de::Unexpected<'static> {
+        match value {
+            Value::Null => de::Unexpected::Unit,
+            Value::Bool(b) => de::Unexpected::Bool(*b),
+            Value::Number(_) => de::Unexpected::Other("number"),
+            Value::String(_) => de::Unexpected::Other("string"),
+            Value::Array(_) => de::Unexpected::Seq,
+            Value::Object(_) => de::Unexpected::Map,
+        }
+    }
+
+    struct ValueVisitor;
+
+    impl<'de> DeserializeSeed<'de> for ValueVisitor {
+        type Value = Value;
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for ValueVisitor {
+        type Value = Value;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+            Ok(Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+            Ok(Value::Number(v.into()))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+            Number::from_f64(v)
+                .map(Value::Number)
+                .ok_or_else(|| E::custom("a number that is not finite"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+            Ok(Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Value, E> {
+            Ok(Value::String(v))
+        }
+
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_none<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element_seed(ValueVisitor)? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut object = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if object.contains_key(&key) {
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate key `{}`",
+                        key.chars().take(64).collect::<String>()
+                    )));
+                }
+                let value = map.next_value_seed(ValueVisitor)?;
+                object.insert(key, value);
+            }
+            Ok(Value::Object(object))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(payload: &str) -> Vec<u8> {
+        let mut bytes = u32::try_from(payload.len())
+            .expect("fits")
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend_from_slice(payload.as_bytes());
+        bytes
+    }
+
+    fn host(payload: &str) -> Result<Option<(HostMessage, usize)>, ProtocolError> {
+        decode_host_message(&frame(payload))
+    }
+
+    fn worker(payload: &str) -> Result<Option<(WorkerMessage, usize)>, ProtocolError> {
+        decode_worker_message(&frame(payload))
+    }
+
+    #[test]
+    fn exe_001_strictness_beyond_the_struct_fields() {
+        let rejected = [
+            // An extra field on a message without fields.
+            host(r#"{"type":"snapshot_request","debug":true}"#).map(|_| ()),
+            // The tag twice.
+            worker(r#"{"type":"log","type":"log","stream":"stdout","chunk":""}"#).map(|_| ()),
+            // A duplicate key inside tool arguments (the last would win silently).
+            worker(
+                r#"{"type":"call","seq":1,"tool":"a.b","arguments":{"to":"a","to":"b"},"position":{"line":1,"column":1}}"#,
+            )
+            .map(|_| ()),
+            // ... and inside a nested value.
+            host(r#"{"type":"result","seq":1,"outcome":{"value":{"x":{"k":1,"k":2}}}}"#).map(|_| ()),
+            // `line` omitted rather than null.
+            worker(r#"{"type":"failed","kind":"runtime","message":"m","partial_output":""}"#)
+                .map(|_| ()),
+            // Trailing whitespace after the value.
+            worker("{\"type\":\"log\",\"stream\":\"stdout\",\"chunk\":\"\"}\n").map(|_| ()),
+            // An outcome that is both a value and an error.
+            host(
+                r#"{"type":"result","seq":1,"outcome":{"value":1,"error":{"kind":"denied","message":""}}}"#,
+            )
+            .map(|_| ()),
+            // Base64 with non-zero padding bits ("AAE=" is canonical for [0, 1]).
+            worker(r#"{"type":"snapshot","data":"AAF="}"#).map(|_| ()),
+            // Base64 without padding.
+            worker(r#"{"type":"snapshot","data":"AAE"}"#).map(|_| ()),
+        ];
+        for (index, result) in rejected.iter().enumerate() {
+            assert!(result.is_err(), "case {index} was accepted: {result:?}");
+        }
+        assert!(worker(r#"{"type":"failed","kind":"runtime","message":"m","line":null,"partial_output":""}"#).is_ok());
+    }
+
+    #[test]
+    fn exe_001_errors_quote_the_input_only_briefly() {
+        let long = "x".repeat(100_000);
+        let Err(ProtocolError::Malformed { reason }) =
+            worker(&format!(r#"{{"type":"log","stream":"{long}","chunk":""}}"#))
+        else {
+            panic!("an unknown stream is malformed");
+        };
+        assert!(
+            reason.chars().count() <= MAX_REASON_CHARS + 1,
+            "{} chars",
+            reason.len()
+        );
+    }
+
+    #[test]
+    fn exe_001_nesting_counts_brackets_outside_strings_only() {
+        let brackets = "[".repeat(1000);
+        let quoted =
+            format!(r#"{{"type":"log","stream":"stdout","chunk":"{brackets} \"{brackets}"}}"#);
+        assert!(
+            worker(&quoted)
+                .expect("brackets inside a string are text")
+                .is_some()
+        );
+    }
+}
