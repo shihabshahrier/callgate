@@ -266,9 +266,14 @@ version = "0.0.0"
 dependencies = [
  "assert_cmd",
  "callgate",
+ "callgate-testkit",
  "clap",
  "insta",
+ "rmcp",
+ "rstest",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -325,6 +330,7 @@ dependencies = [
  "futures-util",
  "insta",
  "proptest",
+ "reqwest",
  "rmcp",
  "rstest",
  "serde",

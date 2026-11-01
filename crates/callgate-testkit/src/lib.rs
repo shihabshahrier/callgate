@@ -10,6 +10,7 @@
 
 #![warn(missing_docs)]
 
+pub mod balancer;
 mod capture;
 mod mock;
 mod recorder;
