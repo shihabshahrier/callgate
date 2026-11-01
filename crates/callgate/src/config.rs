@@ -28,6 +28,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "expose",
     "execute",
     "label",
+    "label_kinds",
     "policy",
     "rule",
     "limits",
@@ -41,6 +42,18 @@ const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_kb"];
 const POLICY_KEYS: &[&str] = &["presets"];
 const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
+const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
+
+/// The labels callgate knows (gate.md, "Concepts"). Any other label must be
+/// declared in `[label_kinds]` as a source or a sink.
+pub const BUILT_IN_LABELS: &[&str] = &[
+    "untrusted",
+    "private",
+    "write",
+    "egress",
+    "public",
+    "destructive",
+];
 const RULE_KEYS: &[&str] = &["id", "tools", "when", "verdict", "reason"];
 const LIMITS_KEYS: &[&str] = &["calls_per_run", "denials_per_run"];
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
@@ -197,8 +210,12 @@ impl Checker<'_> {
         if let Some(value) = root.get("execute") {
             self.execute(value);
         }
+        let declared = root
+            .get("label_kinds")
+            .map(|value| self.label_kinds(value))
+            .unwrap_or_default();
         if let Some(value) = root.get("label") {
-            self.labels(value);
+            self.labels(value, &declared);
         }
         if let Some(value) = root.get("policy")
             && let Some(table) = self.table(value, "`policy`")
@@ -420,7 +437,7 @@ impl Checker<'_> {
 
     /// `[[label]]` entries (gate.md, "Where labels come from"): `tools` and `add`
     /// are required, `when` is an optional condition that `check` does not evaluate.
-    fn labels(&mut self, value: &Value<'_>) {
+    fn labels(&mut self, value: &Value<'_>, declared: &HashSet<String>) {
         if value.get_ref().is_table() {
             self.error(
                 Some(value.span()),
@@ -464,7 +481,12 @@ impl Checker<'_> {
                 Some(add) => {
                     let what = format!("`add` in {ctx}");
                     self.non_empty(add, &what, "name at least one label");
-                    self.label_names(add, &what);
+                    for (label, span) in self.label_names(add, &what) {
+                        if !BUILT_IN_LABELS.contains(&label.as_str()) && !declared.contains(&label)
+                        {
+                            self.undeclared_label(&label, span, &what);
+                        }
+                    }
                 }
             }
             if let Some((when, span)) = self.optional_string(table, "when", &ctx)
@@ -479,14 +501,19 @@ impl Checker<'_> {
         }
     }
 
-    fn label_names(&mut self, value: &Value<'_>, what: &str) {
+    /// The well-formed label names in `value`, with their spans; reports the rest.
+    fn label_names(&mut self, value: &Value<'_>, what: &str) -> Vec<(String, Range<usize>)> {
         let Some(items) = self.array_of(value, what, "an array of strings") else {
-            return;
+            return Vec::new();
         };
+        let mut names = Vec::new();
         for item in items {
-            if let Some(label) = self.string(item, &format!("each entry of {what}"))
-                && !is_label_name(label)
-            {
+            let Some(label) = self.string(item, &format!("each entry of {what}")) else {
+                continue;
+            };
+            if is_label_name(label) {
+                names.push((label.to_owned(), item.span()));
+            } else {
                 self.error(
                     Some(item.span()),
                     format!("invalid label name `{label}` in {what}"),
@@ -498,6 +525,71 @@ impl Checker<'_> {
                 );
             }
         }
+        names
+    }
+
+    fn undeclared_label(&mut self, label: &str, span: Range<usize>, what: &str) {
+        let hint = match closest(label, BUILT_IN_LABELS) {
+            Some(built_in) => format!(
+                "did you mean the built-in label `{built_in}`? A custom label must be \
+                 declared in [label_kinds]"
+            ),
+            None => format!(
+                "declare it under [label_kinds]: `sources = [\"{label}\"]` for data a tool \
+                 returns, or `sinks = [\"{label}\"]` for what a call does"
+            ),
+        };
+        self.error(
+            Some(span),
+            format!("custom label `{label}` in {what} is not declared in [label_kinds]"),
+            Some(hint),
+        );
+    }
+
+    /// `[label_kinds]`: custom labels declared as `sources` or `sinks`. Returns
+    /// the names declared correctly.
+    fn label_kinds(&mut self, value: &Value<'_>) -> HashSet<String> {
+        let mut declared = HashSet::new();
+        let Some(table) = self.table(value, "`label_kinds`") else {
+            return declared;
+        };
+        self.unknown_keys(table, "in [label_kinds]", LABEL_KINDS_KEYS);
+        let mut kind_of: Vec<(String, &str)> = Vec::new();
+        for kind in LABEL_KINDS_KEYS {
+            let Some(list) = table.get(*kind) else {
+                continue;
+            };
+            let what = format!("`{kind}` in [label_kinds]");
+            let mut seen = HashSet::new();
+            for (label, span) in self.label_names(list, &what) {
+                if BUILT_IN_LABELS.contains(&label.as_str()) {
+                    self.error(
+                        Some(span),
+                        format!("`{label}` in {what} is a built-in label"),
+                        Some(
+                            "declare only custom labels; the built-in ones already have a kind"
+                                .into(),
+                        ),
+                    );
+                } else if !seen.insert(label.clone()) {
+                    self.error(
+                        Some(span),
+                        format!("duplicate label `{label}` in {what}"),
+                        Some("list each label once".into()),
+                    );
+                } else if let Some((_, other)) = kind_of.iter().find(|(name, _)| *name == label) {
+                    self.error(
+                        Some(span),
+                        format!("`{label}` is declared in both `{other}` and `{kind}` in [label_kinds]"),
+                        Some("a label is either a source (data a tool returns) or a sink (what a call does)".into()),
+                    );
+                } else {
+                    kind_of.push((label.clone(), kind));
+                    declared.insert(label);
+                }
+            }
+        }
+        declared
     }
 
     /// An error when `value` is an empty array.
