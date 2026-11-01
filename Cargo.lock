@@ -237,7 +237,13 @@ dependencies = [
 name = "callgate-journal"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "callgate-gate",
+ "callgate-policy",
+ "insta",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
