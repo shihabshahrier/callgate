@@ -1,12 +1,13 @@
 //! The callgate command-line tool.
 
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use callgate::config::{self, Diagnostic};
-use clap::{Arg, Command, value_parser};
+use callgate::config::{self, Diagnostic, SecretsSettings};
+use callgate::secrets::{Backend, SecretName, SecretStore, SecretString};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 /// The file `callgate check` reads when no FILE is given.
 const DEFAULT_CONFIG: &str = "callgate.toml";
@@ -19,6 +20,20 @@ Exit status:
   0  the file is a valid config
   1  the file is not a valid config, or cannot be read
   2  usage error";
+
+const SECRETS_HELP: &str = "\
+The store is the [secrets] backend of the config (the first of --config FILE,
+$CALLGATE_CONFIG, ./callgate.toml and callgate/callgate.toml in the user config
+directory), or the keychain when there is no config. Values are never printed,
+and never taken from the command line.
+
+Exit status:
+  0  done
+  1  the store refused, or the config is not valid
+  2  usage error";
+
+/// The longest secret value `secrets set` reads from stdin.
+const MAX_SECRET_BYTES: u64 = 64 * 1024;
 
 fn cli() -> Command {
     Command::new("callgate")
@@ -37,6 +52,48 @@ fn cli() -> Command {
                 )
                 .after_help(CHECK_EXIT_STATUS),
         )
+        .subcommand(
+            Command::new("secrets")
+                .about("Manage secrets in the configured store; values are never printed")
+                .subcommand_required(true)
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .global(true)
+                        .help("The config file [default: see below]"),
+                )
+                .after_help(SECRETS_HELP)
+                .subcommand(
+                    Command::new("set")
+                        .about("Store a secret; the value is read from stdin, never from the command line")
+                        .arg(Arg::new("name").value_name("NAME").required(true))
+                        // Caught here so the value is refused without being echoed.
+                        .arg(
+                            Arg::new("value")
+                                .num_args(1..)
+                                .trailing_var_arg(true)
+                                .allow_hyphen_values(true)
+                                .hide(true),
+                        ),
+                )
+                .subcommand(
+                    Command::new("list")
+                        .about("List the secrets in the store (names only)")
+                        .arg(
+                            Arg::new("json")
+                                .long("json")
+                                .action(ArgAction::SetTrue)
+                                .help("Print one JSON document on stdout"),
+                        ),
+                )
+                .subcommand(
+                    Command::new("rm")
+                        .about("Remove a secret")
+                        .arg(Arg::new("name").value_name("NAME").required(true)),
+                ),
+        )
 }
 
 fn main() -> ExitCode {
@@ -46,6 +103,7 @@ fn main() -> ExitCode {
             Some(file) => check(file, false),
             None => check(Path::new(DEFAULT_CONFIG), true),
         },
+        Some(("secrets", args)) => secrets(args),
         _ => unreachable!("clap requires a known subcommand"),
     }
 }
@@ -82,6 +140,154 @@ fn check(path: &Path, default: bool) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `callgate secrets set|list|rm`.
+fn secrets(args: &ArgMatches) -> ExitCode {
+    let Some((command, sub)) = args.subcommand() else {
+        unreachable!("clap requires a secrets subcommand");
+    };
+    if command == "set" && sub.get_many::<String>("value").is_some() {
+        eprintln!(
+            "callgate secrets set: error: a secret's value is read from stdin, never from the \
+             command line, where shell history and other users can see it"
+        );
+        eprintln!("  hint: pipe it in: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`");
+        return ExitCode::from(2);
+    }
+    let name = match sub.try_get_one::<String>("name").ok().flatten() {
+        Some(text) => match SecretName::parse(text) {
+            Ok(name) => Some(name),
+            Err(error) => {
+                eprintln!("callgate secrets {command}: error: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let Some(settings) = secrets_settings(args.get_one::<PathBuf>("config").map(PathBuf::as_path))
+    else {
+        return ExitCode::FAILURE;
+    };
+    let backend = match callgate::secrets::open(&settings) {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("callgate secrets {command}: error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = match (command, name) {
+        ("list", _) => {
+            print_secrets(&backend, sub.get_flag("json"));
+            Ok(())
+        }
+        ("set", Some(name)) => read_secret_value().and_then(|value| {
+            block_on(store(&backend).put(&name, None, value)).map_err(|e| e.to_string())
+        }),
+        ("rm", Some(name)) => {
+            block_on(store(&backend).delete(&name, None)).map_err(|e| e.to_string())
+        }
+        _ => unreachable!("clap requires NAME for set and rm"),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("callgate secrets {command}: error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The `[secrets]` settings of the discovered config, or the defaults when
+/// there is none; `None` (after reporting) when the config is not valid.
+fn secrets_settings(flag: Option<&Path>) -> Option<SecretsSettings> {
+    let Ok((path, _)) = config::discover(flag) else {
+        return Some(config::secrets_settings(b""));
+    };
+    let name = path.display().to_string();
+    let bytes = match config::read_config(&path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("{name}: error: cannot read the file: {err}");
+            return None;
+        }
+    };
+    match config::check(&path, &bytes) {
+        Ok(_) => Some(config::secrets_settings(&bytes)),
+        Err(diagnostics) => {
+            eprint!("{}", render_all(&name, &diagnostics));
+            None
+        }
+    }
+}
+
+fn store(backend: &Backend) -> &dyn SecretStore {
+    match backend {
+        Backend::Env(store) => store,
+        Backend::File(store) => store,
+    }
+}
+
+/// The secrets of `backend`, by name (or variable, for `env`), never values.
+fn print_secrets(backend: &Backend, json: bool) {
+    let (kind, entries): (&str, Vec<String>) = match backend {
+        Backend::Env(env) => ("variable", env.variables().map(str::to_owned).collect()),
+        Backend::File(file) => ("name", file.names().map(ToString::to_string).collect()),
+    };
+    let backend_name = store(backend).backend();
+    if json {
+        let secrets: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| serde_json::json!({ kind: entry }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({ "backend": backend_name, "secrets": secrets })
+        );
+    } else {
+        for entry in &entries {
+            println!("{entry}\t{backend_name}");
+        }
+    }
+}
+
+/// The value piped on stdin, without its final newline. A terminal is
+/// refused: the value would be echoed as it is typed.
+fn read_secret_value() -> Result<SecretString, String> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Err(
+            "stdin is a terminal, which would show the value as you type it; pipe it in \
+             instead: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`"
+                .into(),
+        );
+    }
+    let mut bytes = Vec::new();
+    stdin
+        .lock()
+        .take(MAX_SECRET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read the value from stdin: {error}"))?;
+    if bytes.len() as u64 > MAX_SECRET_BYTES {
+        return Err("the value on stdin is larger than 64 KiB".into());
+    }
+    let mut value =
+        String::from_utf8(bytes).map_err(|_| "the value on stdin is not UTF-8".to_owned())?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    Ok(SecretString::from(value))
+}
+
+/// Runs a store operation to completion on a small runtime.
+fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a current-thread runtime starts")
+        .block_on(future)
 }
 
 /// The first [`MAX_SHOWN`] problems, then how many more there are.
