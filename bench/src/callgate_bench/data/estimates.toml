@@ -1,0 +1,8 @@
+# Default token estimates for `bench run --dry-run`: per suite, the number of
+# tasks and, per condition, the expected tokens for one task attempt. A missing
+# estimate is an error, never zero. Empty until the first benchmark round
+# measures them.
+#
+# [mcpmark]
+# tasks = 10
+# C1 = { input_tokens = 100000, output_tokens = 5000 }
