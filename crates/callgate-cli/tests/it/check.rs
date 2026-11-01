@@ -1750,3 +1750,194 @@ fn dx_001_check_fixtures_match_the_docs() {
         "valid/policy.toml must contain the example in docs/architecture/gate.md"
     );
 }
+
+// --- secret names (CRD-001, #32) ----------------------------------------------------
+
+/// A server whose `env` references `secret:<name>`; the reference is on line 5.
+fn config_with_secret(name: &str) -> String {
+    format!(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\nenv = {{ TOKEN = \"secret:{name}\" }}\n"
+    )
+}
+
+#[test]
+fn crd_001_check_accepts_secret_names_that_follow_the_rule() {
+    let longest = "a".repeat(64);
+    for name in [
+        "github-readonly",
+        "callgate.journal-mac",
+        "bikroy_buddy",
+        "2fa",
+        longest.as_str(),
+    ] {
+        let result = check_text(&config_with_secret(name));
+        assert_valid(&result, "callgate.toml");
+    }
+}
+
+#[test]
+fn crd_001_check_rejects_secret_names_outside_the_rule() {
+    // `^[a-z0-9][a-z0-9_.-]{0,63}$`
+    let too_long = "a".repeat(65);
+    let mut wrong = Vec::new();
+    for name in [
+        "GitHub",
+        "-github",
+        ".github",
+        "_github",
+        "git hub",
+        too_long.as_str(),
+    ] {
+        let result = check_text(&config_with_secret(name));
+        let reported = result.code == Some(1)
+            && names_position(&result.stderr, "callgate.toml", 5)
+            && result.stderr.contains("a-z0-9");
+        if !reported {
+            wrong.push(format!(
+                "{name:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "invalid secret names not reported at line 5 with the rule:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn crd_001_check_rejects_an_invalid_secret_name_in_auth() {
+    let result = check_text(
+        "version = 1\n\n[server.shop]\nurl  = \"https://bikroybuddy.example/mcp\"\nauth = \"secret:BikroyBuddy\"\n",
+    );
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert_mentions(&result.stderr, &["BikroyBuddy"]);
+}
+
+#[test]
+fn crd_001_secrets_set_never_takes_a_value_from_the_command_line() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    let result = callgate(
+        dir.path(),
+        &["secrets", "set", "github-readonly", "ghp-CANARY-argv"],
+    );
+
+    assert_eq!(
+        result.code,
+        Some(2),
+        "a value in argv is a usage error:\n{}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("stdin"),
+        "says where the value comes from:\n{}",
+        result.stderr
+    );
+    assert!(!result.stdout.contains("CANARY"), "{}", result.stdout);
+    assert!(!result.stderr.contains("CANARY"), "{}", result.stderr);
+}
+
+// --- [secrets] (CRD-001, #32) ----------------------------------------------------------
+
+/// `[secrets]` with `body`; its first key is on line 7.
+fn config_with_secrets(body: &str) -> String {
+    config_with(&format!("[secrets]\n{body}"))
+}
+
+#[test]
+fn crd_001_check_accepts_each_secret_backend() {
+    for body in [
+        "backend = \"keychain\"\n",
+        "backend = \"env\"\n",
+        "backend = \"file\"\n",
+        "backend = \"file\"\nfile = \"~/.config/callgate/secrets.toml\"\n",
+        "",
+    ] {
+        let result = check_text(&config_with_secrets(body));
+        assert_valid(&result, "callgate.toml");
+    }
+}
+
+#[test]
+fn crd_001_check_rejects_a_bad_secrets_section() {
+    let mut wrong = Vec::new();
+    for (body, needle) in [
+        ("backend = \"vault\"\n", "vault"),
+        ("backend = 1\n", "backend"),
+        ("file = 7\n", "file"),
+        ("backend = \"file\"\npath = \"x\"\n", "path"),
+    ] {
+        let result = check_text(&config_with_secrets(body));
+        let reported = result.code == Some(1)
+            && (names_position(&result.stderr, "callgate.toml", 7)
+                || names_position(&result.stderr, "callgate.toml", 8))
+            && result.stderr.contains(needle);
+        if !reported {
+            wrong.push(format!(
+                "{body:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "not reported:\n{}", wrong.join("\n"));
+    let vault = check_text(&config_with_secrets("backend = \"vault\"\n"));
+    for backend in ["keychain", "env", "file"] {
+        assert!(
+            vault.stderr.contains(backend),
+            "the error lists {backend}:\n{}",
+            vault.stderr
+        );
+    }
+}
+
+#[test]
+fn crd_001_secrets_list_on_env_shows_variable_names_and_no_values() {
+    let dir = tempfile::tempdir().expect("dir");
+    let home = tempfile::tempdir().expect("home");
+    write(
+        dir.path(),
+        "callgate.toml",
+        config_with_secrets("backend = \"env\"\n"),
+    );
+    let env = [
+        ("CALLGATE_SECRET_GITHUB_READONLY", "ghp-CANARY-list-1"),
+        ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", "bWFj-CANARY-list-2"),
+        ("GITHUB_TOKEN", "not-a-callgate-secret"),
+    ];
+
+    for args in [&["secrets", "list"][..], &["secrets", "list", "--json"]] {
+        let result = crate::support::callgate_with_env(dir.path(), home.path(), &env, args);
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+        for name in [
+            "CALLGATE_SECRET_GITHUB_READONLY",
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "env",
+        ] {
+            assert!(
+                result.stdout.contains(name),
+                "{args:?} does not list {name}:\n{}",
+                result.stdout
+            );
+        }
+        assert!(
+            !result.stdout.contains("GITHUB_TOKEN\""),
+            "{}",
+            result.stdout
+        );
+        for leaked in ["CANARY", "not-a-callgate-secret"] {
+            assert!(
+                !result.stdout.contains(leaked),
+                "{args:?} printed a value:\n{}",
+                result.stdout
+            );
+            assert!(
+                !result.stderr.contains(leaked),
+                "{args:?} printed a value:\n{}",
+                result.stderr
+            );
+        }
+    }
+}
