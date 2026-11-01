@@ -21,7 +21,7 @@ direct = ["linear.get_issue"]
 [execute]
 language = "python"
 tier     = "auto"          # auto | 0 | 1 | 2
-limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
+limits   = { wall_ms = 30000, memory_mb = 256, output_kb = 64 }   # calls per run: [limits] calls_per_run (gate.md)
 
 # Operator labels (gate.md). An entry without `when` sets a tool's labels;
 # an entry with `when` adds labels when the condition holds.
