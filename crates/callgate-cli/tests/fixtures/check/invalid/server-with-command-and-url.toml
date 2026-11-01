@@ -1,0 +1,6 @@
+# Invalid: a server has exactly one of `command` and `url`.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+url     = "https://api.githubcopilot.com/mcp/"

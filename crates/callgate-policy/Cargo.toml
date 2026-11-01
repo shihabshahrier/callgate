@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 callgate-proto.workspace = true
+cel.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

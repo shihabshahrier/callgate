@@ -1,0 +1,5 @@
+# Invalid: a server needs `command` (stdio) or `url` (HTTP).
+version = 1
+
+[server.github]
+args = ["stdio"]

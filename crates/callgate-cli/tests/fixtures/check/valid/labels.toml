@@ -1,0 +1,24 @@
+# Labels (gate.md): an entry without `when` sets a tool's labels; an entry
+# with `when` adds labels when the condition holds. Custom names are declared
+# in [label_kinds].
+version = 1
+
+[label_kinds]
+sources = ["finance"]
+sinks   = ["team_ops-2"]
+
+[server.github]
+command = "github-mcp-server"
+
+[[label]]
+tools = ["github.get_issue", "github.list_issues"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["github.get_file", "github.get_issue"]
+when  = 'args.owner == "acme" && args.repo in ["internal", "secrets"]'
+add   = ["private"]
+
+[[label]]
+tools = ["github.get_billing"]
+add   = ["finance", "team_ops-2"]

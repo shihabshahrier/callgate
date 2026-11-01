@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+unknown-verdict.toml:10:11: error: unknown verdict `maybe` in [[rule]] `read-anything`
+  hint: `verdict` is one of `allow`, `ask`, `deny`

@@ -1,1 +1,604 @@
-//! Policy model, parser, evaluator, presets and labels. Pure: no I/O.
+//! Policy model and evaluator (docs/architecture/gate.md; GAT-002). Pure: no
+//! clock, randomness or I/O, so a decision depends only on the policy and the
+//! call.
+//!
+//! A [`Policy`] is a set of [`Rule`]s compiled at load time. [`Policy::evaluate`]
+//! collects every rule whose tool patterns match the call and whose `when`
+//! condition holds, and returns the most restrictive verdict among them
+//! (deny > ask > allow). No matching rule means deny (`no_matching_rule`).
+//!
+//! Conditions are CEL over `args`, `caller`, `tool.name`, `tool.server`,
+//! `tool.sources`, `tool.sinks` and `run.calls`. A condition that cannot be
+//! evaluated (a missing argument, a non-boolean result) never loosens a
+//! verdict: it counts as false for an `allow` rule and as true for `ask` and
+//! `deny` rules.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use cel::{Context, Env, Program};
+use serde_json::Value as Json;
+
+/// A rule's or a decision's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// The call may proceed.
+    Allow,
+    /// The call needs an approval.
+    Ask,
+    /// The call is refused.
+    Deny,
+}
+
+impl Verdict {
+    /// Restrictiveness: allow < ask < deny.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Ask => 1,
+            Self::Deny => 2,
+        }
+    }
+}
+
+/// Who made the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Caller {
+    /// The model called the tool directly.
+    Direct,
+    /// A script called the tool from `execute_code`.
+    Code,
+    /// A framework adapter called the tool.
+    Adapter,
+}
+
+impl Caller {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Code => "code",
+            Self::Adapter => "adapter",
+        }
+    }
+}
+
+/// Why a call was denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DenyCode {
+    /// No rule matched the call (default deny).
+    NoMatchingRule,
+    /// A matching `deny` rule.
+    Rule,
+}
+
+/// One policy rule, as written in `[[rule]]`.
+#[derive(Debug, Clone)]
+pub struct Rule {
+    id: String,
+    verdict: Verdict,
+    tools: Vec<String>,
+    when: Option<String>,
+    reason: Option<String>,
+}
+
+impl Rule {
+    /// A rule with this id and verdict that matches every tool.
+    pub fn new(id: impl Into<String>, verdict: Verdict) -> Self {
+        Self {
+            id: id.into(),
+            verdict,
+            tools: Vec::new(),
+            when: None,
+            reason: None,
+        }
+    }
+
+    /// The tool patterns the rule applies to; none means every tool.
+    pub fn tools(mut self, patterns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.tools = patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// A CEL condition the call must meet.
+    pub fn when(mut self, cel: impl Into<String>) -> Self {
+        self.when = Some(cel.into());
+        self
+    }
+
+    /// A reason for the model, reported with the decision.
+    pub fn reason(mut self, text: impl Into<String>) -> Self {
+        self.reason = Some(text.into());
+        self
+    }
+}
+
+/// What the policy can see about one call.
+#[derive(Debug, Clone)]
+pub struct CallFacts {
+    tool: String,
+    args: Json,
+    caller: Caller,
+    sources: Vec<String>,
+    sinks: Vec<String>,
+    run_calls: u64,
+}
+
+impl CallFacts {
+    /// A call to `tool` (`server.tool`) with `args`, made directly.
+    pub fn new(tool: impl Into<String>, args: Json) -> Self {
+        Self {
+            tool: tool.into(),
+            args,
+            caller: Caller::Direct,
+            sources: Vec::new(),
+            sinks: Vec::new(),
+            run_calls: 0,
+        }
+    }
+
+    /// Who made the call (default: [`Caller::Direct`]).
+    pub fn caller(mut self, caller: Caller) -> Self {
+        self.caller = caller;
+        self
+    }
+
+    /// The tool's source labels.
+    pub fn sources(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.sources = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The tool's sink labels.
+    pub fn sinks(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.sinks = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Calls made so far in this run.
+    pub fn run_calls(mut self, n: u64) -> Self {
+        self.run_calls = n;
+        self
+    }
+}
+
+/// The result of evaluating a policy on one call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Evaluation {
+    /// The most restrictive verdict among the matching rules, or deny.
+    pub verdict: Verdict,
+    /// The ids of every matching rule, sorted.
+    pub matched: Vec<String>,
+    /// For a deny: no matching rule, or a matching deny rule.
+    pub code: Option<DenyCode>,
+    /// For a deny or an ask: the reason of the rule with the smallest id among
+    /// those giving the verdict that have one.
+    pub reason: Option<String>,
+}
+
+/// A policy that cannot be loaded. Names the rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyError {
+    /// The id of the rule at fault (empty for an empty id).
+    pub rule: String,
+    /// What is wrong with it.
+    pub message: String,
+}
+
+impl fmt::Display for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rule `{}`: {}", self.rule, self.message)
+    }
+}
+
+impl std::error::Error for PolicyError {}
+
+/// A compiled policy.
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    /// Sorted by id, so evaluation does not depend on rule order.
+    rules: Vec<Compiled>,
+}
+
+#[derive(Debug, Clone)]
+struct Compiled {
+    id: String,
+    verdict: Verdict,
+    /// Empty: every tool.
+    tools: Vec<ToolPattern>,
+    when: Option<Arc<Program>>,
+    reason: Option<String>,
+}
+
+impl Policy {
+    /// Compiles `rules`: patterns are parsed and conditions are compiled and
+    /// checked against the variables and functions policies may use.
+    pub fn new(rules: Vec<Rule>) -> Result<Policy, PolicyError> {
+        let mut ids = HashSet::new();
+        let mut compiled = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let error = |message: String| PolicyError {
+                rule: rule.id.clone(),
+                message,
+            };
+            if rule.id.is_empty() {
+                return Err(error("the rule id is empty".into()));
+            }
+            if !ids.insert(rule.id.clone()) {
+                return Err(error("another rule has the same id".into()));
+            }
+            let tools = rule
+                .tools
+                .iter()
+                .map(|pattern| ToolPattern::parse(pattern))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(error)?;
+            let when = rule
+                .when
+                .as_deref()
+                .map(compile_condition)
+                .transpose()
+                .map_err(error)?
+                .map(Arc::new);
+            compiled.push(Compiled {
+                id: rule.id,
+                verdict: rule.verdict,
+                tools,
+                when,
+                reason: rule.reason,
+            });
+        }
+        compiled.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Policy { rules: compiled })
+    }
+
+    /// The policy with no rules: it denies every call.
+    pub fn empty() -> Policy {
+        Policy::default()
+    }
+
+    /// Decides on one call. Deterministic: the same policy and call always give
+    /// the same evaluation.
+    pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
+        let context = call_context(call);
+        let matching: Vec<&Compiled> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref()))
+            .collect();
+
+        let Some(verdict) = matching
+            .iter()
+            .map(|rule| rule.verdict)
+            .max_by_key(|verdict| verdict.rank())
+        else {
+            return Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: Some(DenyCode::NoMatchingRule),
+                reason: None,
+            };
+        };
+        let reason = match verdict {
+            Verdict::Allow => None,
+            Verdict::Ask | Verdict::Deny => matching
+                .iter()
+                .filter(|rule| rule.verdict == verdict)
+                .find_map(|rule| rule.reason.clone()),
+        };
+        Evaluation {
+            verdict,
+            matched: matching.iter().map(|rule| rule.id.clone()).collect(),
+            code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
+            reason,
+        }
+    }
+}
+
+impl Compiled {
+    fn matches_tool(&self, tool: &str) -> bool {
+        self.tools.is_empty() || self.tools.iter().any(|pattern| pattern.matches(tool))
+    }
+
+    /// Whether the condition holds. A condition that cannot be evaluated (or
+    /// whose context could not be built) never loosens the verdict.
+    fn holds(&self, context: Option<&Context<'_, '_>>) -> bool {
+        let Some(program) = &self.when else {
+            return true;
+        };
+        let fail_closed = self.verdict != Verdict::Allow;
+        match context.map(|context| program.execute(context)) {
+            Some(Ok(cel::Value::Bool(holds))) => holds,
+            _ => fail_closed,
+        }
+    }
+}
+
+// --- tool patterns -------------------------------------------------------------
+
+/// `*`, or `<server>.<tool>` where `*` matches any run of characters within a
+/// part. A tool name splits at its first `.`, so the tool part may contain dots.
+#[derive(Debug, Clone)]
+struct ToolPattern {
+    /// `None` for `*`, which matches every tool.
+    parts: Option<(String, String)>,
+}
+
+impl ToolPattern {
+    fn parse(pattern: &str) -> Result<ToolPattern, String> {
+        if pattern == "*" {
+            return Ok(ToolPattern { parts: None });
+        }
+        let invalid = |why: &str| format!("invalid tool pattern `{pattern}`: {why}");
+        if pattern.is_empty() {
+            return Err(invalid("it is empty"));
+        }
+        let Some((server, tool)) = pattern.split_once('.') else {
+            return Err(invalid("expected `<server>.<tool>` or `*`"));
+        };
+        let allowed = |part: &str, dot: bool| {
+            part.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || (dot && c == '.')
+            })
+        };
+        if server.is_empty() {
+            return Err(invalid("the server part is empty"));
+        }
+        if tool.is_empty() {
+            return Err(invalid("the tool part is empty"));
+        }
+        if !allowed(server, false) {
+            return Err(invalid(
+                "the server part may use only letters, digits, `_`, `-` and `*`",
+            ));
+        }
+        if !allowed(tool, true) {
+            return Err(invalid(
+                "the tool part may use only letters, digits, `_`, `-`, `.` and `*`",
+            ));
+        }
+        Ok(ToolPattern {
+            parts: Some((server.to_owned(), tool.to_owned())),
+        })
+    }
+
+    fn matches(&self, tool: &str) -> bool {
+        let Some((p_server, p_tool)) = &self.parts else {
+            return true;
+        };
+        let Some((server, name)) = tool.split_once('.') else {
+            return false;
+        };
+        glob(p_server.as_bytes(), server.as_bytes()) && glob(p_tool.as_bytes(), name.as_bytes())
+    }
+}
+
+/// Whole-text match where `*` matches any run of bytes (empty included).
+/// Iterative, with one backtrack point: linear in practice, never recursive.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+// --- conditions ------------------------------------------------------------------
+
+/// The variables a condition may use (gate.md, "Expression context"; `run.seen`
+/// and `conv.seen` arrive with taint in Phase 2).
+const VARIABLES: &[&str] = &["args", "caller", "tool", "run"];
+
+/// Functions a condition may call, besides operators. Nothing here reads a
+/// clock, random numbers or the outside world, and nothing iterates a map:
+/// map order is not stable, and decisions must be.
+const FUNCTIONS: &[&str] = &[
+    "size",
+    "contains",
+    "startsWith",
+    "endsWith",
+    "int",
+    "uint",
+    "double",
+    "string",
+    "bool",
+    "type",
+    "dyn",
+];
+
+/// CEL's operators, as the parser names them.
+fn is_operator(name: &str) -> bool {
+    name.starts_with('_') || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
+}
+
+fn compile_condition(source: &str) -> Result<Program, String> {
+    let program =
+        Program::compile(source).map_err(|e| format!("invalid condition `{source}`: {e}"))?;
+    let references = program.references();
+    let mut variables = references.variables();
+    variables.sort_unstable();
+    if let Some(unknown) = variables.iter().find(|v| !VARIABLES.contains(v)) {
+        return Err(format!(
+            "condition `{source}` uses the unknown variable `{unknown}`; conditions can use {} \
+             (comprehensions such as `exists()` are not supported yet)",
+            VARIABLES.join(", ")
+        ));
+    }
+    let mut functions = references.functions();
+    functions.sort_unstable();
+    if let Some(unknown) = functions
+        .iter()
+        .find(|f| !is_operator(f) && !FUNCTIONS.contains(f))
+    {
+        return Err(format!(
+            "condition `{source}` calls `{unknown}()`, which policies cannot use; they can call \
+             {} (no clock, randomness or I/O)",
+            FUNCTIONS.join(", ")
+        ));
+    }
+    Ok(program)
+}
+
+/// Deepest JSON nesting converted into a condition's `args`; deeper arguments
+/// make every condition fail closed.
+const MAX_ARGS_DEPTH: usize = 128;
+
+/// The variables a condition sees for `call`, or `None` when its arguments
+/// cannot be represented (too deep).
+fn call_context(call: &CallFacts) -> Option<Context<'static, 'static>> {
+    let args = to_cel(&call.args, 0)?;
+    let (server, name) = call
+        .tool
+        .split_once('.')
+        .unwrap_or((call.tool.as_str(), ""));
+    let list = |labels: &[String]| {
+        cel::Value::List(Arc::new(
+            labels
+                .iter()
+                .map(|l| cel::Value::from(l.as_str()))
+                .collect(),
+        ))
+    };
+    let mut tool: HashMap<&str, cel::Value> = HashMap::new();
+    tool.insert("name", name.into());
+    tool.insert("server", server.into());
+    tool.insert("sources", list(&call.sources));
+    tool.insert("sinks", list(&call.sinks));
+    let mut run: HashMap<&str, cel::Value> = HashMap::new();
+    run.insert("calls", cel::Value::UInt(call.run_calls));
+
+    let mut context = Context::with_env(Arc::clone(environment()));
+    context.add_variable_from_value("args", args);
+    context.add_variable_from_value("caller", call.caller.as_str());
+    context.add_variable_from_value("tool", tool);
+    context.add_variable_from_value("run", run);
+    Some(context)
+}
+
+/// CEL's standard library (without clock functions), built once rather than
+/// for every evaluation.
+fn environment() -> &'static Arc<Env> {
+    static ENVIRONMENT: OnceLock<Arc<Env>> = OnceLock::new();
+    ENVIRONMENT.get_or_init(|| Arc::new(Env::stdlib()))
+}
+
+/// JSON to a CEL value: integers that fit become `int`, larger ones `uint`.
+fn to_cel(value: &Json, depth: usize) -> Option<cel::Value> {
+    if depth > MAX_ARGS_DEPTH {
+        return None;
+    }
+    Some(match value {
+        Json::Null => cel::Value::Null,
+        Json::Bool(b) => cel::Value::Bool(*b),
+        Json::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => cel::Value::Int(i),
+            (None, Some(u), _) => cel::Value::UInt(u),
+            (None, None, Some(f)) => cel::Value::Float(f),
+            (None, None, None) => return None,
+        },
+        Json::String(s) => s.as_str().into(),
+        Json::Array(items) => cel::Value::List(Arc::new(
+            items
+                .iter()
+                .map(|item| to_cel(item, depth + 1))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Json::Object(map) => {
+            let mut converted: HashMap<String, cel::Value> = HashMap::with_capacity(map.len());
+            for (key, item) in map {
+                converted.insert(key.clone(), to_cel(item, depth + 1)?);
+            }
+            converted.into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gat_002_glob_is_whole_part_and_backtracks() {
+        for (pattern, text, expected) in [
+            ("*", "", true),
+            ("a*", "a", true),
+            ("*b", "ab", true),
+            ("a*b", "axxb", true),
+            ("a*b", "axbx", false),
+            ("a*b*c", "abxbxc", true),
+            ("**", "x", true),
+            ("abc", "ab", false),
+            ("", "", true),
+            ("", "x", false),
+        ] {
+            assert_eq!(
+                glob(pattern.as_bytes(), text.as_bytes()),
+                expected,
+                "{pattern} {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn gat_002_comprehensions_are_rejected_with_a_clear_message() {
+        let error = compile_condition(r#"args.tags.exists(t, t == "bug")"#).unwrap_err();
+        assert!(error.contains("comprehensions"), "{error}");
+    }
+
+    /// Not a budget test (those are criterion benchmarks): a rough guard that
+    /// evaluation stays in microseconds for a 200-rule policy.
+    #[test]
+    fn gat_002_evaluation_of_200_rules_is_fast_enough() {
+        let rules = (0..200)
+            .map(|i| {
+                Rule::new(format!("r{i:03}"), Verdict::Allow)
+                    .tools([format!("server{i}.*")])
+                    .when(r#"args.owner == "acme" && tool.sinks.size() == 0"#)
+            })
+            .chain([Rule::new("all", Verdict::Allow).when(r#"args.owner == "acme""#)])
+            .collect();
+        let policy = Policy::new(rules).expect("valid");
+        let call = CallFacts::new("server7.get", serde_json::json!({"owner": "acme"}));
+
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            assert_eq!(policy.evaluate(&call).verdict, Verdict::Allow);
+        }
+        let each = started.elapsed() / 200;
+        assert!(
+            each < std::time::Duration::from_millis(5),
+            "{each:?} per evaluation"
+        );
+    }
+
+    #[test]
+    fn gat_002_very_deep_arguments_fail_closed() {
+        let mut deep = Json::Null;
+        for _ in 0..(MAX_ARGS_DEPTH + 10) {
+            deep = Json::Array(vec![deep]);
+        }
+        let policy = Policy::new(vec![
+            Rule::new("allow", Verdict::Allow).when("true"),
+            Rule::new("guard", Verdict::Deny).when("false"),
+        ])
+        .expect("valid");
+
+        let evaluation = policy.evaluate(&CallFacts::new("a.b", serde_json::json!({ "x": deep })));
+
+        assert_eq!(evaluation.verdict, Verdict::Deny);
+        assert_eq!(evaluation.matched, ["guard"]);
+    }
+}

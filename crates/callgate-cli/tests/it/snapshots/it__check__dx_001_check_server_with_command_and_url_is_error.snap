@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+server-with-command-and-url.toml:6:11: error: server `github` has both `command` and `url`
+  hint: a server is either stdio (`command`) or HTTP (`url`), not both

@@ -1,0 +1,6 @@
+# Invalid: unknown key `arg` in [server.github] (meant `args`).
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+arg     = ["stdio"]

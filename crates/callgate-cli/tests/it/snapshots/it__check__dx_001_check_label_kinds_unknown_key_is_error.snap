@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-unknown-key.toml:8:1: error: unknown key `source` in [label_kinds]
+  hint: did you mean `sources`? Known keys: `sources`, `sinks`
