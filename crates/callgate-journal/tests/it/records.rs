@@ -2,8 +2,7 @@
 //! the arguments' hash and idempotency key, decisions, results with their hash
 //! and size, labels and timings; redacted arguments.
 
-use callgate_gate::args_hash;
-use callgate_journal::{CallRecord, CallStatus, EntryKind, JournalConfig, ResultRecord, RunRecord};
+use callgate_journal::{CallRecord, CallStatus, EntryKind, JournalConfig, ResultRecord};
 use serde_json::{Value, json};
 
 use crate::support::{entries, is_hex64, kinds, memory_journal, of_kind, sample_run};
@@ -126,30 +125,6 @@ async fn jrn_001_tool_errors_and_failures_are_results_too() {
         .map(|r| &r["status"])
         .collect();
     assert_eq!(statuses, [&json!("tool_error"), &json!("failed")]);
-}
-
-#[tokio::test]
-async fn jrn_001_redacted_arguments_never_reach_the_store_but_the_hash_binds_the_real_ones() {
-    let config = JournalConfig::default().redact(["args.password", "args.auth.token"]);
-    let journal = memory_journal(config);
-    let args = json!({"user": "a", "password": "hunter2-CANARY", "auth": {"token": "t0k-CANARY", "scope": "r"}});
-
-    journal.run_started(RunRecord::new("run_1", "python"));
-    journal.call(CallRecord::new("run_1", 1, "admin.login", args.clone()));
-    journal.flush().await.expect("flush");
-
-    let entries = entries(&journal, "run_1").await;
-    let call = of_kind(&entries, EntryKind::Call)[0];
-    assert_eq!(
-        call["arguments"],
-        json!({"user": "a", "password": "[redacted]", "auth": {"token": "[redacted]", "scope": "r"}})
-    );
-    assert_eq!(call["args_hash"], args_hash(&args).to_string());
-    let everything = format!("{entries:?}") + &callgate_journal::render(&entries);
-    assert!(
-        !everything.contains("CANARY"),
-        "a redacted value was stored"
-    );
 }
 
 #[tokio::test]

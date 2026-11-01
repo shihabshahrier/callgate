@@ -128,3 +128,54 @@ async fn jrn_001_hot_path_write_p99_is_under_1_ms() {
         "p99 of a hot-path write is {p99:?}"
     );
 }
+
+#[test]
+fn jrn_001_a_full_queue_blocks_and_never_drops() {
+    // queue_capacity 100: with the store held, a writer of 20,000 records
+    // cannot finish; once the store accepts writes, every record is stored.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let store = Arc::new(HeldStore::new());
+    let journal = Arc::new(runtime.block_on(async {
+        Journal::new(store.clone(), JournalConfig::default().queue_capacity(100))
+    }));
+
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel::<u64>();
+    let writer = std::thread::spawn({
+        let journal = journal.clone();
+        move || {
+            for seq in 0..20_000u64 {
+                journal.call(CallRecord::new("run_1", seq, "a.b", json!({"n": seq})));
+                let _ = progress_tx.send(seq);
+            }
+        }
+    });
+
+    // The writer stalls well before 20,000 while the store is held.
+    let mut last = 0;
+    while let Ok(seq) = progress_rx.recv_timeout(Duration::from_millis(500)) {
+        last = seq;
+    }
+    assert!(
+        last < 19_999,
+        "20,000 writes went through while the store accepted nothing"
+    );
+    assert!(!writer.is_finished());
+
+    store.release();
+    writer.join().expect("writer");
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), journal.flush())
+            .await
+            .expect("flush finishes")
+            .expect("flush");
+        assert_eq!(
+            journal.entries("run_1").await.expect("entries").len(),
+            20_000,
+            "no record was dropped"
+        );
+    });
+}
