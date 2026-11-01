@@ -23,23 +23,31 @@ pub fn allow_all_gate(journal: &Arc<Journal>) -> Gate {
 pub async fn sample_run(journal: &Arc<Journal>, run_id: &str) {
     let gate = allow_all_gate(journal);
     let args = json!({"owner": "acme", "issue_number": 7});
-    journal.run_started(RunRecord::new(run_id, "python").user("u_1"));
-    journal.call(CallRecord::new(run_id, 1, "github.get_issue", args.clone()));
+    journal
+        .run_started(RunRecord::new(run_id, "python").user("u_1"))
+        .await;
+    journal
+        .call(CallRecord::new(run_id, 1, "github.get_issue", args.clone()))
+        .await;
     let outcome = gate
         .check(&Call::new("github.get_issue", args), &RunState::new(run_id))
         .await;
     assert!(matches!(outcome, Outcome::Allowed(_)));
-    journal.result(
-        ResultRecord::new(
-            run_id,
-            1,
-            CallStatus::Ok,
-            json!({"number": 7, "title": "Crash"}),
+    journal
+        .result(
+            ResultRecord::new(
+                run_id,
+                1,
+                CallStatus::Ok,
+                json!({"number": 7, "title": "Crash"}),
+            )
+            .labels_added(["untrusted"])
+            .duration_ms(12),
         )
-        .labels_added(["untrusted"])
-        .duration_ms(12),
-    );
-    journal.run_finished(RunFinished::new(run_id, RunEnd::Done).output_size(40));
+        .await;
+    journal
+        .run_finished(RunFinished::new(run_id, RunEnd::Done).output_size(40))
+        .await;
     journal.flush().await.expect("flush");
 }
 

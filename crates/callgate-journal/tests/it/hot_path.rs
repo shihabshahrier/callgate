@@ -54,9 +54,11 @@ async fn jrn_001_hot_path_does_not_wait_for_a_slow_store() {
     let journal = Journal::new(store.clone(), JournalConfig::default());
 
     let started = Instant::now();
-    journal.run_started(RunRecord::new("run_1", "python"));
+    journal.run_started(RunRecord::new("run_1", "python")).await;
     for seq in 1..=50 {
-        journal.call(CallRecord::new("run_1", seq, "a.b", json!({"n": seq})));
+        journal
+            .call(CallRecord::new("run_1", seq, "a.b", json!({"n": seq})))
+            .await;
     }
     let elapsed = started.elapsed();
 
@@ -80,7 +82,9 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let gate = Arc::new(Gate::new(policy, journal.clone()));
 
     // The call record comes first (#58: call, decision, permit, dispatch, result).
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
     let checking = tokio::spawn({
         let gate = gate.clone();
         async move {
@@ -118,7 +122,7 @@ async fn jrn_001_hot_path_write_p99_is_under_1_ms() {
             json!({"n": seq, "body": "x".repeat(200)}),
         );
         let started = Instant::now();
-        journal.call(record);
+        journal.call(record).await;
         samples.push(started.elapsed());
     }
     journal.flush().await.expect("flush");
@@ -145,12 +149,16 @@ fn jrn_001_a_full_queue_blocks_and_never_drops() {
         Journal::new(store.clone(), JournalConfig::default().queue_capacity(100))
     }));
 
+    // The writer is a task on the runtime, as calls are in the server: a full
+    // queue makes it wait without holding a worker thread.
     let (progress_tx, progress_rx) = std::sync::mpsc::channel::<u64>();
-    let writer = std::thread::spawn({
+    let writer = runtime.spawn({
         let journal = journal.clone();
-        move || {
+        async move {
             for seq in 0..20_000u64 {
-                journal.call(CallRecord::new("run_1", seq, "a.b", json!({"n": seq})));
+                journal
+                    .call(CallRecord::new("run_1", seq, "a.b", json!({"n": seq})))
+                    .await;
                 let _ = progress_tx.send(seq);
             }
         }
@@ -168,8 +176,11 @@ fn jrn_001_a_full_queue_blocks_and_never_drops() {
     assert!(!writer.is_finished());
 
     store.release();
-    writer.join().expect("writer");
     runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), writer)
+            .await
+            .expect("the writer finishes once the store accepts writes")
+            .expect("writer task");
         tokio::time::timeout(Duration::from_secs(60), journal.flush())
             .await
             .expect("flush finishes")
@@ -228,12 +239,14 @@ fn jrn_001_a_full_queue_does_not_stall_the_runtime() {
                     let journal = journal.clone();
                     tokio::spawn(async move {
                         for seq in 0..1_000u64 {
-                            journal.call(CallRecord::new(
-                                format!("run_{task}"),
-                                seq,
-                                "a.b",
-                                json!({"n": seq}),
-                            ));
+                            journal
+                                .call(CallRecord::new(
+                                    format!("run_{task}"),
+                                    seq,
+                                    "a.b",
+                                    json!({"n": seq}),
+                                ))
+                                .await;
                         }
                     })
                 })

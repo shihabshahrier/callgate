@@ -33,8 +33,10 @@ fn stored_text(entries: &[Entry]) -> String {
 }
 
 async fn record_login(journal: &Journal, run_id: &str) {
-    journal.run_started(RunRecord::new(run_id, "python"));
-    journal.call(CallRecord::new(run_id, 1, "admin.login", login_args()));
+    journal.run_started(RunRecord::new(run_id, "python")).await;
+    journal
+        .call(CallRecord::new(run_id, 1, "admin.login", login_args()))
+        .await;
     journal.flush().await.expect("flush");
 }
 
@@ -106,7 +108,9 @@ async fn jrn_001_same_key_same_call_gives_the_same_macs() {
     let journal = memory_journal(redacting(KEY_A));
 
     record_login(&journal, "run_1").await;
-    journal.call(CallRecord::new("run_1", 1, "admin.login", login_args()));
+    journal
+        .call(CallRecord::new("run_1", 1, "admin.login", login_args()))
+        .await;
     journal.flush().await.expect("flush");
 
     let entries = entries(&journal, "run_1").await;
@@ -127,12 +131,14 @@ async fn jrn_001_calls_without_redacted_fields_keep_plain_hashes() {
     )
     .expect("json");
 
-    journal.call(CallRecord::new(
-        "run_01JBX7Q2W9",
-        3,
-        "shop.refunds_issue",
-        args,
-    ));
+    journal
+        .call(CallRecord::new(
+            "run_01JBX7Q2W9",
+            3,
+            "shop.refunds_issue",
+            args,
+        ))
+        .await;
     journal.flush().await.expect("flush");
 
     let entries = entries(&journal, "run_01JBX7Q2W9").await;
@@ -213,14 +219,16 @@ async fn jrn_001_no_plain_hash_of_a_redacted_call_even_when_the_decision_comes_f
     let journal = memory_journal(redacting(KEY_A));
     let gate = crate::support::allow_all_gate(&journal);
 
-    journal.run_started(RunRecord::new("run_1", "python"));
+    journal.run_started(RunRecord::new("run_1", "python")).await;
     let outcome = gate
         .check(
             &callgate_gate::Call::new("admin.login", login_args()),
             &callgate_gate::RunState::new("run_1"),
         )
         .await;
-    journal.call(CallRecord::new("run_1", 1, "admin.login", login_args()));
+    journal
+        .call(CallRecord::new("run_1", 1, "admin.login", login_args()))
+        .await;
     let _ = journal.flush().await;
 
     assert!(

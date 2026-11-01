@@ -52,12 +52,14 @@ async fn jrn_001_call_has_args_hash_and_idempotency_key_from_the_worked_example(
     )
     .expect("json");
 
-    journal.call(CallRecord::new(
-        "run_01JBX7Q2W9",
-        3,
-        "shop.refunds_issue",
-        args,
-    ));
+    journal
+        .call(CallRecord::new(
+            "run_01JBX7Q2W9",
+            3,
+            "shop.refunds_issue",
+            args,
+        ))
+        .await;
     journal.flush().await.expect("flush");
 
     let entries = entries(&journal, "run_01JBX7Q2W9").await;
@@ -82,7 +84,9 @@ async fn jrn_001_result_has_hash_and_size_of_the_canonical_result() {
     let b = json!({"title": "y", "number": 7});
 
     for (seq, result) in [(1, a), (2, a_reordered), (3, b)] {
-        journal.result(ResultRecord::new("run_1", seq, CallStatus::Ok, result));
+        journal
+            .result(ResultRecord::new("run_1", seq, CallStatus::Ok, result))
+            .await;
     }
     journal.flush().await.expect("flush");
 
@@ -105,18 +109,22 @@ async fn jrn_001_result_has_hash_and_size_of_the_canonical_result() {
 async fn jrn_001_tool_errors_and_failures_are_results_too() {
     let journal = memory_journal(JournalConfig::default());
 
-    journal.result(ResultRecord::new(
-        "run_1",
-        1,
-        CallStatus::ToolError,
-        json!("rate limited"),
-    ));
-    journal.result(ResultRecord::new(
-        "run_1",
-        2,
-        CallStatus::Failed,
-        json!("timeout"),
-    ));
+    journal
+        .result(ResultRecord::new(
+            "run_1",
+            1,
+            CallStatus::ToolError,
+            json!("rate limited"),
+        ))
+        .await;
+    journal
+        .result(ResultRecord::new(
+            "run_1",
+            2,
+            CallStatus::Failed,
+            json!("timeout"),
+        ))
+        .await;
     journal.flush().await.expect("flush");
 
     let entries = entries(&journal, "run_1").await;
@@ -133,7 +141,9 @@ async fn jrn_001_runs_are_kept_apart() {
 
     for seq in 1..=3 {
         for run in ["run_a", "run_b"] {
-            journal.call(CallRecord::new(run, seq, "a.b", json!({"seq": seq})));
+            journal
+                .call(CallRecord::new(run, seq, "a.b", json!({"seq": seq})))
+                .await;
         }
     }
     journal.flush().await.expect("flush");

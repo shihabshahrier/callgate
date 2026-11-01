@@ -27,7 +27,9 @@ impl Store for BrokenStore {
 async fn jrn_001_a_store_error_fails_the_run_closed() {
     let journal = Journal::new(Arc::new(BrokenStore), JournalConfig::default());
 
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
     let flushed = journal.flush().await;
 
     assert!(flushed.is_err(), "flush reports the store error");
@@ -41,7 +43,9 @@ async fn jrn_001_a_store_error_fails_the_run_closed() {
 async fn jrn_001_a_run_without_store_errors_stays_writable() {
     let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
 
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
     journal.flush().await.expect("flush");
 
     assert!(journal.ensure_writable("run_1").is_ok());
@@ -55,7 +59,9 @@ async fn jrn_001_no_permit_when_the_decision_cannot_be_stored() {
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Gate::new(policy, journal.clone());
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
 
     let outcome = gate
         .check(&Call::new("a.b", json!({})), &RunState::new("run_1"))
@@ -94,7 +100,9 @@ async fn jrn_001_a_store_that_hangs_fails_the_run_closed_after_write_timeout() {
     );
 
     let started = std::time::Instant::now();
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
     let flushed = tokio::time::timeout(std::time::Duration::from_secs(10), journal.flush())
         .await
         .expect("flush gives up after write_timeout");
@@ -119,7 +127,9 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Gate::new(policy, journal.clone());
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({})))
+        .await;
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -147,7 +157,9 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Gate::new(policy, journal.clone());
-    journal.call(CallRecord::new("run_1", 1, "a.b", json!({"n": 1})));
+    journal
+        .call(CallRecord::new("run_1", 1, "a.b", json!({"n": 1})))
+        .await;
 
     // A call record exists in run_1, but for other arguments; run_2 has none.
     let other_args = gate
@@ -185,7 +197,9 @@ async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
     let mut allowed = 0;
     for seq in 1..=3 {
         // The same call three times: each decision has its own call record.
-        journal.call(CallRecord::new("run_1", seq, "a.b", json!({"n": 1})));
+        journal
+            .call(CallRecord::new("run_1", seq, "a.b", json!({"n": 1})))
+            .await;
         let outcome = gate
             .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_1"))
             .await;
