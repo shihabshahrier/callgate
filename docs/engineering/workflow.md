@@ -23,7 +23,7 @@ The box is `letx-devbox` (EC2 `m8i.2xlarge`, ap-south-1, Ubuntu 24.04, 8 vCPU, 3
 - Repositories live in `~/github`. callgate's main checkout is `~/github/callgate`; agents work in worktrees under `~/github/callgate-wt/`.
 - Rust: rustup toolchain in `~/.cargo` (installed 2026-11-01, Rust 1.99.1).
 - The box also runs other projects (for example tmux sessions `film-a`, `film-b`, `music`). callgate sessions never touch them, and nobody runs `box down` while those are working without asking the owner.
-- Disk is tight (about 22 GB free on 2026-11-01). Build-cache rules are in [testing.md](testing.md#build-hygiene-on-the-box).
+- Disk: 500 GB root volume (grown from 200 GB on 2026-11-01; about 319 GB free after the resize). Build-cache rules are in [testing.md](testing.md#build-hygiene-on-the-box).
 
 ### Session layout
 
@@ -34,16 +34,27 @@ cg-test             claude2    ~/github/callgate-wt/test         tester
 cg-autoresume       —          —                                 claude-autoresume cg-build cg-test
 ```
 
+Files outside the repository, in `~/github/callgate-wt/` on the box:
+
+| File | Purpose |
+|---|---|
+| `start.sh <builder\|tester>` | Starts `claude` or `claude2` in the role's worktree with `--permission-mode auto` and the role prompt |
+| `prompts/builder.md`, `prompts/tester.md` | Role, rules and the current task queue (issue numbers in order); the architect updates them each phase |
+| `.cargo/config.toml` | sccache wrapper and job limit for both worktrees (see [testing.md](testing.md#build-hygiene-on-the-box)) |
+| `~/.config/claude-autoresume/cg-build.msg`, `cg-test.msg` | What `claude-autoresume` types into an idle session: check the queue, take the next unblocked item, or reply `idle: waiting on <what>` |
+
 Start them (from `ssh letx-devbox`):
 
 ```sh
 cd ~/github/callgate
-git worktree add ../callgate-wt/build -b wt/build
-git worktree add ../callgate-wt/test  -b wt/test
-tmux new -d -s cg-build -c ~/github/callgate-wt/build 'claude'
-tmux new -d -s cg-test  -c ~/github/callgate-wt/test  'claude2'
-tmux new -d -s cg-autoresume 'claude-autoresume -i 20 cg-build cg-test'
+git worktree add --no-track -b wt/build ../callgate-wt/build origin/main
+git worktree add --no-track -b wt/test  ../callgate-wt/test  origin/main
+tmux new -d -s cg-build 'bash -lc "~/github/callgate-wt/start.sh builder"'
+tmux new -d -s cg-test  'bash -lc "~/github/callgate-wt/start.sh tester"'
+tmux new -d -s cg-autoresume 'bash -lc "claude-autoresume -i 20 cg-build cg-test"'
 ```
+
+The first start in a new worktree shows Claude Code's folder-trust question; answer it once (`tmux attach`, choose "Yes, I trust this folder"). `claude-autoresume` never answers questions on its own.
 
 Watch them from the Mac with `ssh letx-devbox -t tmux attach -t cg-build` (detach with Ctrl-b d), or from the phone through Claude Code Remote Control.
 
@@ -101,4 +112,5 @@ A pull request is done when:
 
 - The architect hands work to box sessions by pointing them at an issue: "Pick up #12 (GAT-004). You are the tester." Each session reads `CLAUDE.md`, the issue, and the linked spec.
 - Status lives on the issue and pull request, not in chat, so any session (or the owner on a phone) can pick up where another left off.
+- All box sessions use the owner's GitHub login, so every comment starts with the role: `[builder]`, `[tester]`, `[architect]`.
 - Weekly: the architect writes a short progress note in `docs/progress/<yyyy-mm-dd>.md` (phase, done, blocked, next).
