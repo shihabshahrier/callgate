@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod package;
+
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Heavy jobs stop below this much free space (8 GiB, what `df -h` shows as `8.0G`).
@@ -16,13 +18,27 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
-  disk    print the size of each target/ directory and the free space;
-          fails when free space is under 8 GiB";
+  disk                                   print the size of each target/ directory and the
+                                         free space; fails when free space is under 8 GiB
+  package --check                        build and validate the crates.io, PyPI and npm
+                                         packages without publishing anything
+  npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
+                                         (for example linux-x64) with <binary> in it
+  version                                print the workspace version";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next()) {
-        (Some("disk"), None) => disk(&workspace_root()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["disk"] => disk(&workspace_root()),
+        ["package", "--check"] => package::check(&workspace_root()),
+        ["version"] => {
+            println!("{}", package::VERSION);
+            ExitCode::SUCCESS
+        }
+        ["npm-platform", name, binary, out] => {
+            package::npm_platform(name, Path::new(binary), Path::new(out))
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

@@ -234,26 +234,21 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "callgate"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
- "callgate-catalog",
- "callgate-exec",
- "callgate-journal",
- "callgate-mcp",
- "callgate-secrets",
  "toml",
 ]
 
 [[package]]
 name = "callgate-catalog"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-gate",
 ]
 
 [[package]]
 name = "callgate-cli"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "callgate",
@@ -264,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "callgate-exec"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-gate",
  "callgate-proto",
@@ -274,35 +269,35 @@ dependencies = [
 
 [[package]]
 name = "callgate-gate"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-policy",
 ]
 
 [[package]]
 name = "callgate-journal"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-gate",
 ]
 
 [[package]]
 name = "callgate-mcp"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-gate",
 ]
 
 [[package]]
 name = "callgate-policy"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-proto",
 ]
 
 [[package]]
 name = "callgate-proto"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "base64",
  "insta",
@@ -314,14 +309,14 @@ dependencies = [
 
 [[package]]
 name = "callgate-secrets"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-gate",
 ]
 
 [[package]]
 name = "callgate-testkit"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -336,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "callgate-worker"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "callgate-proto",
 ]
@@ -1997,9 +1992,10 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "fs4",
+ "serde_json",
 ]
 
 [[package]]

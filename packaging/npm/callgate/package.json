@@ -1,0 +1,25 @@
+{
+  "name": "callgate",
+  "version": "0.0.1",
+  "description": "callgate: code mode with one gate for every MCP tool call (pre-alpha: config check only)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shihabshahrier/callgate.git"
+  },
+  "keywords": ["mcp", "agents", "policy", "sandbox", "code-mode"],
+  "bin": {
+    "callgate": "bin/callgate.js"
+  },
+  "files": ["bin/callgate.js", "README.md"],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "@shahriar-labs/callgate-darwin-arm64": "0.0.1",
+    "@shahriar-labs/callgate-darwin-x64": "0.0.1",
+    "@shahriar-labs/callgate-linux-arm64": "0.0.1",
+    "@shahriar-labs/callgate-linux-x64": "0.0.1",
+    "@shahriar-labs/callgate-win32-x64": "0.0.1"
+  }
+}

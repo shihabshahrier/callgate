@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+keywords = ["mcp", "agents", "policy", "sandbox", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+# The tests read ../../docs and fixtures; the published crate ships the tool only.
+include = ["src/**/*", "README.md"]
 
 [[bin]]
 name = "callgate"
