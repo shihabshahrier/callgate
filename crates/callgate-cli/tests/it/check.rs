@@ -1604,3 +1604,120 @@ fn dx_001_check_fixtures_match_the_docs() {
         "valid/policy.toml must contain the example in docs/architecture/gate.md"
     );
 }
+
+// --- [server.<name>] timeout and concurrency (CON-003, #18) -------------------------------
+
+/// A stdio server with `key = value`; the value is on line 5.
+fn config_with_server_key(key: &str, value: &str) -> String {
+    format!("version = 1\n\n[server.github]\ncommand = \"g\"\n{key} = {value}\n")
+}
+
+/// Each of `values` for `key` is an error at line 5 naming the key; returns
+/// the ones that are not.
+fn server_key_not_reported(key: &str, values: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for value in values {
+        let result = check_text(&config_with_server_key(key, value));
+        let reported = result.code == Some(1)
+            && names_position(&result.stderr, "callgate.toml", 5)
+            && result.stderr.contains(key);
+        if !reported {
+            wrong.push(format!(
+                "{value}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn con_003_check_server_timeout_accepts_1s_to_30m() {
+    for value in [
+        "\"1s\"",
+        "\"60s\"",
+        "\"1000ms\"",
+        "\"90s\"",
+        "\"30m\"",
+        "\"1800s\"",
+    ] {
+        assert_valid(
+            &check_text(&config_with_server_key("timeout", value)),
+            "callgate.toml",
+        );
+    }
+}
+
+#[test]
+fn con_003_check_server_timeout_rejects_other_values() {
+    let wrong = server_key_not_reported(
+        "timeout",
+        &[
+            "\"999ms\"",
+            "\"0s\"",
+            "\"31m\"",
+            "\"1801s\"",
+            "\"1h\"",
+            "\"30\"",
+            "\"\"",
+            "\"-1s\"",
+            "30",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 5:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn con_003_check_server_timeout_over_30m_is_error() {
+    let result = check_text(&config_with_server_key("timeout", "\"31m\""));
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert_mentions(&result.stderr, &["timeout", "31m", "30m"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn con_003_check_server_concurrency_accepts_1_to_256() {
+    for value in ["1", "8", "256"] {
+        assert_valid(
+            &check_text(&config_with_server_key("concurrency", value)),
+            "callgate.toml",
+        );
+    }
+}
+
+#[test]
+fn con_003_check_server_concurrency_rejects_other_values() {
+    let wrong = server_key_not_reported("concurrency", &["0", "257", "-1", "\"8\"", "8.5", "true"]);
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 5:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn con_003_check_server_concurrency_zero_is_error() {
+    let result = check_text(&config_with_server_key("concurrency", "0"));
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert!(
+        result.stderr.contains("256"),
+        "states the range:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn con_003_check_server_timeout_and_concurrency_apply_to_http_servers_too() {
+    let result = check_text(
+        "version = 1\n\n[server.linear]\nurl = \"https://mcp.linear.app/mcp\"\ntimeout = \"2m\"\nconcurrency = 4\n",
+    );
+
+    assert_valid(&result, "callgate.toml");
+}
