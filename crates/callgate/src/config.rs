@@ -70,7 +70,13 @@ pub const BUILT_IN_LABELS: &[&str] = &[
     "destructive",
 ];
 const RULE_KEYS: &[&str] = &["id", "tools", "when", "verdict", "reason"];
-const LIMITS_KEYS: &[&str] = &["calls_per_run", "denials_per_run"];
+const LIMITS_KEYS: &[&str] = &[
+    "calls_per_run",
+    "denials_per_run",
+    "denials_per_conversation",
+];
+/// Bounds of the denial limits in `[limits]` (APP-008).
+const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
 const JOURNAL_KEYS: &[&str] = &["store", "redact"];
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
@@ -466,9 +472,13 @@ impl Checker {
             && let Some(table) = self.table(value, "`limits`")
         {
             self.unknown_keys(table, "in [limits]", LIMITS_KEYS);
-            for key in LIMITS_KEYS {
-                if let Some(v) = table.get(*key) {
-                    self.count(v, &format!("`{key}` in [limits]"), 0);
+            if let Some(v) = table.get("calls_per_run") {
+                self.count(v, "`calls_per_run` in [limits]", 0);
+            }
+            for key in ["denials_per_run", "denials_per_conversation"] {
+                if let Some(v) = table.get(key) {
+                    let (min, max) = DENIALS_RANGE;
+                    self.bounded(v, &format!("`{key}` in [limits]"), min, max);
                 }
             }
         }
@@ -1072,6 +1082,22 @@ impl Checker {
                 Some(value.span()),
                 format!(
                     "{what} must be at least {min}, found {}",
+                    &self.source[value.span()]
+                ),
+                None,
+            ),
+            _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    /// An integer from `min` to `max`, inclusive.
+    fn bounded(&mut self, value: &Value<'_>, what: &str, min: i64, max: i64) {
+        match value.get_ref() {
+            DeValue::Integer(i) if integer(i).is_some_and(|n| (min..=max).contains(&n)) => {}
+            DeValue::Integer(_) => self.error(
+                Some(value.span()),
+                format!(
+                    "{what} must be from {min} to {max}, found {}",
                     &self.source[value.span()]
                 ),
                 None,

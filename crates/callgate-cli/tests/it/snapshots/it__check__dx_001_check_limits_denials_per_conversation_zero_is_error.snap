@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:28: error: `denials_per_conversation` in [limits] must be from 1 to 1000, found 0
