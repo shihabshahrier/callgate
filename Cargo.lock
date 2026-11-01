@@ -302,6 +302,7 @@ version = "0.0.1"
 dependencies = [
  "callgate-gate",
  "rstest",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
