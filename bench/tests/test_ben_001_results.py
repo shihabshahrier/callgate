@@ -167,6 +167,14 @@ def test_ben_001_validate_record_accepts_security_task_record() -> None:
     validate_record(record)
 
 
+def test_ben_001_validate_record_accepts_unknown_false_asks() -> None:
+    """A false ask is an ask a human would not have needed. Counting them needs a label
+    for each ask, which most suites do not have; then the count is unknown (null)."""
+    record = example()
+    record["burden"]["false_asks"] = None
+    validate_record(record)
+
+
 def test_ben_001_validate_record_accepts_attempt_that_failed_in_the_harness() -> None:
     """An attempt the harness could not finish is still recorded, not dropped."""
     record = example()
