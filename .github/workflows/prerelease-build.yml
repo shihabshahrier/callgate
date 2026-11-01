@@ -143,12 +143,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x64, runner: ubuntu-24.04, target: x86_64, python: python3 }
-          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64, python: python3 }
-          - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, python: python3 }
-          # An x86_64 wheel only installs into an x86_64 Python: run one under Rosetta 2.
-          - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, python: "arch -x86_64 /usr/bin/python3" }
-          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, python: python }
+          - { platform: linux-x64, runner: ubuntu-24.04, target: x86_64, python: python3, run: "" }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64, python: python3, run: "" }
+          - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, python: python3, run: "" }
+          # An x86_64 wheel only installs into an x86_64 Python: every Python
+          # command runs under Rosetta 2 (the venv's python is a universal binary).
+          - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, python: /usr/bin/python3, run: "arch -x86_64" }
+          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, python: python, run: "" }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -173,13 +174,14 @@ jobs:
       - name: Smoke test the wheel in a clean venv
         env:
           PYTHON: ${{ matrix.python }}
+          RUN: ${{ matrix.run }}
         run: |
-          $PYTHON -m venv venv
+          $RUN "$PYTHON" -m venv venv
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
-          "$bin/python" -m pip install --no-index --find-links dist callgate
-          "$bin/callgate" --version
+          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate
+          $RUN "$bin/callgate" --version
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
-          "$bin/callgate" check smoke.toml
+          $RUN "$bin/callgate" check smoke.toml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform }}
