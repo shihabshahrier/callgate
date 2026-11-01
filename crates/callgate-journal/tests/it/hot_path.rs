@@ -179,3 +179,82 @@ fn jrn_001_a_full_queue_blocks_and_never_drops() {
         );
     });
 }
+
+/// A store that takes a millisecond per batch, as a disk does.
+struct SlowStore {
+    inner: MemoryStore,
+}
+
+#[async_trait]
+impl Store for SlowStore {
+    async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        self.inner.append(entries).await
+    }
+
+    async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+        self.inner.entries(run_id).await
+    }
+}
+
+#[test]
+fn jrn_001_a_full_queue_does_not_stall_the_runtime() {
+    // In the server, calls run as tasks on the runtime, not on threads of
+    // their own. With more writing tasks than worker threads and a small
+    // queue, waiting for room must not keep the journal's own writer from
+    // running: every record is stored, and nothing deadlocks.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let journal = Arc::new(runtime.block_on(async {
+        Journal::new(
+            Arc::new(SlowStore {
+                inner: MemoryStore::new(),
+            }),
+            JournalConfig::default().queue_capacity(100),
+        )
+    }));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    // The runtime runs on a thread of its own, so this thread can notice a
+    // deadlock instead of joining it.
+    std::thread::spawn(move || {
+        runtime.block_on(async {
+            let tasks: Vec<_> = (0..8u64)
+                .map(|task| {
+                    let journal = journal.clone();
+                    tokio::spawn(async move {
+                        for seq in 0..1_000u64 {
+                            journal.call(CallRecord::new(
+                                format!("run_{task}"),
+                                seq,
+                                "a.b",
+                                json!({"n": seq}),
+                            ));
+                        }
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.expect("writing task");
+            }
+            journal.flush().await.expect("flush");
+            let mut total = 0;
+            for task in 0..8u64 {
+                total += journal
+                    .entries(&format!("run_{task}"))
+                    .await
+                    .expect("entries")
+                    .len();
+            }
+            let _ = done_tx.send(total);
+        });
+    });
+
+    let total = done_rx.recv_timeout(Duration::from_secs(30)).expect(
+        "no progress in 30 s: hot-path writers waiting for room blocked every worker thread, \
+         so the journal's writer could not run",
+    );
+    assert_eq!(total, 8_000, "records were dropped");
+}

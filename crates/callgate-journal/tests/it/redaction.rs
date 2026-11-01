@@ -202,3 +202,30 @@ async fn jrn_001_sqlite_file_holds_no_plain_hash_or_redacted_value() {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Hashes must not undo redaction whatever order the run manager journals
+/// in. Here the gate decides (and its decision, which carries the plain
+/// `args_hash`, is journaled) before the call record arrives.
+#[tokio::test]
+async fn jrn_001_no_plain_hash_of_a_redacted_call_even_when_the_decision_comes_first() {
+    let journal = memory_journal(redacting(KEY_A));
+    let gate = crate::support::allow_all_gate(&journal);
+
+    journal.run_started(RunRecord::new("run_1", "python"));
+    let outcome = gate
+        .check(
+            &callgate_gate::Call::new("admin.login", login_args()),
+            &callgate_gate::RunState::new("run_1"),
+        )
+        .await;
+    assert!(matches!(outcome, callgate_gate::Outcome::Allowed(_)));
+    journal.call(CallRecord::new("run_1", 1, "admin.login", login_args()));
+    journal.flush().await.expect("flush");
+
+    let entries = entries(&journal, "run_1").await;
+    let plain_hash = args_hash(&login_args()).to_string();
+    assert!(
+        !stored_text(&entries).contains(&plain_hash),
+        "the plain args_hash of a redacted call is stored"
+    );
+}
