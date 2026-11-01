@@ -36,6 +36,10 @@ impl DispatchError {
     ///   was issued for;
     /// - `server_unavailable`: the server could not be started or reached,
     ///   or the connection closed;
+    /// - `secret_missing` (or another secret-store code, such as
+    ///   `value_too_short`): a `secret:` reference in the server's settings
+    ///   could not be resolved; the message names the secret and the backend,
+    ///   never a value;
     /// - `protocol_error`: the server answered with a JSON-RPC error or broke
     ///   the protocol;
     /// - `timeout`: the server did not answer in time;

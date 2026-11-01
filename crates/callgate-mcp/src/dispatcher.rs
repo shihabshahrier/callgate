@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 
+use std::sync::Arc;
+
 use callgate_gate::{Call, Permit, args_hash};
+use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
     Implementation, ProtocolVersion, Tool,
@@ -60,6 +63,8 @@ type Client = RunningService<RoleClient, ClientConfig>;
 /// session. A connection that has closed is replaced on its next use.
 pub struct Dispatcher {
     servers: HashMap<String, Server>,
+    /// Where `secret:<name>` references in server settings are resolved.
+    secrets: Option<Arc<dyn SecretStore>>,
 }
 
 struct Server {
@@ -75,6 +80,7 @@ impl fmt::Debug for Dispatcher {
         names.sort_unstable();
         f.debug_struct("Dispatcher")
             .field("servers", &names)
+            .field("secrets", &self.secrets.as_ref().map(|s| s.backend()))
             .finish()
     }
 }
@@ -83,7 +89,9 @@ impl Dispatcher {
     /// A dispatcher for `servers`. Starts nothing. Refuses (`invalid_config`)
     /// a server name that is not letters, digits, `_` and `-`, a name used
     /// twice, an HTTP URL that is not `http://` or `https://`, an empty
-    /// command, and `args` or `env` on an HTTP server.
+    /// command, `args` or `env` on an HTTP server, `auth` on a stdio one, an
+    /// `auth` that is not `secret:<name>`, and a `secret:` reference whose
+    /// name is not a valid secret name.
     pub fn new(servers: Vec<ServerConfig>) -> Result<Self, DispatchError> {
         let mut map = HashMap::with_capacity(servers.len());
         for config in servers {
@@ -99,14 +107,25 @@ impl Dispatcher {
                 },
             );
         }
-        Ok(Self { servers: map })
+        Ok(Self {
+            servers: map,
+            secrets: None,
+        })
+    }
+
+    /// The store that resolves `secret:<name>` references in servers' `env`
+    /// and `auth` (CRD-001), when a server starts. Without one, a server with
+    /// such a reference fails to start.
+    pub fn with_secrets(mut self, store: Arc<dyn SecretStore>) -> Self {
+        self.secrets = Some(store);
+        self
     }
 
     /// Every tool `server` offers, following pagination. Listing is not a
     /// tool call, so it needs no permit.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
         let server = self.server(server)?;
-        let peer = server.peer().await?;
+        let peer = server.peer(self.secrets.as_deref()).await?;
         peer.list_all_tools()
             .await
             .map_err(|error| service_error(server.name(), error))
@@ -160,7 +179,7 @@ impl Dispatcher {
             }
         };
 
-        let peer = server.peer().await?;
+        let peer = server.peer(self.secrets.as_deref()).await?;
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
@@ -208,7 +227,10 @@ impl Server {
     }
 
     /// A handle for requests, starting the server first if it is not running.
-    async fn peer(&self) -> Result<Peer<RoleClient>, DispatchError> {
+    async fn peer(
+        &self,
+        secrets: Option<&dyn SecretStore>,
+    ) -> Result<Peer<RoleClient>, DispatchError> {
         let mut client = self.client.lock().await;
         // `is_closed` covers cancellation only; a service loop that ended
         // because the transport closed (a stdio process exited) shows as a
@@ -223,15 +245,19 @@ impl Server {
             // Its transport is gone; cancelling reaps a stdio child.
             tokio::spawn(closed.cancel());
         }
-        let running = connect(&self.config).await?;
+        let running = connect(&self.config, secrets).await?;
         let peer = running.peer().clone();
         *client = Some(running);
         Ok(peer)
     }
 }
 
-/// Starts `config`'s server and sets up the MCP lifecycle.
-async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
+/// Starts `config`'s server and sets up the MCP lifecycle. `secret:`
+/// references are resolved here, in this process only (#16).
+async fn connect(
+    config: &ServerConfig,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<Client, DispatchError> {
     let name = config.name.as_str();
     let started = match &config.transport {
         Transport::Stdio { command, args, env } => {
@@ -240,8 +266,18 @@ async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
                 .args(args)
                 .env_clear()
                 .envs(inherited_env())
-                .envs(env.iter().map(|(key, value)| (key, value)))
                 .kill_on_drop(true);
+            for (key, value) in env {
+                match value.strip_prefix(SECRET_PREFIX) {
+                    Some(reference) => {
+                        let secret = resolve(name, reference, secrets).await?;
+                        process.env(key, secret.expose_secret());
+                    }
+                    None => {
+                        process.env(key, value);
+                    }
+                }
+            }
             let transport = TokioChildProcess::new(process).map_err(|error| {
                 unavailable(
                     name,
@@ -252,10 +288,13 @@ async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
-        Transport::Http { url } => {
-            let transport = StreamableHttpClientTransport::from_config(
-                StreamableHttpClientTransportConfig::with_uri(url.as_str()),
-            );
+        Transport::Http { url, auth } => {
+            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
+                let token = resolve(name, reference, secrets).await?;
+                transport_config = transport_config.auth_header(token.expose_secret().to_owned());
+            }
+            let transport = StreamableHttpClientTransport::from_config(transport_config);
             client_config()
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
@@ -306,17 +345,52 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
             "a server name uses letters, digits, `_` and `-`",
         ));
     }
-    if let Some(setting) = config.stdio_only_setting {
+    if let Some(setting) = config.misplaced_setting {
+        let applies = if setting == "auth" {
+            "HTTP servers, and this is a stdio server (give it the secret through `env`)"
+        } else {
+            "stdio servers, and this is an HTTP server"
+        };
         return Err(invalid_config(
             name,
-            format!("`{setting}` applies to stdio servers, and this is an HTTP server"),
+            format!("`{setting}` applies to {applies}"),
         ));
+    }
+    let references = match &config.transport {
+        Transport::Stdio { env, .. } => env
+            .iter()
+            .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
+            .collect::<Vec<_>>(),
+        Transport::Http { auth, .. } => {
+            if let Some(auth) = auth
+                && !auth.starts_with(SECRET_PREFIX)
+            {
+                return Err(invalid_config(
+                    name,
+                    "`auth` takes `secret:<name>` (a bearer token from the secret store); \
+                     OAuth arrives with CRD-004",
+                ));
+            }
+            auth.iter()
+                .filter_map(|a| a.strip_prefix(SECRET_PREFIX))
+                .collect()
+        }
+    };
+    for reference in references {
+        if let Err(error) = SecretName::parse(reference) {
+            return Err(invalid_config(
+                name,
+                format!("`secret:{reference}`: {error}"),
+            ));
+        }
     }
     match &config.transport {
         Transport::Stdio { command, .. } if command.as_os_str().is_empty() => {
             Err(invalid_config(name, "the command is empty"))
         }
-        Transport::Http { url } if !(url.starts_with("http://") || url.starts_with("https://")) => {
+        Transport::Http { url, .. }
+            if !(url.starts_with("http://") || url.starts_with("https://")) =>
+        {
             Err(invalid_config(
                 name,
                 format!("`{url}` is not an `http://` or `https://` URL"),
@@ -382,6 +456,37 @@ fn init_error(server: &str, error: ClientInitializeError) -> DispatchError {
     }
 }
 
+/// The prefix of a reference to a secret in a server setting.
+const SECRET_PREFIX: &str = "secret:";
+
+/// The value of secret `reference` from `secrets`. The error names the secret
+/// and the store's backend, never a value; its code is the store's
+/// (`secret_missing`, `value_too_short`, ...).
+async fn resolve(
+    server: &str,
+    reference: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<SecretString, DispatchError> {
+    let Some(store) = secrets else {
+        return Err(DispatchError::new(
+            "secret_missing",
+            Some(server),
+            format!(
+                "it needs secret `{reference}`, and no secret store is configured to resolve it"
+            ),
+        ));
+    };
+    let name = SecretName::parse(reference)
+        .map_err(|error| invalid_config(server, format!("`secret:{reference}`: {error}")))?;
+    store.get(&name, None).await.map_err(|error| {
+        DispatchError::new(
+            error.code(),
+            Some(server),
+            format!("it needs a secret that is not available: {error}"),
+        )
+    })
+}
+
 fn invalid_config(server: &str, message: impl Into<String>) -> DispatchError {
     DispatchError::new("invalid_config", Some(server), message)
 }
@@ -416,5 +521,138 @@ fn json_kind(value: &Value) -> &'static str {
         Value::String(_) => "a string",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_secrets::EnvStore;
+    use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
+    use serde_json::json;
+
+    use super::*;
+
+    const TOKEN: &str = "ghp-CANARY-spawn-0123";
+
+    fn store() -> Arc<dyn SecretStore> {
+        Arc::new(EnvStore::from_vars([(
+            "CALLGATE_SECRET_GITHUB_READONLY".to_owned(),
+            TOKEN.to_owned(),
+        )]))
+    }
+
+    /// A stdio mock that records the digests of `vars` when it starts.
+    fn recording(vars: &[&str]) -> StdioMock {
+        let scenario =
+            Scenario::from_json(&json!({"name": "github", "record_env": vars}).to_string())
+                .expect("a valid scenario");
+        StdioMock::new(&scenario)
+    }
+
+    /// #16: `secret:` in `env` is resolved from the store when the process
+    /// starts; the process gets the value, the config and errors never do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_secret_references_in_env_are_resolved_at_spawn() {
+        let mock = recording(&["GITHUB_TOKEN", "PLAIN"]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("GITHUB_TOKEN", "secret:github-readonly")
+            .env("PLAIN", "not-a-secret");
+        assert!(!format!("{config:?}").contains("CANARY"));
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        dispatcher.list_tools("github").await.expect("started");
+        dispatcher.shutdown().await;
+
+        let start = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == START_METHOD)
+            .expect("the start record");
+        let env = &start.params.expect("params")["env"];
+        assert_eq!(env["GITHUB_TOKEN"], json!(env_digest(TOKEN)));
+        assert_eq!(env["PLAIN"], json!(env_digest("not-a-secret")));
+        assert!(!format!("{dispatcher:?}").contains("CANARY"));
+    }
+
+    /// #16: a missing secret fails the connection, naming the secret and the
+    /// backend, never a value; the process is not started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_a_missing_secret_fails_the_connection_naming_it() {
+        let mock = recording(&[]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("LINEAR_TOKEN", "secret:linear-token");
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        let error = dispatcher.list_tools("github").await.expect_err("missing");
+        let text = error.to_string();
+
+        assert_eq!(error.code(), "secret_missing");
+        assert_eq!(error.server(), Some("github"));
+        for needle in ["linear-token", "env", "CALLGATE_SECRET_LINEAR_TOKEN"] {
+            assert!(text.contains(needle), "names {needle}: {text}");
+        }
+        assert!(!text.contains("CANARY"), "{text}");
+        assert!(mock.pids().is_empty(), "started without its secret");
+
+        let without_store = Dispatcher::new(vec![
+            ServerConfig::stdio("github", mock.program()).env("T", "secret:github-readonly"),
+        ])
+        .expect("valid");
+        let error = without_store
+            .list_tools("github")
+            .await
+            .expect_err("no store");
+        assert_eq!(error.code(), "secret_missing");
+        assert!(error.to_string().contains("github-readonly"), "{error}");
+    }
+
+    #[test]
+    fn con_001_secret_references_and_auth_are_checked_at_new() {
+        let refused = |config: ServerConfig| {
+            Dispatcher::new(vec![config])
+                .expect_err("refused")
+                .to_string()
+        };
+        let bad_name = refused(ServerConfig::stdio("s", "x").env("T", "secret:GitHub"));
+        assert!(bad_name.contains("a-z0-9"), "{bad_name}");
+        let literal_auth =
+            refused(ServerConfig::http("h", "https://h.example/mcp").auth("ghp-literal"));
+        assert!(literal_auth.contains("secret:<name>"), "{literal_auth}");
+        let stdio_auth = refused(ServerConfig::stdio("s", "x").auth("secret:a-b"));
+        assert!(
+            stdio_auth.contains("`auth` applies to HTTP servers"),
+            "{stdio_auth}"
+        );
+        Dispatcher::new(vec![
+            ServerConfig::http("h", "https://h.example/mcp").auth("secret:shop-token"),
+        ])
+        .expect("an auth reference is valid");
+    }
+
+    /// #16: an HTTP server's `auth` reference becomes its bearer token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_an_auth_reference_is_sent_as_the_bearer_token() {
+        let server = callgate_testkit::MockServer::builder("shop").build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher = Dispatcher::new(vec![
+            ServerConfig::http("shop", http.url()).auth("secret:github-readonly"),
+        ])
+        .expect("valid")
+        .with_secrets(store());
+
+        dispatcher.list_tools("shop").await.expect("listed");
+
+        let requests = server.recorder().requests();
+        let authorization = requests
+            .iter()
+            .find_map(|r| r.headers.get("authorization"))
+            .expect("an Authorization header");
+        assert_eq!(authorization, &format!("Bearer {TOKEN}"));
     }
 }

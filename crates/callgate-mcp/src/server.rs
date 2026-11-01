@@ -8,9 +8,10 @@ use std::path::PathBuf;
 pub struct ServerConfig {
     pub(crate) name: String,
     pub(crate) transport: Transport,
-    /// `args` or `env` given for an HTTP server, where they mean nothing;
-    /// [`Dispatcher::new`](crate::Dispatcher::new) refuses the config.
-    pub(crate) stdio_only_setting: Option<&'static str>,
+    /// `args` or `env` given for an HTTP server, or `auth` for a stdio one,
+    /// where they mean nothing; [`Dispatcher::new`](crate::Dispatcher::new)
+    /// refuses the config.
+    pub(crate) misplaced_setting: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,8 @@ pub(crate) enum Transport {
     },
     Http {
         url: String,
+        /// `secret:<name>` of the bearer token sent on every request.
+        auth: Option<String>,
     },
 }
 
@@ -35,7 +38,7 @@ impl ServerConfig {
                 args: Vec::new(),
                 env: Vec::new(),
             },
-            stdio_only_setting: None,
+            misplaced_setting: None,
         }
     }
 
@@ -43,8 +46,11 @@ impl ServerConfig {
     pub fn http(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            transport: Transport::Http { url: url.into() },
-            stdio_only_setting: None,
+            transport: Transport::Http {
+                url: url.into(),
+                auth: None,
+            },
+            misplaced_setting: None,
         }
     }
 
@@ -52,17 +58,30 @@ impl ServerConfig {
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         match &mut self.transport {
             Transport::Stdio { args: list, .. } => list.extend(args.into_iter().map(Into::into)),
-            Transport::Http { .. } => self.stdio_only_setting = Some("args"),
+            Transport::Http { .. } => self.misplaced_setting = Some("args"),
         }
         self
     }
 
     /// An environment variable for a stdio server's process, on top of the
-    /// few it inherits (see [`INHERITED_ENV`](crate::INHERITED_ENV)).
+    /// few it inherits (see [`INHERITED_ENV`](crate::INHERITED_ENV)). A value
+    /// `secret:<name>` is resolved from the secret store when the process
+    /// starts, in callgate's process only, and never stored here.
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         match &mut self.transport {
             Transport::Stdio { env, .. } => env.push((key.into(), value.into())),
-            Transport::Http { .. } => self.stdio_only_setting = Some("env"),
+            Transport::Http { .. } => self.misplaced_setting = Some("env"),
+        }
+        self
+    }
+
+    /// The bearer token an HTTP server gets on every request, as
+    /// `secret:<name>`: resolved from the secret store when the connection
+    /// opens (`[server.<name>] auth`).
+    pub fn auth(mut self, reference: impl Into<String>) -> Self {
+        match &mut self.transport {
+            Transport::Http { auth, .. } => *auth = Some(reference.into()),
+            Transport::Stdio { .. } => self.misplaced_setting = Some("auth"),
         }
         self
     }
