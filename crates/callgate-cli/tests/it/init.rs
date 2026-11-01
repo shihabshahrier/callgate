@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use toml::de::{DeTable, DeValue};
 
-use crate::support::{Run, assert_valid, callgate, callgate_at_home};
+use crate::support::{Run, assert_valid, callgate};
 
 /// A project directory and a home directory, with each client's files.
 struct Machine {
@@ -102,9 +102,18 @@ impl Machine {
     }
 
     fn init(&self, args: &[&str]) -> Run {
+        self.init_with_env(&[], args)
+    }
+
+    /// `callgate init` with extra environment variables. The mock keychain
+    /// (#32: `CALLGATE_TEST_KEYCHAIN=mock`, builds with `test-hooks` only)
+    /// keeps secrets out of the machine's real keychain.
+    fn init_with_env(&self, env: &[(&str, &str)], args: &[&str]) -> Run {
         let mut all = vec!["init"];
         all.extend_from_slice(args);
-        callgate_at_home(self.project.path(), self.home.path(), &all)
+        let mut vars = vec![("CALLGATE_TEST_KEYCHAIN", "mock")];
+        vars.extend_from_slice(env);
+        crate::support::callgate_with_env(self.project.path(), self.home.path(), &vars, &all)
     }
 
     /// Every client file that exists, with its bytes.
@@ -376,7 +385,9 @@ fn con_002_each_changed_file_gets_a_timestamped_byte_identical_backup() {
             use std::os::unix::fs::PermissionsExt;
             let mode =
                 |p: &Path| std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
-            assert_eq!(mode(&backups[0]), mode(file), "{}", file.display());
+            // #17: the backup holds the original's literal tokens, so it is
+            // private whatever the original's mode.
+            assert_eq!(mode(&backups[0]), 0o600, "{}", file.display());
         }
     }
 }
@@ -402,6 +413,14 @@ fn con_002_undo_restores_every_client_file_byte_for_byte() {
             undone.stdout.contains(file),
             "{file} not reported:\n{}",
             undone.stdout
+        );
+    }
+    // #17: once restored, the backups (which hold literal tokens) are gone.
+    for file in before.keys() {
+        assert!(
+            machine.backups(file).is_empty(),
+            "{} kept its backup",
+            file.display()
         );
     }
 }
@@ -506,4 +525,121 @@ fn con_002_with_no_client_config_there_is_nothing_to_import() {
 
     assert_eq!(result.code, Some(1), "{}", result.stderr);
     assert!(!machine.callgate_toml().exists());
+}
+
+// --- secrets in client configs (#17) ------------------------------------------------
+
+/// Claude Code's project file with literal tokens: an `env` value and an
+/// `Authorization` header.
+fn with_literal_tokens(machine: &Machine) {
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {
+            "github": {
+                "command": "github-mcp-server",
+                "args": ["stdio"],
+                "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_CANARYinit0123456789"}
+            },
+            "linear": {
+                "type": "http",
+                "url": "https://mcp.linear.app/mcp",
+                "headers": {"Authorization": "Bearer lin_CANARYinit987"}
+            }
+        }}),
+    );
+}
+
+#[test]
+fn con_002_literal_tokens_become_secret_references_and_are_never_printed() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+
+    let dry = machine.init(&["--dry-run"]);
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(
+        !toml.contains("CANARY"),
+        "callgate.toml holds a token:\n{toml}"
+    );
+    for reference in [
+        "secret:github-github-personal-access-token",
+        "secret:linear-authorization",
+    ] {
+        assert!(toml.contains(reference), "{reference} missing:\n{toml}");
+        assert!(
+            dry.stdout.contains(&reference["secret:".len()..]),
+            "the dry run does not name {reference}:\n{}",
+            dry.stdout
+        );
+    }
+    for run in [&dry, &result] {
+        assert!(
+            !run.stdout.contains("CANARY"),
+            "a token was printed:\n{}",
+            run.stdout
+        );
+        assert!(
+            !run.stderr.contains("CANARY"),
+            "a token was printed:\n{}",
+            run.stderr
+        );
+    }
+    // The backup still holds the original (with its tokens), so it is
+    // private and the output says so.
+    let backups = machine.backups(&machine.claude_project());
+    assert_eq!(backups.len(), 1);
+    let said = result.stdout.to_lowercase();
+    assert!(
+        said.contains("backup") && (said.contains("token") || said.contains("secret")),
+        "{}",
+        result.stdout
+    );
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn con_002_a_variable_reference_is_resolved_at_import() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {"shop": {"command": "shop-mcp", "env": {"API_KEY": "${SHOP_KEY}"}}}}),
+    );
+
+    let result = machine.init_with_env(&[("SHOP_KEY", "shop-CANARY-key-42")], &[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(toml.contains("secret:shop-api-key"), "{toml}");
+    assert!(
+        !toml.contains("CANARY") && !toml.contains("${SHOP_KEY}"),
+        "{toml}"
+    );
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+}
+
+#[test]
+fn con_002_an_unset_variable_reference_stops_the_import() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {"shop": {"command": "shop-mcp", "env": {"API_KEY": "${SHOP_KEY}"}}}}),
+    );
+    let before = machine.client_files();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("SHOP_KEY"),
+        "the variable is not named:\n{}",
+        result.stderr
+    );
+    assert_eq!(machine.client_files(), before, "a client changed");
+    assert!(!machine.callgate_toml().exists());
+    assert!(machine.backups(&machine.claude_project()).is_empty());
 }
