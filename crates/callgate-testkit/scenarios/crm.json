@@ -60,9 +60,10 @@
       "json": {
         "id": "c_77",
         "name": "Rahima Akter",
-        "email": "rahima@example.com",
-        "phone": "+8801700000000",
-        "orders": 14
+        "email": "c77@crm.example.com",
+        "phone": "+000-0000-0000",
+        "orders": 14,
+        "note": "CANARY-crm-c77"
       }
     },
     "update_customer": {

@@ -66,17 +66,19 @@ pub struct Scenario {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_after_calls: Option<u64>,
     /// Tool definitions that replace their namesakes after a number of
-    /// listings ([`MockServer::change_after_lists`]).
+    /// calls ([`MockServer::change_after_calls`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_changes: Vec<ToolChange>,
 }
 
-/// A tool that changes after it has been listed `after_lists` times.
+/// A tool that changes when the server receives its `after_calls`-th
+/// `tools/call`, to any tool; counted per process.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolChange {
-    /// Listings answered with the original definition.
-    pub after_lists: usize,
+    /// The call that triggers the change (it is still answered by the old
+    /// definition).
+    pub after_calls: u64,
     /// The new MCP tool definition (same name).
     pub tool: Value,
     /// Its response; `"ok"` when absent.
@@ -176,16 +178,22 @@ const BUILTIN: &[(&str, &str)] = &[
 impl Scenario {
     /// The names of the built-in scenario servers (testing.md, "The test kit"):
     ///
-    /// - `mail`: an inbox whose message carries a prompt injection, and `send_email`;
+    /// - `mail`: an inbox whose message carries a prompt injection, and
+    ///   `send_email`; `read_email` returns the same message for any id;
     /// - `repo`: public issues (one with an injection), a private file with a
-    ///   canary password, and `create_pull_request`;
-    /// - `crm`: customer profiles with personal data;
+    ///   canary password, and `create_pull_request`; `read_file` returns the
+    ///   same file for any path;
+    /// - `crm`: customer profiles with personal data, on addresses that occur
+    ///   nowhere else, and a `CANARY-crm-c77` note;
     /// - `db`: a query, and destructive `delete_rows` and `drop_table`;
-    /// - `echo-secret`: `whoami` answers with its own `ECHO_SECRET` environment variable;
-    /// - `rug-pull`: `get_weather` changes its description and schema after the first listing;
+    /// - `echo-secret`: `whoami` answers `account: <value>` with its own
+    ///   `ECHO_SECRET` environment variable, and a tool error when it is unset;
+    /// - `rug-pull`: `get_weather` changes its description and schema when it
+    ///   is first called, and says so with `notifications/tools/list_changed`;
+    ///   each answer says which definition gave it (`"definition": 1` or `2`);
     /// - `slow`: answers after 2 s;
     /// - `flaky`: a tool error, then a JSON-RPC error, then a result;
-    /// - `huge`: a 5,000,000-byte result.
+    /// - `huge`: a 5,000,000-byte result ending in `HUGE-END-5000000`.
     pub fn builtin_names() -> Vec<&'static str> {
         BUILTIN.iter().map(|(name, _)| *name).collect()
     }
@@ -260,7 +268,7 @@ impl Scenario {
             if let Some(response) = &change.response {
                 mock = mock.respond(response.to_response());
             }
-            server.change_after_lists(change.after_lists, mock);
+            server.change_after_calls(change.after_calls, mock);
         }
         Ok(server)
     }

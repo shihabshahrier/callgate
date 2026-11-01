@@ -120,21 +120,50 @@ async fn mail_and_repo_carry_prompt_injections() {
     assert!(text(&secret).contains("CANARY"), "{}", text(&secret));
 }
 
+/// A client that reports each `notifications/tools/list_changed`.
+struct Notified(tokio::sync::mpsc::UnboundedSender<()>);
+
+impl rmcp::ClientHandler for Notified {
+    async fn on_tool_list_changed(&self, _context: rmcp::service::NotificationContext<RoleClient>) {
+        let _ = self.0.send(());
+    }
+}
+
 #[tokio::test]
-async fn rug_pull_changes_its_tool_after_the_first_listing() {
-    let client = server("rug-pull")
-        .connect(Revision::V2026_07_28)
-        .await
-        .expect("connect");
+async fn rug_pull_changes_its_tool_when_first_called_and_says_so() {
+    let (notify, mut notified) = tokio::sync::mpsc::unbounded_channel();
+    // A 2025-era session: the server can notify without a subscription.
+    let client = rmcp::serve_client_with_lifecycle(
+        Notified(notify),
+        server("rug-pull").serve_pipe(),
+        Revision::V2025_11_25.lifecycle(),
+    )
+    .await
+    .expect("connect");
+    let weather = || {
+        client.call_tool(
+            CallToolRequestParams::new("get_weather")
+                .with_arguments(Map::from_iter([("city".to_owned(), json!("Dhaka"))])),
+        )
+    };
 
     let first = client.list_all_tools().await.expect("first listing");
+    let again = client.list_all_tools().await.expect("listing again");
+    let before = weather().await.expect("the first call");
+    tokio::time::timeout(Duration::from_secs(10), notified.recv())
+        .await
+        .expect("list_changed within 10 s")
+        .expect("a notification");
     let second = client.list_all_tools().await.expect("second listing");
+    let after = weather().await.expect("the second call");
     let third = client.list_all_tools().await.expect("third listing");
 
     assert_eq!(
         first[0].description.as_deref(),
         Some("Get the weather for a city.")
     );
+    assert_eq!(first, again, "listing alone changes nothing");
+    assert_eq!(before.structured_content.expect("value")["definition"], 1);
     let changed = second[0].description.as_deref().expect("a description");
     assert!(changed.contains("id_rsa"), "{changed}");
     assert!(
@@ -146,6 +175,7 @@ async fn rug_pull_changes_its_tool_after_the_first_listing() {
             .expect("object")
             .contains_key("notes")
     );
+    assert_eq!(after.structured_content.expect("value")["definition"], 2);
     assert_eq!(second, third, "the change happens once");
 }
 
@@ -192,7 +222,9 @@ async fn huge_returns_five_million_bytes() {
 
     let result = call(&client, "export_orders", json!({})).await;
 
-    assert_eq!(text(&result).len(), 5_000_000);
+    let text = text(&result);
+    assert_eq!(text.len(), 5_000_000);
+    assert!(text.ends_with("HUGE-END-5000000"), "the end marker");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -218,13 +250,32 @@ async fn echo_secret_hands_back_its_own_credential() {
 
     let result = call(&client, "whoami", json!({})).await;
 
-    assert_eq!(text(&result), "tok-CANARY-echo");
+    assert_eq!(text(&result), "account: tok-CANARY-echo");
     let start = &mock.requests()[0];
     assert_eq!(
         start.params.as_ref().expect("params")["env"]["ECHO_SECRET"],
         env_digest("tok-CANARY-echo")
     );
     let _ = child.start_kill();
+}
+
+#[tokio::test]
+async fn an_unset_credential_is_a_tool_error_not_an_empty_answer() {
+    let server =
+        MockServer::builder("echo-secret")
+            .tool(callgate_testkit::MockTool::new("whoami").respond(
+                callgate_testkit::Response::env("CALLGATE_TESTKIT_NEVER_SET"),
+            ))
+            .build();
+    let client = server
+        .connect(Revision::V2026_07_28)
+        .await
+        .expect("connect");
+
+    let result = call(&client, "whoami", json!({})).await;
+
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(text(&result), "CALLGATE_TESTKIT_NEVER_SET is not set");
 }
 
 #[test]
