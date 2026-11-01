@@ -244,6 +244,10 @@ name = "callgate-catalog"
 version = "0.0.1"
 dependencies = [
  "callgate-gate",
+ "proptest",
+ "rmcp",
+ "rstest",
+ "serde_json",
 ]
 
 [[package]]

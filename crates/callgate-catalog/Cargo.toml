@@ -12,5 +12,11 @@ publish = false
 [dependencies]
 callgate-gate.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+rmcp.workspace = true
+rstest.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true
