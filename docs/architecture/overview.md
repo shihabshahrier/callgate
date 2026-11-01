@@ -62,7 +62,7 @@ This is the map. Each subsystem has its own spec: [gate.md](gate.md) (policy and
 We enforce it with types, not discipline:
 
 - Downstream connections live inside the `Dispatcher`. Its only call method takes a `Permit`.
-- A `Permit` can be constructed only inside the gate module, only for an `Allow` decision, and it carries the decision id, the call's arguments hash and the run id. It is consumed by the call (moved, not cloned).
+- A `Permit` can be constructed only inside the gate module, only for an `Allow` decision, and it carries the decision id, the run id, the namespaced tool and the call's arguments hash ([canonical arguments](data.md#canonical-arguments)). It is consumed by the call (moved, not cloned), and the dispatcher refuses a call whose tool or arguments hash differs from the permit's (`tool_mismatch`, `args_mismatch`).
 - The dispatcher checks that the arguments it sends hash to the value in the permit.
 - The decision record is written to the journal before the permit is returned.
 

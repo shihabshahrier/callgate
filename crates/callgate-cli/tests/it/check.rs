@@ -22,8 +22,8 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, callgate, check_fixture, fixture_dir,
-    names_position, run,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings, callgate,
+    check_fixture, fixture_dir, names_position, run,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -55,8 +55,19 @@ fn dx_001_check_accepts_minimal_config() {
 
 #[test]
 fn dx_001_check_accepts_policy_example() {
-    // The policy example from docs/architecture/gate.md, verbatim, plus its servers.
-    assert_valid(&check_fixture("valid", "policy.toml"), "policy.toml");
+    // The policy example from docs/architecture/gate.md, verbatim, plus its
+    // servers. Its label and taint conditions load, with a fail-closed
+    // warning each (#31): `read-anything`, `no-public-after-untrusted`,
+    // `never-delete-prod`.
+    assert_valid_with_warnings(
+        &check_fixture("valid", "policy.toml"),
+        "policy.toml",
+        &[
+            ("policy.toml", 17),
+            ("policy.toml", 28),
+            ("policy.toml", 35),
+        ],
+    );
 }
 
 #[test]
@@ -802,7 +813,9 @@ fn dx_001_check_include_accepts_a_split_config() {
         ("policy/shop.toml", POLICY),
     ]);
 
-    assert_valid(&result, "callgate.toml");
+    // `shop-reads` uses labels, so it loads with a fail-closed warning (#31),
+    // reported in the included file.
+    assert_valid_with_warnings(&result, "callgate.toml", &[("policy/shop.toml", 4)]);
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
 }
@@ -821,7 +834,7 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    assert_valid(&result, "conf/callgate.toml");
+    assert_valid_with_warnings(&result, "conf/callgate.toml", &[("policy/shop.toml", 4)]);
 }
 
 #[test]
