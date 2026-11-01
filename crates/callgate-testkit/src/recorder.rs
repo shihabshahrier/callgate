@@ -1,60 +1,156 @@
 //! The request log of a mock server, with assertion helpers.
 //!
-//! Every request a [`MockServer`](crate::MockServer) receives is recorded before
-//! it is answered, so a test can assert exactly what reached the downstream
-//! server: the basis of invariant I1 ("every downstream request has one decision
-//! record").
+//! A [`MockServer`](crate::MockServer) records every JSON-RPC message it
+//! receives where it enters the server (the pipe transport, or the HTTP
+//! endpoint), before rmcp validates it. So requests that rmcp rejects, such as
+//! an unsupported protocol version or missing request metadata, are in the log
+//! too, with their [`Outcome`]. This is what tests of invariant I1 ("every
+//! downstream request has one decision record") compare against the journal.
+//!
+//! Tool names are the downstream server's own names (`get_issue`), not the
+//! `server.tool` names callgate shows upstream (`github.get_issue`).
+//!
+//! Times come from tokio's clock, so under `tokio::time::pause` they follow
+//! virtual time.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
-/// One request received by a mock server.
+/// How a request reached the mock server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// The in-process pipe ([`MockServer::serve_pipe`](crate::MockServer::serve_pipe)).
+    Pipe,
+    /// Streamable HTTP ([`MockServer::serve_http`](crate::MockServer::serve_http)).
+    Http,
+}
+
+/// How the server answered a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// A result (for `tools/call` this includes tool errors, `isError: true`).
+    Result,
+    /// A JSON-RPC error, or an HTTP error status for a request rejected
+    /// before JSON-RPC processing (then `code` is the HTTP status).
+    Error {
+        /// JSON-RPC error code, or the HTTP status.
+        code: i64,
+        /// The error message.
+        message: String,
+    },
+}
+
+/// One message received by a mock server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
-    /// JSON-RPC method, for example `tools/call`, `tools/list`, `initialize`.
+    /// Position in the log, from 0.
+    pub index: usize,
+    /// JSON-RPC method, for example `tools/call`; `HTTP GET` or `HTTP DELETE`
+    /// for HTTP requests that carry no JSON-RPC message.
     pub method: String,
+    /// True for a notification (no response expected).
+    pub notification: bool,
+    /// The `params` exactly as received; `None` when absent.
+    pub params: Option<Value>,
     /// The tool name, for `tools/call`.
     pub tool: Option<String>,
-    /// The call's arguments, for `tools/call` (`{}` when the client sent none).
+    /// The call's `arguments` exactly as received; `None` when the client sent
+    /// none (which is not the same as `{}`).
     pub arguments: Option<Value>,
     /// Answers to an earlier `input_required` result, for a `tools/call` retry.
     pub input_responses: Option<Value>,
     /// Request state echoed back from an earlier `input_required` result.
     pub request_state: Option<String>,
-    /// Protocol revision the request arrived on, for example `2025-11-25`, when known.
+    /// Protocol revision the request was served under, when known: the
+    /// request's own `_meta` version, else its `MCP-Protocol-Version` header,
+    /// else the version negotiated by `initialize` on that connection. For
+    /// `initialize` itself, the negotiated version once the server answered.
     pub protocol: Option<String>,
-    /// When the request arrived, measured from the recorder's creation.
+    /// HTTP request headers (lower-case names); empty on the pipe.
+    pub headers: BTreeMap<String, String>,
+    /// How the request arrived.
+    pub channel: Channel,
+    /// When the request arrived, on tokio's clock, measured from the
+    /// recorder's creation.
     pub received_at: Duration,
+    /// How the server answered; `None` for notifications and for requests not
+    /// answered (yet, or over an SSE stream the recorder does not read).
+    pub outcome: Option<Outcome>,
+    /// For `tools/call` to a tool with a [`Response::Sequence`](crate::Response::Sequence):
+    /// which item answered this call (0-based).
+    pub response_index: Option<usize>,
 }
 
 impl Request {
-    /// A request for `method` with no other details; [`Recorder::record`] sets `received_at`.
+    /// A request for `method` on the pipe with nothing else set.
     pub fn new(method: &str) -> Self {
         Self {
+            index: 0,
             method: method.to_owned(),
+            notification: false,
+            params: None,
             tool: None,
             arguments: None,
             input_responses: None,
             request_state: None,
             protocol: None,
+            headers: BTreeMap::new(),
+            channel: Channel::Pipe,
             received_at: Duration::ZERO,
+            outcome: None,
+            response_index: None,
         }
+    }
+
+    /// A request for `method` with `params` as received: fills `tool`,
+    /// `arguments`, `input_responses`, `request_state` and the `_meta`
+    /// protocol version from them.
+    pub fn from_message(method: &str, params: Option<Value>, notification: bool) -> Self {
+        let mut request = Self::new(method);
+        request.notification = notification;
+        if let Some(Value::Object(map)) = &params {
+            if method == "tools/call" {
+                request.tool = map.get("name").and_then(Value::as_str).map(str::to_owned);
+                request.arguments = map.get("arguments").cloned();
+                request.input_responses = map.get("inputResponses").cloned();
+                request.request_state = map
+                    .get("requestState")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            request.protocol = meta_protocol(map);
+        }
+        request.params = params;
+        request
     }
 
     /// True for a `tools/call` request to `tool`.
     pub fn is_call_to(&self, tool: &str) -> bool {
-        self.method == "tools/call" && self.tool.as_deref() == Some(tool)
+        self.method == "tools/call" && !self.notification && self.tool.as_deref() == Some(tool)
     }
 }
 
-/// A recorded `tools/call`: the tool and its arguments.
+fn meta_protocol(params: &Map<String, Value>) -> Option<String> {
+    params
+        .get("_meta")?
+        .get("io.modelcontextprotocol/protocolVersion")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// A recorded `tools/call`: the tool and its arguments (`{}` when the client
+/// sent none; see [`Request::arguments`] for the raw value).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
+    /// The tool name.
     pub tool: String,
+    /// The arguments, `{}` when absent.
     pub arguments: Value,
 }
 
@@ -67,8 +163,14 @@ pub struct Recorder {
 #[derive(Debug)]
 struct Inner {
     started: Instant,
-    requests: Mutex<Vec<Request>>,
+    log: Mutex<Log>,
     changed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Log {
+    requests: Vec<Request>,
+    server_errors: Vec<String>,
 }
 
 impl Default for Recorder {
@@ -78,41 +180,73 @@ impl Default for Recorder {
 }
 
 impl Recorder {
+    /// An empty log; arrival times are measured from now (tokio's clock).
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Inner {
                 started: Instant::now(),
-                requests: Mutex::new(Vec::new()),
+                log: Mutex::new(Log::default()),
                 changed: Notify::new(),
             }),
         }
     }
 
-    /// Records `request` as arriving now (its `received_at` is overwritten).
-    pub fn record(&self, mut request: Request) {
+    /// Records `request` as arriving now and returns its index. `index` and
+    /// `received_at` are overwritten.
+    pub fn record(&self, mut request: Request) -> usize {
         request.received_at = self.inner.started.elapsed();
-        self.lock().push(request);
+        let index = {
+            let mut log = self.lock();
+            request.index = log.requests.len();
+            log.requests.push(request);
+            log.requests.len() - 1
+        };
+        self.inner.changed.notify_waiters();
+        index
+    }
+
+    /// Changes the recorded request at `index` (for example to set its outcome).
+    pub fn update(&self, index: usize, change: impl FnOnce(&mut Request)) {
+        if let Some(request) = self.lock().requests.get_mut(index) {
+            change(request);
+        }
         self.inner.changed.notify_waiters();
     }
 
-    /// Every request, in arrival order.
-    pub fn requests(&self) -> Vec<Request> {
-        self.lock().clone()
+    /// Records that a server connection failed (for example a handshake that
+    /// never completed), so tests can see why a client got a closed pipe.
+    pub fn record_server_error(&self, error: impl Into<String>) {
+        self.lock().server_errors.push(error.into());
+        self.inner.changed.notify_waiters();
     }
 
-    /// Every `tools/call`, in arrival order.
+    /// Every server connection failure, in order.
+    pub fn server_errors(&self) -> Vec<String> {
+        self.lock().server_errors.clone()
+    }
+
+    /// Every request and notification, in arrival order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.lock().requests.clone()
+    }
+
+    /// Every `tools/call` request, in arrival order.
     pub fn calls(&self) -> Vec<Call> {
         self.lock()
+            .requests
             .iter()
-            .filter(|r| r.method == "tools/call")
+            .filter(|r| r.method == "tools/call" && !r.notification)
             .map(|r| Call {
                 tool: r.tool.clone().unwrap_or_default(),
-                arguments: r.arguments.clone().unwrap_or(Value::Null),
+                arguments: r
+                    .arguments
+                    .clone()
+                    .unwrap_or_else(|| Value::Object(Map::new())),
             })
             .collect()
     }
 
-    /// The arguments of every call to `tool`, in arrival order.
+    /// The arguments of every call to `tool`, in arrival order (`{}` when absent).
     pub fn calls_to(&self, tool: &str) -> Vec<Value> {
         self.calls()
             .into_iter()
@@ -121,31 +255,48 @@ impl Recorder {
             .collect()
     }
 
-    /// Forgets every request recorded so far.
+    /// Forgets every request and server error recorded so far.
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut log = self.lock();
+        log.requests.clear();
+        log.server_errors.clear();
+    }
+
+    /// Waits until `condition` holds for this recorder, or panics after `timeout`.
+    pub async fn wait_until(&self, timeout: Duration, condition: impl Fn(&Recorder) -> bool) {
+        if !self.wait(timeout, condition).await {
+            panic!(
+                "waited {timeout:?} for a condition on the request log:\n{}",
+                self.describe()
+            );
+        }
     }
 
     /// Waits until at least `count` calls have been recorded, or panics after `timeout`.
     pub async fn wait_for_calls(&self, count: usize, timeout: Duration) {
-        let wait = async {
-            loop {
-                let notified = self.inner.changed.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self.calls().len() >= count {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        if tokio::time::timeout(timeout, wait).await.is_err() {
+        if !self.wait(timeout, |r| r.calls().len() >= count).await {
             panic!(
                 "waited {timeout:?} for {count} call(s), got {}:\n{}",
                 self.calls().len(),
                 self.describe()
             );
         }
+    }
+
+    /// True once `condition` holds, false if `timeout` passes first.
+    async fn wait(&self, timeout: Duration, condition: impl Fn(&Recorder) -> bool) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.inner.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if condition(self) {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(timeout, wait).await.is_ok()
     }
 
     /// Panics unless `tool` was called exactly once, with exactly `arguments`.
@@ -194,13 +345,16 @@ impl Recorder {
 
     /// The log as text, one request per line, for failure messages.
     pub fn describe(&self) -> String {
-        let requests = self.lock();
-        if requests.is_empty() {
-            return "  (no requests)\n".to_owned();
-        }
+        let log = self.lock();
         let mut text = String::new();
-        for r in requests.iter() {
+        if log.requests.is_empty() {
+            text.push_str("  (no requests)\n");
+        }
+        for r in &log.requests {
             let _ = write!(text, "  {:>8.3?} {}", r.received_at, r.method);
+            if r.notification {
+                text.push_str(" (notification)");
+            }
             if let Some(tool) = &r.tool {
                 let _ = write!(text, " {tool}");
             }
@@ -210,16 +364,26 @@ impl Recorder {
             if let Some(protocol) = &r.protocol {
                 let _ = write!(text, " [{protocol}]");
             }
+            match &r.outcome {
+                Some(Outcome::Error { code, message }) => {
+                    let _ = write!(text, " -> error {code}: {message}");
+                }
+                Some(Outcome::Result) => text.push_str(" -> ok"),
+                None => {}
+            }
             text.push('\n');
+        }
+        for error in &log.server_errors {
+            let _ = writeln!(text, "  server error: {error}");
         }
         text
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Request>> {
-        // A panic while holding the lock cannot leave the log half-written
-        // (push and clear are the only mutations), so a poisoned lock is still usable.
+    fn lock(&self) -> MutexGuard<'_, Log> {
+        // Each mutation leaves the log consistent, so a lock poisoned by a
+        // panicking test thread is still usable.
         self.inner
-            .requests
+            .log
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -232,30 +396,76 @@ mod tests {
     use rstest::rstest;
     use serde_json::json;
 
-    use super::{Recorder, Request};
+    use super::{Outcome, Recorder, Request};
 
-    fn call(recorder: &Recorder, tool: &str, arguments: serde_json::Value) {
-        let mut request = Request::new("tools/call");
-        request.tool = Some(tool.to_owned());
-        request.arguments = Some(arguments);
-        recorder.record(request);
+    fn call(recorder: &Recorder, tool: &str, arguments: serde_json::Value) -> usize {
+        recorder.record(Request::from_message(
+            "tools/call",
+            Some(json!({"name": tool, "arguments": arguments})),
+            false,
+        ))
+    }
+
+    #[test]
+    fn from_message_keeps_the_raw_arguments() {
+        let without = Request::from_message("tools/call", Some(json!({"name": "a"})), false);
+        let empty = Request::from_message(
+            "tools/call",
+            Some(json!({"name": "a", "arguments": {}})),
+            false,
+        );
+        let meta = Request::from_message(
+            "tools/list",
+            Some(json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}})),
+            false,
+        );
+
+        assert_eq!(without.arguments, None);
+        assert_eq!(empty.arguments, Some(json!({})));
+        assert_eq!(meta.protocol.as_deref(), Some("2026-07-28"));
     }
 
     #[test]
     fn calls_filters_tools_call_and_keeps_order() {
         let recorder = Recorder::new();
         recorder.record(Request::new("server/discover"));
-        call(&recorder, "github.get_issue", json!({"n": 1}));
-        recorder.record(Request::new("tools/list"));
-        call(&recorder, "github.get_issue", json!({"n": 2}));
+        call(&recorder, "get_issue", json!({"n": 1}));
+        recorder.record(Request::from_message(
+            "notifications/initialized",
+            None,
+            true,
+        ));
+        recorder.record(Request::from_message(
+            "tools/call",
+            Some(json!({"name": "get_issue"})),
+            false,
+        ));
 
         assert_eq!(recorder.requests().len(), 4);
-        assert_eq!(
-            recorder.calls_to("github.get_issue"),
-            [json!({"n": 1}), json!({"n": 2})]
-        );
-        let times: Vec<_> = recorder.requests().iter().map(|r| r.received_at).collect();
-        assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+        assert_eq!(recorder.calls_to("get_issue"), [json!({"n": 1}), json!({})]);
+        let indexes: Vec<_> = recorder.requests().iter().map(|r| r.index).collect();
+        assert_eq!(indexes, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn update_sets_the_outcome_of_one_request() {
+        let recorder = Recorder::new();
+        let first = call(&recorder, "a", json!({}));
+        call(&recorder, "b", json!({}));
+
+        recorder.update(first, |r| {
+            r.outcome = Some(Outcome::Error {
+                code: -32602,
+                message: "bad".into(),
+            });
+        });
+
+        let requests = recorder.requests();
+        assert!(matches!(
+            requests[0].outcome,
+            Some(Outcome::Error { code: -32602, .. })
+        ));
+        assert_eq!(requests[1].outcome, None);
     }
 
     #[test]
@@ -263,10 +473,13 @@ mod tests {
         let recorder = Recorder::new();
         let other = recorder.clone();
         call(&other, "a", json!({}));
+        other.record_server_error("handshake failed");
         assert_eq!(recorder.calls().len(), 1);
+        assert_eq!(recorder.server_errors(), ["handshake failed"]);
 
         recorder.clear();
         assert!(other.requests().is_empty());
+        assert!(other.server_errors().is_empty());
     }
 
     #[test]
@@ -315,20 +528,34 @@ mod tests {
     }
 
     #[test]
-    fn describe_lists_every_request() {
+    fn describe_lists_every_request_and_outcome() {
         let recorder = Recorder::new();
         assert_eq!(recorder.describe(), "  (no requests)\n");
-        let mut request = Request::new("tools/call");
-        request.tool = Some("a".into());
-        request.arguments = Some(json!({"x": 1}));
+        let mut request = Request::from_message(
+            "tools/call",
+            Some(json!({"name": "a", "arguments": {"x": 1}})),
+            false,
+        );
         request.protocol = Some("2026-07-28".into());
+        request.outcome = Some(Outcome::Result);
         recorder.record(request);
 
         let text = recorder.describe();
         assert!(
-            text.contains(r#"tools/call a {"x":1} [2026-07-28]"#),
+            text.contains(r#"tools/call a {"x":1} [2026-07-28] -> ok"#),
             "{text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn received_at_follows_the_tokio_clock() {
+        let recorder = Recorder::new();
+        call(&recorder, "a", json!({}));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        call(&recorder, "b", json!({}));
+
+        let times: Vec<_> = recorder.requests().iter().map(|r| r.received_at).collect();
+        assert!(times[1] - times[0] >= Duration::from_secs(30), "{times:?}");
     }
 
     #[tokio::test(start_paused = true)]

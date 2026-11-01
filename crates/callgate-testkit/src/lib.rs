@@ -6,10 +6,13 @@
 //! - [`Recorder`]: the request log, with assertions such as
 //!   [`Recorder::assert_called_once_with`] and [`Recorder::assert_never_called`].
 
+#![warn(missing_docs)]
+
+mod capture;
 mod mock;
 mod recorder;
 
 pub use mock::{
     Client, HttpServer, MockServer, MockServerBuilder, MockTool, Response, Revision, connect_http,
 };
-pub use recorder::{Call, Recorder, Request};
+pub use recorder::{Call, Channel, Outcome, Recorder, Request};

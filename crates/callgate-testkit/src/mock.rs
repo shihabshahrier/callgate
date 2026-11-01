@@ -22,25 +22,25 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    ErrorCode, Implementation, InitializeRequestParams, InitializeResult, InputRequiredResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
-    Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+    Implementation, InputRequiredResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{ClientInitializeError, ClientLifecycleMode, RequestContext, RunningService};
-use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncCombinedRW;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
 use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::recorder::{Recorder, Request};
+use crate::capture::{RecordId, RecordIds, RecordingTransport, record_http};
+use crate::recorder::Recorder;
 
 /// A client connected to a mock server (or to anything else), as returned by
 /// [`MockServer::connect`] and [`connect_http`].
@@ -86,11 +86,13 @@ pub enum Response {
     /// An `input_required` result (2026-07-28 only; on a 2025-era session rmcp
     /// turns it into an `invalid_request` error).
     InputRequired(InputRequiredResult),
-    /// The inner response, after a delay. Under `tokio::time::pause` the delay
-    /// costs no wall-clock time.
+    /// The inner response, after a delay on tokio's clock. Under
+    /// `tokio::time::pause` the delay costs no wall-clock time, but only on
+    /// the in-process pipe: over HTTP, hyper's own timers keep running.
     Delayed(Duration, Box<Response>),
     /// One response per call to this tool, in order; the last one repeats.
-    /// Sequences do not nest.
+    /// Sequences do not nest. An empty or nested sequence answers with a
+    /// JSON-RPC internal error that says the mock is misconfigured.
     Sequence(Vec<Response>),
 }
 
@@ -129,7 +131,7 @@ impl Response {
         Self::Delayed(delay, Box::new(response))
     }
 
-    /// One response per call, in order; the last one repeats.
+    /// One response per call, in order; the last one repeats. Panics if empty.
     pub fn sequence(responses: impl IntoIterator<Item = Response>) -> Self {
         let responses: Vec<Response> = responses.into_iter().collect();
         assert!(
@@ -167,28 +169,31 @@ impl MockTool {
         }
     }
 
+    /// Sets the description.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.tool.description = Some(description.into().into());
         self
     }
 
-    /// Panics if `schema` is not a JSON object.
+    /// Sets the input schema. Panics if `schema` is not a JSON object.
     pub fn input_schema(mut self, schema: Value) -> Self {
         self.tool.input_schema = Arc::new(into_object(schema, "input schema"));
         self
     }
 
-    /// Panics if `schema` is not a JSON object.
+    /// Sets the output schema. Panics if `schema` is not a JSON object.
     pub fn output_schema(mut self, schema: Value) -> Self {
         self.tool.output_schema = Some(Arc::new(into_object(schema, "output schema")));
         self
     }
 
+    /// Sets what the tool answers.
     pub fn respond(mut self, response: Response) -> Self {
         self.response = response;
         self
     }
 
+    /// The tool's name.
     pub fn name(&self) -> &str {
         &self.tool.name
     }
@@ -255,26 +260,19 @@ impl MockServerBuilder {
         self
     }
 
+    /// The server.
     pub fn build(self) -> MockServer {
-        let responses = self
-            .tools
-            .iter()
-            .map(|t| {
-                let state = ToolState {
-                    response: t.response.clone(),
-                    calls: AtomicUsize::new(0),
-                };
-                (t.name().to_owned(), state)
-            })
-            .collect();
-        MockServer {
+        let server = MockServer {
             inner: Arc::new(Inner {
                 name: self.name,
-                tools: self.tools.into_iter().map(|t| t.tool).collect(),
-                responses,
+                state: Mutex::new(State::default()),
                 recorder: Recorder::new(),
             }),
+        };
+        for tool in self.tools {
+            server.update_tool(tool);
         }
+        server
     }
 }
 
@@ -285,13 +283,15 @@ fn invalid_fixture(path: &Path, error: serde_json::Error) -> std::io::Error {
     )
 }
 
-/// An in-process MCP server with scripted tools that records every request it
-/// serves (`initialize`, `server/discover`, `ping`, `tools/list`, `tools/call`).
+/// An in-process MCP server with scripted tools that records every message it
+/// receives (see [`Recorder`]).
 ///
 /// It speaks both protocol generations, over an in-process pipe
 /// ([`connect`](Self::connect), [`serve_pipe`](Self::serve_pipe)) and over
 /// Streamable HTTP on localhost ([`serve_http`](Self::serve_http)). Clones
-/// share the tools, the call counters and the [`Recorder`].
+/// share the tools, the call counters and the recorder. Tools and responses
+/// can change while it runs ([`update_tool`](Self::update_tool),
+/// [`set_response`](Self::set_response)); clients are not notified.
 #[derive(Clone, Debug)]
 pub struct MockServer {
     inner: Arc<Inner>,
@@ -300,15 +300,22 @@ pub struct MockServer {
 #[derive(Debug)]
 struct Inner {
     name: String,
+    state: Mutex<State>,
+    recorder: Recorder,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// Tool definitions in listing order.
     tools: Vec<Tool>,
     responses: HashMap<String, ToolState>,
-    recorder: Recorder,
 }
 
 #[derive(Debug)]
 struct ToolState {
     response: Response,
-    calls: AtomicUsize,
+    /// Calls answered so far; picks the item of a sequence.
+    calls: usize,
 }
 
 impl MockServer {
@@ -325,15 +332,68 @@ impl MockServer {
         &self.inner.recorder
     }
 
+    /// Adds `tool`, or replaces the tool with the same name (definition and
+    /// response; a sequence starts again from its first item). A tool keeps
+    /// its place in the listing when replaced.
+    pub fn update_tool(&self, tool: MockTool) {
+        let mut state = self.state();
+        let name = tool.name().to_owned();
+        match state.tools.iter_mut().find(|t| t.name == name) {
+            Some(existing) => *existing = tool.tool,
+            None => state.tools.push(tool.tool),
+        }
+        state.responses.insert(
+            name,
+            ToolState {
+                response: tool.response,
+                calls: 0,
+            },
+        );
+    }
+
+    /// Changes what `tool` answers from now on; a sequence starts from its
+    /// first item. Panics if there is no such tool.
+    pub fn set_response(&self, tool: &str, response: Response) {
+        let mut state = self.state();
+        let Some(found) = state.responses.get_mut(tool) else {
+            panic!("no mock tool named {tool:?}");
+        };
+        *found = ToolState { response, calls: 0 };
+    }
+
+    /// Removes `tool`; later calls to it get an unknown-tool error.
+    pub fn remove_tool(&self, tool: &str) {
+        let mut state = self.state();
+        state.tools.retain(|t| t.name != tool);
+        state.responses.remove(tool);
+    }
+
     /// Serves one connection on an in-process pipe and returns the other end,
     /// for a client under test to use as its transport. The server task ends
-    /// when the client closes its end.
+    /// when the client closes its end. If the connection fails before it is
+    /// established (for example a broken handshake), the error is printed and
+    /// kept in [`Recorder::server_errors`].
     pub fn serve_pipe(&self) -> tokio::io::DuplexStream {
         let (server_end, client_end) = tokio::io::duplex(64 * 1024);
         let server = self.clone();
         tokio::spawn(async move {
-            if let Ok(running) = server.serve(server_end).await {
-                let _ = running.waiting().await;
+            let transport = RecordingTransport::new(
+                IntoTransport::<RoleServer, std::io::Error, TransportAdapterAsyncCombinedRW>::into_transport(
+                    server_end,
+                ),
+                server.inner.recorder.clone(),
+            );
+            let recorder = server.inner.recorder.clone();
+            let name = server.inner.name.clone();
+            match server.serve(transport).await {
+                Ok(running) => {
+                    let _ = running.waiting().await;
+                }
+                Err(error) => {
+                    let message = format!("mock server {name}: connection failed: {error}");
+                    eprintln!("{message}");
+                    recorder.record_server_error(message);
+                }
             }
         });
         client_end
@@ -347,7 +407,11 @@ impl MockServer {
     }
 
     /// Serves Streamable HTTP on `127.0.0.1` at a free port, for both protocol
-    /// generations at once (sessions only for 2025-era clients).
+    /// generations at once: 2025-era clients get sessions, 2026-07-28 requests
+    /// are served statelessly and must carry their protocol metadata (a
+    /// request with no version and no session is rejected, not served as
+    /// 2025-03-26). Responses are JSON, not SSE, so the recorder sees every
+    /// outcome.
     pub async fn serve_http(&self) -> std::io::Result<HttpServer> {
         let cancel = CancellationToken::new();
         let server = self.clone();
@@ -355,9 +419,14 @@ impl MockServer {
             StreamableHttpService::new(
                 move || Ok(server.clone()),
                 Arc::default(),
-                StreamableHttpServerConfig::default().with_cancellation_token(cancel.child_token()),
+                StreamableHttpServerConfig::default()
+                    .with_json_response(true)
+                    .with_stateless_protocol_metadata_required(true)
+                    .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new().nest_service("/mcp", service);
+        let router = axum::Router::new().nest_service("/mcp", service).layer(
+            axum::middleware::from_fn_with_state(self.inner.recorder.clone(), record_http),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let stop = cancel.clone();
@@ -369,19 +438,50 @@ impl MockServer {
         Ok(HttpServer { url, cancel, task })
     }
 
-    fn tool_response(&self, name: &str) -> Option<Response> {
-        let state = self.inner.responses.get(name)?;
-        let index = state.calls.fetch_add(1, Ordering::SeqCst);
-        Some(match &state.response {
-            Response::Sequence(items) => items[index.min(items.len() - 1)].clone(),
-            other => other.clone(),
-        })
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn record(&self, mut request: Request, context: &RequestContext<RoleServer>) {
-        request.protocol = context.protocol_version().map(|v| v.as_str().to_owned());
-        self.inner.recorder.record(request);
+    /// The response for the next call to `name`, and the sequence item used.
+    /// Picking the item and counting the call happen under one lock, so
+    /// concurrent calls each get their own item.
+    fn next_response(&self, name: &str) -> Option<(Response, Option<usize>)> {
+        let mut state = self.state();
+        let tool = state.responses.get_mut(name)?;
+        let call = tool.calls;
+        tool.calls += 1;
+        Some(match &tool.response {
+            Response::Sequence(items) if items.is_empty() => {
+                (Response::ProtocolError(misconfigured("empty")), None)
+            }
+            Response::Sequence(items) => {
+                let slot = call.min(items.len() - 1);
+                (items[slot].clone(), Some(slot))
+            }
+            other => (other.clone(), None),
+        })
     }
+}
+
+fn misconfigured(what: &str) -> ErrorData {
+    ErrorData::internal_error(
+        format!("mock misconfigured: {what} Response::Sequence"),
+        None,
+    )
+}
+
+/// The log index of the request being handled, for annotating it.
+fn record_index(context: &RequestContext<RoleServer>) -> Option<usize> {
+    if let Some(RecordId(index)) = context.extensions.get::<RecordId>() {
+        return Some(*index);
+    }
+    let parts = context.extensions.get::<axum::http::request::Parts>()?;
+    let ids = parts.extensions.get::<RecordIds>()?;
+    let id = serde_json::to_value(&context.id).ok()?.to_string();
+    ids.0.get(&id).copied()
 }
 
 /// A Streamable HTTP endpoint serving a [`MockServer`]. Stops when dropped.
@@ -428,45 +528,16 @@ impl ServerHandler for MockServer {
             .with_server_info(Implementation::new(self.inner.name.clone(), "0.0.0"))
     }
 
-    async fn ping(&self, context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
-        self.record(Request::new("ping"), &context);
-        Ok(())
-    }
-
-    async fn initialize(
-        &self,
-        request: InitializeRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<InitializeResult, ErrorData> {
-        let mut recorded = Request::new("initialize");
-        recorded.protocol = Some(request.protocol_version.as_str().to_owned());
-        self.inner.recorder.record(recorded);
-        context.peer.set_peer_info(request.clone());
-        self.negotiate_initialize(&request)
-    }
-
-    async fn discover(
-        &self,
-        context: RequestContext<RoleServer>,
-    ) -> Result<DiscoverResult, ErrorData> {
-        self.record(Request::new("server/discover"), &context);
-        Ok(DiscoverResult::from_server_info(
-            self.supported_protocol_versions().into_owned(),
-            self.get_info(),
-        ))
-    }
-
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
+        _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.record(Request::new("tools/list"), &context);
-        Ok(ListToolsResult::with_all_items(self.inner.tools.clone()))
+        Ok(ListToolsResult::with_all_items(self.state().tools.clone()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.inner.tools.iter().find(|t| t.name == name).cloned()
+        self.state().tools.iter().find(|t| t.name == name).cloned()
     }
 
     async fn call_tool(
@@ -474,23 +545,18 @@ impl ServerHandler for MockServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
-        let mut recorded = Request::new("tools/call");
-        recorded.tool = Some(request.name.to_string());
-        recorded.arguments = Some(arguments.clone());
-        recorded.input_responses = request
-            .input_responses
-            .as_ref()
-            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null));
-        recorded.request_state = request.request_state.clone();
-        self.record(recorded, &context);
-
-        let Some(mut response) = self.tool_response(&request.name) else {
+        let Some((mut response, slot)) = self.next_response(&request.name) else {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool {:?}", request.name),
                 None,
             ));
         };
+        if let (Some(slot), Some(index)) = (slot, record_index(&context)) {
+            self.inner
+                .recorder
+                .update(index, |r| r.response_index = Some(slot));
+        }
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
         loop {
             match response {
                 Response::Delayed(delay, inner) => {
@@ -505,12 +571,7 @@ impl ServerHandler for MockServer {
                 Response::Echo => return Ok(CallToolResult::structured(arguments).into()),
                 Response::ProtocolError(error) => return Err(error),
                 Response::InputRequired(result) => return Ok(result.into()),
-                Response::Sequence(_) => {
-                    return Err(ErrorData::internal_error(
-                        "mock misconfigured: nested Response::Sequence",
-                        None,
-                    ));
-                }
+                Response::Sequence(_) => return Err(misconfigured("nested")),
             }
         }
     }

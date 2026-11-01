@@ -265,6 +265,7 @@ name = "callgate-testkit"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "futures-util",
  "insta",
  "proptest",
  "rmcp",
