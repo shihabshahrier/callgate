@@ -1,0 +1,8 @@
+# Invalid: every [[label]] needs `tools`.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[label]]
+add = ["untrusted"]

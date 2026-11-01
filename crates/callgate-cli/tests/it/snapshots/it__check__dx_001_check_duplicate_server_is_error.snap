@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+duplicate-server.toml:7:9: error: invalid TOML: duplicate key `github`
+  hint: each table and key may appear only once; rename or merge them

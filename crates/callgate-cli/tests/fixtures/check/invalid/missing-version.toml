@@ -1,0 +1,4 @@
+# Invalid: the file needs `version = 1` at the top level.
+
+[server.github]
+command = "github-mcp-server"

@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:1: error: unknown key `conversation_tll` in [taint]
+  hint: did you mean `conversation_ttl`? Known keys: `conversation_ttl`

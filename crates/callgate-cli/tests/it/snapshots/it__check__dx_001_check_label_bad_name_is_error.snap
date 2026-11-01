@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-bad-name.toml:9:10: error: invalid label name `Untrusted` in `add` in [[label]] number 1
+  hint: a label name starts with a lowercase letter, then up to 31 lowercase letters, digits, `_` or `-`

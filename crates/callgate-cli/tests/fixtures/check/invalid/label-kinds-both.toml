@@ -1,0 +1,9 @@
+# Invalid: a custom label is either a source or a sink, not both.
+version = 1
+
+[server.shop]
+command = "shop-mcp-server"
+
+[label_kinds]
+sources = ["finance"]
+sinks   = ["finance"]

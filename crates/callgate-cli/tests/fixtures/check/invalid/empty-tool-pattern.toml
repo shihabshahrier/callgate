@@ -1,0 +1,10 @@
+# Invalid: an empty string is not a valid tool pattern.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[rule]]
+id      = "empty-pattern"
+tools   = [""]
+verdict = "allow"

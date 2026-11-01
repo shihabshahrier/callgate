@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+empty.toml: error: the file is empty
+  hint: a config starts with `version = 1`

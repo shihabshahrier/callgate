@@ -1,0 +1,9 @@
+# Invalid: every [[rule]] needs a `verdict`.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[rule]]
+id    = "read-anything"
+tools = ["*"]

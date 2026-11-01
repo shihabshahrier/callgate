@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+policy/shop.toml:2:11: error: duplicate rule id `shop-reads`; it is first defined at callgate.toml:8:11
+  hint: rule ids must be unique across the config and its included files

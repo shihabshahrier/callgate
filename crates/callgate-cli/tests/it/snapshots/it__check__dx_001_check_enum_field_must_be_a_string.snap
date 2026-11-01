@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+enum-not-a-string.toml:8:8: error: `tier` in [execute] must be a string, found an integer
+  hint: quote it: `tier = "auto"`, `"0"`, `"1"` or `"2"`

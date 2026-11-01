@@ -1,0 +1,8 @@
+# Invalid: `execute.tier` is a string ("auto", "0", "1" or "2").
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[execute]
+tier = 1
