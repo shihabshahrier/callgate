@@ -31,6 +31,7 @@ impl DispatchError {
     /// - `unknown_server`: no server has that name, or the tool name has no
     ///   `<server>.` part;
     /// - `invalid_arguments`: the call's arguments are not a JSON object;
+    /// - `tool_mismatch`: the call is for another tool than its permit;
     /// - `args_mismatch`: the call's arguments are not the ones its permit
     ///   was issued for;
     /// - `server_unavailable`: the server could not be started or reached,

@@ -4,7 +4,8 @@
   them on stdio and Streamable HTTP servers of both protocol generations, probing with
   `server/discover` and falling back to a 2025-era `initialize` session, which is reused
   and recreated after it expires. A call goes out only with the gate's `Permit` for its
-  exact arguments (`args_mismatch` otherwise). Servers start on first use.
+  exact tool and arguments (`tool_mismatch`, `args_mismatch` otherwise); a `Permit` now
+  names its tool (`Permit::tool`). Servers start on first use.
 
 ### Security
 

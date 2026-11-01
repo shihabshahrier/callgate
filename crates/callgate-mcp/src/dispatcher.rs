@@ -113,14 +113,26 @@ impl Dispatcher {
     }
 
     /// Sends `call` (`<server>.<tool>`) downstream. The permit is consumed:
-    /// one permit, one call. A call whose arguments are not the ones the
-    /// permit was issued for is refused (`args_mismatch`) before anything
-    /// leaves the process. A tool that reports an error (`isError: true`)
+    /// one permit, one call. A call for another tool than the permit's
+    /// (`tool_mismatch`), or with other arguments (`args_mismatch`), is
+    /// refused before anything leaves the process. A tool that reports an error (`isError: true`)
     /// is an `Ok` result.
     pub async fn call(&self, permit: Permit, call: Call) -> Result<CallToolResult, DispatchError> {
-        // data.md, "Dispatcher", step 1: the call must be the permitted one.
+        // data.md, "Dispatcher", step 1: the call must be the permitted one,
+        // the same tool (#30) with the same arguments.
+        let server = call.tool().split_once('.').map(|(server, _)| server);
+        if permit.tool() != call.tool() {
+            return Err(DispatchError::new(
+                "tool_mismatch",
+                server,
+                format!(
+                    "the permit was issued for `{}`, not for `{}`",
+                    permit.tool(),
+                    call.tool()
+                ),
+            ));
+        }
         if args_hash(call.args()) != *permit.args_hash() {
-            let server = call.tool().split_once('.').map(|(server, _)| server);
             return Err(DispatchError::new(
                 "args_mismatch",
                 server,
