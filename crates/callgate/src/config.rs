@@ -13,7 +13,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use callgate_policy::{Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
@@ -96,6 +96,9 @@ pub struct Summary {
     pub servers: usize,
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
+    /// Problems that do not make the config invalid, such as a rule whose
+    /// condition evaluates fail-closed until taint and labels arrive.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// A 1-based line and column (in characters) in the config file.
@@ -191,7 +194,11 @@ pub fn check_with(
         summary.rules += checker.included_file(table.get_ref());
     }
     checker.policy();
-    checker.finish().map(|()| summary)
+    let warnings = checker.take_warnings();
+    checker.finish().map(|()| Summary {
+        warnings,
+        ..summary
+    })
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -272,6 +279,8 @@ struct Checker {
     operator_labels: HashMap<String, String>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// Warnings, by file order like the errors.
+    warnings: Vec<(usize, Diagnostic)>,
 }
 
 impl Checker {
@@ -286,6 +295,7 @@ impl Checker {
             label_kinds: HashMap::new(),
             operator_labels: HashMap::new(),
             policy_rules: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -311,6 +321,13 @@ impl Checker {
     }
 
     /// The diagnostics in file order, then by position.
+    /// The warnings, ordered by file and position.
+    fn take_warnings(&mut self) -> Vec<Diagnostic> {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.sort_by_key(|(order, d)| (*order, d.position.map(|p| (p.line, p.column))));
+        warnings.into_iter().map(|(_, d)| d).collect()
+    }
+
     fn finish(self) -> Result<(), Vec<Diagnostic>> {
         if self.diagnostics.is_empty() {
             return Ok(());
@@ -457,6 +474,7 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            warnings: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
             summary.servers = self.servers(servers);
@@ -1009,16 +1027,23 @@ impl Checker {
                         format!("`when` in {ctx} is empty"),
                         Some("leave `when` out to match every call".into()),
                     );
-                } else if let Err(error) =
-                    Policy::new(vec![Rule::new("check", Verdict::Allow).when(when)])
-                {
+                } else {
                     // The gate's own compiler (#31): CEL syntax, variables,
                     // functions, `matches()` patterns.
-                    self.error(
-                        Some(span.clone()),
-                        format!("{ctx}: {}", error.message),
-                        None,
-                    );
+                    match Policy::new(vec![Rule::new("check", Verdict::Allow).when(when)]) {
+                        Err(error) => {
+                            self.error(
+                                Some(span.clone()),
+                                format!("{ctx}: {}", error.message),
+                                None,
+                            );
+                        }
+                        Ok(policy) => {
+                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
+                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            }
+                        }
+                    }
                 }
             }
             let reason = self.optional_string(table, "reason", &ctx);
@@ -1062,6 +1087,28 @@ impl Checker {
             }
         }
         rules.len()
+    }
+
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
+        let what = match (needs.taint, needs.labels) {
+            (true, true) => {
+                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
+            }
+            (true, false) => "taint (`run.seen`, `conv.seen`)",
+            _ => "labels (`tool.sources`, `tool.sinks`)",
+        };
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} uses {what}, which callgate does not track until taint and approvals \
+                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+            ),
+            hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
     }
 
     /// Compiles every rule together with the gate's `Policy::new`, so a

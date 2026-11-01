@@ -133,6 +133,9 @@ pub struct CallFacts {
     caller: Caller,
     sources: Vec<String>,
     sinks: Vec<String>,
+    /// Whether the tool's labels were given; until they are (GAT-003,
+    /// Phase 2), conditions that read them evaluate fail-closed.
+    labels_known: bool,
     run_calls: u64,
 }
 
@@ -145,6 +148,7 @@ impl CallFacts {
             caller: Caller::Direct,
             sources: Vec::new(),
             sinks: Vec::new(),
+            labels_known: false,
             run_calls: 0,
         }
     }
@@ -155,15 +159,19 @@ impl CallFacts {
         self
     }
 
-    /// The tool's source labels.
+    /// The tool's source labels. Giving sources or sinks (even none) makes
+    /// the labels known; without either, conditions that read `tool.sources`
+    /// or `tool.sinks` evaluate fail-closed.
     pub fn sources(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.sources = labels.into_iter().map(Into::into).collect();
+        self.labels_known = true;
         self
     }
 
-    /// The tool's sink labels.
+    /// The tool's sink labels. See [`sources`](Self::sources) on known labels.
     pub fn sinks(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.sinks = labels.into_iter().map(Into::into).collect();
+        self.labels_known = true;
         self
     }
 
@@ -221,9 +229,30 @@ struct Compiled {
     /// Empty: every tool.
     tools: Vec<ToolPattern>,
     when: Option<Arc<Program>>,
+    /// What the condition reads that may not be known yet.
+    needs: Needs,
     reason: Option<String>,
     /// The rule as written, for [`Policy::canonical`].
     source: Rule,
+}
+
+/// What a condition reads that callgate does not track yet in Phase 1: until
+/// it does, the condition evaluates fail-closed, like a condition that
+/// fails at run time (false for an allow rule, true for an ask or deny rule).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Needs {
+    /// Run or conversation taint: `run.seen()`, `conv.seen()` (GAT-004, GAT-005).
+    pub taint: bool,
+    /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). Known when the
+    /// call gives them ([`CallFacts::sources`], [`CallFacts::sinks`]).
+    pub labels: bool,
+}
+
+impl Needs {
+    /// Whether the condition reads anything not tracked yet.
+    pub fn any(self) -> bool {
+        self.taint || self.labels
+    }
 }
 
 impl Policy {
@@ -250,19 +279,21 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let when = match rule.when.as_deref() {
+            let (when, needs) = match rule.when.as_deref() {
                 Some(source) => {
                     let (program, patterns) = compile_condition(source).map_err(error)?;
                     regexes.extend(patterns);
-                    Some(Arc::new(program))
+                    let needs = condition_needs(program.expression());
+                    (Some(Arc::new(program)), needs)
                 }
-                None => None,
+                None => (None, Needs::default()),
             };
             compiled.push(Compiled {
                 id: rule.id.clone(),
                 verdict: rule.verdict,
                 tools,
                 when,
+                needs,
                 reason: rule.reason.clone(),
                 source: rule,
             });
@@ -302,6 +333,15 @@ impl Policy {
         Policy::default()
     }
 
+    /// What rule `id`'s condition reads that is not tracked yet, so it
+    /// evaluates fail-closed (for `callgate check`'s warnings).
+    pub fn needs(&self, id: &str) -> Option<Needs> {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.needs)
+    }
+
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
@@ -309,7 +349,7 @@ impl Policy {
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref()))
+            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(call, context.as_ref()))
             .collect();
 
         let Some(verdict) = matching
@@ -346,12 +386,16 @@ impl Compiled {
     }
 
     /// Whether the condition holds. A condition that cannot be evaluated (or
-    /// whose context could not be built) never loosens the verdict.
-    fn holds(&self, context: Option<&Context<'_, '_>>) -> bool {
+    /// whose context could not be built), or that reads taint or labels not
+    /// known yet, never loosens the verdict.
+    fn holds(&self, call: &CallFacts, context: Option<&Context<'_, '_>>) -> bool {
         let Some(program) = &self.when else {
             return true;
         };
         let fail_closed = self.verdict != Verdict::Allow;
+        if self.needs.taint || (self.needs.labels && !call.labels_known) {
+            return fail_closed;
+        }
         match context.map(|context| program.execute(context)) {
             Some(Ok(cel::Value::Bool(holds))) => holds,
             _ => fail_closed,
@@ -451,13 +495,16 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 
 /// The variables a condition may use (gate.md, "Expression context"; `run.seen`
 /// and `conv.seen` arrive with taint in Phase 2).
-const VARIABLES: &[&str] = &["args", "caller", "tool", "run"];
+const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 
 /// Functions a condition may call, besides operators. Nothing here reads a
 /// clock, random numbers or the outside world, and nothing iterates a map:
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
     "matches",
+    // `run.seen()` and `conv.seen()`: they compile, and evaluate fail-closed
+    // until taint tracking exists ([`Needs::taint`]).
+    "seen",
     "size",
     "contains",
     "startsWith",
@@ -521,6 +568,33 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
         }
     }
     all
+}
+
+/// What the condition reads that may not be known yet: taint (any `seen()`
+/// call, or `conv`) and labels (`tool.sources`, `tool.sinks`, or `tool` used
+/// other than as `tool.name` and `tool.server`).
+fn condition_needs(root: &cel::IdedExpr) -> Needs {
+    use cel::common::ast::Expr;
+    let mut needs = Needs::default();
+    let (mut tool_uses, mut name_uses) = (0, 0);
+    for node in nodes(root) {
+        match &node.expr {
+            Expr::Call(call) if call.func_name == "seen" => needs.taint = true,
+            Expr::Ident(name) if name == "conv" => needs.taint = true,
+            Expr::Ident(name) if name == "tool" => tool_uses += 1,
+            Expr::Select(select) => {
+                if let Expr::Ident(operand) = &select.operand.expr
+                    && operand == "tool"
+                    && matches!(select.field.as_str(), "name" | "server")
+                {
+                    name_uses += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    needs.labels = tool_uses > name_uses;
+    needs
 }
 
 /// The patterns of every `matches()` call in the expression, compiled: each
@@ -606,12 +680,6 @@ fn compile_condition(source: &str) -> Result<(Program, Vec<(String, Regex)>), St
         .iter()
         .find(|f| !is_operator(f) && !FUNCTIONS.contains(f))
     {
-        if *unknown == "seen" {
-            return Err(format!(
-                "condition `{source}` calls `seen()`, which needs taint tracking: `run.seen` \
-                 and `conv.seen` arrive in Phase 2 (gate.md, \"Expression context\")"
-            ));
-        }
         return Err(format!(
             "condition `{source}` calls `{unknown}()`, which policies cannot use; they can call \
              {} (no clock, randomness or I/O)",
@@ -732,6 +800,78 @@ mod tests {
         let policy =
             Policy::new(vec![Rule::new("r", Verdict::Allow).when(condition)]).expect("valid");
         policy.evaluate(&CallFacts::new("a.b", args)).verdict == Verdict::Allow
+    }
+
+    /// The verdict of a policy whose only rule is `verdict` with `when`.
+    fn verdict_of(verdict: Verdict, when: &str, call: &CallFacts) -> Verdict {
+        let policy = Policy::new(vec![Rule::new("r", verdict).when(when)]).expect("valid");
+        policy.evaluate(call).verdict
+    }
+
+    /// #31: taint (`run.seen`, `conv.seen`) compiles, and until it is tracked
+    /// a condition on it is fail-closed: an allow never matches, an ask or a
+    /// deny always applies.
+    #[test]
+    fn gat_002_taint_conditions_evaluate_fail_closed() {
+        let call = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
+        for when in [
+            r#"run.seen("untrusted")"#,
+            r#"!conv.seen("private")"#,
+            r#"run.seen("untrusted") || true"#,
+            r#""public" in tool.sinks && run.seen("untrusted")"#,
+        ] {
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &call),
+                Verdict::Deny,
+                "{when}"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Ask, when, &call),
+                Verdict::Ask,
+                "{when}"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Deny, when, &call),
+                Verdict::Deny,
+                "{when}"
+            );
+        }
+        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"run.seen("x")"#)])
+            .expect("taint compiles");
+        assert_eq!(
+            policy.needs("t"),
+            Some(Needs {
+                taint: true,
+                labels: false
+            })
+        );
+    }
+
+    /// #31: a condition on labels evaluates only when the call gives them;
+    /// the Phase 1 gate does not, so there it is fail-closed too.
+    #[test]
+    fn gat_002_label_conditions_need_known_labels() {
+        let unlabelled = CallFacts::new("github.get_issue", serde_json::json!({}));
+        let labelled = unlabelled.clone().sinks(Vec::<String>::new());
+        let when = "tool.sinks.size() == 0";
+        assert_eq!(verdict_of(Verdict::Allow, when, &labelled), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, when, &unlabelled), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Ask, when, &unlabelled), Verdict::Ask);
+        assert_eq!(verdict_of(Verdict::Deny, when, &unlabelled), Verdict::Deny);
+        // `tool.name` and `tool.server` are always known.
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"tool.server == "github""#, &unlabelled),
+            Verdict::Allow
+        );
+        let needs = |when: &str| {
+            Policy::new(vec![Rule::new("r", Verdict::Allow).when(when)])
+                .expect("valid")
+                .needs("r")
+                .expect("rule r")
+        };
+        assert!(needs(r#""egress" in tool.sources"#).labels);
+        assert!(needs("has(tool.sinks)").labels);
+        assert!(!needs(r#"tool.name == "x" && tool.server == "y""#).any());
     }
 
     /// #31: `matches()` with a string-literal pattern, in both call forms.

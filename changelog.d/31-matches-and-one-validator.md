@@ -8,5 +8,13 @@
 
 - `callgate check` validates every `[[rule]]` with the gate's own compiler: CEL syntax,
   variables, functions, `matches()` patterns and tool patterns. A config it accepts is one
-  the gate loads. Conditions that use `now()`, comprehensions or `run.seen()` (which waits
-  for taint tracking) are now errors in `check` too.
+  the gate loads. Conditions that use `now()` or comprehensions are now errors in `check`
+  too.
+
+### Security
+
+- Until taint and labels are tracked (Phase 2), conditions that read them (`run.seen`,
+  `conv.seen`, `tool.sources`, `tool.sinks`) evaluate fail-closed: an allow rule never
+  matches, an ask or deny rule applies. Before this, a gate with no labels saw
+  `tool.sinks` as empty, so an allow rule on `tool.sinks.size() == 0` allowed every call.
+  `callgate check` warns for each such rule.

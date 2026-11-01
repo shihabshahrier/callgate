@@ -116,7 +116,11 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
 - Each pattern is compiled once, when the policy loads. It must compile to at most 1 MiB and nest at most 64 deep.
 - A pattern that is not a literal, or does not compile, is a load error.
 - Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
-- `run.seen()` and `conv.seen()` need taint tracking and are refused until it exists.
+- **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
+  - Taint is `run.seen()` and `conv.seen()`.
+  - Labels are `tool.sources` and `tool.sinks`, or `tool` used other than as `tool.name` or `tool.server`.
+  - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each such rule.
+  - A label condition evaluates normally once the call gives its labels.
 
 `callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
 
