@@ -79,6 +79,8 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Arc::new(Gate::new(policy, journal.clone()));
 
+    // The call record comes first (#58: call, decision, permit, dispatch, result).
+    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
     let checking = tokio::spawn({
         let gate = gate.clone();
         async move {

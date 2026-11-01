@@ -55,6 +55,7 @@ async fn jrn_001_no_permit_when_the_decision_cannot_be_stored() {
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Gate::new(policy, journal.clone());
+    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
 
     let outcome = gate
         .check(&Call::new("a.b", json!({})), &RunState::new("run_1"))
@@ -118,6 +119,7 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
     ));
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let gate = Gate::new(policy, journal.clone());
+    journal.call(CallRecord::new("run_1", 1, "a.b", json!({})));
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -131,4 +133,65 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
         "a call was allowed without an audit record"
     );
     assert!(journal.ensure_writable("run_1").is_err());
+}
+
+/// #58 (architect): per call the order is call record, decision, permit,
+/// dispatch, result record. A decision with no call record before it in the
+/// same run is a bug, and the journal refuses it: no permit, and the run
+/// fails closed.
+#[tokio::test]
+async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
+    let journal = Arc::new(Journal::new(
+        Arc::new(MemoryStore::new()),
+        JournalConfig::default(),
+    ));
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    let gate = Gate::new(policy, journal.clone());
+    journal.call(CallRecord::new("run_1", 1, "a.b", json!({"n": 1})));
+
+    // A call record exists in run_1, but for other arguments; run_2 has none.
+    let other_args = gate
+        .check(&Call::new("a.b", json!({"n": 2})), &RunState::new("run_1"))
+        .await;
+    let other_run = gate
+        .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_2"))
+        .await;
+
+    assert!(
+        !matches!(other_args, Outcome::Allowed(_)),
+        "allowed without its call record"
+    );
+    assert!(
+        !matches!(other_run, Outcome::Allowed(_)),
+        "allowed without its call record"
+    );
+    for run in ["run_1", "run_2"] {
+        let error = journal
+            .ensure_writable(run)
+            .expect_err("the run fails closed");
+        assert_eq!(error.code(), "journal_error");
+    }
+}
+
+#[tokio::test]
+async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
+    let journal = Arc::new(Journal::new(
+        Arc::new(MemoryStore::new()),
+        JournalConfig::default(),
+    ));
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    let gate = Gate::new(policy, journal.clone());
+
+    let mut allowed = 0;
+    for seq in 1..=3 {
+        // The same call three times: each decision has its own call record.
+        journal.call(CallRecord::new("run_1", seq, "a.b", json!({"n": 1})));
+        let outcome = gate
+            .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_1"))
+            .await;
+        allowed += usize::from(matches!(outcome, Outcome::Allowed(_)));
+    }
+
+    assert_eq!(allowed, 3);
+    assert!(journal.ensure_writable("run_1").is_ok());
 }
