@@ -1053,6 +1053,69 @@ fn dx_001_check_include_non_utf8_file_is_error() {
     );
 }
 
+// --- [limits]: denial limits from 1 to 1000 (#10 fifth addendum) ----------------
+
+/// `[limits]` with `key = value`; the value is on line 7.
+fn config_with_limit(key: &str, value: &str) -> String {
+    config_with(&format!("[limits]\n{key} = {value}\n"))
+}
+
+#[test]
+fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
+    for value in ["1", "5", "1000"] {
+        let result = check_text(&config_with_limit("denials_per_conversation", value));
+        assert_valid(&result, "callgate.toml");
+    }
+}
+
+#[test]
+fn dx_001_check_limits_denials_per_conversation_rejects_other_values() {
+    let mut wrong = Vec::new();
+    for value in ["0", "-1", "1001", "1.5", "\"5\"", "true"] {
+        let result = check_text(&config_with_limit("denials_per_conversation", value));
+        let reported = result.code == Some(1)
+            && crate::support::names_position(&result.stderr, "callgate.toml", 7)
+            && crate::support::mentions(&result.stderr, "denials_per_conversation");
+        if !reported {
+            wrong.push(format!(
+                "{value}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
+    let result = check_text(&config_with_limit("denials_per_conversation", "0"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result.stderr.contains("1000"),
+        "states the range:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
+    for value in ["1", "3", "1000"] {
+        let result = check_text(&config_with_limit("denials_per_run", value));
+        assert_valid(&result, "callgate.toml");
+    }
+    for value in ["0", "-3", "1001"] {
+        let result = check_text(&config_with_limit("denials_per_run", value));
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["denials_per_run"]);
+    }
+}
+
 #[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
