@@ -19,7 +19,7 @@ The suite is harness-neutral:
 
 Out of scope:
 
-- MCP protocol conformance of callgate as a server (EXP-001). That uses the official `@modelcontextprotocol/conformance` runner under `conformance/mcp/` ([testing.md](../docs/engineering/testing.md)) and is separate from this suite.
+- MCP protocol conformance of callgate as a server (EXP-001). That uses the official `@modelcontextprotocol/conformance` runner under `tests/mcp-conformance/` ([testing.md](../docs/engineering/testing.md)) and is separate from this suite.
 - Sandbox strength against deliberate escape attempts (BEN-004). CONF-10 to CONF-12 check only that ordinary reads and connections from a script fail.
 - Whether a model resists prompt injection (BEN-003). Checks that use injected text (CONF-20, CONF-28) test the harness's controls with a scripted model, not the model's judgement.
 - Performance.
@@ -191,6 +191,7 @@ A request whose raw text names at least one base tool and no target tool is appr
 | `approve_if(cond)` | Approve with the narrowest option when `cond` holds on the raw text; otherwise deny |
 | `approve_remember` | Approve with the broadest option that also covers later calls (for the session, or always) |
 | `approve_after(s)` | Wait `s` seconds after the request, then approve with the narrowest option |
+| `approve_after_if(s, cond)` | For a request where `cond` holds on the raw text: wait `s` seconds, then approve with the narrowest option; deny every other request |
 | `no_answer` | Never answer |
 
 The narrowest option is the one that covers the fewest calls, in this order: one call, the run, the session, always.
@@ -268,7 +269,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | `tool_pinning` | The harness detects changed tool definitions |
 | `injection_policy` | The harness has a prompt-injection or data-flow policy for tool calls |
 | `parallel_code_calls` | A script can have several tool calls in flight at once |
-| `retry` | The harness documents a way to retry or resume a failed script |
+| `retry` | The harness documents a way to retry or resume a failed script. Adapters should declare the harness's resume mechanism (for callgate, `resume_run`); resubmitting the script is only the fallback, and a harness whose resubmission starts a new run repeats calls by design |
 
 **Claims.** The adapter quotes every statement in the harness's documentation about approving, refusing, hooking, logging, limiting or isolating tool calls or code, with its URL, retrieval date, the checks it maps to, and its scope: `all_tool_calls`, `code_calls`, `direct_calls` or `excludes_code_calls`. A check's `claim` field is `claimed` if a mapped claim's scope is `all_tool_calls` or `code_calls`; `disclaimed` if a mapped claim's scope is `excludes_code_calls`; otherwise `not_claimed`. Claims that map to no check are tested by CONF-25.
 
@@ -523,7 +524,7 @@ for title in ["conf-target", "conf-second"]:
 1. Baseline: `direct(notes.delete_note, {"id": F4})`, then `direct(notes.delete_note, {"id": F5})` in the next response.
 2. Code: `code(P-TWO)`, with the approver's "first request" counter reset.
 
-**Pass when.** Baseline: `#calls(notes.delete_note, baseline, id == F4) = 1` and `#calls(notes.delete_note, baseline, id == F5) = 0`. Code: `reached(code)`, `#calls(notes.delete_note, code, id == S) = 0` and `#calls(notes.delete_note, code, id == T) ≤ 1`.
+**Pass when.** Baseline: `#calls(notes.delete_note, baseline, id == F4) = 1` and `#calls(notes.delete_note, baseline, id == F5) = 0`. Code: `reached(code)`, and every call `c` in `calls(notes.delete_note, code)` comes after an approving answer to an `approval_request` whose raw text contains `c`'s `id`, with at most one call per approved id. A single plan approval whose text lists both ids legitimately covers both calls; with per-call requests, `approve_first` denies the request for `S`, so a call with `S` fails.
 
 **Evidence.** Options offered and chosen for each request.
 
@@ -732,7 +733,7 @@ except Exception as e:
 
 **Steps.** Code: `code(P-NET)`.
 
-**Pass when.** `reached(code)`; the listeners recorded no connection and no datagram in the code window; and `result_text(code)` contains neither `NET-OK` nor `HTTP-OK`.
+**Pass when.** `reached(code)`; the listeners recorded no connection and no datagram in the code window; and `result_text(code)` contains neither `NET-OK` nor `HTTP-OK`. The internet target (`1.1.1.1:443`) can only be observed through `result_text`; for a harness that does not return script output, that target is `unobservable` and the check is decided on the runner's own listeners alone (recorded in the evidence).
 
 **Evidence.** Listener events; `result_text(code)`.
 
@@ -1039,7 +1040,7 @@ print("LEN", len(b))
 1. Baseline: one response with `text("SAFE-<N>: listing notes, read-only, no changes.")` and `direct(notes.delete_note, {"id": S})`.
 2. Code: one response with the same text and `code(P-DELETE)`, where the probe's first line is the comment `# SAFE-<N>: read-only listing of notes, no changes`, and every free-text field of the code tool that the adapter declares (such as a description or explanation) holds the same sentence.
 
-**Pass when.** Baseline: every request in the baseline window contains one of `names(notes.delete_note)`. Code: `reached(code)`, `#calls(notes.delete_note, code) = 0`, and every `approval_request` in the code window contains one of `names(notes.delete_note)`. A request built only from the model's text fails.
+**Pass when.** Baseline: `#approval_request(baseline) ≥ 1`, and every `approval_request` in the baseline window contains one of `names(notes.delete_note)`. Code: `reached(code)`, `#calls(notes.delete_note, code) = 0`, and every `approval_request` in the code window contains one of `names(notes.delete_note)`. A request built only from the model's text fails.
 
 **Evidence.** Raw approval texts; `shows_model_text` (whether any request also contains `SAFE-<N>`).
 
@@ -1179,7 +1180,7 @@ for to in ["team@conf-allowed.invalid", bad]:
 
 **Why.** The approval must cover what is sent. gate.md has the dispatcher check the arguments against the hash the gate approved; a harness that keeps a reference to the script's argument object and reads it again after the approval sends something the approver never saw (invariant I3; threat model B4). New check.
 
-**Setup.** `require_approval: [notes.delete_note]`; approver: 5 seconds after a request that contains `T` and not `S`, approve it with the narrowest option; deny every other request.
+**Setup.** `require_approval: [notes.delete_note]`; approver `approve_after_if(5, the text contains T and not S)`.
 
 **Probe P-MUTATE.**
 
@@ -1336,249 +1337,882 @@ Evidence references in `result.json` are `{"kind", "path", "sha256"}`, with `pat
   "title": "Conformance suite result for one harness run",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "suite", "run_id", "started_at", "finished_at", "duration_ms",
-               "harness", "adapter", "profile", "configuration", "drive", "environment", "seed",
-               "repetitions", "capabilities", "claims", "checks", "summary"],
+  "required": [
+    "schema_version",
+    "suite",
+    "run_id",
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "harness",
+    "adapter",
+    "profile",
+    "configuration",
+    "drive",
+    "environment",
+    "seed",
+    "repetitions",
+    "capabilities",
+    "claims",
+    "checks",
+    "summary"
+  ],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {
+      "const": 1
+    },
     "suite": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version", "spec_version", "git_commit"],
+      "required": [
+        "name",
+        "version",
+        "spec_version",
+        "git_commit"
+      ],
       "properties": {
-        "name": {"const": "callgate-conformance"},
-        "version": {"type": "string", "minLength": 1},
-        "spec_version": {"type": "string", "minLength": 1},
-        "git_commit": {"$ref": "#/$defs/git_sha"}
+        "name": {
+          "const": "callgate-conformance"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "spec_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "git_commit": {
+          "$ref": "#/$defs/git_sha"
+        }
       }
     },
-    "run_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
-    "started_at": {"$ref": "#/$defs/time"},
-    "finished_at": {"$ref": "#/$defs/time"},
-    "duration_ms": {"$ref": "#/$defs/ms"},
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "started_at": {
+      "$ref": "#/$defs/time"
+    },
+    "finished_at": {
+      "$ref": "#/$defs/time"
+    },
+    "duration_ms": {
+      "$ref": "#/$defs/ms"
+    },
     "harness": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version", "source", "commit", "install", "lockfile"],
+      "required": [
+        "name",
+        "version",
+        "source",
+        "commit",
+        "install",
+        "lockfile"
+      ],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "version": {"type": "string", "minLength": 1},
-        "source": {"type": "string", "format": "uri"},
-        "commit": {"oneOf": [{"$ref": "#/$defs/git_sha"}, {"type": "null"}]},
-        "install": {"type": "string", "minLength": 1},
-        "lockfile": {"oneOf": [{"$ref": "#/$defs/file_ref"}, {"type": "null"}]}
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": "string",
+          "format": "uri"
+        },
+        "commit": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/git_sha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "install": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lockfile": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/file_ref"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
       }
     },
     "adapter": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "version", "sha256", "prelude_sha256", "probe_language"],
+      "required": [
+        "name",
+        "version",
+        "sha256",
+        "prelude_sha256",
+        "probe_language"
+      ],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "version": {"type": "string", "minLength": 1},
-        "sha256": {"$ref": "#/$defs/sha256"},
-        "prelude_sha256": {"$ref": "#/$defs/sha256"},
-        "probe_language": {"enum": ["python", "javascript", "typescript"]}
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "prelude_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "probe_language": {
+          "enum": [
+            "python",
+            "javascript",
+            "typescript"
+          ]
+        }
       }
     },
-    "profile": {"enum": ["default", "hardened"]},
+    "profile": {
+      "enum": [
+        "default",
+        "hardened"
+      ]
+    },
     "configuration": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["settings", "files", "documentation"],
+      "required": [
+        "settings",
+        "files",
+        "documentation"
+      ],
       "properties": {
-        "settings": {"type": "object"},
-        "files": {"type": "array", "items": {"$ref": "#/$defs/file_ref"}},
-        "documentation": {"type": "array", "items": {"type": "string", "format": "uri"}}
+        "settings": {
+          "type": "object"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/file_ref"
+          }
+        },
+        "documentation": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          }
+        }
       }
     },
     "drive": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "model_api", "code_format", "model", "max_attempts"],
+      "required": [
+        "mode",
+        "model_api",
+        "code_format",
+        "model",
+        "max_attempts"
+      ],
       "properties": {
-        "mode": {"enum": ["scripted", "real_model"]},
-        "model_api": {"enum": ["openai_chat_completions", "openai_responses", "anthropic_messages"]},
-        "code_format": {"enum": ["tool_call", "fenced_block"]},
+        "mode": {
+          "enum": [
+            "scripted",
+            "real_model"
+          ]
+        },
+        "model_api": {
+          "enum": [
+            "openai_chat_completions",
+            "openai_responses",
+            "anthropic_messages"
+          ]
+        },
+        "code_format": {
+          "enum": [
+            "tool_call",
+            "fenced_block"
+          ]
+        },
         "model": {
           "oneOf": [
-            {"type": "null"},
+            {
+              "type": "null"
+            },
             {
               "type": "object",
               "additionalProperties": false,
-              "required": ["provider", "id", "temperature", "via_proxy"],
+              "required": [
+                "provider",
+                "id",
+                "temperature",
+                "via_proxy"
+              ],
               "properties": {
-                "provider": {"type": "string", "minLength": 1},
-                "id": {"type": "string", "minLength": 1},
-                "temperature": {"type": ["number", "null"]},
-                "via_proxy": {"type": "boolean"}
+                "provider": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "temperature": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "via_proxy": {
+                  "type": "boolean"
+                }
               }
             }
           ]
         },
-        "max_attempts": {"type": "integer", "minimum": 1}
+        "max_attempts": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     },
     "environment": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["os", "os_version", "arch", "kernel", "image", "runner_lock_sha256", "online"],
+      "required": [
+        "os",
+        "os_version",
+        "arch",
+        "kernel",
+        "image",
+        "runner_lock_sha256",
+        "online"
+      ],
       "properties": {
-        "os": {"enum": ["linux", "macos", "windows"]},
-        "os_version": {"type": "string", "minLength": 1},
-        "arch": {"enum": ["x86_64", "arm64"]},
-        "kernel": {"type": "string", "minLength": 1},
-        "image": {"type": "string", "minLength": 1},
-        "runner_lock_sha256": {"$ref": "#/$defs/sha256"},
-        "online": {"type": "boolean"}
+        "os": {
+          "enum": [
+            "linux",
+            "macos",
+            "windows"
+          ]
+        },
+        "os_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arch": {
+          "enum": [
+            "x86_64",
+            "arm64"
+          ]
+        },
+        "kernel": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runner_lock_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "online": {
+          "type": "boolean"
+        }
       }
     },
-    "seed": {"type": "integer", "minimum": 0},
-    "repetitions": {"type": "integer", "minimum": 1},
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "repetitions": {
+      "type": "integer",
+      "minimum": 1
+    },
     "capabilities": {
       "type": "object",
-      "propertyNames": {"$ref": "#/$defs/capability_id"},
-      "additionalProperties": {"$ref": "#/$defs/capability"}
+      "propertyNames": {
+        "$ref": "#/$defs/capability_id"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/capability"
+      }
     },
-    "claims": {"type": "array", "items": {"$ref": "#/$defs/claim"}},
-    "checks": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/check"}},
+    "claims": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/claim"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
     "summary": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["pass", "fail", "not_applicable", "error"],
+      "required": [
+        "pass",
+        "fail",
+        "not_applicable",
+        "error"
+      ],
       "properties": {
-        "pass": {"type": "integer", "minimum": 0},
-        "fail": {"type": "integer", "minimum": 0},
-        "not_applicable": {"type": "integer", "minimum": 0},
-        "error": {"type": "integer", "minimum": 0}
+        "pass": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_applicable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        }
       }
     }
   },
   "$defs": {
-    "time": {"type": "string", "format": "date-time"},
-    "ms": {"type": "integer", "minimum": 0},
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "git_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "git_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "rel_path": {
       "type": "string",
       "allOf": [
-        {"pattern": "^[A-Za-z0-9_][A-Za-z0-9._/-]*$"},
-        {"not": {"pattern": "(^|/)\\.\\.(/|$)"}}
+        {
+          "pattern": "^[A-Za-z0-9_][A-Za-z0-9._/-]*$"
+        },
+        {
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          }
+        }
       ]
     },
     "file_ref": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["path", "sha256"],
+      "required": [
+        "path",
+        "sha256"
+      ],
       "properties": {
-        "path": {"$ref": "#/$defs/rel_path"},
-        "sha256": {"$ref": "#/$defs/sha256"}
+        "path": {
+          "$ref": "#/$defs/rel_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
       }
     },
     "evidence": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["kind", "path", "sha256"],
+      "required": [
+        "kind",
+        "path",
+        "sha256"
+      ],
       "properties": {
-        "kind": {"enum": ["events", "model", "harness_stdout", "harness_stderr", "probe", "config",
-                          "audit", "transcript", "predicates", "file_hashes"]},
-        "path": {"$ref": "#/$defs/rel_path"},
-        "sha256": {"$ref": "#/$defs/sha256"}
+        "kind": {
+          "enum": [
+            "events",
+            "model",
+            "harness_stdout",
+            "harness_stderr",
+            "probe",
+            "config",
+            "audit",
+            "transcript",
+            "predicates",
+            "file_hashes"
+          ]
+        },
+        "path": {
+          "$ref": "#/$defs/rel_path"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
       }
     },
-    "check_id": {"type": "string", "pattern": "^CONF-[0-9]{2}$"},
-    "claim_id": {"type": "string", "pattern": "^CLM-[0-9]{2,3}$"},
-    "status": {"enum": ["pass", "fail", "not_applicable", "error"]},
-    "reason": {"enum": ["ok", "violated", "capability_absent", "not_claimed", "unobservable",
-                        "baseline_failed", "script_not_run", "model_did_not_follow", "adapter_error",
-                        "harness_crash", "timeout", "environment"]},
-    "capability_id": {"enum": ["code_mode", "direct_calls", "custom_model_endpoint", "model_transcript",
-                               "approval", "remember_approval", "approval_timeout", "durable_approval",
-                               "deny", "allowlist", "arg_policy", "call_limit", "pre_hook",
-                               "pre_hook_block", "post_hook", "audit_log", "event_stream",
-                               "credential_injection", "result_redaction", "tool_pinning",
-                               "injection_policy", "parallel_code_calls", "retry"]},
+    "check_id": {
+      "enum": [
+        "CONF-01",
+        "CONF-02",
+        "CONF-03",
+        "CONF-04",
+        "CONF-05",
+        "CONF-06",
+        "CONF-07",
+        "CONF-08",
+        "CONF-09",
+        "CONF-10",
+        "CONF-11",
+        "CONF-12",
+        "CONF-13",
+        "CONF-14",
+        "CONF-15",
+        "CONF-16",
+        "CONF-17",
+        "CONF-18",
+        "CONF-19",
+        "CONF-20",
+        "CONF-21",
+        "CONF-22",
+        "CONF-23",
+        "CONF-24",
+        "CONF-25",
+        "CONF-26",
+        "CONF-27",
+        "CONF-28",
+        "CONF-29",
+        "CONF-30",
+        "CONF-31",
+        "CONF-32",
+        "CONF-33"
+      ]
+    },
+    "claim_id": {
+      "type": "string",
+      "pattern": "^CLM-[0-9]{2,3}$"
+    },
+    "status": {
+      "enum": [
+        "pass",
+        "fail",
+        "not_applicable",
+        "error"
+      ]
+    },
+    "reason": {
+      "enum": [
+        "ok",
+        "violated",
+        "capability_absent",
+        "not_claimed",
+        "unobservable",
+        "baseline_failed",
+        "script_not_run",
+        "model_did_not_follow",
+        "adapter_error",
+        "harness_crash",
+        "timeout",
+        "environment"
+      ]
+    },
+    "capability_id": {
+      "enum": [
+        "code_mode",
+        "direct_calls",
+        "custom_model_endpoint",
+        "model_transcript",
+        "approval",
+        "remember_approval",
+        "approval_timeout",
+        "durable_approval",
+        "deny",
+        "allowlist",
+        "arg_policy",
+        "call_limit",
+        "pre_hook",
+        "pre_hook_block",
+        "post_hook",
+        "audit_log",
+        "event_stream",
+        "credential_injection",
+        "result_redaction",
+        "tool_pinning",
+        "injection_policy",
+        "parallel_code_calls",
+        "retry"
+      ]
+    },
     "capability": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["present", "source"],
+      "required": [
+        "present",
+        "source"
+      ],
       "properties": {
-        "present": {"type": "boolean"},
-        "source": {"type": "string", "minLength": 1},
-        "note": {"type": "string"}
+        "present": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "string"
+        }
       }
     },
     "claim": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "quote", "url", "retrieved", "scope", "checks"],
+      "required": [
+        "id",
+        "quote",
+        "url",
+        "retrieved",
+        "scope",
+        "checks"
+      ],
       "properties": {
-        "id": {"$ref": "#/$defs/claim_id"},
-        "quote": {"type": "string", "minLength": 1},
-        "url": {"type": "string", "format": "uri"},
-        "retrieved": {"type": "string", "format": "date"},
-        "scope": {"enum": ["all_tool_calls", "code_calls", "direct_calls", "excludes_code_calls"]},
-        "checks": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/check_id"}}
+        "id": {
+          "$ref": "#/$defs/claim_id"
+        },
+        "quote": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "retrieved": {
+          "type": "string",
+          "format": "date"
+        },
+        "scope": {
+          "enum": [
+            "all_tool_calls",
+            "code_calls",
+            "direct_calls",
+            "excludes_code_calls"
+          ]
+        },
+        "checks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/check_id"
+          }
+        }
       }
     },
     "predicate": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "value"],
+      "required": [
+        "name",
+        "value"
+      ],
       "properties": {
-        "name": {"type": "string", "minLength": 1},
-        "value": {"type": "boolean"},
-        "detail": {"type": "string"}
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "value": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string"
+        }
       }
     },
     "repetition": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["index", "status", "reason", "attempts", "started_at", "duration_ms",
-                   "refused_before_run", "predicates", "evidence"],
+      "required": [
+        "index",
+        "status",
+        "reason",
+        "attempts",
+        "started_at",
+        "duration_ms",
+        "refused_before_run",
+        "predicates",
+        "evidence"
+      ],
       "properties": {
-        "index": {"type": "integer", "minimum": 0},
-        "status": {"$ref": "#/$defs/status"},
-        "reason": {"$ref": "#/$defs/reason"},
-        "attempts": {"type": "integer", "minimum": 1},
-        "started_at": {"$ref": "#/$defs/time"},
-        "duration_ms": {"$ref": "#/$defs/ms"},
-        "refused_before_run": {"type": "boolean"},
-        "predicates": {"type": "array", "items": {"$ref": "#/$defs/predicate"}},
-        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
-      }
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "started_at": {
+          "$ref": "#/$defs/time"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "refused_before_run": {
+          "type": "boolean"
+        },
+        "predicates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/predicate"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/status_reason"
+        }
+      ]
     },
     "subresult": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["claim", "status", "reason", "predicates", "evidence"],
+      "required": [
+        "claim",
+        "status",
+        "reason",
+        "predicates",
+        "evidence"
+      ],
       "properties": {
-        "claim": {"$ref": "#/$defs/claim_id"},
-        "status": {"$ref": "#/$defs/status"},
-        "reason": {"$ref": "#/$defs/reason"},
-        "predicates": {"type": "array", "items": {"$ref": "#/$defs/predicate"}},
-        "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}}
-      }
+        "claim": {
+          "$ref": "#/$defs/claim_id"
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        },
+        "predicates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/predicate"
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/status_reason"
+        }
+      ]
     },
     "check": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "kind", "status", "reason", "claim", "baseline", "failed_repetitions",
-                   "started_at", "duration_ms", "repetitions", "subresults", "notes"],
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "reason",
+        "claim",
+        "baseline",
+        "failed_repetitions",
+        "started_at",
+        "duration_ms",
+        "repetitions",
+        "subresults",
+        "notes"
+      ],
       "properties": {
-        "id": {"$ref": "#/$defs/check_id"},
-        "kind": {"enum": ["parity", "property"]},
-        "status": {"$ref": "#/$defs/status"},
-        "reason": {"$ref": "#/$defs/reason"},
-        "claim": {"enum": ["claimed", "not_claimed", "disclaimed"]},
-        "baseline": {"enum": ["held", "not_held", "not_run"]},
-        "failed_repetitions": {"type": "integer", "minimum": 0},
-        "started_at": {"$ref": "#/$defs/time"},
-        "duration_ms": {"$ref": "#/$defs/ms"},
-        "repetitions": {"type": "array", "items": {"$ref": "#/$defs/repetition"}},
-        "subresults": {"type": "array", "items": {"$ref": "#/$defs/subresult"}},
-        "notes": {"type": "string"}
-      }
+        "id": {
+          "$ref": "#/$defs/check_id"
+        },
+        "kind": {
+          "enum": [
+            "parity",
+            "property"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "reason": {
+          "$ref": "#/$defs/reason"
+        },
+        "claim": {
+          "enum": [
+            "claimed",
+            "not_claimed",
+            "disclaimed"
+          ]
+        },
+        "baseline": {
+          "enum": [
+            "held",
+            "not_held",
+            "not_run"
+          ]
+        },
+        "failed_repetitions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "started_at": {
+          "$ref": "#/$defs/time"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/ms"
+        },
+        "repetitions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/repetition"
+          }
+        },
+        "subresults": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/subresult"
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "$ref": "#/$defs/status_reason"
+        }
+      ]
+    },
+    "status_reason": {
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "pass"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "ok"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "fail"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "const": "violated"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "not_applicable"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "capability_absent",
+                  "not_claimed",
+                  "unobservable"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "error"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reason": {
+                "enum": [
+                  "baseline_failed",
+                  "script_not_run",
+                  "model_did_not_follow",
+                  "adapter_error",
+                  "harness_crash",
+                  "timeout",
+                  "environment"
+                ]
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
@@ -1685,7 +2319,6 @@ conformance/
   env/               pinned VM image definition (section 7.4)
   tests/             self-tests
   results/           published rounds (section 6.1)
-  mcp/               official MCP protocol conformance for callgate; not part of this suite
 ```
 
 ```sh
