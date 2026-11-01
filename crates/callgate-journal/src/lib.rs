@@ -1,1 +1,913 @@
-//! Append-only journal: idempotency, replay, receipts and store backends.
+//! Append-only journal: idempotency, replay, receipts and store backends
+//! (docs/architecture/data.md, "Journal"; JRN-001).
+//!
+//! The call path never waits for the store: [`Journal::run_started`],
+//! [`Journal::call`], [`Journal::result`] and [`Journal::run_finished`] put
+//! their record on a bounded queue and return; one writer task builds the
+//! entries (hash chain, hashes, redaction) and appends them in batches. The
+//! queue never drops a record: a writer blocks only when the queue is full.
+//!
+//! The only synchronous record is the gate's decision ([`DecisionLog`]): it
+//! goes through the same queue, so it follows the call records queued before
+//! it in its run's chain, and `record` returns only once it is stored. A store
+//! error marks the run `journal_error` ([`Journal::ensure_writable`]): no
+//! audit, no action.
+
+mod chain;
+mod store;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Map, Value, json};
+use sha2::Sha256;
+use tokio::sync::{Notify, oneshot};
+
+pub use chain::{ChainError, render, verify_chain};
+pub use store::{MemoryStore, SqliteStore, Store, StoreError};
+
+use chain::{entry_hash, hex, hex_sha256};
+
+/// What redaction leaves in place of a value.
+const REDACTED: &str = "[redacted]";
+
+/// Default and bounds of [`JournalConfig::queue_capacity`].
+const DEFAULT_QUEUE_CAPACITY: usize = 10_000;
+const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
+
+// --- records ---------------------------------------------------------------------
+
+/// A run starts.
+#[derive(Debug, Clone)]
+pub struct RunRecord {
+    run_id: String,
+    language: String,
+    user: Option<String>,
+}
+
+impl RunRecord {
+    /// Run `run_id`, executing `language`.
+    pub fn new(run_id: impl Into<String>, language: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            language: language.into(),
+            user: None,
+        }
+    }
+
+    /// The user the run acts for.
+    pub fn user(mut self, user: impl Into<String>) -> Self {
+        self.user = Some(user.into());
+        self
+    }
+}
+
+/// A tool call, before its decision.
+#[derive(Debug, Clone)]
+pub struct CallRecord {
+    run_id: String,
+    sequence: u64,
+    tool: String,
+    arguments: Value,
+}
+
+impl CallRecord {
+    /// Call number `sequence` of `run_id`, to `tool` (`server.tool`).
+    pub fn new(
+        run_id: impl Into<String>,
+        sequence: u64,
+        tool: impl Into<String>,
+        arguments: Value,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            tool: tool.into(),
+            arguments,
+        }
+    }
+}
+
+/// How a call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    /// The tool returned a result.
+    Ok,
+    /// The tool returned an error.
+    ToolError,
+    /// The call did not complete (timeout, transport failure, ...).
+    Failed,
+}
+
+impl CallStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::ToolError => "tool_error",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The result of a call.
+#[derive(Debug, Clone)]
+pub struct ResultRecord {
+    run_id: String,
+    sequence: u64,
+    status: CallStatus,
+    result: Value,
+    labels_added: Vec<String>,
+    duration_ms: Option<u64>,
+}
+
+impl ResultRecord {
+    /// The result of call `sequence` of `run_id`.
+    pub fn new(
+        run_id: impl Into<String>,
+        sequence: u64,
+        status: CallStatus,
+        result: Value,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            status,
+            result,
+            labels_added: Vec::new(),
+            duration_ms: None,
+        }
+    }
+
+    /// Source labels the result added to the run's taint.
+    pub fn labels_added(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.labels_added = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// How long the call took.
+    pub fn duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = Some(duration_ms);
+        self
+    }
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The script finished.
+    Done,
+    /// The script failed.
+    Failed,
+    /// The run was denied (for example its plan).
+    Denied,
+}
+
+impl RunEnd {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+/// A run ends.
+#[derive(Debug, Clone)]
+pub struct RunFinished {
+    run_id: String,
+    end: RunEnd,
+    output_size: Option<u64>,
+}
+
+impl RunFinished {
+    /// Run `run_id` ended with `end`.
+    pub fn new(run_id: impl Into<String>, end: RunEnd) -> Self {
+        Self {
+            run_id: run_id.into(),
+            end,
+            output_size: None,
+        }
+    }
+
+    /// Bytes of output returned to the model.
+    pub fn output_size(mut self, bytes: u64) -> Self {
+        self.output_size = Some(bytes);
+        self
+    }
+}
+
+// --- entries ---------------------------------------------------------------------
+
+/// One stored journal entry: a record, its place in its run's chain, and the
+/// chain hashes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    /// The run the entry belongs to.
+    pub run_id: String,
+    /// Position in the run's chain, from 0.
+    pub index: u64,
+    /// What the entry records.
+    pub kind: EntryKind,
+    /// The record's fields.
+    pub data: Value,
+    /// The previous entry's hash; `None` for the first entry.
+    pub prev_hash: Option<String>,
+    /// This entry's hash (64 lowercase hex characters).
+    pub hash: String,
+}
+
+/// What an entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryKind {
+    /// A run started.
+    RunStarted,
+    /// A tool call.
+    Call,
+    /// The gate's decision on a call.
+    Decision,
+    /// A call's result.
+    Result,
+    /// A run ended.
+    RunFinished,
+}
+
+impl EntryKind {
+    /// The kind as stored: `run_started`, `call`, `decision`, `result` or `run_finished`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RunStarted => "run_started",
+            Self::Call => "call",
+            Self::Decision => "decision",
+            Self::Result => "result",
+            Self::RunFinished => "run_finished",
+        }
+    }
+}
+
+impl FromStr for EntryKind {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Ok(match text {
+            "run_started" => Self::RunStarted,
+            "call" => Self::Call,
+            "decision" => Self::Decision,
+            "result" => Self::Result,
+            "run_finished" => Self::RunFinished,
+            other => return Err(format!("unknown entry kind `{other}`")),
+        })
+    }
+}
+
+/// The idempotency key of a call (data.md, "Idempotency"): lowercase hex
+/// SHA-256 of the canonical JSON of `[run_id, sequence, tool, args_hash]`.
+pub fn idempotency_key(run_id: &str, sequence: u64, tool: &str, args_hash: &ArgsHash) -> String {
+    hex_sha256(key_input(run_id, sequence, tool, args_hash).as_bytes())
+}
+
+fn key_input(run_id: &str, sequence: u64, tool: &str, args_hash: &ArgsHash) -> String {
+    canonical_json(&json!([run_id, sequence, tool, args_hash.to_string()]))
+}
+
+// --- configuration ------------------------------------------------------------------
+
+/// How the journal redacts and queues.
+#[derive(Clone, Default)]
+pub struct JournalConfig {
+    redact: Vec<Vec<String>>,
+    mac_key: Option<[u8; 32]>,
+    queue_capacity: Option<usize>,
+}
+
+impl fmt::Debug for JournalConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JournalConfig")
+            .field("redact", &self.redact)
+            // The key itself is never shown.
+            .field("mac_key", &self.mac_key.map(|_| "<set>"))
+            .field("queue_capacity", &self.queue_capacity)
+            .finish()
+    }
+}
+
+impl JournalConfig {
+    /// Argument paths to redact (`[journal] redact`), such as `args.password`
+    /// or `args.auth.token`. Paths that do not start with `args.` are ignored.
+    pub fn redact(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.redact = paths
+            .into_iter()
+            .filter_map(|path| {
+                let path: String = path.into();
+                let rest = path.strip_prefix("args.")?;
+                Some(rest.split('.').map(str::to_owned).collect())
+            })
+            .collect();
+        self
+    }
+
+    /// The journal MAC key (the secret `callgate/journal-mac`). For calls with
+    /// a redacted field the journal stores HMACs under this key instead of the
+    /// plain hashes; without a key it stores neither.
+    pub fn mac_key(mut self, key: [u8; 32]) -> Self {
+        self.mac_key = Some(key);
+        self
+    }
+
+    /// Records the queue holds before writers block (`[journal]
+    /// queue_capacity`; default 10,000, clamped to 100..=1,000,000).
+    pub fn queue_capacity(mut self, capacity: usize) -> Self {
+        let (min, max) = QUEUE_CAPACITY_RANGE;
+        self.queue_capacity = Some(capacity.clamp(min, max));
+        self
+    }
+}
+
+// --- errors ---------------------------------------------------------------------------
+
+/// A journal operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalError {
+    code: &'static str,
+    message: String,
+}
+
+impl JournalError {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            code: "journal_error",
+            message: message.into(),
+        }
+    }
+
+    /// The error code for calls and runs: `journal_error`.
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for JournalError {}
+
+// --- the journal ----------------------------------------------------------------------
+
+/// The append-only journal of runs, calls, decisions and results.
+pub struct Journal {
+    shared: Arc<Shared>,
+    store: Arc<dyn Store>,
+}
+
+impl fmt::Debug for Journal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Journal").finish_non_exhaustive()
+    }
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    /// Writers wait here while the queue is full.
+    not_full: Condvar,
+    /// The writer task waits here while the queue is empty.
+    wake: Notify,
+    capacity: usize,
+    /// Runs whose records the store refused.
+    failed_runs: Mutex<HashSet<String>>,
+    /// A store error not yet reported by `flush`.
+    unreported_error: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<Item>,
+    /// Hot-path records in `items` (decisions and flush markers do not count).
+    records: usize,
+    closed: bool,
+}
+
+enum Item {
+    Record {
+        run_id: String,
+        at_ms: u64,
+        body: Body,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
+enum Body {
+    RunStarted(RunRecord),
+    Call(CallRecord),
+    Result(ResultRecord),
+    RunFinished(RunFinished),
+    Decision(Box<Decision>, oneshot::Sender<Result<(), StoreError>>),
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+impl Journal {
+    /// A journal over `store`. Starts the writer task, so it must be called
+    /// inside a tokio runtime.
+    pub fn new(store: Arc<dyn Store>, config: JournalConfig) -> Self {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            not_full: Condvar::new(),
+            wake: Notify::new(),
+            capacity: config.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY),
+            failed_runs: Mutex::new(HashSet::new()),
+            unreported_error: Mutex::new(None),
+        });
+        let writer = Writer {
+            shared: shared.clone(),
+            store: store.clone(),
+            config,
+            chains: HashMap::new(),
+            redacted_hashes: HashMap::new(),
+        };
+        tokio::spawn(writer.run());
+        Journal { shared, store }
+    }
+
+    /// Records that a run started. Does not wait for the store.
+    pub fn run_started(&self, run: RunRecord) {
+        let run_id = run.run_id.clone();
+        self.enqueue(run_id, Body::RunStarted(run));
+    }
+
+    /// Records a tool call. Does not wait for the store.
+    pub fn call(&self, call: CallRecord) {
+        let run_id = call.run_id.clone();
+        self.enqueue(run_id, Body::Call(call));
+    }
+
+    /// Records a call's result. Does not wait for the store.
+    pub fn result(&self, result: ResultRecord) {
+        let run_id = result.run_id.clone();
+        self.enqueue(run_id, Body::Result(result));
+    }
+
+    /// Records that a run ended. Does not wait for the store.
+    pub fn run_finished(&self, finished: RunFinished) {
+        let run_id = finished.run_id.clone();
+        self.enqueue(run_id, Body::RunFinished(finished));
+    }
+
+    /// Waits until every record queued before this call is stored. Reports a
+    /// store error that happened since the last flush.
+    pub async fn flush(&self) -> Result<(), JournalError> {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
+        match lock(&self.shared.unreported_error).take() {
+            Some(message) => Err(JournalError::failed(message)),
+            None => Ok(()),
+        }
+    }
+
+    /// Every stored entry of `run_id`, in order.
+    pub async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, JournalError> {
+        self.store
+            .entries(run_id)
+            .await
+            .map_err(|e| JournalError::failed(e.to_string()))
+    }
+
+    /// `Err(journal_error)` once the store has refused a record of `run_id`.
+    /// The run manager checks this before each dispatch: no audit, no action.
+    pub fn ensure_writable(&self, run_id: &str) -> Result<(), JournalError> {
+        if lock(&self.shared.failed_runs).contains(run_id) {
+            Err(JournalError::failed(format!(
+                "the journal could not store a record of run {run_id}"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn enqueue(&self, run_id: String, body: Body) {
+        let item = Item::Record {
+            run_id,
+            at_ms: now_ms(),
+            body,
+        };
+        self.push(item, true);
+    }
+
+    /// Adds `item`; a hot-path record waits while the queue is full.
+    fn push(&self, item: Item, counts: bool) {
+        let mut queue = lock(&self.shared.queue);
+        if counts {
+            while queue.records >= self.shared.capacity && !queue.closed {
+                queue = self
+                    .shared
+                    .not_full
+                    .wait(queue)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            queue.records += 1;
+        }
+        queue.items.push_back(item);
+        drop(queue);
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        lock(&self.shared.queue).closed = true;
+        self.shared.not_full.notify_all();
+        self.shared.wake.notify_one();
+    }
+}
+
+#[async_trait]
+impl DecisionLog for Journal {
+    async fn record(&self, decision: &Decision) -> Result<(), LogError> {
+        let (done, stored) = oneshot::channel();
+        let item = Item::Record {
+            run_id: decision.run_id.clone(),
+            at_ms: now_ms(),
+            body: Body::Decision(Box::new(decision.clone()), done),
+        };
+        self.push(item, false);
+        match stored.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(LogError::new(error.to_string())),
+            Err(_) => Err(LogError::new("the journal writer stopped")),
+        }
+    }
+}
+
+// --- the writer -------------------------------------------------------------------------
+
+struct Writer {
+    shared: Arc<Shared>,
+    store: Arc<dyn Store>,
+    config: JournalConfig,
+    /// Per run: the next index and the last hash, once known.
+    chains: HashMap<String, (u64, Option<String>)>,
+    /// Per run: the plain args hash of each redacted call, and what to store in
+    /// a decision about that call instead (the call's `args_mac`, if any).
+    redacted_hashes: HashMap<String, HashMap<String, Option<String>>>,
+}
+
+/// One run's entries in a batch, and the decisions waiting for them.
+struct Group {
+    run_id: String,
+    entries: Vec<Entry>,
+    waiting: Vec<oneshot::Sender<Result<(), StoreError>>>,
+}
+
+impl Writer {
+    async fn run(mut self) {
+        loop {
+            let next = {
+                let mut queue = lock(&self.shared.queue);
+                if queue.items.is_empty() {
+                    if queue.closed {
+                        return;
+                    }
+                    None
+                } else {
+                    queue.records = 0;
+                    Some(queue.items.drain(..).collect::<Vec<_>>())
+                }
+            };
+            // A push between the check above and this wait leaves a permit in
+            // `wake`, so it is not missed.
+            let Some(items) = next else {
+                self.shared.wake.notified().await;
+                continue;
+            };
+            self.shared.not_full.notify_all();
+
+            let mut segment = Vec::new();
+            for item in items {
+                match item {
+                    Item::Record {
+                        run_id,
+                        at_ms,
+                        body,
+                    } => segment.push((run_id, at_ms, body)),
+                    Item::Flush(done) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        let _ = done.send(());
+                    }
+                }
+            }
+            self.write(segment).await;
+        }
+    }
+
+    /// Builds and stores the entries of `records`, one append per run.
+    async fn write(&mut self, records: Vec<(String, u64, Body)>) {
+        let mut groups: Vec<Group> = Vec::new();
+        for (run_id, at_ms, body) in records {
+            if !self.chains.contains_key(&run_id) {
+                match self.store.entries(&run_id).await {
+                    Ok(entries) => {
+                        let state = entries
+                            .last()
+                            .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
+                        self.chains.insert(run_id.clone(), state);
+                    }
+                    Err(error) => {
+                        self.fail(&run_id, &error);
+                        if let Body::Decision(_, done) = body {
+                            let _ = done.send(Err(error));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let (kind, data, waiting) = self.entry_data(&run_id, at_ms, body);
+            let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
+            let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
+            self.chains
+                .insert(run_id.clone(), (index + 1, Some(hash.clone())));
+            let entry = Entry {
+                run_id: run_id.clone(),
+                index,
+                kind,
+                data,
+                prev_hash,
+                hash,
+            };
+            let position = groups.iter().position(|g| g.run_id == run_id);
+            let group = match position {
+                Some(position) => &mut groups[position],
+                None => {
+                    groups.push(Group {
+                        run_id: run_id.clone(),
+                        entries: Vec::new(),
+                        waiting: Vec::new(),
+                    });
+                    groups.last_mut().expect("just pushed")
+                }
+            };
+            group.entries.push(entry);
+            group.waiting.extend(waiting);
+        }
+
+        for group in groups {
+            let result = self.store.append(&group.entries).await;
+            if let Err(error) = &result {
+                // Not stored: the cached chain state is wrong now; reload it
+                // from the store next time.
+                self.chains.remove(&group.run_id);
+                self.fail(&group.run_id, error);
+            }
+            for done in group.waiting {
+                let _ = done.send(result.clone());
+            }
+        }
+    }
+
+    fn fail(&self, run_id: &str, error: &StoreError) {
+        lock(&self.shared.failed_runs).insert(run_id.to_owned());
+        lock(&self.shared.unreported_error).get_or_insert_with(|| error.to_string());
+    }
+
+    fn entry_data(
+        &mut self,
+        run_id: &str,
+        at_ms: u64,
+        body: Body,
+    ) -> (
+        EntryKind,
+        Value,
+        Option<oneshot::Sender<Result<(), StoreError>>>,
+    ) {
+        match body {
+            Body::RunStarted(run) => (
+                EntryKind::RunStarted,
+                json!({"language": run.language, "user": run.user, "at_ms": at_ms}),
+                None,
+            ),
+            Body::Call(call) => (EntryKind::Call, self.call_data(&call, at_ms), None),
+            Body::Decision(decision, done) => (
+                EntryKind::Decision,
+                self.decision_data(run_id, &decision, at_ms),
+                Some(done),
+            ),
+            Body::Result(result) => {
+                let canonical = canonical_json(&result.result);
+                (
+                    EntryKind::Result,
+                    json!({
+                        "sequence": result.sequence,
+                        "status": result.status.as_str(),
+                        "result_hash": hex_sha256(canonical.as_bytes()),
+                        "size": canonical.len(),
+                        "labels_added": result.labels_added,
+                        "duration_ms": result.duration_ms,
+                        "at_ms": at_ms,
+                    }),
+                    None,
+                )
+            }
+            Body::RunFinished(finished) => {
+                self.redacted_hashes.remove(run_id);
+                (
+                    EntryKind::RunFinished,
+                    json!({
+                        "state": finished.end.as_str(),
+                        "output_size": finished.output_size,
+                        "at_ms": at_ms,
+                    }),
+                    None,
+                )
+            }
+        }
+    }
+
+    fn call_data(&mut self, call: &CallRecord, at_ms: u64) -> Value {
+        let hash = args_hash(&call.arguments);
+        let (arguments, redacted) = redact(&call.arguments, &self.config.redact);
+        let mut data = Map::new();
+        data.insert("sequence".into(), json!(call.sequence));
+        data.insert("tool".into(), json!(call.tool));
+        data.insert("arguments".into(), arguments);
+        if redacted {
+            // Plain hashes of arguments with a low-entropy secret in them can
+            // be brute-forced; store keyed MACs instead (#35, answer 3).
+            data.insert("redacted".into(), json!(true));
+            let args_mac = self
+                .config
+                .mac_key
+                .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
+            if let Some(key) = self.config.mac_key {
+                let key_input = key_input(&call.run_id, call.sequence, &call.tool, &hash);
+                data.insert("args_mac".into(), json!(args_mac));
+                data.insert(
+                    "idempotency_key_mac".into(),
+                    json!(mac(&key, key_input.as_bytes())),
+                );
+            }
+            self.redacted_hashes
+                .entry(call.run_id.clone())
+                .or_default()
+                .insert(hash.to_string(), args_mac);
+        } else {
+            data.insert("args_hash".into(), json!(hash.to_string()));
+            data.insert(
+                "idempotency_key".into(),
+                json!(idempotency_key(
+                    &call.run_id,
+                    call.sequence,
+                    &call.tool,
+                    &hash
+                )),
+            );
+        }
+        data.insert("at_ms".into(), json!(at_ms));
+        Value::Object(data)
+    }
+
+    fn decision_data(&self, run_id: &str, decision: &Decision, at_ms: u64) -> Value {
+        let mut data = json!({
+            "decision_id": decision.id.to_string(),
+            "tool": decision.tool,
+            "caller": decision.caller.as_str(),
+            "verdict": decision.verdict.as_str(),
+            "code": decision.code,
+            "rules": decision.rules,
+            "reason": decision.reason,
+            "policy_hash": decision.policy_hash.to_string(),
+            "at_ms": at_ms,
+        });
+        let plain = decision.args_hash.to_string();
+        // A decision about a redacted call carries the call's MAC, never the
+        // plain hash of its arguments.
+        match self
+            .redacted_hashes
+            .get(run_id)
+            .and_then(|hashes| hashes.get(&plain))
+        {
+            Some(args_mac) => {
+                data["redacted"] = json!(true);
+                if let Some(args_mac) = args_mac {
+                    data["args_mac"] = json!(args_mac);
+                }
+            }
+            None => data["args_hash"] = json!(plain),
+        }
+        data
+    }
+}
+
+/// `arguments` with each path in `paths` replaced by `"[redacted]"`, and
+/// whether anything was replaced.
+fn redact(arguments: &Value, paths: &[Vec<String>]) -> (Value, bool) {
+    let mut out = arguments.clone();
+    let mut redacted = false;
+    for path in paths {
+        let Some((last, parents)) = path.split_last() else {
+            continue;
+        };
+        let mut node = Some(&mut out);
+        for part in parents {
+            node = node.and_then(|n| n.get_mut(part.as_str()));
+        }
+        if let Some(value) = node
+            .and_then(Value::as_object_mut)
+            .and_then(|map| map.get_mut(last.as_str()))
+        {
+            *value = json!(REDACTED);
+            redacted = true;
+        }
+    }
+    (out, redacted)
+}
+
+fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(bytes);
+    hex(&mac.finalize().into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use callgate_gate::{Call, Gate, Outcome, RunState};
+    use callgate_policy::{Policy, Rule, Verdict};
+
+    #[tokio::test]
+    async fn jrn_001_a_decision_about_a_redacted_call_stores_its_mac_not_the_plain_hash() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .redact(["args.password"])
+                .mac_key([3; 32]),
+        ));
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"user": "a", "password": "1234"});
+
+        journal.call(CallRecord::new("run_1", 1, "admin.login", args.clone()));
+        let outcome = gate
+            .check(
+                &Call::new("admin.login", args.clone()),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)));
+        journal.flush().await.expect("flush");
+
+        let entries = journal.entries("run_1").await.expect("entries");
+        let plain = args_hash(&args).to_string();
+        let text = format!("{entries:?}");
+        assert!(!text.contains(&plain), "the plain args hash was stored");
+        let call = &entries[0].data;
+        let decision = &entries[1].data;
+        assert_eq!(entries[1].kind, EntryKind::Decision);
+        assert_eq!(decision["redacted"], true);
+        assert_eq!(
+            decision["args_mac"], call["args_mac"],
+            "the decision binds the call"
+        );
+    }
+
+    #[test]
+    fn jrn_001_redaction_paths_that_do_not_match_change_nothing() {
+        let paths = vec![
+            vec!["password".to_owned()],
+            vec!["auth".to_owned(), "token".to_owned()],
+        ];
+        let args = json!({"user": "a", "auth": "not an object", "list": [{"password": 1}]});
+
+        let (out, redacted) = redact(&args, &paths);
+
+        assert_eq!(out, args);
+        assert!(!redacted);
+    }
+
+    #[test]
+    fn jrn_001_config_debug_hides_the_mac_key() {
+        let config = JournalConfig::default().mac_key([0xab; 32]);
+        let text = format!("{config:?}");
+        assert!(!text.contains("171") && !text.contains("ab, ab"), "{text}");
+        assert!(text.contains("<set>"), "{text}");
+    }
+}

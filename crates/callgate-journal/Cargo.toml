@@ -8,10 +8,15 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 callgate-gate.workspace = true
+hmac.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
-async-trait.workspace = true
 callgate-policy.workspace = true
 insta.workspace = true
 serde_json.workspace = true
