@@ -614,6 +614,67 @@ fn to_cel(value: &Json, depth: usize) -> Option<cel::Value> {
 mod tests {
     use super::*;
 
+    /// Whether an allow rule with `condition` allows a call with `args`.
+    fn allows(condition: &str, args: serde_json::Value) -> bool {
+        let policy =
+            Policy::new(vec![Rule::new("r", Verdict::Allow).when(condition)]).expect("valid");
+        policy.evaluate(&CallFacts::new("a.b", args)).verdict == Verdict::Allow
+    }
+
+    /// #31: `matches()` with a string-literal pattern, in both call forms.
+    #[test]
+    fn gat_002_matches_a_literal_pattern() {
+        let url = |u: &str| serde_json::json!({"url": u});
+        let shop = r#"args.url.matches("^https://([a-z]+\\.)?bikroybuddy\\.test/")"#;
+        assert!(allows(shop, url("https://shop.bikroybuddy.test/item/7")));
+        assert!(!allows(shop, url("https://evil.test/?u=bikroybuddy.test/")));
+        assert!(allows(
+            r#"matches(args.url, "^https://")"#,
+            url("https://a")
+        ));
+        assert!(!allows(
+            r#"matches(args.url, "^https://")"#,
+            url("http://a")
+        ));
+        // A subject that is not a string cannot match: the allow fails closed.
+        assert!(!allows(
+            r#"args.url.matches("7")"#,
+            serde_json::json!({"url": 7})
+        ));
+    }
+
+    /// #31: the pattern is a string literal compiled at load, within a size
+    /// and a nesting limit; anything else is a load error.
+    #[test]
+    fn gat_002_matches_needs_a_literal_pattern_that_compiles() {
+        let nested = format!(
+            r#"args.url.matches("{}a{}")"#,
+            "(".repeat(100),
+            ")".repeat(100)
+        );
+        let cases = [
+            (
+                r#"args.url.matches(args.pattern)"#.to_owned(),
+                "a string literal",
+            ),
+            (
+                r#"matches(args.url, "^a" + "b")"#.to_owned(),
+                "a string literal",
+            ),
+            (
+                r#"args.url.matches("(")"#.to_owned(),
+                "not a valid regular expression",
+            ),
+            (r#"args.url.matches("\\w{1000}{1000}")"#.to_owned(), "1 MiB"),
+            (nested, "not a valid regular expression"),
+        ];
+        for (condition, message) in cases {
+            let error = Policy::new(vec![Rule::new("r", Verdict::Allow).when(&condition)])
+                .expect_err(&condition);
+            assert!(error.message.contains(message), "{condition}: {error}");
+        }
+    }
+
     #[test]
     fn gat_002_run_calls_is_an_int() {
         // Negation is defined for int, not uint: on a uint the condition errors
