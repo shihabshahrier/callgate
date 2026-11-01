@@ -513,8 +513,9 @@ fn check_nesting(payload: &[u8]) -> Result<(), ProtocolError> {
 }
 
 fn malformed(error: serde_json::Error) -> ProtocolError {
-    let mut reason: String = error.to_string().chars().take(MAX_REASON_CHARS).collect();
-    if reason.len() < error.to_string().len() {
+    let full = error.to_string();
+    let mut reason: String = full.chars().take(MAX_REASON_CHARS).collect();
+    if reason.len() < full.len() {
         reason.push('…');
     }
     ProtocolError::Malformed { reason }

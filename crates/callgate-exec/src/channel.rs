@@ -70,11 +70,18 @@ impl From<io::Error> for ExecError {
 /// Frames are assembled from partial reads. A frame whose header claims more
 /// than the protocol allows is refused as soon as the header arrives, so the
 /// buffer never holds more than one maximum-size frame.
+///
+/// [`recv`](Self::recv) is cancel-safe: if its future is dropped (in a
+/// `select!` or a timeout), no byte that arrived is lost and none is invented,
+/// so the next `recv` continues the same stream.
 #[derive(Debug)]
 pub struct WorkerChannel<R, W> {
     reader: R,
     writer: W,
+    /// Bytes received and not yet decoded.
     buffer: Vec<u8>,
+    /// Where each read lands before it is appended to `buffer`.
+    chunk: Box<[u8]>,
 }
 
 impl<R, W> WorkerChannel<R, W>
@@ -89,6 +96,7 @@ where
             reader,
             writer,
             buffer: Vec::new(),
+            chunk: vec![0; READ_CHUNK].into_boxed_slice(),
         };
         let first = channel.recv().await?;
         check_ready(&first)?;
@@ -99,6 +107,9 @@ where
     }
 
     /// Sends one message and flushes it.
+    ///
+    /// Not cancel-safe: a `send` dropped part way can leave part of a frame
+    /// on the pipe, after which the worker must be stopped.
     pub async fn send(&mut self, message: &HostMessage) -> Result<(), ExecError> {
         let frame = message.encode()?;
         self.writer.write_all(&frame).await?;
@@ -113,17 +124,10 @@ where
                 self.buffer.drain(..used);
                 return Ok(message);
             }
-            let start = self.buffer.len();
-            self.buffer.resize(start + READ_CHUNK, 0);
-            let read = self.reader.read(&mut self.buffer[start..]).await;
-            let read = match read {
-                Ok(read) => read,
-                Err(error) => {
-                    self.buffer.truncate(start);
-                    return Err(error.into());
-                }
-            };
-            self.buffer.truncate(start + read);
+            // Read into the scratch chunk and append only what arrived: a
+            // cancelled read leaves `buffer` exactly as it was.
+            let read = self.reader.read(&mut self.chunk).await?;
+            self.buffer.extend_from_slice(&self.chunk[..read]);
             if read == 0 {
                 return Err(if self.buffer.is_empty() {
                     ExecError::Closed
@@ -134,5 +138,55 @@ where
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use callgate_proto::{Language, PROTOCOL_VERSION, Stream, WorkerMessage};
+    use tokio::io::AsyncWriteExt;
+
+    use super::WorkerChannel;
+
+    /// A `recv` dropped while a frame is half received loses nothing and adds
+    /// nothing: the next `recv` returns that frame whole.
+    #[tokio::test]
+    async fn exe_001_recv_is_cancel_safe() {
+        let (host, mut worker) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(host);
+        let ready = WorkerMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            engines: vec![Language::Python],
+        };
+        worker
+            .write_all(&ready.encode().expect("encode"))
+            .await
+            .expect("write");
+        let (mut channel, _) = WorkerChannel::handshake(read, write)
+            .await
+            .expect("handshake");
+
+        let log = WorkerMessage::Log {
+            stream: Stream::Stdout,
+            chunk: "hello".into(),
+        };
+        let frame = log.encode().expect("encode");
+        let (head, tail) = frame.split_at(frame.len() / 2);
+        worker.write_all(head).await.expect("write");
+        // `recv` takes the head, then waits for the rest; the timeout drops it.
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), channel.recv()).await;
+        assert!(
+            cancelled.is_err(),
+            "recv returned before the frame was whole"
+        );
+
+        worker.write_all(tail).await.expect("write");
+        let received = tokio::time::timeout(Duration::from_secs(10), channel.recv())
+            .await
+            .expect("no hang")
+            .expect("the frame, whole");
+        assert_eq!(received, log);
     }
 }
