@@ -21,6 +21,10 @@ doc = false
 [dependencies]
 callgate.workspace = true
 clap.workspace = true
+# `secrets list --json`.
+serde_json.workspace = true
+# The runtime the secret stores' async operations run on.
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true
