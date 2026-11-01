@@ -77,10 +77,15 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 
 ### Result normalization (TYP-003)
 
-1. Prefer `structuredContent` when present and valid against `outputSchema`.
-2. Otherwise, if the only content is text that parses as JSON, return the parsed value.
-3. Otherwise return text (and images as references, never inline bytes).
-4. `isError: true` becomes a `ToolError` exception in the script, and an error result for `call_tool`.
+1. `isError: true` becomes a `ToolError` exception in the script, and an error result for `call_tool`. It wins over everything below. The message is the text blocks joined with `\n`, cut at 2,000 characters with a truncation marker (after redaction, CRD-003).
+2. Otherwise, prefer `structuredContent` when it is present and valid against `outputSchema`, or when the tool has no output schema.
+   - The schema is compiled with `jsonschema`, which fetches no remote or file `$ref` (ADR-012) and checks `pattern` with the linear-time `regex` engine.
+   - A schema that does not compile vouches for nothing.
+3. Otherwise, if the only content is one text block holding a JSON object or array (surrounding whitespace allowed), return the parsed value. Scalars (`42`, `true`, `"x"`), text with anything after the JSON, and JSON nested deeper than the parser's limit stay text.
+4. Otherwise:
+   - no content is `null`;
+   - text blocks join with `\n`;
+   - a mix of kinds becomes a list of parts. Images, audio and binary resources are described as `{type, mime_type, size, sha256}`; their bytes are never passed on in Phase 1. Text resources keep `uri`, `mime_type` and `text`, and resource links keep `uri` and `name`.
 
 ### Search (DIS-001)
 
