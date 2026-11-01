@@ -18,7 +18,8 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, callgate, check_fixture, fixture_dir, run,
+    assert_invalid, assert_mentions, assert_valid, callgate, check_fixture, fixture_dir,
+    names_position, run,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -317,6 +318,133 @@ fn dx_001_check_missing_file_is_error() {
 
     // No snapshot: the operating system's error text differs by platform.
     assert_invalid(&result, "missing.toml", None);
+}
+
+#[test]
+fn dx_001_check_never_repeats_credentials_or_bad_values() {
+    // A credential pasted into the wrong place must not end up in terminal or CI logs.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        r#"version = 1
+
+[server.a]
+url = "https://alice:CANARY-url-password@mcp.example/mcp"
+
+[server.b]
+url  = "https://mcp.example/mcp"
+auth = 424242424242
+
+[server.c]
+command = "c"
+args    = "--token=CANARY-args-token"
+"#,
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", Some(4));
+    assert!(
+        names_position(&result.stderr, "callgate.toml", 8),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        names_position(&result.stderr, "callgate.toml", 12),
+        "{}",
+        result.stderr
+    );
+    for secret in ["CANARY", "alice", "424242424242"] {
+        assert!(
+            !result.stderr.contains(secret),
+            "stderr repeats {secret:?}:\n{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn dx_001_check_reports_every_error_in_file_order() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\nbogus = 1\n\n[server.a]\ncommand = \"a\"\nfoo = 1\n\n[[rule]]\nid = \"r\"\nverdict = \"nope\"\n",
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", Some(2));
+    let lines: Vec<u32> = [2, 6, 10]
+        .into_iter()
+        .filter(|line| names_position(&result.stderr, "callgate.toml", *line))
+        .collect();
+    assert_eq!(
+        lines,
+        [2, 6, 10],
+        "every error is reported:\n{}",
+        result.stderr
+    );
+    let at = |line: u32| {
+        result
+            .stderr
+            .find(&format!("callgate.toml:{line}:"))
+            .expect("position")
+    };
+    assert!(
+        at(2) < at(6) && at(6) < at(10),
+        "in file order:\n{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_positions_are_right_with_crlf_line_endings() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\r\n\r\n[server.github]\r\ncommand = \"x\"\r\narg = []\r\n",
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert!(
+        result.stderr.contains("callgate.toml:5:1:"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_deep_nesting_is_an_error_not_a_crash() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let depth = 200_000; // 400 kB: under the size limit
+    write(
+        dir.path(),
+        "callgate.toml",
+        format!(
+            "version = 1\nx = {}{}\n",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        ),
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", Some(2));
+}
+
+#[test]
+fn dx_001_check_directory_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    std::fs::create_dir(dir.path().join("callgate.toml")).expect("create a directory");
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", None);
 }
 
 // --- usage and help ---------------------------------------------------------------------
