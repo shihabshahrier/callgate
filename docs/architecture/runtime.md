@@ -116,7 +116,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Wall time per run | 30 s (excluding time waiting for approval) | Host kills the worker |
 | CPU time | 30 s | `RLIMIT_CPU` (Linux); wall time elsewhere |
 | Memory | 256 MiB | Monty allocator limit and `RLIMIT_AS` |
-| Tool calls per run | 100 | Host |
+| Tool calls per run | 100 | Host (the gate's `[limits] calls_per_run`) |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
 | Message size on the protocol | 8 MB | Host parser |
 | Recursion depth | 1,000 | Monty |
