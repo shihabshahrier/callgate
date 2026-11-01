@@ -6,6 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+# Published once it has content (#6).
+publish = false
+
+[dependencies]
+base64.workspace = true
+schemars.workspace = true
+serde.workspace = true
+# Exact numbers: floats decode to the f64 they were encoded from, and
+# integers of any size keep their digits (data.md, "Canonical arguments").
+serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip"] }
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

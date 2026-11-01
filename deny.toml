@@ -18,6 +18,13 @@ allow = [
     # unicode-ident (via proc-macro2, so every proc-macro crate) is
     # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
     "Unicode-3.0",
+    # TLS for HTTP servers (CON-001): rustls-webpki and untrusted are ISC, and
+    # aws-lc-rs / aws-lc-sys (rustls's crypto provider, decisions.md) combine ISC
+    # with Apache-2.0, MIT and BSD-3-Clause. ISC is a permissive OSI license.
+    "ISC",
+    # webpki-root-certs (Mozilla's root certificates, as data) via
+    # rustls-platform-verifier; a permissive data license.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
