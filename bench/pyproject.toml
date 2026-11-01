@@ -4,7 +4,9 @@ version = "0.0.0"
 description = "callgate-bench: benchmark harness for code mode with a gate (BEN-001)"
 license = "Apache-2.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "jsonschema>=4.25",
+]
 
 [project.scripts]
 bench = "callgate_bench.cli:main"
