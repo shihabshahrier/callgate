@@ -10,8 +10,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  # No nightly schedule while the repository is private: Actions minutes are
-  # limited. macOS and Windows run only when dispatched by hand.
+  # Linux jobs run on the self-hosted runner on the dev box (label letx-devbox,
+  # user ghrunner, firewalled from the metadata service and local services).
+  # Dependabot pull requests never run there: a dependency's build script would
+  # run on the box. No schedule; macOS and Windows run only when dispatched.
   workflow_dispatch:
 
 permissions: {}
@@ -28,9 +30,9 @@ env:
 
 jobs:
   fmt:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: fmt
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -43,9 +45,9 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: clippy
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -62,14 +64,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: test (${{ matrix.os }})
     # macOS and Windows only on main and nightly while the repository is private.
     strategy:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON('["self-hosted", "letx-devbox"]') || matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -117,9 +119,9 @@ jobs:
           retention-days: 14
 
   deny:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: cargo-deny
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -136,9 +138,9 @@ jobs:
       - run: cargo deny --locked check
 
   bench:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: bench
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -162,9 +164,9 @@ jobs:
         run: uvx ruff@0.14.0 check bench
 
   zizmor:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: zizmor
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -182,8 +184,8 @@ jobs:
   dco:
     name: dco
     # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
-    if: (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: ubuntu-24.04
+    if: (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -206,8 +208,8 @@ jobs:
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
     name: changelog
-    if: (github.event_name == 'pull_request' || github.event_name == 'push') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: ubuntu-24.04
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 15
     permissions:
       contents: read

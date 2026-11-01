@@ -107,7 +107,7 @@ debug = false
 
 The repository is private until launch, so Actions minutes are limited (the free plan's quota counts macOS minutes 10× and Windows 2×, and every job is rounded up to a whole minute). The quota ran out on 2026-11-02, so until launch:
 
-- `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only.
+- `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only, on the **self-hosted runner on the dev box** (label `letx-devbox`), which uses no Actions minutes. The runner runs as the unprivileged user `ghrunner` (no sudo, not in the `docker` group, no access to `/home/ubuntu`), and a firewall (`ghrunner-firewall.service`) blocks it from the instance metadata service (the box's AWS role) and from the box's local services (other projects' databases, Redis, sccache, SSH, remote desktop). Its systemd units are capped at 4 CPUs and 12 GB at low priority. Dependabot pull requests never run on it (a dependency's build script would execute on the box); the tester runs their checks by hand.
 - macOS and Windows test runs, the packaging build and the fuzz workflow run only when dispatched by hand.
 - The dev box runs the same checks locally (`cargo xtask ci`), nightly fuzzing and the macOS-independent heavy suites; a pull request's evidence of green checks may be a `cargo xtask ci` run on the box, posted on the pull request with its commit, when GitHub Actions cannot run.
 
