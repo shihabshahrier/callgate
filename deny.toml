@@ -18,6 +18,9 @@ allow = [
     # unicode-ident (via proc-macro2, so every proc-macro crate) is
     # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
     "Unicode-3.0",
+    # foldhash (hashbrown's default hasher, via sqlx-core 0.9) is Zlib, a permissive
+    # OSI license. Needs the architect's approval (JRN-001, #58).
+    "Zlib",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
@@ -33,6 +36,15 @@ skip = [
     # rmcp, axum and hyper) are the newest releases and still use syn 2; the rest
     # of the tree uses syn 3. Both are proc-macros, so syn never ships in a binary.
     { crate = "syn@2", reason = "rstest_macros 0.28 and tracing-attributes 0.1.31 have no syn 3 release yet" },
+    # sqlx-core 0.9 (the SQLite journal store, JRN-001) still uses the previous
+    # RustCrypto and base64 releases; we use the current ones (ADR-016).
+    { crate = "sha2@0.10", reason = "sqlx-core 0.9 uses sha2 0.10; callgate uses 0.11 (ADR-016)" },
+    { crate = "digest@0.10", reason = "via sha2 0.10 in sqlx-core 0.9" },
+    { crate = "block-buffer@0.10", reason = "via sha2 0.10 in sqlx-core 0.9" },
+    { crate = "crypto-common@0.1", reason = "via sha2 0.10 in sqlx-core 0.9" },
+    { crate = "cpufeatures@0.2", reason = "via sha2 0.10 in sqlx-core 0.9" },
+    { crate = "base64@0.22", reason = "sqlx-core 0.9 uses base64 0.22; callgate uses 0.23" },
+    { crate = "hashbrown@0.16", reason = "sqlx-core 0.9 and hashlink 0.11 use hashbrown 0.16; the rest of the tree uses 0.17" },
 ]
 wildcards = "deny"
 
