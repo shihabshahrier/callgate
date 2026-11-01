@@ -1,0 +1,10 @@
+# Invalid: a conditional [[label]] entry (with `when`) must add at least one label.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[label]]
+tools = ["github.get_issue"]
+when  = 'args.owner == "acme"'
+add   = []

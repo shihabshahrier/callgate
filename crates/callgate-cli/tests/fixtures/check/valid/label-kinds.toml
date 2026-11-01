@@ -1,0 +1,21 @@
+# Custom labels declared as sources or sinks (gate.md); each one is used.
+version = 1
+
+[server.shop]
+command = "shop-mcp-server"
+
+[label_kinds]
+sources = ["customer_message", "finance"]
+sinks   = ["notify", "bulk"]
+
+[[label]]
+tools = ["shop.inbox_read_conversation"]
+add   = ["untrusted", "customer_message"]
+
+[[label]]
+tools = ["shop.orders_list"]
+add   = ["private", "finance"]
+
+[[label]]
+tools = ["shop.campaign_send"]
+add   = ["egress", "bulk"]

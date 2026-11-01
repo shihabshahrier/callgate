@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-builtin.toml:8:12: error: `untrusted` in `sources` in [label_kinds] is a built-in label
+  hint: declare only custom labels; the built-in ones already have a kind

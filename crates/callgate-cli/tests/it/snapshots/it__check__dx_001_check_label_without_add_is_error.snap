@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-without-add.toml:7:1: error: [[label]] number 1 has no `add`
+  hint: add `add = ["label"]`, the labels these tools get

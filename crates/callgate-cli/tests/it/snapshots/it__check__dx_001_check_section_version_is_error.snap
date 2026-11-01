@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+policy-version.toml:8:1: error: unknown key `version` in [policy]
+  hint: the file has one `version`, at the top level; sections have none

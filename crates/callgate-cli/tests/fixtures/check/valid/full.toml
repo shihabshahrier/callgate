@@ -1,0 +1,61 @@
+version = 1
+
+[server.github]
+command  = "github-mcp-server"
+args     = ["stdio"]
+env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+
+[server.linear]
+url      = "https://mcp.linear.app/mcp"
+auth     = "oauth"                                       # per-user tokens (CRD-004)
+
+[server.shop]                                            # BikroyBuddy's tools
+url               = "https://bikroybuddy.example/mcp"
+auth              = "secret:bikroybuddy-agent"
+trust_annotations = false
+
+[expose]
+mode   = "code"            # code | passthrough | hybrid
+direct = ["linear.get_issue"]
+
+[execute]
+language = "python"
+tier     = "auto"          # auto | 0 | 1 | 2
+limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
+
+# Operator labels (gate.md). An entry without `when` sets a tool's labels;
+# an entry with `when` adds labels when the condition holds.
+[[label]]
+tools = ["github.get_issue", "shop.inbox_read_conversation"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["github.create_pull_request"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["shop.crm_get_customer", "shop.orders_list"]
+add   = ["private"]
+
+[[label]]
+tools = ["shop.inbox_send_reply", "shop.campaign_send"]
+add   = ["egress"]
+
+[[label]]
+tools = ["shop.orders_refund"]
+add   = ["write", "destructive"]
+
+[policy]
+presets = ["no-trifecta"]
+# [[rule]] entries: see gate.md
+
+[approvals]
+channels = ["mcp", "terminal"]
+timeout  = "10m"
+
+[journal]
+store  = "sqlite:~/.local/share/callgate/journal.db"
+redact = ["args.password", "args.token"]
+
+[telemetry]
+otlp_endpoint = ""          # off unless set

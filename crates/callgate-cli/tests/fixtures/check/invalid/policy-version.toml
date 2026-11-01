@@ -1,0 +1,9 @@
+# Invalid: sections carry no version of their own; the file has one at the top.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[policy]
+version = 1
+presets = ["no-trifecta"]

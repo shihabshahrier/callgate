@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+rule-without-verdict.toml:7:1: error: [[rule]] `read-anything` has no `verdict`
+  hint: add a `verdict`: one of `allow`, `ask`, `deny`

@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-bad-name.toml:8:12: error: invalid label name `Finance` in `sources` in [label_kinds]
+  hint: a label name starts with a lowercase letter, then up to 31 lowercase letters, digits, `_` or `-`

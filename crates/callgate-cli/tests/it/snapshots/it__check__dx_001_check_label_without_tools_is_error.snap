@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-without-tools.toml:7:1: error: [[label]] number 1 has no `tools`
+  hint: add `tools = ["server.tool"]`, the tools these labels apply to
