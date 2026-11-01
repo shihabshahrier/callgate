@@ -287,12 +287,37 @@ fn dx_001_check_label_without_tools_is_error() {
 }
 
 #[test]
-fn dx_001_check_label_empty_add_is_error() {
-    let result = check_fixture("invalid", "label-empty-add.toml");
+fn dx_001_check_label_empty_add_without_when_means_no_labels() {
+    // #10 third addendum: an unconditional entry may say "this tool has no labels".
+    let result = check_text(&config_with(
+        "[[label]]\ntools = [\"github.get_issue\"]\nadd   = []\n",
+    ));
 
-    assert_invalid(&result, "label-empty-add.toml", Some(9));
-    assert_mentions(&result.stderr, &["add"]);
+    assert_valid(&result, "callgate.toml");
+}
+
+#[test]
+fn dx_001_check_label_empty_add_with_when_is_error() {
+    let result = check_fixture("invalid", "label-empty-add-with-when.toml");
+
+    assert_invalid(&result, "label-empty-add-with-when.toml", Some(10));
+    assert_mentions(&result.stderr, &["add", "when"]);
+    // Says that a conditional entry must add at least one label.
+    let message = result.stderr.to_lowercase();
+    assert!(
+        message.contains("at least one") || message.contains("non-empty"),
+        "{}",
+        result.stderr
+    );
     insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_empty_add_without_when_still_needs_tools() {
+    let result = check_text(&config_with("[[label]]\nadd = []\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(6));
+    assert_mentions(&result.stderr, &["tools"]);
 }
 
 #[test]

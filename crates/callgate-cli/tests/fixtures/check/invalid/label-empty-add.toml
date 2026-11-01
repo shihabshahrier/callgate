@@ -1,9 +1,0 @@
-# Invalid: `add` must name at least one label.
-version = 1
-
-[server.github]
-command = "github-mcp-server"
-
-[[label]]
-tools = ["github.get_issue"]
-add   = []

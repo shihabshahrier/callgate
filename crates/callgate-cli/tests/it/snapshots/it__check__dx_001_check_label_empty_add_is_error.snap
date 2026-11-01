@@ -1,6 +1,0 @@
----
-source: crates/callgate-cli/tests/it/check.rs
-expression: result.stderr
----
-label-empty-add.toml:9:9: error: `add` in [[label]] number 1 is empty
-  hint: name at least one label
