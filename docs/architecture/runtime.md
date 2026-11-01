@@ -74,6 +74,34 @@ Monty does not support class inheritance, metaclasses, `@property`/`@classmethod
 
 Before running, the script is checked with `monty-type-checking` (which embeds Astral's `ty`) against the generated `.pyi` stubs for the tools in the catalog. Errors return to the model with line numbers and the expected signature, and no tool call is made. The checker is not `Sync`, so each run-manager task keeps its own instance. Observed (inferred) types never cause a type error; they only add hints.
 
+## Executor interface (EXE-001)
+
+```rust
+// Return-position `impl Future + Send`, so callers can spawn runs on the multi-thread runtime.
+// Implementations may still be written with `async fn`.
+pub trait Executor: Send + Sync {
+    fn run<H: ToolHost>(&self, request: RunRequest, host: &H)
+        -> impl Future<Output = Result<RunOutcome, ExecError>> + Send;
+}
+pub trait ToolHost: Send + Sync {
+    // Called concurrently for parallel calls (EXE-006); seq is assigned by the executor in request order.
+    // `tool` is the namespaced `server.tool`, after the executor maps stub identifiers back to server
+    // and tool names (interface.md, "Naming").
+    fn call(&self, seq: u64, tool: &str, arguments: Map<String, Value>, position: Position)
+        -> impl Future<Output = ToolOutcome> + Send;
+    fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
+}
+#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub limits, pub seed, pub clock_start }
+#[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
+#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, stats } } // Phase 2 adds Suspended
+```
+
+`ToolOutcome` (host side) is distinct from the wire's `callgate_proto::CallOutcome`. The executor maps a `ModelError` to the wire's `CallErrorKind`: codes `denied` and `approval_unavailable` → `denied`; a downstream tool error (`isError`) → `tool_error`; `timeout` → `timeout`; everything else → `tool_error` with the error's rendered message. The worker only ever sees wire kinds.
+
+Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
+
+The executor enforces wall time, memory, CPU and output size; the gate enforces the number of calls (`[limits] calls_per_run`), and the host returns a `ModelError` past it. Time and randomness come from the host (`clock_start`, `seed`) so a script replays identically (ADR-008).
+
 ## Worker pool
 
 - One pool per tier per replica, pre-warmed to a configurable size (default: number of CPUs).

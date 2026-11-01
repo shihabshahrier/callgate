@@ -109,7 +109,20 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 | `conv.seen(label)` | bool | Conversation taint contains the label |
 | `user.id`, `user.groups` | string, list | Caller identity (team mode) |
 
-No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable.
+No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
+
+Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`, `uint`, `double`, `string`, `bool`, `type`, `dyn`), and `matches()`.
+- **`matches()`** (`s.matches("p")` or `matches(s, "p")`) takes a **string-literal** pattern in the syntax of Rust's `regex` crate. Matching is linear time, with no backtracking, so no ReDoS.
+- Each pattern is compiled once, when the policy loads. It must compile to at most 1 MiB and nest at most 64 deep.
+- A pattern that is not a literal, or does not compile, is a load error.
+- Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
+- **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
+  - Taint is `run.seen()` and `conv.seen()`.
+  - Labels are `tool.sources` and `tool.sinks`, or `tool` used other than as `tool.name` or `tool.server`.
+  - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each such rule.
+  - A label condition evaluates normally once the call gives its labels.
+
+`callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
 
 ## How a decision is made
 
@@ -309,7 +322,7 @@ pub enum Outcome {
 }
 
 /// Proof that the gate allowed this exact call. Not Clone; cannot be built outside this crate.
-pub struct Permit { decision: DecisionId, run: RunId, args_hash: ArgsHash, _private: () }
+pub struct Permit { decision: DecisionId, run: RunId, tool: ToolName, args_hash: ArgsHash, _private: () }
 ```
 
 The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.

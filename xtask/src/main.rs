@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod changelog;
 mod package;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -18,6 +19,12 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  changelog --check [--base <rev>]       validate the changelog.d/ fragments; with --base,
+                                         also fail when crates/ changed since <rev> and no
+                                         fragment was added
+  changelog --release [--date <date>]    move the fragments into CHANGELOG.md under the
+                                         workspace version (date YYYY-MM-DD, default today
+                                         in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
   package --check                        build and validate the crates.io, PyPI and npm
@@ -30,6 +37,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["changelog", "--check"] => changelog::check(&workspace_root(), None),
+        ["changelog", "--check", "--base", base] => changelog::check(&workspace_root(), Some(base)),
+        ["changelog", "--release"] => changelog::release(&workspace_root(), None),
+        ["changelog", "--release", "--date", date] => {
+            changelog::release(&workspace_root(), Some(date))
+        }
         ["disk"] => disk(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
         ["version"] => {
