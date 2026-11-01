@@ -7,8 +7,8 @@
 //! is limited to [`MAX_CONFIG_BYTES`], and every problem is reported with its
 //! position, the key it concerns and, where one exists, a hint.
 
-use std::collections::HashSet;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ use toml::de::{DeTable, DeValue};
 /// Largest config file accepted, in bytes (1 MiB).
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
+/// Most files a config may include.
+pub const MAX_INCLUDES: usize = 32;
+
 /// The only config format version so far.
 pub const CONFIG_VERSION: i64 = 1;
 
@@ -27,6 +30,7 @@ pub const VERDICTS: &[&str] = &["allow", "ask", "deny"];
 
 const TOP_LEVEL_KEYS: &[&str] = &[
     "version",
+    "include",
     "server",
     "expose",
     "execute",
@@ -47,6 +51,8 @@ const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_
 const POLICY_KEYS: &[&str] = &["presets"];
 const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
 const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
+/// What an included file may contain (interface.md, "Included files").
+const INCLUDED_KEYS: &[&str] = &["label", "label_kinds", "rule"];
 const TAINT_KEYS: &[&str] = &["conversation_ttl"];
 
 /// Bounds of `[taint] conversation_ttl`, in seconds (1 minute to 30 days).
@@ -103,17 +109,58 @@ pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Validates the config file `main`, given its contents.
+/// Validates the config file `main`, given its contents, and the files it
+/// includes (read with [`read_config`]).
 ///
 /// Returns every problem found, ordered by file and position, or a summary of
 /// a valid config.
 pub fn check(main: &Path, bytes: &[u8]) -> Result<Summary, Vec<Diagnostic>> {
-    let _ = main;
+    check_with(main, bytes, &mut |path: &Path| read_config(path))
+}
+
+/// [`check`], reading included files with `read`, which should read no more
+/// than [`MAX_CONFIG_BYTES`] + 1 bytes.
+pub fn check_with(
+    main: &Path,
+    bytes: &[u8],
+    read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Result<Summary, Vec<Diagnostic>> {
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
+    let mut checker = Checker::new(source, main.display().to_string());
 
-    let mut checker = Checker::new(source, None);
-    let summary = checker.root(root.get_ref());
+    let included = checker.includes(root.get_ref(), main, read);
+    let mut parsed = Vec::new();
+    for (order, path, text) in &included {
+        match DeTable::parse(text) {
+            Ok(table) => parsed.push((*order, path, text, table)),
+            Err(err) => {
+                let mut diagnostic = syntax_error(text, &err);
+                diagnostic.file = Some(path.clone());
+                checker.push(*order, diagnostic);
+            }
+        }
+    }
+
+    // Custom labels may be declared in any file and used in any other, so
+    // every [label_kinds] is read before any [[label]].
+    if let Some(kinds) = root.get_ref().get("label_kinds") {
+        checker.label_kinds(kinds);
+    }
+    for (order, path, text, table) in &parsed {
+        checker.enter(text, Some((*path).clone()), *order);
+        if let Some(kinds) = table.get_ref().get("label_kinds") {
+            checker.label_kinds(kinds);
+        }
+    }
+
+    // Then every file in include order, after the main file.
+    checker.enter(source, None, 0);
+    let mut summary = checker.root(root.get_ref());
+    for (order, path, text, table) in &parsed {
+        checker.enter(text, Some((*path).clone()), *order);
+        summary.rules += checker.included_file(table.get_ref());
+    }
     checker.finish().map(|()| summary)
 }
 
@@ -178,23 +225,56 @@ fn syntax_error(source: &str, err: &toml::de::Error) -> Diagnostic {
 
 type Value<'i> = Spanned<DeValue<'i>>;
 
-struct Checker<'s> {
+struct Checker {
     /// The file being checked: its text, and `None` for the main file.
-    source: &'s str,
+    source: String,
     file: Option<PathBuf>,
-    /// How many files came before this one, to order diagnostics by file.
+    /// The main file's path as given, for messages that point into it.
+    main_name: String,
+    /// The file's place: 0 for the main file, then include order.
     order: usize,
     diagnostics: Vec<(usize, Diagnostic)>,
+    /// State merged across files: where each rule id is first defined.
+    rule_ids: HashMap<String, String>,
+    /// Each declared custom label: its kind, its file and where it is declared.
+    label_kinds: HashMap<String, (&'static str, Option<PathBuf>, String)>,
+    /// Each tool pattern given labels by an entry without `when`, and where.
+    operator_labels: HashMap<String, String>,
 }
 
-impl<'s> Checker<'s> {
-    fn new(source: &'s str, file: Option<PathBuf>) -> Self {
+impl Checker {
+    fn new(main_source: &str, main_name: String) -> Self {
         Self {
-            source,
-            file,
+            source: main_source.to_owned(),
+            file: None,
+            main_name,
             order: 0,
             diagnostics: Vec::new(),
+            rule_ids: HashMap::new(),
+            label_kinds: HashMap::new(),
+            operator_labels: HashMap::new(),
         }
+    }
+
+    /// Continues in another file (`None` for the main file).
+    fn enter(&mut self, source: &str, file: Option<PathBuf>, order: usize) {
+        source.clone_into(&mut self.source);
+        self.file = file;
+        self.order = order;
+    }
+
+    fn push(&mut self, order: usize, diagnostic: Diagnostic) {
+        self.diagnostics.push((order, diagnostic));
+    }
+
+    /// `file:line:column` of `span` in the current file, for messages.
+    fn location(&self, span: &Range<usize>) -> String {
+        let at = position(self.source.as_bytes(), span.start);
+        let name = match &self.file {
+            Some(file) => file.display().to_string(),
+            None => self.main_name.clone(),
+        };
+        format!("{name}:{}:{}", at.line, at.column)
     }
 
     /// The diagnostics in file order, then by position.
@@ -216,6 +296,115 @@ impl<'s> Checker<'s> {
             hint,
         };
         self.diagnostics.push((self.order, diagnostic));
+    }
+
+    /// Reads the files the main file includes, in order, as `(order, path,
+    /// text)`. Problems with the list itself are reported in the main file.
+    fn includes(
+        &mut self,
+        root: &DeTable<'_>,
+        main: &Path,
+        read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
+    ) -> Vec<(usize, PathBuf, String)> {
+        let mut loaded = Vec::new();
+        let Some(value) = root.get("include") else {
+            return loaded;
+        };
+        let Some(items) = self.array_of(value, "`include`", "an array of paths") else {
+            return loaded;
+        };
+        if items.len() > MAX_INCLUDES {
+            self.error(
+                Some(value.span()),
+                format!(
+                    "`include` lists {} files; at most {MAX_INCLUDES} are allowed",
+                    items.len()
+                ),
+                Some("merge some of the included files".into()),
+            );
+        }
+        let base = main.parent().unwrap_or(Path::new(""));
+        let main_identity = fs::canonicalize(main).ok();
+        let mut seen = HashSet::new();
+        for (index, item) in items.iter().take(MAX_INCLUDES).enumerate() {
+            let Some(entry) = self.string(item, "each entry of `include`") else {
+                continue;
+            };
+            if entry.is_empty() {
+                self.error(
+                    Some(item.span()),
+                    "an entry of `include` is empty".into(),
+                    None,
+                );
+                continue;
+            }
+            let path = base.join(entry);
+            let shown = path.display().to_string();
+            // Two spellings of one file (`a.toml`, `./a.toml`) are the same file.
+            let identity = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if main_identity.as_ref() == Some(&identity) {
+                self.error(
+                    Some(item.span()),
+                    format!("`include` lists the main file itself (`{shown}`)"),
+                    Some("included files hold only [[label]], [label_kinds] and [[rule]]".into()),
+                );
+                continue;
+            }
+            if !seen.insert(identity) {
+                self.error(
+                    Some(item.span()),
+                    format!("`{shown}` is included more than once"),
+                    Some("list each file once".into()),
+                );
+                continue;
+            }
+            let bytes = match read(&path) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.error(
+                        Some(item.span()),
+                        format!("cannot read the included file `{shown}`: {err}"),
+                        None,
+                    );
+                    continue;
+                }
+            };
+            let order = index + 1;
+            if bytes.is_empty() {
+                loaded.push((order, path, String::new()));
+                continue;
+            }
+            match decode(&bytes) {
+                Ok(text) => loaded.push((order, path, text.to_owned())),
+                Err(mut diagnostic) => {
+                    diagnostic.file = Some(path);
+                    self.push(order, diagnostic);
+                }
+            }
+        }
+        loaded
+    }
+
+    /// An included file: only [[label]], [label_kinds] (read earlier) and
+    /// [[rule]]. Returns its number of rules.
+    fn included_file(&mut self, root: &DeTable<'_>) -> usize {
+        for key in root.keys() {
+            if !INCLUDED_KEYS.contains(&key.get_ref().as_ref()) {
+                self.error(
+                    Some(key.span()),
+                    format!("`{}` is not allowed in an included file", key.get_ref()),
+                    Some(
+                        "an included file contains only [[label]], [label_kinds] and [[rule]]; \
+                         `version`, `include`, servers and settings belong in the main file"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        if let Some(value) = root.get("label") {
+            self.labels(value);
+        }
+        root.get("rule").map_or(0, |value| self.rules(value))
     }
 
     fn root(&mut self, root: &DeTable<'_>) -> Summary {
@@ -251,12 +440,8 @@ impl<'s> Checker<'s> {
         if let Some(value) = root.get("execute") {
             self.execute(value);
         }
-        let declared = root
-            .get("label_kinds")
-            .map(|value| self.label_kinds(value))
-            .unwrap_or_default();
         if let Some(value) = root.get("label") {
-            self.labels(value, &declared);
+            self.labels(value);
         }
         if let Some(value) = root.get("policy")
             && let Some(table) = self.table(value, "`policy`")
@@ -486,7 +671,7 @@ impl<'s> Checker<'s> {
 
     /// `[[label]]` entries (gate.md, "Where labels come from"): `tools` and `add`
     /// are required, `when` is an optional condition that `check` does not evaluate.
-    fn labels(&mut self, value: &Value<'_>, declared: &HashSet<String>) {
+    fn labels(&mut self, value: &Value<'_>) {
         if value.get_ref().is_table() {
             self.error(
                 Some(value.span()),
@@ -519,6 +704,9 @@ impl<'s> Checker<'s> {
                     let what = format!("`tools` in {ctx}");
                     self.non_empty(tools, &what, "name at least one tool pattern");
                     self.tool_patterns(tools, &what);
+                    if !table.contains_key("when") {
+                        self.operator_label_patterns(tools);
+                    }
                 }
             }
             match table.get("add") {
@@ -548,7 +736,8 @@ impl<'s> Checker<'s> {
                         );
                     }
                     for (label, span) in self.label_names(add, &what) {
-                        if !BUILT_IN_LABELS.contains(&label.as_str()) && !declared.contains(&label)
+                        if !BUILT_IN_LABELS.contains(&label.as_str())
+                            && !self.label_kinds.contains_key(&label)
                         {
                             self.undeclared_label(&label, span, &what);
                         }
@@ -612,15 +801,50 @@ impl<'s> Checker<'s> {
         );
     }
 
-    /// `[label_kinds]`: custom labels declared as `sources` or `sinks`. Returns
-    /// the names declared correctly.
-    fn label_kinds(&mut self, value: &Value<'_>) -> HashSet<String> {
-        let mut declared = HashSet::new();
+    /// An entry without `when` sets a tool's operator labels, so each tool
+    /// pattern may have only one such entry across the merged config.
+    fn operator_label_patterns(&mut self, tools: &Value<'_>) {
+        let Some(items) = tools.get_ref().as_array() else {
+            return;
+        };
+        for item in items.iter() {
+            let Some(pattern) = item.get_ref().as_str() else {
+                continue;
+            };
+            if check_tool_pattern(pattern).is_err() {
+                continue;
+            }
+            let here = self.location(&item.span());
+            match self.operator_labels.get(pattern) {
+                Some(first) => {
+                    let first = first.clone();
+                    self.error(
+                        Some(item.span()),
+                        format!(
+                            "`{pattern}` already has operator labels from an entry without \
+                             `when` at {first}"
+                        ),
+                        Some(
+                            "give a tool pattern one entry without `when`: merge the two, or \
+                             add `when` to one of them"
+                                .into(),
+                        ),
+                    );
+                }
+                None => {
+                    self.operator_labels.insert(pattern.to_owned(), here);
+                }
+            }
+        }
+    }
+
+    /// `[label_kinds]`: custom labels declared as `sources` or `sinks`, merged
+    /// across the main file and its included files.
+    fn label_kinds(&mut self, value: &Value<'_>) {
         let Some(table) = self.table(value, "`label_kinds`") else {
-            return declared;
+            return;
         };
         self.unknown_keys(table, "in [label_kinds]", LABEL_KINDS_KEYS);
-        let mut kind_of: Vec<(String, &str)> = Vec::new();
         for kind in LABEL_KINDS_KEYS {
             let Some(list) = table.get(*kind) else {
                 continue;
@@ -643,19 +867,34 @@ impl<'s> Checker<'s> {
                         format!("duplicate label `{label}` in {what}"),
                         Some("list each label once".into()),
                     );
-                } else if let Some((_, other)) = kind_of.iter().find(|(name, _)| *name == label) {
-                    self.error(
-                        Some(span),
-                        format!("`{label}` is declared in both `{other}` and `{kind}` in [label_kinds]"),
-                        Some("a label is either a source (data a tool returns) or a sink (what a call does)".into()),
-                    );
+                } else if let Some((other, file, at)) = self.label_kinds.get(&label).cloned() {
+                    if file == self.file {
+                        self.error(
+                            Some(span),
+                            format!(
+                                "`{label}` is declared in both `{other}` and `{kind}` in \
+                                 [label_kinds]"
+                            ),
+                            Some(
+                                "a label is either a source (data a tool returns) or a sink \
+                                 (what a call does)"
+                                    .into(),
+                            ),
+                        );
+                    } else {
+                        self.error(
+                            Some(span),
+                            format!("`{label}` is already declared in [label_kinds] at {at}"),
+                            Some("declare each custom label once, in one file".into()),
+                        );
+                    }
                 } else {
-                    kind_of.push((label.clone(), kind));
-                    declared.insert(label);
+                    let at = self.location(&span);
+                    self.label_kinds
+                        .insert(label, (kind, self.file.clone(), at));
                 }
             }
         }
-        declared
     }
 
     /// An error when `value` is an empty array.
@@ -673,7 +912,6 @@ impl<'s> Checker<'s> {
         let Some(rules) = self.array(value, "`rule`") else {
             return 0;
         };
-        let mut ids = HashSet::new();
         for (index, rule) in rules.iter().enumerate() {
             let number = index + 1;
             let Some(table) = self.table(rule, &format!("[[rule]] number {number}")) else {
@@ -691,11 +929,24 @@ impl<'s> Checker<'s> {
                     format!("{ctx} has no `id`"),
                     Some("give every rule a unique `id`; decisions record it".into()),
                 ),
-                Some((id, span)) if !ids.insert(id.clone()) => self.error(
-                    Some(span),
-                    format!("duplicate rule id `{id}`"),
-                    Some("rule ids must be unique".into()),
-                ),
+                Some((id, span)) => match self.rule_ids.get(&id) {
+                    Some(first) => {
+                        let first = first.clone();
+                        self.error(
+                            Some(span),
+                            format!("duplicate rule id `{id}`; it is first defined at {first}"),
+                            Some(
+                                "rule ids must be unique across the config and its included \
+                                 files"
+                                    .into(),
+                            ),
+                        );
+                    }
+                    None => {
+                        let at = self.location(&span);
+                        self.rule_ids.insert(id, at);
+                    }
+                },
                 _ => {}
             }
             if let Some(tools) = table.get("tools") {
@@ -1144,6 +1395,30 @@ mod tests {
         // Too large to count is not a match, never a wrap-around.
         assert_eq!(ttl_seconds("99999999999999999999d"), None);
         assert_eq!(ttl_seconds("999999999999999999d"), None);
+    }
+
+    #[test]
+    fn dx_001_include_reads_through_the_given_reader() {
+        let main = b"version = 1\ninclude = [\"rules.toml\"]\n";
+        let mut asked = Vec::new();
+        let mut read = |path: &Path| {
+            asked.push(path.to_path_buf());
+            Ok(b"[[rule]]\nid = \"r\"\nverdict = \"maybe\"\n".to_vec())
+        };
+
+        let errors = check_with(Path::new("conf/callgate.toml"), main, &mut read)
+            .expect_err("the included rule is invalid");
+
+        assert_eq!(asked, [PathBuf::from("conf/rules.toml")]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].file, Some(PathBuf::from("conf/rules.toml")));
+        assert_eq!(
+            errors[0].position,
+            Some(Position {
+                line: 3,
+                column: 11
+            })
+        );
     }
 
     #[test]
