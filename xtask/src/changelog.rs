@@ -182,6 +182,14 @@ fn parse_body(text: &str) -> Result<Vec<(usize, Vec<String>)>, String> {
          spaces, or a blank line",
         KINDS.join("|")
     );
+    // `lines()` would hide a CRLF ending, and `--release` would copy the `\r`
+    // into CHANGELOG.md next to LF lines.
+    if let Some(index) = text.split('\n').position(|line| line.contains('\r')) {
+        return Err(format!(
+            "line {}: a carriage return (CRLF line ending); use LF",
+            index + 1
+        ));
+    }
     let mut sections: Vec<(usize, Vec<String>)> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
@@ -486,6 +494,9 @@ mod tests {
             ("### Added\nplain text\n", "line 2: expected"),
             ("## Added\n- x\n", "line 1: expected"),
             ("# Title\n### Added\n- x\n", "line 1: expected"),
+            ("### Added\r\n- x\r\n", "line 1: a carriage return"),
+            ("### Added\n- x\r\n", "line 2: a carriage return"),
+            ("### Added\n- x\ry\n", "line 2: a carriage return"),
         ];
         for (body, message) in cases {
             let error = parse_body(body).expect_err(body);
