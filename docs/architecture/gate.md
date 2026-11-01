@@ -312,7 +312,7 @@ pub enum Outcome {
 pub struct Permit { decision: DecisionId, run: RunId, args_hash: ArgsHash, _private: () }
 ```
 
-The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks `hash(call.args) == permit.args_hash`.
+The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.
 
 ## Testing the gate
 
