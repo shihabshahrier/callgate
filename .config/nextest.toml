@@ -15,3 +15,8 @@ failure-output = "immediate-final"
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[profile.redteam]
+# Red-team tests only: every test in a module named `redteam`
+# (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
+default-filter = 'test(/(^|::)redteam::/)'

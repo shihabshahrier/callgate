@@ -1,0 +1,37 @@
+# Dependency updates (docs/engineering/release.md, CI and supply-chain rules):
+# grouped, weekly, and only for releases at least 7 days old, so a freshly
+# compromised version has time to be noticed before it reaches us.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: uv
+    directory: /bench
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      bench:
+        patterns: ["*"]
+    open-pull-requests-limit: 5

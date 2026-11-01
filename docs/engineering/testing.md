@@ -25,19 +25,23 @@ callgate is a security product. Its tests are the specification we can run. Ever
 | Integration | One crate with real collaborators: in-process mock MCP servers, real worker processes, SQLite | nextest | `crates/<crate>/tests/it/` (one binary per crate) | Every PR |
 | End to end | The real `callgate` binary with mock servers and the scripted fake model, over stdio and HTTP | assert_cmd, testkit | `crates/callgate-cli/tests/it/` | Every PR |
 | MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `conformance/mcp/` | Every PR (Linux) |
-| Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest group `redteam` | `crates/callgate-exec/tests/it/redteam/`, `tests/redteam/` | Every PR (Linux), nightly (macOS) |
+| Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest profile `redteam` | A `redteam` module in a crate's `tests/it/`, starting with `crates/callgate-exec/tests/it/redteam/` | Every PR (Linux), nightly (macOS) |
 | Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | Nightly, 30 min per target |
 | Mutation | Whether tests notice broken logic in critical crates | cargo-mutants | `callgate-policy`, `callgate-gate` | PRs with `--in-diff`; full run weekly |
 | Performance | Budgets | criterion (CI regression), divan (micro) | `crates/<crate>/benches/` | Nightly; PRs touching hot paths |
 | Coverage | Untested code | cargo-llvm-cov | — | Nightly report |
 | Benchmark | Real models and real suites | `bench/` | — | Manually, per round |
 
+Every layer from unit to red team has at least one test, so CI runs each layer from the first commit. Where a crate has no real test of a layer yet, a placeholder named `layer_<layer>_placeholder` stands in; replace it when the first real test of that layer lands.
+
+Red-team tests are the tests in any module named `redteam`. The `redteam` profile in `.config/nextest.toml` selects them with the filter `test(/(^|::)redteam::/)`; the default profile runs them together with everything else. On Windows the group is empty until a red-team test that is not Unix-only exists, so run it there with `--no-tests=warn`.
+
 ### Tool versions (checked 2026-11-01)
 
 | Tool | Version |
 |---|---|
 | Rust stable | 1.99.1 (pinned in `rust-toolchain.toml`) |
-| cargo-nextest | 0.9.150 |
+| cargo-nextest | 0.9.150 on the box; 0.9.149 in CI until the first `install-action` release with 0.9.150 (v2.87.33, 2026-10-28) is 7 days old on 2026-11-04 |
 | insta / cargo-insta | 1.49.0 |
 | proptest | 1.12.0 |
 | rstest | 0.28.0 |
@@ -57,7 +61,7 @@ A non-published crate that every test layer uses.
 
 - **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1 and the conformance suite).
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool description after first listing), `slow`, `flaky`, `huge` (multi-megabyte results).
-- **Real tool schemas** from LetX, offSchool and admax, plus GitHub, Linear and Slack, as fixtures for stub and search tests.
+- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic.
 - **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
 
@@ -76,7 +80,7 @@ A non-published crate that every test layer uses.
 
 ## Build hygiene on the box
 
-The box has 8 vCPUs, 30 GB of RAM and about 22 GB of free disk, shared with other projects.
+The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
 
 ```toml
 # Cargo.toml (workspace)
@@ -88,8 +92,13 @@ debug = false
 ```
 
 - One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
-- `sccache` as `RUSTC_WRAPPER` with `SCCACHE_CACHE_SIZE=5G`, shared by the builder and tester worktrees.
-- Cargo's `build.build-dir` (stable since 1.91) set to a shared location so the two worktrees reuse dependency builds; each worktree keeps its own final artifacts.
+- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in `~/github/callgate-wt/.cargo/config.toml`, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
+  ```toml
+  [build]
+  rustc-wrapper = "sccache"
+  jobs = 4
+  ```
+- Each worktree keeps its own `target/`. We do not share Cargo's `build.build-dir` between worktrees: Cargo locks it during a build, so the builder and tester would wait on each other. sccache already shares compiled dependencies.
 - `cargo sweep --time 14` weekly; `docker system prune` after container-based test runs.
 - `cargo xtask disk` prints target-directory sizes and free space; agents run it before heavy jobs and stop if free space is under 8 GB.
 - Rust 1.90+ links with LLD on x86_64 Linux by default; no extra linker setup needed on the box.
@@ -112,7 +121,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ```sh
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
 cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
-cargo nextest run --profile redteam           # red-team group only
+cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
 cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
 cargo xtask conformance                       # MCP conformance, both revisions

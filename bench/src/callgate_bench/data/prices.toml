@@ -1,0 +1,8 @@
+# Default price table for `bench run`: list prices in USD per million tokens,
+# keyed by provider, then the exact model id. A model is known to the harness
+# only when it has an entry here (or in the table a round config names with
+# `prices`). Empty until the first benchmark round pins its models.
+#
+# [anthropic.example-model]
+# input_usd_per_mtok = 3.0
+# output_usd_per_mtok = 15.0
