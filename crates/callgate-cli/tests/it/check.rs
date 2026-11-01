@@ -304,6 +304,15 @@ fn dx_001_check_label_bad_name_is_error() {
     insta::assert_snapshot!(result.stderr);
 }
 
+const BUILT_IN_LABELS: [&str; 6] = [
+    "untrusted",
+    "private",
+    "write",
+    "egress",
+    "public",
+    "destructive",
+];
+
 #[test]
 fn dx_001_check_label_names_follow_the_pattern() {
     // ^[a-z][a-z0-9_-]{0,31}$
@@ -332,12 +341,18 @@ fn dx_001_check_label_names_follow_the_pattern() {
         .map(|n| (n, true))
         .chain(invalid.iter().map(|n| (n, false)))
     {
+        // Custom names must be declared; the built-in ones must not be.
+        let kinds = if BUILT_IN_LABELS.contains(name) {
+            String::new()
+        } else {
+            format!("[label_kinds]\nsources = [{name:?}]\n\n")
+        };
         let dir = tempfile::tempdir().expect("temporary directory");
         write(
             dir.path(),
             "callgate.toml",
             format!(
-                "version = 1\n\n[server.github]\ncommand = \"g\"\n\n[[label]]\ntools = [\"github.x\"]\nadd   = [{name:?}]\n"
+                "version = 1\n\n{kinds}[server.github]\ncommand = \"g\"\n\n[[label]]\ntools = [\"github.x\"]\nadd   = [{name:?}]\n"
             ),
         );
         let result = callgate(dir.path(), &["check", "callgate.toml"]);
@@ -482,6 +497,122 @@ fn dx_001_check_prints_at_most_50_errors() {
     assert_invalid(&fifty, "callgate.toml", Some(5));
     assert_eq!(errors(&fifty.stderr), 50, "{}", fifty.stderr);
     assert!(!fifty.stderr.contains("more"), "{}", fifty.stderr);
+}
+
+// --- [label_kinds]: custom labels declared as sources or sinks (#10 addendum) ------
+
+#[test]
+fn dx_001_check_label_kinds_accepts_declared_custom_labels() {
+    assert_valid(
+        &check_fixture("valid", "label-kinds.toml"),
+        "label-kinds.toml",
+    );
+}
+
+#[test]
+fn dx_001_check_label_kinds_undeclared_custom_label_is_error() {
+    let result = check_fixture("invalid", "label-kinds-undeclared.toml");
+
+    // The entry (line 7) or its `add` (line 9) is a fair position.
+    assert_invalid(&result, "label-kinds-undeclared.toml", None);
+    assert!(
+        [7, 9].iter().any(|line| names_position(
+            &result.stderr,
+            "label-kinds-undeclared.toml",
+            *line
+        )),
+        "no position on line 7 or 9:\n{}",
+        result.stderr
+    );
+    // Names the label and shows the fix.
+    assert_mentions(&result.stderr, &["finance", "label_kinds"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_built_in_redeclared_is_error() {
+    let result = check_fixture("invalid", "label-kinds-builtin.toml");
+
+    assert_invalid(&result, "label-kinds-builtin.toml", Some(8));
+    assert_mentions(&result.stderr, &["untrusted"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_same_name_in_both_lists_is_error() {
+    let result = check_fixture("invalid", "label-kinds-both.toml");
+
+    assert_invalid(&result, "label-kinds-both.toml", None);
+    assert!(
+        [8, 9]
+            .iter()
+            .any(|line| names_position(&result.stderr, "label-kinds-both.toml", *line)),
+        "no position on line 8 or 9:\n{}",
+        result.stderr
+    );
+    assert_mentions(&result.stderr, &["finance", "sources", "sinks"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_duplicate_is_error() {
+    let result = check_fixture("invalid", "label-kinds-duplicate.toml");
+
+    assert_invalid(&result, "label-kinds-duplicate.toml", Some(8));
+    assert_mentions(&result.stderr, &["finance"]);
+    assert!(
+        result.stderr.to_lowercase().contains("duplicate")
+            || result.stderr.to_lowercase().contains("twice"),
+        "{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_bad_name_is_error() {
+    let result = check_fixture("invalid", "label-kinds-bad-name.toml");
+
+    assert_invalid(&result, "label-kinds-bad-name.toml", Some(8));
+    assert_mentions(&result.stderr, &["Finance"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_unknown_key_is_error() {
+    let result = check_fixture("invalid", "label-kinds-unknown-key.toml");
+
+    assert_invalid(&result, "label-kinds-unknown-key.toml", Some(8));
+    assert_mentions(&result.stderr, &["source", "sources"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_kinds_lists_must_be_arrays_of_strings() {
+    for (body, key) in [
+        ("[label_kinds]\nsources = \"finance\"\n", "sources"),
+        ("[label_kinds]\nsinks = [1]\n", "sinks"),
+        ("label_kinds = [\"finance\"]\n", "label_kinds"),
+    ] {
+        let result = check_text(&format!(
+            "version = 1\n\n[server.github]\ncommand = \"g\"\n\n{body}"
+        ));
+
+        assert_invalid(&result, "callgate.toml", None);
+        assert_mentions(&result.stderr, &[key]);
+    }
+}
+
+#[test]
+fn dx_001_check_label_kinds_typo_of_a_built_in_is_caught() {
+    // `egres` would otherwise pass as a custom label, and the tool would miss
+    // the egress sink the operator meant.
+    let result = check_text(&config_with(
+        "[[label]]\ntools = [\"github.send\"]\nadd   = [\"egres\"]\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", None);
+    assert_mentions(&result.stderr, &["egres"]);
 }
 
 #[test]

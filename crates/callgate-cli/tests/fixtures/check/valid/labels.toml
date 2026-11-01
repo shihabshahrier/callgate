@@ -1,6 +1,11 @@
 # Labels (gate.md): an entry without `when` sets a tool's labels; an entry
-# with `when` adds labels when the condition holds. Custom names are allowed.
+# with `when` adds labels when the condition holds. Custom names are declared
+# in [label_kinds].
 version = 1
+
+[label_kinds]
+sources = ["finance"]
+sinks   = ["team_ops-2"]
 
 [server.github]
 command = "github-mcp-server"

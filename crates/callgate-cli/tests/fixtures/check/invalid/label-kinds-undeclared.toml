@@ -1,0 +1,9 @@
+# Invalid: the custom label `finance` is used but not declared in [label_kinds].
+version = 1
+
+[server.shop]
+command = "shop-mcp-server"
+
+[[label]]
+tools = ["shop.orders_list"]
+add   = ["private", "finance"]

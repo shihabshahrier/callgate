@@ -1,0 +1,8 @@
+# Invalid: [label_kinds] has `sources` and `sinks` only.
+version = 1
+
+[server.shop]
+command = "shop-mcp-server"
+
+[label_kinds]
+source = ["finance"]

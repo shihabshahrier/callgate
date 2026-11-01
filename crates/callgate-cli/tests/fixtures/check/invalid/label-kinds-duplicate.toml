@@ -1,0 +1,8 @@
+# Invalid: `finance` is declared twice.
+version = 1
+
+[server.shop]
+command = "shop-mcp-server"
+
+[label_kinds]
+sources = ["finance", "finance"]
