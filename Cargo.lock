@@ -247,6 +247,8 @@ name = "callgate-policy"
 version = "0.0.0"
 dependencies = [
  "callgate-proto",
+ "proptest",
+ "serde_json",
 ]
 
 [[package]]
