@@ -731,6 +731,328 @@ fn dx_001_check_taint_is_optional_and_may_be_empty() {
     assert_valid(&check_text(&config_with("[taint]\n")), "callgate.toml");
 }
 
+// --- include = [...]: labels and rules in separate files (#10 fourth addendum) ----
+
+/// Invalid, positioned on one of `lines` of `file` (an entry's header or its key).
+#[track_caller]
+fn assert_invalid_on_one_of(result: &crate::support::Run, file: &str, lines: &[u32]) {
+    assert_invalid(result, file, None);
+    assert!(
+        lines
+            .iter()
+            .any(|line| names_position(&result.stderr, file, *line)),
+        "no position in {file} on lines {lines:?}:\n{}",
+        result.stderr
+    );
+}
+
+/// Writes `files` (path relative to `dir`, contents) and returns the directory.
+fn write_tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    for (path, contents) in files {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create directories");
+        std::fs::write(path, contents).expect("write");
+    }
+    dir
+}
+
+/// A main file with `include` on line 2 and one server.
+fn main_with_include(include: &str) -> String {
+    format!("version = 1\ninclude = {include}\n\n[server.shop]\ncommand = \"shop-mcp-server\"\n")
+}
+
+fn check_tree(files: &[(&str, &str)]) -> crate::support::Run {
+    let dir = write_tree(files);
+    callgate(dir.path(), &["check", "callgate.toml"])
+}
+
+const LABELS: &str = r#"[label_kinds]
+sources = ["customer_message"]
+
+[[label]]
+tools = ["shop.inbox_read_conversation"]
+add   = ["untrusted", "customer_message"]
+
+[[label]]
+tools = ["shop.orders_list"]
+add   = ["private"]
+"#;
+
+const POLICY: &str = r#"[[rule]]
+id      = "shop-reads"
+tools   = ["shop.*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+
+[[rule]]
+id      = "shop-replies"
+tools   = ["shop.inbox_send_reply"]
+verdict = "ask"
+"#;
+
+#[test]
+fn dx_001_check_include_accepts_a_split_config() {
+    let result = check_tree(&[
+        (
+            "callgate.toml",
+            &main_with_include(r#"["labels/shop.toml", "policy/shop.toml"]"#),
+        ),
+        ("labels/shop.toml", LABELS),
+        ("policy/shop.toml", POLICY),
+    ]);
+
+    assert_valid(&result, "callgate.toml");
+    // The two rules from the included policy count as the config's rules.
+    assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
+}
+
+#[test]
+fn dx_001_check_include_paths_are_relative_to_the_main_file() {
+    let dir = write_tree(&[
+        (
+            "conf/callgate.toml",
+            &main_with_include(r#"["labels/shop.toml", "policy/shop.toml"]"#),
+        ),
+        ("conf/labels/shop.toml", LABELS),
+        ("conf/policy/shop.toml", POLICY),
+    ]);
+
+    // Run from the parent directory, not the main file's directory.
+    let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
+
+    assert_valid(&result, "conf/callgate.toml");
+}
+
+#[test]
+fn dx_001_check_include_empty_list_is_valid() {
+    assert_valid(
+        &check_tree(&[("callgate.toml", &main_with_include("[]"))]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn dx_001_check_include_must_be_a_list_of_strings() {
+    for include in [r#""labels/shop.toml""#, "[1]", "true"] {
+        let result = check_tree(&[("callgate.toml", &main_with_include(include))]);
+
+        assert_invalid(&result, "callgate.toml", Some(2));
+        assert_mentions(&result.stderr, &["include"]);
+    }
+}
+
+#[test]
+fn dx_001_check_include_missing_file_is_error() {
+    let result = check_tree(&[(
+        "callgate.toml",
+        &main_with_include(r#"["labels/missing.toml"]"#),
+    )]);
+
+    // Reported at the include entry, naming the missing file.
+    assert_invalid(&result, "callgate.toml", Some(2));
+    assert!(
+        result.stderr.contains("labels/missing.toml"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_include_same_file_twice_is_error() {
+    for include in [
+        r#"["labels/shop.toml", "labels/shop.toml"]"#,
+        r#"["labels/shop.toml", "./labels/shop.toml"]"#,
+    ] {
+        let result = check_tree(&[
+            ("callgate.toml", &main_with_include(include)),
+            ("labels/shop.toml", LABELS),
+        ]);
+
+        assert_invalid(&result, "callgate.toml", Some(2));
+        assert!(
+            result.stderr.contains("shop.toml"),
+            "{include}: {}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn dx_001_check_include_error_inside_an_included_file_reports_its_position() {
+    let policy =
+        "[[rule]]\nid      = \"shop-reads\"\ntools   = [\"shop.*\"]\nverdict = \"maybe\"\n";
+    let result = check_tree(&[
+        (
+            "callgate.toml",
+            &main_with_include(r#"["policy/shop.toml"]"#),
+        ),
+        ("policy/shop.toml", policy),
+    ]);
+
+    assert_invalid(&result, "policy/shop.toml", Some(4));
+    assert_mentions(&result.stderr, &["maybe"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_include_only_labels_and_rules_in_included_files() {
+    for (contents, key) in [
+        ("version = 1\n", "version"),
+        ("include = [\"other.toml\"]\n", "include"),
+        ("[server.other]\ncommand = \"x\"\n", "server"),
+        ("[expose]\nmode = \"code\"\n", "expose"),
+        ("[taint]\nconversation_ttl = \"24h\"\n", "taint"),
+        ("[policy]\npresets = [\"strict\"]\n", "policy"),
+    ] {
+        let result = check_tree(&[
+            (
+                "callgate.toml",
+                &main_with_include(r#"["labels/extra.toml"]"#),
+            ),
+            ("labels/extra.toml", contents),
+            ("labels/other.toml", LABELS),
+        ]);
+
+        assert_invalid(&result, "labels/extra.toml", Some(1));
+        assert_mentions(&result.stderr, &[key]);
+    }
+}
+
+#[test]
+fn dx_001_check_include_duplicate_rule_id_across_files_is_error() {
+    let main = format!(
+        "{}\n[[rule]]\nid      = \"shop-reads\"\ntools   = [\"shop.x\"]\nverdict = \"deny\"\n",
+        main_with_include(r#"["policy/shop.toml"]"#)
+    );
+    let result = check_tree(&[("callgate.toml", &main), ("policy/shop.toml", POLICY)]);
+
+    // The second occurrence, in the included file, is the error.
+    assert_invalid_on_one_of(&result, "policy/shop.toml", &[1, 2]);
+    assert_mentions(&result.stderr, &["shop-reads"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_include_label_kind_declared_twice_across_files_is_error() {
+    let main = format!(
+        "{}\n[label_kinds]\nsources = [\"customer_message\"]\n",
+        main_with_include(r#"["labels/shop.toml"]"#)
+    );
+    let result = check_tree(&[("callgate.toml", &main), ("labels/shop.toml", LABELS)]);
+
+    assert_invalid_on_one_of(&result, "labels/shop.toml", &[1, 2]);
+    assert_mentions(&result.stderr, &["customer_message"]);
+}
+
+#[test]
+fn dx_001_check_include_two_unconditional_label_sets_for_one_pattern_is_error() {
+    let main = format!(
+        "{}\n[[label]]\ntools = [\"shop.orders_list\"]\nadd   = []\n",
+        main_with_include(r#"["labels/shop.toml"]"#)
+    );
+    let result = check_tree(&[("callgate.toml", &main), ("labels/shop.toml", LABELS)]);
+
+    // labels/shop.toml gives shop.orders_list its labels at lines 8-10.
+    assert_invalid_on_one_of(&result, "labels/shop.toml", &[8, 9]);
+    assert_mentions(&result.stderr, &["shop.orders_list"]);
+}
+
+#[test]
+fn dx_001_check_include_two_unconditional_label_sets_in_one_file_is_error() {
+    // The rule is about the merged config, so it holds inside one file too.
+    let result = check_text(&config_with(
+        "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\n\n[[label]]\ntools = [\"github.x\"]\nadd   = []\n",
+    ));
+
+    assert_invalid_on_one_of(&result, "callgate.toml", &[10, 11]);
+    assert_mentions(&result.stderr, &["github.x"]);
+}
+
+#[test]
+fn dx_001_check_include_conditional_labels_may_repeat_a_pattern() {
+    let result = check_text(&config_with(
+        "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\n\n[[label]]\ntools = [\"github.x\"]\nwhen  = 'args.private'\nadd   = [\"private\"]\n",
+    ));
+
+    assert_valid(&result, "callgate.toml");
+}
+
+#[test]
+fn dx_001_check_include_at_most_32_files() {
+    let files = |count: usize| -> Vec<(String, String)> {
+        let names: Vec<String> = (0..count).map(|i| format!("rules/r{i}.toml")).collect();
+        let list = names
+            .iter()
+            .map(|n| format!("{n:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut files = vec![(
+            "callgate.toml".to_owned(),
+            main_with_include(&format!("[{list}]")),
+        )];
+        for (i, name) in names.into_iter().enumerate() {
+            files.push((
+                name,
+                format!("[[rule]]\nid = \"r{i}\"\ntools = [\"shop.x\"]\nverdict = \"deny\"\n"),
+            ));
+        }
+        files
+    };
+    let run = |count: usize| {
+        let owned = files(count);
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, c)| (p.as_str(), c.as_str()))
+            .collect();
+        check_tree(&borrowed)
+    };
+
+    assert_valid(&run(32), "callgate.toml");
+    let too_many = run(33);
+    assert_invalid(&too_many, "callgate.toml", Some(2));
+    assert!(too_many.stderr.contains("32"), "{}", too_many.stderr);
+}
+
+#[test]
+fn dx_001_check_include_file_over_1_mib_is_error() {
+    let big = format!("{LABELS}#{}\n", "x".repeat(MIB));
+    let result = check_tree(&[
+        (
+            "callgate.toml",
+            &main_with_include(r#"["labels/shop.toml"]"#),
+        ),
+        ("labels/shop.toml", &big),
+    ]);
+
+    assert_invalid(&result, "labels/shop.toml", None);
+    assert!(
+        result.stderr.contains("1 MiB") || result.stderr.contains("1048576"),
+        "{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_include_non_utf8_file_is_error() {
+    let dir = write_tree(&[(
+        "callgate.toml",
+        &main_with_include(r#"["labels/shop.toml"]"#),
+    )]);
+    std::fs::create_dir_all(dir.path().join("labels")).expect("create directory");
+    std::fs::write(dir.path().join("labels/shop.toml"), b"# caf\xff\n").expect("write");
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "labels/shop.toml", Some(1));
+    let lower = result.stderr.to_lowercase();
+    assert!(
+        lower.contains("utf-8") || lower.contains("utf8"),
+        "{}",
+        result.stderr
+    );
+}
+
 #[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
