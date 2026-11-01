@@ -15,7 +15,9 @@
 //! ```
 //!
 //! With `--http` it prints `listening <url>` on its first stdout line and
-//! serves until its stdin closes.
+//! serves until its stdin closes. On Unix the process also exits when its
+//! parent does, so a mock never outlives the test (or the callgate) that
+//! started it, even when it is frozen.
 //!
 //! [`StdioMock`] wraps all of this for tests: it writes the scenario, names
 //! the record file, builds the command, and reads the log back.
@@ -48,7 +50,8 @@ pub struct Scenario {
     /// Responses by tool name; a tool without one answers `"ok"`.
     #[serde(default)]
     pub responses: BTreeMap<String, ResponseSpec>,
-    /// Exit the process when a call arrives after this many calls.
+    /// Exit the process when a call arrives after this many calls. Over
+    /// stdio only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crash: Option<Crash>,
     /// Environment variables whose SHA-256 (or absence) is recorded at start.
@@ -59,7 +62,7 @@ pub struct Scenario {
     pub legacy_only: bool,
     /// Stop reading stdin when a call arrives after this many calls
     /// ([`MockServerBuilder::freeze_after_calls`](crate::MockServerBuilder::freeze_after_calls)):
-    /// a hung server, as opposed to a hung tool.
+    /// a hung server, as opposed to a hung tool. Over stdio only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_after_calls: Option<u64>,
     /// Tool definitions that replace their namesakes after a number of
@@ -81,14 +84,17 @@ pub struct ToolChange {
     pub response: Option<ResponseSpec>,
 }
 
-/// A crash: after `after_calls` calls have been answered, the next
-/// `tools/call` makes the process exit with `exit_code` before it is handled.
+/// A crash: when a `tools/call` arrives after `after_calls` calls have been
+/// received, the process exits with `exit_code` before handling it. Calls
+/// still in flight (pipelined, or slow to answer) are never answered, as in a
+/// real crash.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Crash {
-    /// Calls answered before the crash.
+    /// Calls received before the one that crashes the process.
     pub after_calls: u64,
-    /// The process's exit code.
+    /// The process's exit code, 1 to 255: a crash never looks like a clean
+    /// exit.
     pub exit_code: i32,
 }
 
@@ -207,6 +213,14 @@ impl Scenario {
         if self.name.is_empty() {
             return Err("scenario: `name` is empty".into());
         }
+        if let Some(crash) = &self.crash
+            && !(1..=255).contains(&crash.exit_code)
+        {
+            return Err(format!(
+                "scenario: `crash.exit_code` must be 1 to 255, not {}",
+                crash.exit_code
+            ));
+        }
         let mut builder = MockServer::builder(self.name.clone())
             .tools_from_json(Value::Array(self.tools.clone()))
             .map_err(|e| format!("scenario: tools: {e}"))?;
@@ -299,6 +313,10 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         Ok(server) => server,
         Err(error) => return usage(&error),
     };
+    if http.is_some() && (scenario.crash.is_some() || scenario.freeze_after_calls.is_some()) {
+        return usage("`crash` and `freeze_after_calls` work over stdio only, not with --http");
+    }
+    exit_when_orphaned();
     let file = match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -316,9 +334,11 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
                 pid,
                 request: request.clone(),
             }) {
+                // One write per line, so a process killed mid-record leaves at
+                // most one unterminated line, and processes appending to the
+                // same file never interleave.
                 let mut file = sink_file.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = writeln!(file, "{line}");
-                let _ = file.flush();
+                let _ = file.write_all(format!("{line}\n").as_bytes());
             }
         }));
     let env: BTreeMap<String, Value> = scenario
@@ -374,6 +394,24 @@ async fn serve_http(server: &MockServer, address: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Exits the process when its parent goes away (Unix): a frozen mock reads
+/// nothing, and an HTTP mock may never see its stdin close, so neither would
+/// notice otherwise.
+fn exit_when_orphaned() {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if std::os::unix::process::parent_id() != parent {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+}
+
 fn usage(error: &str) -> ExitCode {
     eprintln!(
         "mock-mcp-server: {error}\nusage: mock-mcp-server --scenario <file.json> --record <file.jsonl> [--http 127.0.0.1:0]"
@@ -391,15 +429,24 @@ struct LogLine {
 
 /// Reads a record file: the latest version of each request, process by
 /// process in the order they started, each in its own order. Every process's
-/// log starts with its [`START_METHOD`] record.
+/// log starts with its [`START_METHOD`] record. An unterminated last line (a
+/// process killed while writing it) is skipped; any other line that is not a
+/// record is an error.
 pub fn read_log(path: &Path) -> std::io::Result<Vec<Request>> {
     let text = std::fs::read_to_string(path)?;
+    let complete = match text.rfind('\n') {
+        Some(end) => &text[..=end],
+        None => "",
+    };
     let mut processes: Vec<(u32, BTreeMap<usize, Request>)> = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for (number, line) in complete.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let LogLine { pid, request } = serde_json::from_str(line).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("{}: {e}", path.display()),
+                format!("{} line {}: {e}", path.display(), number + 1),
             )
         })?;
         let position = match processes.iter().position(|(p, _)| *p == pid) {
@@ -417,9 +464,14 @@ pub fn read_log(path: &Path) -> std::io::Result<Vec<Request>> {
         .collect())
 }
 
-/// Path of the `mock-mcp-server` binary: `CALLGATE_MOCK_SERVER` if set, else
-/// next to the running test executable (any workspace test run builds it),
-/// else built once with `cargo build -p callgate-testkit --bin mock-mcp-server`.
+/// Path of the `mock-mcp-server` binary: `CALLGATE_MOCK_SERVER` if set,
+/// else next to the running test executable. A workspace build puts it
+/// there, and so does the nextest setup script `mock-server`
+/// (`.config/nextest.toml`), which rebuilds it before the tests of any crate
+/// that uses the testkit. Under plain `cargo test -p <crate>` it may be
+/// missing or stale: build it with
+/// `cargo build -p callgate-testkit --bin mock-mcp-server`. Tests never run
+/// cargo themselves, so this panics when the binary is missing.
 pub fn mock_server_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -427,34 +479,20 @@ pub fn mock_server_path() -> PathBuf {
             return PathBuf::from(path);
         }
         let name = format!("mock-mcp-server{}", std::env::consts::EXE_SUFFIX);
-        if let Ok(exe) = std::env::current_exe() {
-            for dir in exe.ancestors().skip(1).take(2) {
-                let candidate = dir.join(&name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .args([
-                "build",
-                "--quiet",
-                "-p",
-                "callgate-testkit",
-                "--bin",
-                "mock-mcp-server",
-            ])
-            .status()
-            .expect("run cargo to build mock-mcp-server");
-        assert!(status.success(), "building mock-mcp-server failed");
-        let exe = std::env::current_exe().expect("current executable");
+        let exe = std::env::current_exe().expect("the path of the test executable");
         exe.ancestors()
             .skip(1)
             .take(2)
             .map(|dir| dir.join(&name))
             .find(|p| p.is_file())
-            .expect("mock-mcp-server after building it")
+            .unwrap_or_else(|| {
+                panic!(
+                    "{name} is not next to {}: run the tests with `cargo nextest run`, build it \
+                     with `cargo build -p callgate-testkit --bin mock-mcp-server`, or set \
+                     CALLGATE_MOCK_SERVER",
+                    exe.display()
+                )
+            })
     })
     .clone()
 }
@@ -462,15 +500,19 @@ pub fn mock_server_path() -> PathBuf {
 /// A scenario on disk, a record file, and the command that serves them.
 #[derive(Debug)]
 pub struct StdioMock {
-    dir: tempfile_dir::TempDir,
+    dir: tempfile::TempDir,
     scenario: PathBuf,
     record: PathBuf,
 }
 
 impl StdioMock {
-    /// Writes `scenario` to a fresh temporary directory.
+    /// Writes `scenario` to a fresh temporary directory, one that no other
+    /// process created or wrote to.
     pub fn new(scenario: &Scenario) -> Self {
-        let dir = tempfile_dir::TempDir::new();
+        let dir = tempfile::Builder::new()
+            .prefix("callgate-mock-")
+            .tempdir()
+            .expect("create a temporary directory");
         let path = dir.path().join("scenario.json");
         std::fs::write(
             &path,
@@ -520,9 +562,25 @@ impl StdioMock {
             .collect()
     }
 
-    /// Kills process `pid` at once (SIGKILL; `taskkill /F` on Windows), as an
-    /// operator or the OOM killer would. Panics if the kill command fails.
-    pub fn kill(pid: u32) {
+    /// Kills process `pid` of this mock at once (SIGKILL; `taskkill /F` on
+    /// Windows), as an operator or the OOM killer would. Panics, killing
+    /// nothing, unless `pid` is one of [`pids`](Self::pids) and still runs
+    /// this mock: the pid of a process that has exited may already belong to
+    /// another program. Panics if the kill command fails.
+    pub fn kill(&self, pid: u32) {
+        let pids = self.pids();
+        assert!(
+            pids.contains(&pid),
+            "process {pid} is not one of this mock's processes {pids:?}"
+        );
+        match process_command_line(pid) {
+            None => panic!("process {pid} of this mock has already exited"),
+            Some(line) if !self.runs_this_mock(&line) => panic!(
+                "process {pid} of this mock has exited, and its pid now belongs to another \
+                 program: {line}"
+            ),
+            Some(_) => {}
+        }
         #[cfg(unix)]
         let status = std::process::Command::new("kill")
             .args(["-9", &pid.to_string()])
@@ -535,14 +593,32 @@ impl StdioMock {
         assert!(status.success(), "killing process {pid} failed: {status}");
     }
 
+    /// Whether `command_line`, from [`process_command_line`], is this mock.
+    fn runs_this_mock(&self, command_line: &str) -> bool {
+        if cfg!(windows) {
+            // tasklist shows the image name only.
+            let name = format!("mock-mcp-server{}", std::env::consts::EXE_SUFFIX);
+            command_line.eq_ignore_ascii_case(&name)
+        } else {
+            command_line.contains(&self.scenario.display().to_string())
+        }
+    }
+
     /// The record file.
     pub fn record_path(&self) -> &Path {
         &self.record
     }
 
-    /// Every request the process recorded so far (empty before it starts).
+    /// Every request the processes recorded so far (empty before the first
+    /// one starts). Panics if the record file cannot be read or holds
+    /// something other than records, so a broken log never reads as "no
+    /// requests".
     pub fn requests(&self) -> Vec<Request> {
-        read_log(&self.record).unwrap_or_default()
+        match read_log(&self.record) {
+            Ok(requests) => requests,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("cannot read the mock's record file: {error}"),
+        }
     }
 
     /// The directory holding the scenario and the record.
@@ -551,34 +627,30 @@ impl StdioMock {
     }
 }
 
-/// A minimal temporary directory, so the testkit needs no `tempfile` dependency.
-mod tempfile_dir {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[derive(Debug)]
-    pub struct TempDir(PathBuf);
-
-    impl TempDir {
-        pub fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "callgate-mock-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).expect("create a temporary directory");
-            Self(path)
-        }
-
-        pub fn path(&self) -> &Path {
-            &self.0
-        }
+/// The command line of running process `pid`, or `None` when no such
+/// process runs (a zombie counts as gone). On Windows, the image name only.
+fn process_command_line(pid: u32) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat=", "-o", "args="])
+            .output()
+            .expect("run ps");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (stat, args) = text.trim().split_once(char::is_whitespace)?;
+        (output.status.success() && !stat.starts_with('Z')).then(|| args.trim().to_owned())
     }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .expect("run tasklist");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let image = text.lines().next()?.split(',').next()?.trim_matches('"');
+        image
+            .to_ascii_lowercase()
+            .ends_with(".exe")
+            .then(|| image.to_owned())
     }
 }
