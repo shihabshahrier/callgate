@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 256e9a0642fde27cfcfe3222f6c6831a204e3f16461568a98ca8bc2ddc8c427c # shrinks to message = Call { seq: 0, tool: "", arguments: {"": Array [Number(-1.5907519180589603e+198)]}, position: Position { line: 0, column: 0 } }
+cc b7a9f5159b853ba1949a0f7e167efb2865d6e4576e8286f1e198cf3fd329ef44 # shrinks to message = Result { seq: 0, outcome: Value(Object {"": Number(-5.213542037378897e-79)}) }

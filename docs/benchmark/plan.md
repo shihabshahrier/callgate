@@ -73,7 +73,7 @@ Approvals per task is new. It measures approval fatigue directly, which is the m
 
 ## Conformance suite
 
-A harness-agnostic test that answers: **does this agent harness enforce its approval, policy and audit hooks on tool calls made from inside code?**
+A harness-agnostic test that answers: **does this agent harness enforce its approval, policy and audit hooks on tool calls made from inside code?** The full test specification (setup, steps, pass conditions and evidence for each check, the result format, and the run and publication procedure) is in [conformance/SPEC.md](../../conformance/SPEC.md).
 
 ### How it works
 
