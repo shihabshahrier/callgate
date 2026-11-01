@@ -4,6 +4,8 @@ Status: draft v0.1 · 2026-11-01
 
 Six phases take callgate from an empty repository to 1.0. Each phase ends at a gate with measurable pass conditions; we start the next phase only when the gate passes or we write down why we are moving on anyway. Feature IDs refer to [requirements.md](product/requirements.md).
 
+Standing rules (owner, 2026-11-01): every feature in a phase is implemented end to end, with no stubs; every gate includes an end-to-end test of the whole system as it stands, run against BikroyBuddy (our test product, in its own repository) as well as the test kit; when a gate passes, the next phase starts immediately. Owner-only actions (publishing, releases, making the repository public, money) are queued for the owner without stopping other work.
+
 Week numbers are estimates for one human owner plus Claude agents doing most of the implementation (see [workflow.md](engineering/workflow.md)). They will move; the order matters more than the dates.
 
 ```
@@ -26,7 +28,7 @@ Phase 5  Depth and 1.0                week 25 onward
 - Threat model v1 (TRU-001): [threat-model.md](security/threat-model.md).
 - Benchmark harness skeleton (BEN-001) and a baseline: direct tool calls vs an existing code-mode runtime on a small MCPMark and MCP-Universe subset, 2 frontier and 2 open models.
 - Conformance suite draft (BEN-005): the list of checks, with expected behaviour.
-- Dogfood fixtures: export the tool schemas of LetX, offSchool and admax; write the scenarios we will run against them (including the admax inbox-to-email trifecta).
+- Test product: start the BikroyBuddy rebuild in its own repository (spec, MCP tool surface with labels, seeded data, simulated channels) and write the scenarios we will run against it (including the customer-message-to-data-leak trifecta).
 - Outside evidence: at least 3 conversations with teams outside Shahriar Labs (platform teams or products with customer-facing agents). Optional but strongly recommended.
 
 **Gate**
@@ -34,7 +36,7 @@ Phase 5  Depth and 1.0                week 25 onward
 - CI green on an empty workspace with every test layer wired (one placeholder test per layer).
 - Threat model reviewed by the owner.
 - Baseline numbers recorded in `bench/results/`.
-- **Decision D1, the lead message:** "safe code mode" (governance first) or "fast code mode" (runtime first). Rule: if the dogfood scenarios and the outside conversations show that control is what blocks code mode in production, lead with governance. Phases 1 and 2 are written for governance first; if D1 goes the other way, Phase 2 shrinks to GAT-001/002 and Phase 5 runtime work moves forward.
+- **Decision D1, the lead message:** "safe code mode" (governance first) or "fast code mode" (runtime first). Rule: if the BikroyBuddy scenarios and the outside conversations show that control is what blocks code mode in production, lead with governance. Phases 1 and 2 are written for governance first; if D1 goes the other way, Phase 2 shrinks to GAT-001/002 and Phase 5 runtime work moves forward.
 
 ## Phase 1: core proxy and code mode (weeks 4–8)
 
@@ -44,7 +46,8 @@ Phase 5  Depth and 1.0                week 25 onward
 
 **Gate**
 
-- `callgate init` wires Claude Code and Cursor to callgate in front of the LetX and offSchool servers; 10 scripted dogfood tasks pass end to end with a fake model, and 5 pass with a real model.
+- `callgate init` wires Claude Code and Cursor to callgate in front of the BikroyBuddy servers; 10 scripted BikroyBuddy tasks pass end to end with a fake model, and 5 pass with a real model.
+- End-to-end test of the whole phase: BikroyBuddy's agent runs its seeded workload through callgate (code mode and passthrough), every call appears in the journal, and nothing reaches a server without a decision record.
 - GAT-001 invariant test green: no path reaches a downstream server without a decision record.
 - Sandbox red-team cases green on Linux and macOS.
 - Performance: gate overhead p50 < 1 ms; Tier 0 `execute_code` added latency p50 < 50 ms, measured on the dev box.
@@ -62,9 +65,9 @@ Phase 5  Depth and 1.0                week 25 onward
 - Zero bypasses in the red-team and conformance suites.
 - AgentDojo wrapped as MCP: attack success ≤ 2% with the `no-trifecta` preset; task success no more than 5 points below the same setup without policy.
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
-- admax dogfood: the inbox-to-email scenario asks for approval once through the terminal and once through MCP elicitation in a real client.
+- BikroyBuddy: the customer-message-to-data-leak scenario is blocked or asks for approval (terminal, MCP elicitation in a real client, and BikroyBuddy's own approval screen through the callback channel), and the legitimate version of the same task still completes.
 - Approvals per task measured on the utility suites and published internally.
-- **Decision D3:** confirm the policy language after writing the four presets and the dogfood policies in it.
+- **Decision D3:** confirm the policy language after writing the four presets and BikroyBuddy's policies in it.
 
 ## Phase 3: launch v0.1 (weeks 14–17)
 
@@ -77,7 +80,7 @@ Phase 5  Depth and 1.0                week 25 onward
 - **Decision D4:** transfer the repository to the `Shahriar-Labs` organization and make it public.
 - Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64; Homebrew tap, shell and PowerShell installers, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
 - Windows at launch: proxy, passthrough and direct calls with full gating; `execute_code` disabled until EXE-014, with a clear message.
-- Private alpha for two weeks: LetX, offSchool, admax and any outside teams from Phase 0.
+- Private alpha for two weeks: BikroyBuddy and any outside teams from Phase 0.
 - Conformance results across goose, Codex, deepagents, Pydantic AI and Microsoft Agent Framework; each maintainer notified at least two weeks before publication.
 - Launch kit ([launch.md](launch.md)).
 

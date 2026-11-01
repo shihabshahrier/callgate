@@ -57,7 +57,7 @@ A non-published crate that every test layer uses.
 
 - **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1 and the conformance suite).
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool description after first listing), `slow`, `flaky`, `huge` (multi-megabyte results).
-- **Real tool schemas** from LetX, offSchool and admax, plus GitHub, Linear and Slack, as fixtures for stub and search tests.
+- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic.
 - **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
 

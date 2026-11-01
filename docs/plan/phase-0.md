@@ -22,10 +22,10 @@ Tracked together in issue #1.
 | # | Issue | Task |
 |---|---|---|
 | A1 | — | Create GitHub labels and issues for every Phase 0 task and Phase 1 requirement (done 2026-11-01: #1 to #43) |
-| A2 | #13 | Export the real tool schemas of LetX, offSchool and admax into `crates/callgate-testkit/fixtures/schemas/` (needs the owner's decision on admax) |
-| A3 | #14 | Write the dogfood scenarios (including the admax inbox-to-email trifecta) as scenario files for the fake model |
+| A2 | #13 | Start BikroyBuddy, the test product, in its own repository: spec, MCP tool surface with labels, seeded data, simulated channels; export its tool schemas into `crates/callgate-testkit/fixtures/schemas/` (owner decision 2026-11-01: no live products) |
+| A3 | #14 | Write the BikroyBuddy scenarios (legitimate tasks plus planted injections, including the customer-message-to-data-leak trifecta) as scenario files for the fake model |
 | A4 | #15 | Detail the 25 conformance checks into a test specification (`conformance/SPEC.md`) |
-| A5 | — | Review every Phase 0 pull request for design and docs; write the weekly progress note |
+| A5 | — | Answer spec questions, review and merge every Phase 0 pull request (after green CI and tester review); write the weekly progress note |
 
 ## Builder (`claude` on the box)
 

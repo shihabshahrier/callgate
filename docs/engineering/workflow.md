@@ -8,8 +8,8 @@ callgate is built by one human owner and several Claude Code sessions. This file
 
 | Role | Who | Where | Does | Never does |
 |---|---|---|---|---|
-| **Owner** | Shihab Shahriar | Mac, phone | Product decisions, reviews and merges pull requests, approves anything outward-facing (publishing packages, making the repo public, spending money, repository transfer) | — |
-| **Architect** | Claude Code on the Mac (this repository's main session) | Mac, drives the box over SSH | Writes and updates specs, breaks work into issues, reviews design, coordinates the box sessions | Long builds (the Mac has 8 GB of RAM) |
+| **Owner** | Shihab Shahriar | Mac, phone | Product decisions; approves anything outward-facing (publishing packages, releases, making the repo public, spending money, repository transfer, repository settings); may review any pull request after merge and revert | — |
+| **Architect** | Claude Code on the Mac (this repository's main session) | Mac, drives the box over SSH | Writes and updates specs, breaks work into issues, answers spec questions, reviews design, **squash-merges** pull requests after green CI and tester review, keeps the box sessions' queues full across phases | Long builds (the Mac has 8 GB of RAM) |
 | **Builder** | `claude` on the box (account 1, shahriar@letx.app) | tmux session `cg-build`, worktree `~/github/callgate-wt/build` | Implements features until the tester's failing tests pass | Edits tests written by the tester without a flagged commit; merges; publishes |
 | **Tester** | `claude2` on the box (account 2, sy@letx.app) | tmux session `cg-test`, worktree `~/github/callgate-wt/test` | Writes failing tests from requirement IDs before implementation; reviews builder pull requests; runs red-team, fuzzing and benchmark jobs | Writes implementation code for a feature it is testing |
 
@@ -74,7 +74,7 @@ Watch them from the Mac with `ssh letx-devbox -t tmux attach -t cg-build` (detac
  4 refactor   builder     cleans up with tests green
  5 review     tester      reviews implementation against the requirement
               architect   reviews design and docs
- 6 merge      owner       squash-merges to main
+ 6 merge      architect   squash-merges to main
 ```
 
 Rules for each step:
@@ -84,9 +84,9 @@ Rules for each step:
 3. **Green.** The builder makes the tests pass with the simplest correct implementation. If a test looks wrong, the builder does not edit it silently: it either asks on the issue or makes a separate commit whose message starts with `test-change:` and explains why; the tester must approve that commit in review.
 4. **Refactor.** Allowed only with every test green.
 5. **Review.** The tester checks that the implementation meets the requirement, not just the tests, and adds tests for gaps found. The architect checks the design, the docs and the threat model.
-6. **Merge.** Only the owner merges to `main`. Squash merge, message `GAT-004: run taint (#123)`.
+6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review and the architect's design review done. Squash merge, message `GAT-004: run taint (#123)`. The owner can review any merged pull request and revert it.
 
-The two box sessions run as a pipeline: while the builder implements feature N, the tester writes tests for feature N+1.
+The two box sessions run as a pipeline: while the builder implements feature N, the tester writes tests for feature N+1. When a phase's work is merged, the tester runs the phase's end-to-end test (the roadmap gate); once it passes, the architect loads the next phase's queue without waiting.
 
 ## Definition of done
 
@@ -101,7 +101,8 @@ A pull request is done when:
 
 ## Rules for agents on the box
 
-- Never push to `main`, never merge, never publish to a package registry, never change repository settings. Those are owner actions.
+- Never push to `main` and never merge (the architect merges). Never publish to a package registry, create releases or change repository settings: those are owner actions.
+- No light work: implement features end to end, with no stubs or placeholder behaviour. A phase is done only when its end-to-end test passes.
 - Never print, copy or commit secrets. Benchmark API keys live in `~/.config/callgate/bench.env` (mode 600) and are loaded by the harness.
 - Run untrusted code (sandbox-escape tests, benchmark scripts written by models) only through callgate's sandbox or inside a container, never directly on the box.
 - Do not touch other repositories or other tmux sessions on the box.
