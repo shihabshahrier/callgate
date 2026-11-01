@@ -1,0 +1,140 @@
+# Data: dispatcher, credentials, journal, storage, telemetry
+
+Status: draft v0.1 · 2026-11-01 · requirements CRD-*, JRN-*, OPS-001
+
+## Dispatcher
+
+The dispatcher is the only component that talks to downstream servers ([overview.md](overview.md#the-central-invariant)).
+
+```rust
+impl Dispatcher {
+    /// The only way to reach a downstream server. Consumes the permit.
+    pub async fn call(&self, permit: Permit, call: Call) -> Result<NormalizedResult, DispatchError>;
+}
+```
+
+For each call it:
+
+1. Checks that `hash(call.args)` equals the hash in the permit.
+2. Finds the connection for (server, user): a pooled rmcp client.
+3. Injects credentials (environment for stdio servers at spawn time; headers or OAuth tokens for HTTP servers per request).
+4. Sends the request with a timeout, propagating `traceparent` in `_meta`.
+5. Normalizes the result ([interface.md](interface.md#result-normalization-typ-003)).
+6. Redacts known secret values from the result.
+7. Returns the result with its source labels so the run manager can update taint.
+
+### Downstream connections
+
+- Built on **rmcp 3.8** clients. HTTP servers use `ClientLifecycleMode::Auto`, which tries the 2026-07-28 `server/discover` and falls back to a 2025-era `initialize` session.
+- stdio servers are child processes (`TokioChildProcess`), started lazily, health-checked, restarted on crash (CON-003). In team mode, a stdio server that needs per-user credentials gets one process per user.
+- The proxy uses `call_tool_once`, which returns `Complete`, `InputRequired` or `Task`, so a downstream server's own `input_required` can be passed up to the client instead of being answered by callgate.
+- 2025-era servers may send server-to-client requests (elicitation) in the middle of a call. callgate turns these into an upstream `input_required` while it holds the downstream call open (rmcp's client handler callbacks are async). Sampling requests are refused; sampling is deprecated in the 2026-07-28 spec.
+- The legacy HTTP+SSE transport (protocol 2024-11-05) is not supported by rmcp 3.x; supporting it is P2 and would need a small client of our own.
+
+## Credentials
+
+### Secret store
+
+```rust
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    async fn get(&self, name: &SecretName, user: Option<&UserId>) -> Result<SecretString>;
+    async fn put(&self, name: &SecretName, user: Option<&UserId>, value: SecretString) -> Result<()>;
+    async fn delete(&self, name: &SecretName, user: Option<&UserId>) -> Result<()>;
+}
+```
+
+| Backend | Crate | Use | Phase |
+|---|---|---|---|
+| OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service or kernel keyutils) | `keyring-core` 1.0 plus per-platform store crates | Laptops | 1 |
+| Environment and file | std | Development, CI, containers | 1 |
+| HashiCorp Vault | `vaultrs` 0.8 | Teams | 4 |
+| AWS Secrets Manager | `aws-sdk-secretsmanager` | Teams on AWS | 4 |
+
+Secret values are held as `secrecy::SecretString` and zeroized on drop. Config files reference secrets by name (`secret:github-readonly`), never by value.
+
+### OAuth to downstream servers (CRD-004)
+
+rmcp's `auth` feature provides the OAuth client (protected-resource metadata discovery, PKCE, dynamic client registration, client ID metadata documents, RFC 8707 `resource`). We implement rmcp's `CredentialStore` and `StateStore` traits on top of `SecretStore`, keyed by (user, issuer, resource). Rules from the MCP authorization spec:
+
+- Send `resource` set to the downstream server's canonical URI on every token request.
+- Never forward a token callgate received from its own client to a downstream server (no passthrough).
+- Rotate refresh tokens; keep access tokens short-lived.
+
+### Caller identity in team mode (CRD-005, OPS-002)
+
+callgate authenticates its own clients (API keys first, then OIDC via `openidconnect`). The authenticated user selects which downstream credentials are used, which runs and approvals the caller can see, and which grants apply.
+
+### Redaction (CRD-003)
+
+The redactor holds the set of secret values currently loaded (and their common encodings: base64, URL-encoded). It replaces occurrences in tool results, worker output, logs and journal entries with `[REDACTED:<secret name>]`. Configured argument paths (for example `args.password`) are also redacted in the journal.
+
+## Journal
+
+### What is recorded
+
+| Record | Fields |
+|---|---|
+| Run | id, user, conversation, language, tier, script hash, script (redacted, optional), state, timings, output size, escalations |
+| Call | run id, sequence, idempotency key, tool, caller kind, arguments (redacted) and their hash, source position |
+| Decision | id, call, verdict, rule ids, labels used, policy hash, time |
+| Approval | id, request, items, approver, response, latency, channel |
+| Result | call, status, result hash, size, labels added, duration |
+
+Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
+
+### Idempotency (JRN-004)
+
+`idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded, it is returned without contacting the server. This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. Calls whose results were never recorded (crash between dispatch and record) are reported to the operator as "unknown outcome" rather than silently retried.
+
+### Partial-failure report (JRN-003)
+
+When a script fails, the model receives the list of calls that completed (id, tool, short result summary) and the call that failed, plus the sentence "Re-running this script will not repeat completed calls" when resume is possible.
+
+### Replay (JRN-005)
+
+`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the journal, and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
+
+## Storage
+
+```rust
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn append(&self, records: &[JournalRecord]) -> Result<()>;
+    async fn run(&self, id: RunId) -> Result<Option<RunView>>;
+    async fn lookup_idempotent(&self, key: IdempotencyKey) -> Result<Option<RecordedResult>>;
+    async fn put_suspended(&self, run: RunId, sealed: SealedState) -> Result<()>;
+    async fn take_suspended(&self, run: RunId) -> Result<Option<SealedState>>;   // at most once
+    async fn approvals(&self, filter: ApprovalFilter) -> Result<Vec<Approval>>;
+}
+```
+
+| Backend | Crate | Use |
+|---|---|---|
+| In-memory | std | Tests |
+| SQLite (WAL) | `sqlx` 0.9 | Laptops and single-node servers (default) |
+| Postgres | `sqlx` 0.9 | Team mode |
+| Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
+
+Writes from the hot path go through a bounded channel to a batching writer, so journaling adds no more than 1 ms p99 to a call. The only synchronous write is the decision record, which must exist before a permit is returned (invariant I1); it is batched with other decisions arriving in the same millisecond.
+
+Retention and export (JRN-007): configurable retention by age, export to JSON Lines, and redaction rules applied at write time.
+
+## Telemetry (JRN-006)
+
+- `tracing` for structured logs everywhere.
+- OpenTelemetry 0.33 with `tracing-opentelemetry`: one span per run and per call, carrying the verdict, rule ids, tier and sizes (never argument values). In opentelemetry-rust, logs and metrics are stable but the trace SDK and OTLP exporter are still beta, so telemetry sits behind a cargo feature and is off unless an endpoint is configured.
+- `traceparent` is propagated to downstream servers in `_meta` (rmcp `RequestParamsMeta::set_traceparent`).
+- Prometheus metrics endpoint in server mode (OPS-003): calls by verdict, approvals pending, approval latency, worker pool stats, store latency.
+
+## Keys and cryptography
+
+| Purpose | Algorithm | Crate |
+|---|---|---|
+| Resume tokens (`requestState`) | HMAC-SHA256 with key rotation | rmcp `RequestStateCodec` (`hmac` 0.13, `sha2` 0.11) |
+| Sealing snapshots and suspended state | ChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
+| Approval binding tokens | HMAC-SHA256 | `hmac`, `sha2` |
+| Receipts | Ed25519 | `ed25519-dalek` 3.0 |
+| Hash chain, arguments hash | SHA-256 over canonical JSON (RFC 8785) | `sha2` |
+
+Keys live in the secret store, not in the config file. A deployment key ring supports rotation: new keys sign, old keys still verify until they expire.

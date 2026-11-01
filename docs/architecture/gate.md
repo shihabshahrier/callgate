@@ -1,0 +1,235 @@
+# The gate: policy, labels and approvals
+
+Status: draft v0.1 · 2026-11-01 · requirements GAT-*, APP-*
+
+The gate decides **allow**, **deny** or **ask** for every downstream tool call, whether it comes from `call_tool`, from a script, from passthrough mode or from a library adapter. This document specifies the policy model, how decisions are made, plan preview, and approvals.
+
+## Design goals
+
+1. **Deterministic.** The same call, run state and policy always give the same decision. No model judgement inside the gate.
+2. **Order-independent.** Rules compose; reordering a file or adding a preset never makes a decision more permissive by accident.
+3. **Explainable.** Every decision names the rules and labels that produced it (`callgate policy explain`).
+4. **Testable.** Policies come with fixture files of calls and expected decisions (`callgate policy test`).
+5. **Fast.** `Gate::check` p99 under 100 µs with 200 rules.
+
+## Concepts
+
+| Concept | Meaning |
+|---|---|
+| **Tool** | A downstream tool, named `server.tool` (for example `github.create_pull_request`) |
+| **Call** | One request to a tool: tool, arguments, caller kind (`direct`, `code`, `adapter`), run id, user |
+| **Run** | One `execute_code` script execution, or one direct call (a run with a single call) |
+| **Conversation** | A sequence of runs for the same client conversation, identified by the client or minted by callgate |
+| **Source label** | Describes data a tool returns: `untrusted` (text anyone could write: email, web, issues, tickets), `private` (data the user would not publish) |
+| **Sink label** | Describes what a call does: `write`, `egress` (sends data outside, such as email or HTTP), `public` (makes data visible to others), `destructive` (deletes or cannot be undone) |
+| **Run taint** | The set of source labels of results the run has read so far |
+| **Conversation taint** | Source labels of data that has been returned to the model in this conversation |
+| **Verdict** | `allow`, `ask` or `deny` |
+| **Grant** | A temporary, narrow permission created by an approver ("allow `gmail.send` to `@acme.com` for this run") |
+
+Custom labels are allowed (for example `finance`); the built-in presets use only the six above.
+
+## Where labels come from
+
+For each tool, in this order:
+
+1. **Operator labels** in `callgate.toml`. If the operator labeled a tool, those labels are authoritative.
+2. **Annotations from a trusted server.** If the operator set `trust_annotations = true` for the server, labels are derived from MCP annotations: `readOnlyHint: true` → no sink labels; `destructiveHint: true` → `destructive`; `openWorldHint: true` → `untrusted` for reads and `egress` for writes.
+3. **Pessimistic default.** Otherwise the tool gets source `untrusted` and sinks `write`, `egress`, `destructive`. This matches the MCP spec's own pessimistic annotation defaults.
+
+Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5). Labels may depend on arguments:
+
+```toml
+[[label]]
+tools = ["github.get_file", "github.get_issue"]
+when  = 'args.owner == "acme" && args.repo in ["internal", "secrets"]'
+add   = ["private"]
+```
+
+## Policy file
+
+Policies live in `callgate.toml` (or files it includes). Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
+
+```toml
+[policy]
+version = 1
+presets = ["no-trifecta"]          # built-in rule sets, merged with the rules below
+
+[[rule]]
+id       = "read-anything"
+tools    = ["*"]
+when     = 'tool.sinks.size() == 0'
+verdict  = "allow"
+
+[[rule]]
+id       = "github-own-repos"
+tools    = ["github.*"]
+when     = 'args.owner == "acme"'
+verdict  = "allow"
+
+[[rule]]
+id       = "no-public-after-untrusted"
+when     = 'run.seen("untrusted") && "public" in tool.sinks'
+verdict  = "ask"
+reason   = "This run read untrusted content and is about to publish something."
+
+[[rule]]
+id       = "never-delete-prod"
+tools    = ["postgres.*"]
+when     = '"destructive" in tool.sinks && args.database == "prod"'
+verdict  = "deny"
+
+[limits]
+calls_per_run    = 100
+denials_per_run  = 3               # APP-008
+```
+
+### Expression context
+
+| Name | Type | Meaning |
+|---|---|---|
+| `tool.name`, `tool.server` | string | Tool and server names |
+| `tool.sources`, `tool.sinks` | list of strings | Labels as resolved above (including argument-dependent ones) |
+| `args` | map | The call's arguments, after schema validation |
+| `caller` | string | `direct`, `code` or `adapter` |
+| `run.seen(label)` | bool | Run taint contains the label |
+| `run.calls` | int | Calls made so far in this run |
+| `conv.seen(label)` | bool | Conversation taint contains the label |
+| `user.id`, `user.groups` | string, list | Caller identity (team mode) |
+
+No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable.
+
+## How a decision is made
+
+```
+1. Resolve the tool's labels (operator → trusted annotations → pessimistic default, plus argument-dependent labels).
+2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
+3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
+   No matching rule → deny (`no_matching_rule`).
+4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
+   Grants never override deny.
+5. Apply limits (calls per run, budgets). Exceeding a limit → deny (`budget_exceeded`).
+6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
+```
+
+Most-restrictive-wins makes rules order-independent and lets presets be combined safely. To carve out an exception, narrow the restrictive rule's `when` (or use `unless`), rather than adding a permissive rule that "wins".
+
+A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
+
+## Presets
+
+| Preset | Behaviour |
+|---|---|
+| `read-only` | Allow tools with no sink labels; deny everything else |
+| `ask-on-write` | Allow tools with no sink labels; ask for any sink |
+| `no-trifecta` | Allow reads. For sinks: ask when the run or conversation has seen both `untrusted` and `private` and the call has `egress` or `public` (Meta's Rule of Two); always ask for `destructive` |
+| `strict` | Ask for any sink; deny `destructive`; deny `egress` and `public` after `untrusted` has been seen |
+
+Each preset ships with a fixture suite of at least 30 calls and expected verdicts (GAT-006).
+
+## Taint tracking
+
+- **Run taint** (GAT-004) grows when the host receives a result: the tool's source labels are added. It never shrinks within a run.
+- **Conversation taint** (GAT-005) grows when a run returns output to the model: the run's taint at that point is added to the conversation. This covers the case where untrusted text printed by run 1 steers the script of run 2.
+- The conversation id comes from the client (`_meta` field or HTTP header) when available; otherwise callgate mints one and returns it with the first result, and the meta-tools accept it back.
+- Taint is coarse on purpose for v0.1. Finer options are later features: opaque handles that keep untrusted values on the host (GAT-010) and value-level provenance inside the interpreter (GAT-011).
+
+## Plan preview
+
+Before a script runs (APP-001):
+
+1. **Extract call sites.** Parse the script and find calls whose target is a tool stub. For each: the tool, each argument as a literal value or `dynamic(<expression text>)`, and its context (`once`, `in loop`, `conditional`).
+2. **Simulate taint.** Assume every source call in the script may run before every sink call. This is conservative: the preview may ask where the actual run would not, never the reverse.
+3. **Evaluate.** Each site gets a verdict. A condition that reads a dynamic argument evaluates to "depends on runtime value".
+4. **Decide.**
+   - Any certain `deny` → the script is rejected before it runs, with the rule and reason, so the model can rewrite it.
+   - Any `ask` → one approval request listing every site and its verdict.
+   - Otherwise → run.
+5. **Bind.** Approving the plan creates approval entries for sites whose arguments are fully literal, each bound to its exact arguments hash. Dynamic sites are not pre-approved; at runtime they follow the normal flow (APP-002), unless the approver chose a scoped grant.
+
+The extractor is a parser over untrusted input, so it is fuzzed (TRU-003).
+
+## Approvals
+
+### Request
+
+An approval request is built by callgate from the real calls, never from text the model wrote (APP-003):
+
+```
+Approval needed · run r_8f2c · user shihab · expires in 10 min
+  1  github.create_pull_request   owner=acme repo=public-docs title="Sync notes" ...
+     labels: write, public · rule: no-public-after-untrusted
+     why: this run read untrusted content (github.get_issue) and private content (github.get_file)
+  [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
+```
+
+### Binding
+
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+
+### Channels
+
+| Channel | When | How |
+|---|---|---|
+| MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
+| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approve r_8f2c`, webhook, or web inbox); after approval the model calls `resume_run(run_id)` |
+| Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
+| Library callback | Embedded use | `gate.on_approval(fn)` in Rust, Python or TypeScript |
+| Webhook | Team mode | Signed POST to a configured URL; answer through a signed callback with replay protection |
+| Web inbox | Phase 5 | Approvals page in the web UI |
+
+Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
+
+### Suspension
+
+Waiting for a person must not hold resources or break on restarts (APP-006). A short wait (default up to 30 s) keeps the worker blocked on its read. A longer wait stores the run (see [runtime.md](runtime.md#suspend-and-resume)) and releases the worker; resuming restores it on any replica.
+
+### Escalation and fatigue
+
+- After `denials_per_run` denials the run stops with `too_many_denials` and a message telling the model what was refused (APP-008).
+- The journal records each approval's latency and outcome; `callgate runs stats` reports approvals per task and approve rate (APP-009).
+
+### Receipts
+
+Each decision and approval can be written as an Ed25519-signed receipt containing the decision id, verdict, tool, arguments hash, run, user, approver, policy hash and time (APP-007). Receipts verify offline with the deployment's public key.
+
+## Interfaces (Rust, sketch)
+
+```rust
+pub enum Verdict { Allow, Ask, Deny }
+
+pub struct Decision {
+    pub id: DecisionId,
+    pub verdict: Verdict,
+    pub rules: Vec<RuleId>,
+    pub labels: LabelsUsed,
+    pub policy_hash: PolicyHash,
+    pub reason: Option<String>,
+}
+
+pub struct Gate { /* compiled policy, label resolver, approvals, limits */ }
+
+impl Gate {
+    /// Decide on a call. Writes the decision record before returning.
+    pub async fn check(&self, call: &Call, run: &RunState) -> Outcome;
+}
+
+pub enum Outcome {
+    Allowed(Permit),                 // only way to obtain a Permit
+    Denied(Decision),
+    NeedsApproval(ApprovalTicket),   // resolved later into Allowed or Denied
+}
+
+/// Proof that the gate allowed this exact call. Not Clone; cannot be built outside this crate.
+pub struct Permit { decision: DecisionId, run: RunId, args_hash: ArgsHash, _private: () }
+```
+
+The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks `hash(call.args) == permit.args_hash`.
+
+## Testing the gate
+
+- Property tests: verdicts are order-independent; adding a rule never makes a verdict more permissive unless it is an `allow` rule matching a call that had no matching rule; untrusted-server annotations never change verdicts.
+- Snapshot tests: `policy explain` output for fixture calls.
+- Preset fixture suites (GAT-006).
+- Benchmarks: `Gate::check` with 10, 200 and 2,000 rules.
+- Mutation testing on the evaluator (weekly).

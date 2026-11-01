@@ -1,0 +1,220 @@
+# Interfaces: MCP surface, catalog, configuration, CLI, library
+
+Status: draft v0.1 · 2026-11-01 · requirements EXP-*, DIS-*, TYP-*, CON-*, DX-*
+
+## MCP surface
+
+callgate is an MCP server to its clients and an MCP client to downstream servers.
+
+### Transports and protocol versions
+
+| Side | Transports | Protocol revisions |
+|---|---|---|
+| Upstream (clients → callgate) | stdio; Streamable HTTP, stateless | 2026-07-28 preferred; 2025-11-25 supported until at least 2027-07-28 |
+| Downstream (callgate → servers) | stdio (child processes); Streamable HTTP | 2026-07-28 and 2025-era (session-based) |
+
+For 2025-era sessions in stateless deployments, the session state is encrypted into the identifier the client holds, so replicas need no shared session store ([overview.md](overview.md#scaling-model)).
+
+### Modes
+
+| Mode | What clients see | Use |
+|---|---|---|
+| `code` (default) | Meta-tools below | Code mode with the gate |
+| `passthrough` | Every downstream tool, namespaced `server__tool`, plus `search_tools` | Clients that want only the gate (EXP-003) |
+| `hybrid` | Meta-tools plus tools marked `direct` in config | Frequent single-call tools stay one hop away (EXP-004) |
+
+### Meta-tools
+
+| Tool | Input | Output |
+|---|---|---|
+| `search_tools` | `query` (string), `servers` (optional list), `detail` (`name` \| `signature` \| `full`, default `signature`), `limit` (default 10) | Ranked tools at the requested detail |
+| `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
+| `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
+| `execute_code` | `code` (string), `language` (default `python`), `conversation_id` (optional) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
+| `resume_run` | `run_id` | Same as `execute_code`, or the current wait status |
+
+Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
+
+Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
+
+```
+denied: github.delete_repo is not allowed (rule never-delete, policy 3f2a…). Do not retry; ask the user.
+type error, line 4: github.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body.
+failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. Re-running will not repeat them.
+```
+
+## Catalog and types
+
+### Naming
+
+Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output.
+
+### Script stubs (Python)
+
+Generated from `inputSchema` and, when present, `outputSchema` (TYP-001, TYP-002). Observed types (TYP-004) are marked as such.
+
+```python
+# server: github · 14 tools · tools.lock 9c1e…
+class PullRequest(TypedDict):          # from outputSchema
+    number: int
+    html_url: str
+    state: Literal["open", "closed"]
+
+class Issue(TypedDict):                # observed from 12 results; may be incomplete
+    number: int
+    title: str
+    body: NotRequired[str]
+
+def create_pull_request(*, owner: str, repo: str, title: str, head: str, base: str,
+                        body: str | None = None) -> PullRequest:
+    """Create a pull request.  labels: write, public"""
+
+def get_issue(*, owner: str, repo: str, issue_number: int) -> Issue:
+    """Get an issue.  labels: untrusted"""
+```
+
+Tool functions are called like ordinary functions inside scripts. Parallel calls use `asyncio.gather` (EXE-006); the exact form follows the interpreter's host-function API ([runtime.md](runtime.md)). TypeScript `.d.ts` stubs follow the same rules when the JavaScript tier lands (EXE-009).
+
+### Result normalization (TYP-003)
+
+1. Prefer `structuredContent` when present and valid against `outputSchema`.
+2. Otherwise, if the only content is text that parses as JSON, return the parsed value.
+3. Otherwise return text (and images as references, never inline bytes).
+4. `isError: true` becomes a `ToolError` exception in the script, and an error result for `call_tool`.
+
+### Search (DIS-001)
+
+BM25 over tool name, server name, description and parameter names, with a small boost for exact name matches. Built in memory when the catalog changes; `search_tools` over 5,000 tools stays under 5 ms p99.
+
+### Pinning (CON-004)
+
+`tools.lock` records a hash of each tool's name, description, input schema, output schema and annotations. On a change, the tool is quarantined (hidden from search, calls fail with `tool_quarantined`) until the operator runs `callgate tools accept <tool>` after reviewing `callgate tools diff`.
+
+## Configuration: `callgate.toml`
+
+Illustrative; the schema is versioned and validated at load (`callgate doctor` explains errors).
+
+```toml
+version = 1
+
+[server.github]
+command  = "github-mcp-server"
+args     = ["stdio"]
+env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+
+[server.linear]
+url      = "https://mcp.linear.app/mcp"
+auth     = "oauth"                                       # per-user tokens (CRD-004)
+
+[server.admax]
+url               = "https://admax.example/mcp"
+auth              = "secret:admax-ops"
+trust_annotations = false
+
+[expose]
+mode   = "code"            # code | passthrough | hybrid
+direct = ["linear.get_issue"]
+
+[execute]
+language = "python"
+tier     = "auto"          # auto | 0 | 1 | 2
+limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
+
+[label]                    # tool pattern → labels
+"github.get_issue"           = ["untrusted"]
+"github.create_pull_request" = ["write", "public"]
+"admax.ops_inbox"            = ["untrusted", "private"]
+"admax.ops_email_send"       = ["egress"]
+"admax.ops_close_account"    = ["write", "destructive"]
+
+[policy]
+presets = ["no-trifecta"]
+# [[rule]] entries: see gate.md
+
+[approvals]
+channels = ["mcp", "terminal"]
+timeout  = "10m"
+
+[journal]
+store  = "sqlite:~/.local/share/callgate/journal.db"
+redact = ["args.password", "args.token"]
+
+[telemetry]
+otlp_endpoint = ""          # off unless set
+```
+
+Secrets are referenced as `secret:<name>` and resolved from the configured store ([data.md](data.md#credentials)). The config file never contains secret values.
+
+## CLI
+
+| Command | Does |
+|---|---|
+| `callgate init [--client <name>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
+| `callgate serve [--stdio \| --http <addr>] [--store <url>]` | Run the MCP front end |
+| `callgate doctor` | Check sandbox support, server health, policy validity, client wiring |
+| `callgate tools list \| search <q> \| show <tool> \| diff \| accept <tool>` | Inspect and manage the catalog |
+| `callgate policy check \| test <fixtures> \| explain <call.json>` | Validate, test and explain policy |
+| `callgate approvals watch \| list \| approve <id> \| deny <id>` | Handle approvals from a terminal |
+| `callgate runs list \| show <id> \| stats` | Inspect the journal |
+| `callgate replay <run-id>` | Re-run a recorded script against recorded results |
+| `callgate secrets set \| list \| rm` | Manage secrets in the local store |
+| `callgate bench run \| report` | Benchmark harness wrapper |
+
+Every command supports `--json` for scripting.
+
+## Library API (sketch)
+
+### Rust
+
+```rust
+let gate = callgate::Gate::from_config("callgate.toml").await?;
+let session = gate.session(User::id("u_123"), ConversationId::new());
+
+// Direct call through the gate
+let result = session.call_tool("github.get_issue", json!({"owner": "acme", "repo": "api", "issue_number": 7})).await?;
+
+// Code mode
+let run = session.execute_code(Language::Python, script).await?;
+match run.outcome {
+    RunOutcome::Done(out) => println!("{}", out.output),
+    RunOutcome::WaitingForApproval(ticket) => { /* route ticket; later session.resume(run.id) */ }
+}
+
+// Approvals in-process
+gate.on_approval(|req| async move { my_ui::ask(req).await });
+```
+
+### Python (Phase 4)
+
+```python
+from callgate import Gate
+
+gate = Gate.load("callgate.toml")
+session = gate.session(user="u_123")
+
+tools = session.tools_for("anthropic")      # tool definitions + a handler for the agent loop
+gate.on_approval(send_to_slack)              # sync or async callable
+
+result = await session.execute_code(script)
+```
+
+### TypeScript (Phase 4)
+
+```ts
+import { Gate } from "callgate";
+
+const gate = await Gate.load("callgate.toml");
+const session = gate.session({ user: "u_123" });
+const tools = session.toolsFor("vercel-ai");
+gate.onApproval(async (req) => askInSlack(req));
+```
+
+### Adapters (EXP-007)
+
+Adapters translate between a vendor's or framework's tool-calling loop and a callgate session:
+
+- **Anthropic programmatic tool calling:** callgate tools are declared as client tools callable from Anthropic's code execution (`allowed_callers`); each call the container hands back is routed through `session.call_tool`, so the gate decides it.
+- **OpenAI programmatic tool calling:** the same pattern with OpenAI's callers setting and its approval pauses.
+- **Frameworks** (Pydantic AI, deepagents, Vercel AI SDK, Mastra): a toolset or middleware that exposes callgate's meta-tools and routes their calls through a session.
+
+Vendor runtimes impose their own timeouts on pending calls (Anthropic's is about 4 minutes), so approvals that take longer are denied with `approval_pending_retry` inside those runtimes; durable waits are available only on callgate's own executors.

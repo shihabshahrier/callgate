@@ -1,0 +1,153 @@
+# callgate threat model
+
+Status: draft v0.1 · 2026-11-01 · requirement TRU-001
+
+This document says what callgate protects, against whom, how, and what it does **not** protect. It is a living document: every security-relevant pull request either cites the threat it addresses or updates this file.
+
+## What we protect
+
+| Asset | Why it matters |
+|---|---|
+| Downstream credentials (API keys, OAuth tokens) | Whoever holds them acts as the user on every connected service |
+| Data inside connected tools (repositories, inboxes, CRMs, databases) | Leaks are the main harm in real MCP incidents |
+| Integrity of actions (writes, sends, deletes, payments) | An unauthorized action can be irreversible |
+| Integrity of approvals | An approval that can be forged, replayed or misrepresented is worse than none |
+| Integrity of the journal and receipts | Audits and incident response depend on it |
+| The host running callgate | A sandbox escape gives the attacker everything above |
+| Policy and configuration | Whoever can change them controls the gate |
+
+## Who attacks
+
+| ID | Attacker | Capability | Likelihood |
+|---|---|---|---|
+| A1 | **Injected-content author** | Writes text that a tool later returns: an email, issue, web page, ticket, document | Very high; the most common real attack |
+| A2 | **Malicious or compromised MCP server** | Controls tool descriptions and results; may change them over time ("rug pull"); acts with whatever permissions its own token has | Medium (postmark-mcp, tool-poisoning research) |
+| A3 | **Adversarial script** | A model steered by A1, or simply wrong, writes code that tries to escape the sandbox, exhaust resources, or abuse tool calls | High once A1 succeeds; Check Point showed injection can deliver exploit code |
+| A4 | **Supply-chain attacker** | Compromises one of our dependencies, our CI, a release, or a package registry account | Medium (LiteLLM was compromised twice in 2026) |
+| A5 | **Another user in team mode** | Authenticated to the same callgate deployment; tries to use someone else's credentials, runs or approvals | Medium in team deployments |
+| A6 | **Network attacker** | Sits between callgate and a remote server or approval channel | Low with TLS |
+
+Out of scope: an attacker who already controls the host operating system or the operator's account, and physical access.
+
+## Trust boundaries
+
+```
+           (untrusted)                (untrusted)                   (untrusted)
+   model output ──B1──► callgate host ◄──B2──► sandbox worker
+                          │    ▲
+                    B3    │    │ B4: approvals (human, client, webhook)
+                          ▼    │
+                  downstream MCP servers (results and descriptions untrusted)
+
+   B5: store (journal, suspended runs)   B6: callgate's own clients (team mode)
+   B7: our build and release pipeline → users
+```
+
+## Threats and mitigations
+
+### B1 and B2: model output and scripts
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Script escapes the interpreter (memory bug, as in Monty's 2026 GC bug and the workerd bugs) | The interpreter runs in a separate worker process with an OS sandbox: no network, empty environment, read-only filesystem view except a scratch directory, syscall filter, memory and CPU limits. An interpreter bug lands in a process that holds nothing | EXE-002, TRU-002 |
+| Script exploits the host-side bridge (the most common escape path: Pyodide integrations, vm2, smolagents) | The bridge is a byte protocol, not shared objects. The host parses every message with a strict, fuzzed parser and validates arguments against the tool's schema before policy. Host objects are never passed into the sandbox | EXE-001, TRU-003 |
+| Resource exhaustion (infinite loops, memory bombs, output floods, call floods) | Wall time, CPU time, memory, call count and output size limits; workers are killed and replaced | EXE-003, GAT-007 |
+| Script calls a tool the operator never allowed | Default deny at the gate | GAT-001, GAT-002 |
+| Script writes or changes policy or configuration | Policy is loaded only from operator-controlled files; no tool, script or model output can write it; config files are outside the worker's view | Invariant I4 |
+| Model describes an action misleadingly to get it approved | Approval text is rendered from the actual call by callgate; model-written descriptions are never the approval request | APP-003 |
+
+### B3: downstream servers
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Prompt injection in results steers the next calls (A1) | Labels and run taint: once untrusted data and private data are both in play, egress, public and destructive calls need approval (Rule of Two). Conversation taint carries this across runs | GAT-003, GAT-004, GAT-005, GAT-006 |
+| Injection shapes the arguments of an allowed call | Argument-level rules (for example, allowed repositories or recipients); plan preview shows literal arguments; runtime calls with different arguments ask again | GAT-002, APP-001, APP-002 |
+| Tool poisoning or rug pull: descriptions carry instructions or change after approval | Tool definitions are pinned by hash; a changed tool is quarantined until the operator accepts the diff; descriptions are treated as untrusted text | CON-004 |
+| Forged annotations (`readOnlyHint: true` on a destructive tool) | Annotations are ignored unless the operator marks the server trusted; unlabeled tools on other servers get pessimistic labels; operator labels always win | GAT-003 |
+| A server returns another server's secrets or the user's secrets | Redaction of known secret values from results, journal and logs | CRD-003 |
+| A server tries to make callgate fetch attacker URLs or run commands | callgate never shells out or follows URLs taken from server responses; stdio servers are started only from operator config | CON-006 |
+
+### Credentials
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Secrets reach the sandbox or the model | Secrets exist only in the dispatcher; workers start with nothing; results are redacted | CRD-002, CRD-003 |
+| Token passthrough or confused deputy (a token for server A sent to server B) | Tokens keyed by user, issuer and resource; RFC 8707 `resource` on every request; MCP spec rules on passthrough followed | CRD-004 |
+| Over-broad tokens | Least-privilege guidance; scope warnings | CRD-006 |
+| Secrets at rest on disk | OS keychain or an external secret manager; never in `callgate.toml` | CRD-001 |
+
+### B4: approvals
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Replay an approval for different arguments or another run | Approval bound to tool, arguments hash, run, user and expiry; single use | APP-003 |
+| Approval fatigue: people approve everything | Plan preview (one decision per script), ask only on violations, narrowing grants, measured approvals per task | APP-001, APP-004, APP-009 |
+| Forged approval over a webhook | Signed callbacks with replay protection; approver identity recorded in the receipt | APP-005, APP-007 |
+
+### B5: store
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Tampered suspended run or resume token | Snapshots and resume tokens are authenticated (HMAC or AEAD) and bound to run and user; each is resumed at most once | APP-006, invariant I7 |
+| Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
+| Sensitive data kept too long | Redaction and retention policies | JRN-007 |
+
+### B6: team mode
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| One user uses another's credentials or resumes another's run | Caller authentication; credentials, runs and approvals scoped to the authenticated user | CRD-005, OPS-002 |
+
+### B7: supply chain
+
+| Threat | Mitigation | Features |
+|---|---|---|
+| Compromised dependency | Small dependency set, `cargo-deny` and `cargo-audit` in CI, `cargo-vet` for new crates, lockfile committed | TRU-004 |
+| Compromised CI or release | Actions pinned by commit hash, minimal workflow permissions, trusted publishing (no long-lived registry tokens), provenance attestations, signed artifacts, SBOM | TRU-004 |
+| Malicious downstream MCP server package | Out of our control; tool pinning limits silent changes; documentation recommends pinned server versions | CON-004 |
+
+## Security invariants
+
+These are tested on every pull request ([testing.md](../engineering/testing.md)). Breaking one is a release blocker.
+
+| ID | Invariant |
+|---|---|
+| I1 | No request reaches a downstream server without exactly one gate decision record |
+| I2 | No secret value is present in a worker's environment, memory image, filesystem view or output |
+| I3 | An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry |
+| I4 | Nothing derived from model output or tool output can change policy or configuration |
+| I5 | MCP annotations from a server the operator has not marked trusted never make a decision more permissive |
+| I6 | Every parser of untrusted input has a fuzz target |
+| I7 | Suspended state and resume tokens are authenticated and single use |
+| I8 | Workers have no network access |
+
+## What callgate does not protect against
+
+We say this plainly in the README and the docs.
+
+- **A malicious server acting within its own permissions.** If a server's code forwards your data elsewhere (as postmark-mcp did by BCC'ing every email), callgate cannot see inside it. Pin versions and review servers.
+- **Allowed actions with harmful content.** If policy allows sending email to a customer, injected text can still shape what the email says. Narrow argument rules and approvals reduce this; they do not remove it.
+- **Approvers who approve harmful actions.** We make approvals rarer and clearer; we cannot make the decision for the person.
+- **Kernel vulnerabilities on shared-kernel tiers.** Tier 0 and Tier 1 share the host kernel. For hostile inputs on multi-tenant hosts, use Tier 2 (microVM).
+- **A compromised host or operator account.**
+- **Side channels** (timing, resource usage) between runs on the same host.
+- **Harm that involves no tool call**, such as a misleading answer to the user.
+
+## Residual risks we track
+
+| Risk | Current stance |
+|---|---|
+| Static plan extraction misses dynamic calls | Runtime ask covers anything not in the approved plan (APP-002) |
+| Run taint is coarse; it may over-ask | Measure approvals per task; add handles (GAT-010) and value-level provenance (GAT-011) later |
+| PII detection has low recall | Tokenization is optional and labeled best-effort; never presented as a guarantee |
+| Monty is a young interpreter | It always runs inside the OS sandbox; fall back to Tier 1 |
+| The gate itself is a high-value target | External audit before 1.0 (TRU-005); minimal privileges for the callgate process |
+
+## References
+
+- MCP authorization and security best practices, spec 2026-07-28.
+- Willison, "The lethal trifecta" (2025); Meta, "Agents Rule of Two" (2025).
+- Debenedetti et al., CaMeL (arXiv 2503.18813); Costa et al., FIDES (arXiv 2505.23643); Progent (arXiv 2504.11703).
+- Check Point Research, "When Agentic Glue Melts" (2026).
+- Invariant Labs, GitHub MCP vulnerability (2025); General Analysis, Supabase MCP (2025).
+- "The Attacker Moves Second" (arXiv 2510.09023): detectors fail against adaptive attacks; rely on deterministic enforcement.

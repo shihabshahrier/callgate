@@ -1,0 +1,122 @@
+# Testing: the test-first rulebook
+
+Status: draft v0.1 · 2026-11-01
+
+callgate is a security product. Its tests are the specification we can run. Every feature starts as a failing test tied to a requirement ID, written by someone who has not written the implementation (see [workflow.md](workflow.md#how-a-feature-moves)).
+
+## Rules
+
+1. **Red before green.** For each requirement ID, failing tests land on the feature branch before any implementation commit. They must fail for the right reason: an assertion about missing behaviour, not an unrelated compile error. Stub types or functions with `todo!()` are fine so the tests compile.
+2. **Tests name requirements.** Test function names start with the requirement ID in lower case: `gat_004_trifecta_run_needs_approval`. A test covering several IDs names the main one and lists the others in a doc comment.
+3. **Tests change only on purpose.** An implementation commit never edits a test silently. Changes to tests written by the tester go in a separate commit starting with `test-change:` with a reason, and the tester approves it.
+4. **Invariants are tests.** Each threat-model invariant (I1–I8) has a test suite that runs on every pull request. Breaking one blocks the merge.
+5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions; a regression past the budget fails CI.
+6. **Untrusted input means fuzzing.** Every parser that reads untrusted input gets a fuzz target in the same pull request that adds the parser.
+7. **No real models or real accounts in CI.** CI uses the scripted fake model and mock servers. Real-model runs belong to the benchmark ([plan.md](../benchmark/plan.md)).
+8. **Deterministic or quarantined.** A flaky test is fixed or moved to a quarantine group within a day, with an issue. Tests never sleep to wait; they wait on events with timeouts.
+
+## Test layers
+
+| Layer | What it checks | Tool | Where | When it runs |
+|---|---|---|---|---|
+| Unit | Functions and types in isolation | `#[test]`, rstest | Inline `mod tests` | Every PR |
+| Property | Invariants over generated inputs (policy order independence, deny beats allow, protocol round trips, journal hash chain) | proptest, proptest-state-machine | Inline or `tests/it` | Every PR |
+| Snapshot | Exact text of stubs, decisions, `policy explain`, journal entries, MCP frames, model-facing messages | insta (with redactions for times and ids) | `tests/it`, `snapshots/` | Every PR (`cargo insta test --check`) |
+| Integration | One crate with real collaborators: in-process mock MCP servers, real worker processes, SQLite | nextest | `crates/<crate>/tests/it/` (one binary per crate) | Every PR |
+| End to end | The real `callgate` binary with mock servers and the scripted fake model, over stdio and HTTP | assert_cmd, testkit | `crates/callgate-cli/tests/it/` | Every PR |
+| MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `conformance/mcp/` | Every PR (Linux) |
+| Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest group `redteam` | `crates/callgate-exec/tests/it/redteam/`, `tests/redteam/` | Every PR (Linux), nightly (macOS) |
+| Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | Nightly, 30 min per target |
+| Mutation | Whether tests notice broken logic in critical crates | cargo-mutants | `callgate-policy`, `callgate-gate` | PRs with `--in-diff`; full run weekly |
+| Performance | Budgets | criterion (CI regression), divan (micro) | `crates/<crate>/benches/` | Nightly; PRs touching hot paths |
+| Coverage | Untested code | cargo-llvm-cov | — | Nightly report |
+| Benchmark | Real models and real suites | `bench/` | — | Manually, per round |
+
+### Tool versions (checked 2026-11-01)
+
+| Tool | Version |
+|---|---|
+| Rust stable | 1.99.1 (pinned in `rust-toolchain.toml`) |
+| cargo-nextest | 0.9.150 |
+| insta / cargo-insta | 1.49.0 |
+| proptest | 1.12.0 |
+| rstest | 0.28.0 |
+| cargo-fuzz / libfuzzer-sys | 0.13.2 / 0.4.13 |
+| cargo-mutants | 27.1.0 |
+| cargo-llvm-cov | 0.9.1 |
+| criterion / divan | 0.8.2 / 0.1.21 |
+| wiremock | 0.6.5 |
+| testcontainers | 0.28.0 (Docker-gated profile only) |
+| MCP conformance | 0.2.0-alpha.12 (the stable 0.1.16 does not cover 2026-07-28) |
+| MCP Inspector CLI | 2.13.0 |
+| MCP "everything" reference server | 2.1.0 (needs Node ≥ 24) |
+
+## The test kit (`callgate-testkit`)
+
+A non-published crate that every test layer uses.
+
+- **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1 and the conformance suite).
+- **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool description after first listing), `slow`, `flaky`, `huge` (multi-megabyte results).
+- **Real tool schemas** from LetX, offSchool and admax, plus GitHub, Linear and Slack, as fixtures for stub and search tests.
+- **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic.
+- **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
+
+## Invariant suites
+
+| Invariant | How it is tested |
+|---|---|
+| I1 every downstream request has one decision record | For every scenario in the e2e suite, compare the instrumented servers' request logs with the journal's decision records: equal sets, no extras. Plus a compile-fail test (trybuild) that a `Permit` cannot be built outside the gate crate |
+| I2 no secret in the worker | Plant canary secrets in the store; from inside the sandbox, read the environment, `/proc`, every readable file and every inherited descriptor; assert no canary appears. Scan worker output and journal for canaries |
+| I3 approval binding | Property test: an approval token verifies only for its exact (tool, arguments hash, run, user) before expiry, and only once |
+| I4 config immutability | Scenarios where tool results and scripts try to write config or policy paths; assert files unchanged and calls denied |
+| I5 annotations | Property test over random annotations on untrusted servers: verdicts never become more permissive |
+| I6 fuzzing coverage | `xtask check-fuzz` fails if a type implementing the untrusted-parser marker trait has no fuzz target |
+| I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
+| I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
+
+## Build hygiene on the box
+
+The box has 8 vCPUs, 30 GB of RAM and about 22 GB of free disk, shared with other projects.
+
+```toml
+# Cargo.toml (workspace)
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+[profile.dev.package."*"]
+debug = false
+```
+
+- One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
+- `sccache` as `RUSTC_WRAPPER` with `SCCACHE_CACHE_SIZE=5G`, shared by the builder and tester worktrees.
+- Cargo's `build.build-dir` (stable since 1.91) set to a shared location so the two worktrees reuse dependency builds; each worktree keeps its own final artifacts.
+- `cargo sweep --time 14` weekly; `docker system prune` after container-based test runs.
+- `cargo xtask disk` prints target-directory sizes and free space; agents run it before heavy jobs and stop if free space is under 8 GB.
+- Rust 1.90+ links with LLD on x86_64 Linux by default; no extra linker setup needed on the box.
+
+## CI pipelines
+
+The repository is private until launch, so runner minutes cost money (Linux x64 $0.006/min, macOS $0.062/min). Until launch: Linux on every pull request; macOS and Windows on merges to `main` and nightly. After the repository is public, standard runners are free and every pull request runs the full matrix.
+
+| Pipeline | Trigger | Jobs |
+|---|---|---|
+| `ci` | Pull request, push to `main` | fmt, clippy (`-D warnings`), nextest (unit, property, integration, e2e, red team), doctests, `cargo insta test --check`, cargo-deny, zizmor, MCP conformance (both revisions), mutants `--in-diff` on policy and gate |
+| `ci-platforms` | Push to `main`, nightly | macOS arm64 and Windows x64 test runs, macOS red team |
+| `nightly` | Schedule | Fuzz targets (30 min each), full mutation run (weekly), coverage, performance benchmarks against budgets |
+| `release` | Manual dispatch | See [release.md](release.md) |
+
+All workflow actions are pinned by commit SHA, workflows default to `permissions: {}`, and no workflow uses `pull_request_target` or `workflow_run` (see [release.md](release.md#ci-and-supply-chain-rules)).
+
+## Commands
+
+```sh
+cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
+cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
+cargo nextest run --profile redteam           # red-team group only
+cargo insta review                            # review snapshot changes
+cargo test --doc --workspace                  # doctests (nextest does not run them)
+cargo xtask conformance                       # MCP conformance, both revisions
+cargo xtask fuzz <target> --time 300          # one fuzz target
+cargo mutants -p callgate-policy --in-diff origin/main
+cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
+```

@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+/bench/results/**/raw/
+/fuzz/artifacts/
+/fuzz/corpus/
+__pycache__/
+.venv/
+node_modules/

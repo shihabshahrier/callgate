@@ -1,0 +1,167 @@
+# Architecture decisions
+
+Status: living document · started 2026-11-01
+
+Each decision records the context, the choice, the alternatives considered, and the consequences. Status is **Accepted**, **Proposed** (owner has not confirmed) or **Superseded**. Product decisions (lead message, going public) are in [roadmap.md](../roadmap.md#decisions-log).
+
+## ADR-001: Rust core
+
+**Status:** Accepted (owner, 2026-11-01)
+
+- **Context:** callgate sits on the hot path of every tool call, must embed interpreters and sandboxes in-process, ship as a single binary, and be embeddable from Python and TypeScript. Its release artifacts are a supply-chain target.
+- **Decision:** one Rust core; Python bindings with PyO3 and maturin; npm bindings with napi-rs.
+- **Alternatives:** Python (slower: about 2.25 ms vs 0.38 ms p50 per proxied call in one benchmark, about 14× the idle memory, and a larger dependency surface); Go (good single binary, but cannot embed Monty, wasmtime or QuickJS in-process and is awkward to embed in Python and Node).
+- **Consequences:** smaller contributor pool and a wide build matrix; policies stay declarative so users never need Rust.
+
+## ADR-002: ship an engine with two front doors, not a framework
+
+**Status:** Proposed
+
+- **Context:** frameworks own the agent loop and already have the community (deepagents, Pydantic AI, goose); the people who need callgate use many different frameworks and clients.
+- **Decision:** one engine, exposed as (1) a single binary that is an MCP proxy and CLI, and (2) Rust, Python and TypeScript libraries with adapters, plus (3) a policy format, conformance suite and benchmark.
+- **Alternatives:** an agent framework (competes with our distribution partners and ties users to us); a gateway only (heavy for laptops; gateways exist); a Python package only (slow, cannot serve TS or desktop clients).
+- **Consequences:** we must keep the MCP surface and the library API consistent; adapters are maintained per framework.
+
+## ADR-003: MCP via rmcp, targeting spec 2026-07-28 with 2025-era compatibility
+
+**Status:** Accepted
+
+- **Decision:** rmcp 3.8 (official Rust SDK, Apache-2.0) for both the upstream server and the downstream clients. Downstream HTTP uses `ClientLifecycleMode::Auto`; the proxy uses `call_tool_once` to pass `input_required` through; `RequestStateCodec` seals `requestState`.
+- **Alternatives:** our own MCP implementation (no reason; rmcp tracks the spec the day it ships).
+- **Consequences:** rmcp releases often; we pin the minor version and upgrade deliberately. rmcp does not support the legacy HTTP+SSE transport; that stays P2.
+
+## ADR-004: policy = our TOML rule format with CEL conditions; most restrictive wins; default deny
+
+**Status:** Proposed (to be confirmed at decision D3, end of Phase 2)
+
+- **Context:** rules must match tool patterns, arbitrary JSON arguments and run labels; be order-independent; be fast; be writable inside a config file.
+- **Decision:** rules in TOML (`tools` glob, `when` CEL expression, `verdict`); CEL evaluated with the `cel` crate 0.15 (MIT), behind a `ConditionEngine` trait; our own lint for unknown variables and functions (the crate has no type checker).
+- **Alternatives:** Cedar (formal analysis and schemas, but arbitrary tool arguments are awkward, no regex, no custom functions; possible later as an optional backend for organization-wide policy); Rego via regorus (most expressive, but no static types and hard to embed in TOML); a hand-written mini-language (more work, less familiar).
+- **Consequences:** CEL is familiar (Kubernetes, agentgateway, Envoy). agentgateway maintains a fork of an older `cel` version, so we may need to contribute fixes upstream.
+
+## ADR-005: Tier 0 Python = Monty
+
+**Status:** Accepted
+
+- **Decision:** Monty 1.4 (`monty`, `monty-type-checking`; MIT) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
+- **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
+- **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
+
+## ADR-006: our own worker binary instead of `monty-pool`
+
+**Status:** Proposed
+
+- **Context:** `monty-pool` runs subprocess workers but takes only a binary path (no arguments, no pre-exec hook) and speaks Monty's own protocol.
+- **Decision:** `callgate-worker` embeds Monty (and later rquickjs and eryx), confines itself before reading input, and speaks callgate's sandbox protocol. The pool is ours, modelled on `monty-pool`.
+- **Alternatives:** `monty-pool` with a launcher binary that confines itself and then executes `monty subprocess` (less code now, two protocols later).
+- **Consequences:** about one week more work in Phase 1; one protocol for all tiers; full control over confinement.
+
+## ADR-007: OS sandbox per platform
+
+**Status:** Accepted
+
+- **Linux:** self-confinement in the worker: `no_new_privs`, Landlock deny-all (`landlock` 0.4), seccomp allowlist (`seccompiler` 0.5), rlimits. Bubblewrap only for future tiers that run shell commands.
+- **macOS:** `sandbox-exec` with a `(deny default)` Seatbelt profile, as Codex and Anthropic's sandbox-runtime do.
+- **Windows (Phase 5):** zero-capability AppContainer (LPAC) plus a Job Object (`rappct`, `win32job`); no administrator setup.
+- **Reuse:** seccomp filters, `.sbpl` profiles and Windows token code may be adapted from Codex (Apache-2.0) with license headers and a NOTICE entry; srt's design informs the network-proxy pattern if a future tier needs filtered egress.
+- **Risks:** `seccompiler`'s repository moved into the rust-vmm monorepo in 2026 (we pin and watch); `sandbox-exec` is old but still used by major tools on current macOS.
+
+## ADR-008: durable approvals by journal replay, with sealed snapshots as a fast path
+
+**Status:** Accepted
+
+- **Decision:** a suspended run is resumed by re-running its script with recorded results (idempotency keys); for Monty, a sealed snapshot can skip the re-run.
+- **Why:** replay works on every tier, survives restarts and needs only the journal; snapshots are faster but tier-specific and need authentication.
+- **Consequences:** engines must be deterministic given host-provided time, randomness and results; the replay-equivalence test suite enforces it.
+
+## ADR-009: storage
+
+**Status:** Accepted
+
+- **Decision:** `sqlx` 0.9 with SQLite (default) and Postgres (team mode) behind a `Store` trait; `redis` 1.8 for cross-replica notifications only.
+- **Alternatives:** rusqlite (sync, SQLite only), redb (key-value, poor for a queryable audit log).
+
+## ADR-010: license and contributions
+
+**Status:** Proposed
+
+- **Decision:** Apache-2.0 for all code, the policy format, the conformance suite and the benchmark harness. Developer Certificate of Origin (`Signed-off-by`) checked in CI, no CLA.
+- **Why:** permissive licensing dominates agent infrastructure and is expected for foundation projects; DCO is lighter than a CLA.
+
+## ADR-011: package names
+
+**Status:** Proposed
+
+- **crates.io:** `callgate` (free on 2026-11-01).
+- **npm:** `callgate` (free) for the main package; platform packages under the `@shahriar-labs` scope.
+- **PyPI:** `callgate` is likely refused because the existing project `call-gate` normalizes to the same name. Try `callgate` once; otherwise publish as `callgate-mcp`. The import name is `callgate` either way.
+- **Containers:** `ghcr.io/shahriar-labs/callgate`. **Homebrew:** `shahriar-labs/tap/callgate`.
+
+## ADR-012: our own schema inference and stub generators
+
+**Status:** Accepted
+
+- **Context:** no maintained Rust crate infers JSON Schema from samples the way we need, and none emits Python `.pyi`/TypedDict or TypeScript `.d.ts` from JSON Schema.
+- **Decision:** a Genson-style merger (about 300 lines) that never stores actual values or enums and marks a field required only when it appears in every sample; our own `.pyi` and `.d.ts` emitters; validation with `jsonschema` 0.60 with default features off (no remote or file reference resolution for untrusted schemas).
+
+## ADR-013: script parsing for plan preview
+
+**Status:** Accepted
+
+- **Python:** `ruff_python_parser` pinned to the same version Monty uses (0.0.14), so parsing behaviour matches the interpreter. It is an internal Astral crate with frequent breaking releases; we upgrade together with Monty.
+- **JavaScript/TypeScript:** `oxc_parser` 0.156 (also used to strip TypeScript types before QuickJS).
+
+## ADR-014: Tier 0 JavaScript = rquickjs
+
+**Status:** Accepted (Phase 5)
+
+- **Decision:** `rquickjs` 0.14 (quickjs-ng 0.16) in the same worker binary.
+- **Alternatives:** boa (no heap limit or external interrupt), deno_core (V8: tens of MB, slow builds, weekly API churn).
+
+## ADR-015: Tier 1 Python = eryx on wasmtime
+
+**Status:** Proposed (Phase 5)
+
+- **Decision:** `eryx` 0.12 (CPython 3.14 on WASI, async host callbacks, limits, pre-initialization with `wasmtime-wizer`).
+- **Risk:** small project with a small maintainer base; we keep the integration thin so we can replace it with our own wasmtime layer.
+
+## ADR-016: cryptography from RustCrypto
+
+**Status:** Accepted
+
+- `hmac` 0.13 and `sha2` 0.11 (same as rmcp), `chacha20poly1305` 0.11, `ed25519-dalek` 3.0. `aws-lc-rs` arrives through rustls for TLS; we do not use it directly.
+
+## ADR-017: benchmark and conformance harnesses in Python
+
+**Status:** Accepted
+
+- **Why:** the suites we reuse (MCPMark, MCP-Universe, AgentDojo, Progent's `agentdojo-mcp`, Inspect-based MCPTox and SandboxEscapeBench) are Python; reusing their graders unchanged matters more than language consistency. The harnesses talk to callgate over MCP, like any client.
+
+## Crate stack (2026-11-01)
+
+| Purpose | Crate | Version | License |
+|---|---|---|---|
+| Async runtime | tokio | latest 1.x | MIT |
+| MCP client and server | rmcp | 3.8 | Apache-2.0 |
+| HTTP server | axum (with rmcp `StreamableHttpService`) | latest | MIT |
+| Python Tier 0 | monty, monty-type-checking | 1.4 | MIT |
+| JS Tier 0 | rquickjs | 0.14 | MIT |
+| TS strip, JS parse | oxc | 0.156 | MIT |
+| Python parse | ruff_python_parser | 0.0.14 (Monty's pin) | MIT |
+| Policy conditions | cel | 0.15 | MIT |
+| Linux sandbox | landlock, seccompiler | 0.4.7, 0.5.0 | MIT OR Apache-2.0; Apache-2.0 OR BSD-3 |
+| Windows sandbox | rappct, win32job | 0.13, 2.0 | MIT; MIT OR Apache-2.0 |
+| Tier 1 | eryx, wasmtime | 0.12, 50 | MIT OR Apache-2.0; Apache-2.0 WITH LLVM-exception |
+| JSON Schema validation | jsonschema (default features off) | 0.60 | MIT |
+| Secrets | keyring-core and platform stores, secrecy, zeroize | 1.0, 0.10, 1.9 | MIT OR Apache-2.0 |
+| OAuth | rmcp `auth` (oauth2 5.0), openidconnect 4.1 | — | MIT OR Apache-2.0 |
+| Vault, AWS | vaultrs, aws-sdk-secretsmanager | 0.8, 1.x | MIT; Apache-2.0 |
+| Storage | sqlx (sqlite, postgres) | 0.9 | MIT OR Apache-2.0 |
+| Notifications | redis | 1.8 | BSD-3-Clause |
+| Telemetry | tracing, opentelemetry, tracing-opentelemetry | —, 0.33, 0.34 | MIT; Apache-2.0 |
+| Crypto | hmac, sha2, chacha20poly1305, ed25519-dalek | 0.13, 0.11, 0.11, 3.0 | MIT OR Apache-2.0; BSD-3-Clause |
+| CLI | clap | latest 4.x | MIT OR Apache-2.0 |
+| Python bindings | pyo3 (abi3-py310), maturin | 0.30, 1.16 | MIT OR Apache-2.0 |
+| Node bindings | napi, @napi-rs/cli | 3.16, 3.10 | MIT |
+
+Every new dependency needs a line in the pull request saying why, and passes `cargo deny` (licenses, advisories, duplicate versions, allowed sources).

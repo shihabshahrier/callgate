@@ -1,0 +1,107 @@
+# Releases, supply chain and repository hardening
+
+Status: draft v0.1 · 2026-11-01 · requirements TRU-004, TRU-006, OPS-004
+
+callgate holds credentials for every connected service, so a compromised release is the worst thing that can happen to its users. LiteLLM's PyPI package was compromised twice in 2026 (March: a CI token stolen through a compromised Trivy action; October: stolen GitHub CLI tokens, branch protection overridden, a release built from a lookalike repository). Every rule below exists because of an incident like these.
+
+## Artifacts
+
+| Artifact | Targets | Built with | Published to |
+|---|---|---|---|
+| `callgate` binary | macOS arm64, macOS x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64 | cargo, `dist` 0.33 | GitHub Release (immutable) |
+| Installers | shell, PowerShell, Homebrew formula | `dist` | GitHub Release, `Shahriar-Labs/homebrew-tap` |
+| Python package | abi3 wheels (CPython 3.10+) for the same targets, plus sdist | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
+| npm package | `callgate` (root, with a `bin` shim) and one package per platform under `@shahriar-labs/` | napi-rs 3.16, @napi-rs/cli 3.10 | npm |
+| Rust crates | `callgate` and the public library crates | cargo | crates.io |
+| Container image | linux/amd64, linux/arm64 | Docker Buildx | `ghcr.io/shahriar-labs/callgate` |
+
+`dist` is installed from its GitHub release (crates.io lags behind). Following uv's setup, `dist` orchestrates the release while custom jobs build the binaries and wheels with maturin and the container image (`build-local-artifacts = false`, custom `local-artifacts-jobs` and `publish-jobs`). We skip `dist`'s own npm installer because the napi-rs package owns the `callgate` name on npm.
+
+## Release process
+
+1. Update `CHANGELOG.md` and bump versions with `cargo xtask release prepare <version>` (one version for all artifacts).
+2. Open a release pull request; CI must be green on all platforms.
+3. The owner merges, then dispatches the `release` workflow with the version.
+4. The workflow builds every artifact, generates SBOMs, attests provenance, and creates a **draft** release.
+5. Publishing jobs run in a `release` GitHub environment that requires the owner's approval, with "prevent self-review" on. They publish to crates.io, PyPI and npm through trusted publishing, push the signed image, and update the Homebrew tap.
+6. The release becomes immutable. The tag is created by the workflow and protected by a tag ruleset.
+
+## Provenance and signing
+
+- GitHub artifact attestations (`actions/attest`) for every binary, wheel, npm tarball and image. Users verify with `gh attestation verify <file> --repo Shahriar-Labs/callgate`.
+- PyPI attestations (PEP 740) are added automatically by `pypa/gh-action-pypi-publish`; npm provenance is automatic with trusted publishing.
+- Container images signed keyless with cosign (v3.1).
+- SBOM in CycloneDX format (`cargo-cyclonedx` 0.5) attached to each release; binaries built with `cargo-auditable` (0.7) so `cargo audit bin` can scan them.
+- Immutable releases enabled on the repository.
+
+## Trusted publishing
+
+No long-lived registry tokens anywhere.
+
+| Registry | Status (2026-11-01) | Setup |
+|---|---|---|
+| crates.io | GitHub trusted publishing available; a crate's first publish needs a token | First publish with a one-day, crate-scoped token; then configure trusted publishing for `Shahriar-Labs/callgate`, workflow `release.yml`, environment `release`; turn on "trusted publishing only" |
+| PyPI | A "pending publisher" can create the project (it does not reserve the name) | Configure the pending publisher with the same repository, workflow and environment |
+| npm | Trusted publishing needs the package to exist first; each napi platform package needs its own configuration; new configurations default to staged publishing with 2FA approval | First publish with an interactive `npm login` session; then trusted publishing on every package; "require 2FA and disallow tokens" |
+
+Trusted publishing is bound to the exact repository, workflow file and environment, so a lookalike repository cannot publish.
+
+## Reserving the names (Phase 0)
+
+All three registries remove packages that exist only to hold a name. We reserve legitimately with a small but real 0.0.1:
+
+- A `callgate` binary that prints its version and validates a `callgate.toml` against the draft schema (`callgate check <file>`).
+- README marked pre-alpha, repository link, Apache-2.0 license.
+- The repository stays visibly active.
+- We do not reserve `callgate-*` variants in bulk.
+
+Registry accounts needed before this step: crates.io (GitHub login, verified email), PyPI (account with 2FA), npm (account with 2FA, and the `@shahriar-labs` organization).
+
+## CI and supply-chain rules
+
+| Rule | Why |
+|---|---|
+| Every action pinned by full commit SHA; SHA pinning enforced by repository policy | Tags can be moved (tj-actions 2025, Trivy 2026) |
+| Workflows default to `permissions: {}`; each job asks only for what it needs | Limits what a compromised step can do |
+| Publishing jobs are separate and get only `id-token: write`; scanners and test jobs never see publishing credentials | The LiteLLM March 2026 path: a scanner stole a publishing token |
+| No `pull_request_target`, no `workflow_run` | Classic injection paths (Nx 2025); crates.io refuses them for trusted publishing |
+| No AI agent runs in CI with secrets on untrusted input | Agents in Actions have leaked secrets |
+| `zizmor` (v1.31) lints every workflow in CI | Catches unpinned actions, template injection, dangerous triggers |
+| `cargo-deny` (0.20): licenses, advisories, bans, sources | Dependency hygiene |
+| `cargo-audit` (0.22) on built binaries | Known vulnerabilities in what we ship |
+| `cargo-vet` (0.10) once the dependency set stabilizes | Reviewed dependencies |
+| OpenSSF Scorecard action | Public signal; catches regressions |
+| Dependabot with grouped updates and a 7-day cooldown | Avoids pulling a freshly compromised version |
+| Lockfiles committed (`Cargo.lock`, Python and Node lockfiles) | Reproducible builds |
+
+## Repository hardening
+
+| Setting | Value |
+|---|---|
+| `main` ruleset | Pull request required; 1 approval (the owner's) plus green status checks; dismiss stale approvals; require approval of the most recent push; linear history; no force push or deletion; empty bypass list |
+| Tag ruleset `v*` | Only the release workflow creates tags; no updates or deletions |
+| CODEOWNERS | `crates/callgate-policy/`, `crates/callgate-gate/`, `crates/callgate-exec/`, `crates/callgate-worker/`, `.github/`, `docs/security/` → owner |
+| Commit signing | Required on `main` (squash merges are signed by GitHub) |
+| SECURITY.md | How to report, response times, supported versions |
+| Private vulnerability reporting | On |
+| DCO | `Signed-off-by` checked by a CI job (the DCO GitHub App is unmaintained) |
+| Organization admins | As few as possible; 2FA required for all members |
+
+## CI runners and cost
+
+| Target | Runner | Private repository price |
+|---|---|---|
+| Linux x86_64 | `ubuntu-24.04` | $0.006/min |
+| Linux arm64 | `ubuntu-24.04-arm` | $0.005/min |
+| macOS arm64 | `macos-15` | $0.062/min |
+| Windows x86_64 | `windows-2025` | $0.010/min |
+| musl targets | cargo-zigbuild or musllinux containers on Linux runners | — |
+
+Standard runners are free for public repositories. While the repository is private, macOS and Windows run only on merges to `main` and nightly ([testing.md](testing.md#ci-pipelines)); the dev box runs the heavy suites for free (beyond its hourly cost).
+
+## Security response (TRU-006)
+
+- Reports arrive through private vulnerability reporting or the address in SECURITY.md.
+- Acknowledge within 3 days; fix critical issues within 14 days.
+- Publish a GitHub security advisory with a CVE for every vulnerability that affects a released version.
+- Supported versions: the latest minor release until 1.0; afterwards, the latest two minor releases.

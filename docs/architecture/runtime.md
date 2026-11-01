@@ -1,0 +1,133 @@
+# Runtime: executors, workers and the sandbox
+
+Status: draft v0.1 · 2026-11-01 · requirements EXE-*, APP-006, JRN-004
+
+## Goals
+
+- A script can only **ask** for tool calls; the host makes them. The worker holds no credentials, no network, no filesystem.
+- Every tier speaks the same sandbox protocol, so the gate, journal and approvals never care which tier ran the code.
+- Defense in depth: the interpreter is one boundary; an OS sandbox around the worker process is the second. Every in-process interpreter has had escapes (Monty, workerd, isolated-vm, vm2), so we never rely on the interpreter alone.
+- Fast: a warm pool makes Tier 0 add under 50 ms per script.
+
+## Tiers
+
+| Tier | Engine | Isolation | Platforms | Use | Phase |
+|---|---|---|---|---|---|
+| 0 Python | Monty 1.4 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
+| 0 JavaScript | rquickjs 0.14 (quickjs-ng); TypeScript types stripped with oxc | Same worker process + OS sandbox | Same | JS/TS scripts | 5 |
+| 1 Python | Full CPython 3.14 on WASI via eryx 0.12 (wasmtime 50) | WASM sandbox inside the OS-sandboxed worker | Linux, macOS, Windows | Scripts Monty cannot run (generators, classes with inheritance, more stdlib) | 5 (earlier if decision D2 says so) |
+| 1 Linux servers | gVisor (`runsc`) | User-space kernel | Linux | Heavier stdlib work on shared servers | 5 |
+| 2 | Firecracker (REST over a Unix socket), or bring-your-own: self-hosted E2B, Hyperlight | MicroVM | Linux with KVM | Third-party packages, hostile inputs on multi-tenant hosts | 5 |
+
+The tier is chosen per run: `tier = "auto"` starts at Tier 0 and escalates when Monty rejects the script for an unsupported feature (EXE-007), recording the escalation in the journal. Policy can force a minimum tier for some tools or users.
+
+## The worker
+
+`callgate-worker` is a small, separate binary. It links the interpreters and `callgate-proto`, and nothing that can talk to a network or a secret store.
+
+### Start-up sequence
+
+1. The host spawns the worker with an empty environment, a fresh working directory that it never uses, and only three descriptors: stdin and stdout (protocol pipes) and stderr (logs).
+2. The worker loads everything it needs (interpreter, type stubs arrive later over the pipe) and then **confines itself before reading any input**:
+   - **Linux:** `PR_SET_NO_NEW_PRIVS`; Landlock with all filesystem access handled and nothing allowed (the worker needs no files after start-up); a seccomp allowlist built with `seccompiler` (read, write, memory management, futex, clock, exit; no `socket`, `connect`, `open*`, `execve`, `fork`, `ptrace`, `io_uring`, `AF_ALG` or `AF_VSOCK`); `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`.
+   - **macOS:** the host launches the worker through `sandbox-exec` with a `(deny default)` Seatbelt profile that allows only what the process needs to run and use its inherited pipes. The pattern and parts of the profile follow Codex's Apache-2.0 `.sbpl` files (with their license notice).
+   - **Windows (Phase 5):** a zero-capability AppContainer (LPAC) token plus a Job Object (memory cap, one process, kill on close), via `rappct` and `win32job`. This avoids the administrator setup that Codex and Anthropic's sandbox-runtime need.
+   - `callgate doctor` reports which mechanisms are active on the machine; if confinement fails, the worker exits and the run fails closed.
+3. The worker signals `ready` and waits for a `start` message.
+
+Monty's own resource limits (memory with its allocator, recursion depth, durations, suspension count) apply inside the interpreter; the OS limits apply to the process. The host enforces wall time by killing the process.
+
+### Why our own worker instead of `monty-pool`
+
+`monty-pool` offers subprocess workers, but takes only a binary path (no arguments or pre-exec hook) and speaks Monty's own protocol. A worker we own lets us confine the process before it reads input, use one protocol for every tier, and put the JavaScript engine in the same binary. We borrow `monty-pool`'s design (checkouts, recycling after N runs, dump and restore of suspended sessions). Recorded as ADR-006 in [decisions.md](decisions.md).
+
+## Sandbox protocol
+
+Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout. Versioned; the first message from each side carries the protocol version. The host-side parser is strict, bounded (maximum message size, maximum nesting) and fuzzed (TRU-003).
+
+| Direction | Message | Fields |
+|---|---|---|
+| worker → host | `ready` | protocol version, engines available |
+| host → worker | `start` | run id, language, code, stubs, limits, deterministic seed |
+| worker → host | `call` | sequence number, tool name, arguments, source position |
+| host → worker | `result` | sequence number, value or error (`denied`, `tool_error`, `timeout`, `approval_expired`) |
+| worker → host | `log` | stdout or stderr chunk (bounded) |
+| host → worker | `snapshot_request` | — |
+| worker → host | `snapshot` | opaque bytes (sealed by the host before storage) |
+| host → worker | `restore` | snapshot bytes (after the host verified the seal) |
+| worker → host | `done` | printed output, final value, interpreter stats |
+| worker → host | `failed` | error kind, message, line, partial stdout |
+
+The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them.
+
+## How tools appear in a script (Python)
+
+- The host provides a `tools` namespace. Monty suspends on an unknown `import` (`OsFunctionCall::Import`), so the worker can supply `tools` as a host-backed module; calls on it arrive as `RunProgress::FunctionCall` with the function name, arguments, a call id, and the source position. Bare server names (`github.create_pull_request(...)`) are also bound for convenience.
+- Each `FunctionCall` becomes one `call` message. The worker resumes the interpreter with the `result`.
+- Parallel calls: tool functions are awaitable; `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), and the host checks and dispatches them concurrently. Each call still gets its own gate decision.
+- The source position lets the run manager match runtime calls to plan-preview call sites.
+- Time and randomness come from the host (seeded per run), so a replayed run takes the same path.
+
+Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
+
+## Type checking (EXE-005)
+
+Before running, the script is checked with `monty-type-checking` (which embeds Astral's `ty`) against the generated `.pyi` stubs for the tools in the catalog. Errors return to the model with line numbers and the expected signature, and no tool call is made. The checker is not `Sync`, so each run-manager task keeps its own instance. Observed (inferred) types never cause a type error; they only add hints.
+
+## Worker pool
+
+- One pool per tier per replica, pre-warmed to a configurable size (default: number of CPUs).
+- Checkout target: p50 under 5 ms.
+- A worker is recycled after a configurable number of runs (default 50) and killed and replaced after any limit violation, crash or protocol error.
+- The pool exposes metrics: size, busy, spawn latency, kills by reason.
+
+## Run lifecycle
+
+```
+created → analyzing → (awaiting_plan_approval) → running ⇄ (awaiting_call_approval) → done | failed | denied
+                                         │                         │
+                                         └──── suspended (stored) ─┘ → resumed on any replica
+```
+
+| State | Meaning |
+|---|---|
+| `analyzing` | Parse, type-check, extract plan, evaluate plan |
+| `awaiting_plan_approval` | One approval request for the whole plan |
+| `running` | A worker is executing the script |
+| `awaiting_call_approval` | A runtime call needs a decision |
+| `suspended` | The run is stored and holds no worker |
+| `done` / `failed` / `denied` | Final; the journal holds the full record |
+
+## Suspend and resume
+
+A run waiting for approval releases its worker after a short wait (default 30 s), so a person can take hours without holding memory, and a crash or deploy loses nothing.
+
+Two mechanisms, chosen per tier:
+
+1. **Replay (default, every tier).** Nothing but the journal is needed. On resume, the script runs again from the start in a fresh worker with the same seed; for every call whose idempotency key is already in the journal, the host returns the recorded result instead of calling the server (JRN-004). Execution reaches the pending call, which now has its approval. This works for any deterministic engine, and Monty is deterministic once time, randomness and tool results come from the host.
+2. **Snapshot (fast path, Monty).** The worker serializes the suspended interpreter (`RunProgress` and session state implement serde; `monty` provides dump and load). The host **seals** the bytes with an AEAD (ChaCha20-Poly1305, key from the deployment's key ring) bound to the run id and user, stores them, and on resume verifies the seal before sending the bytes to a fresh sandboxed worker. Monty's snapshots are not authenticated and invalid ones may panic or hang, so unsealed bytes are never loaded, and loading happens only inside a sandboxed worker with limits. A snapshot is restored at most once (invariant I7).
+
+The resume token handed to clients (MRTR `requestState`, or the `run_id` used with `resume_run`) is an authenticated pointer to the stored run, sealed with rmcp's `RequestStateCodec` (HMAC-SHA256 with key rotation).
+
+## Limits (EXE-003)
+
+| Limit | Default | Enforced by |
+|---|---|---|
+| Wall time per run | 30 s (excluding time waiting for approval) | Host kills the worker |
+| CPU time | 30 s | `RLIMIT_CPU` (Linux); wall time elsewhere |
+| Memory | 256 MiB | Monty allocator limit and `RLIMIT_AS` |
+| Tool calls per run | 100 | Host |
+| Output returned to the model | 64 KB, then truncated with a handle | Host |
+| Message size on the protocol | 8 MB | Host parser |
+| Recursion depth | 1,000 | Monty |
+| Suspensions per run | 1,000 | Monty and host |
+
+All limits are configurable in `[execute.limits]` and can be tightened per tool or user by policy.
+
+## Testing the runtime
+
+- Red-team suite from inside the sandbox on Linux and macOS: sockets of every family, file opens, `/proc` reads, `execve`, `fork`, `ptrace`, `io_uring`, reading inherited descriptors, memory bombs, CPU loops, output floods, oversized protocol messages.
+- Protocol property tests (round trip) and fuzzing of the host parser.
+- Replay equivalence: for every end-to-end scenario, a run suspended and resumed at each call gives the same output and the same downstream request log as an uninterrupted run.
+- Snapshot tampering: flipped bits, truncated bytes, swapped run ids, reused snapshots are all rejected.
+- Pool behaviour under load: 1,000 sequential runs with no leaked processes or descriptors.
