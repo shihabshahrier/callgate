@@ -219,6 +219,9 @@ name = "callgate-exec"
 version = "0.0.0"
 dependencies = [
  "callgate-gate",
+ "callgate-proto",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -252,6 +255,11 @@ dependencies = [
 [[package]]
 name = "callgate-proto"
 version = "0.0.0"
+dependencies = [
+ "insta",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "callgate-secrets"
