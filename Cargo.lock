@@ -327,6 +327,7 @@ dependencies = [
  "callgate-gate",
  "callgate-policy",
  "callgate-testkit",
+ "futures-util",
  "rmcp",
  "rstest",
  "serde_json",

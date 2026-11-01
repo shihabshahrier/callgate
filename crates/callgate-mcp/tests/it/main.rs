@@ -3,4 +3,5 @@
 mod compile_fail;
 mod connect;
 mod dispatch;
+mod manager;
 mod support;

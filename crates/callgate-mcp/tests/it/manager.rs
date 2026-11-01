@@ -1,0 +1,567 @@
+//! CON-003: the connection manager. Lazy start, health checks, restart of
+//! crashed stdio servers, per-server timeouts and concurrency limits.
+//!
+//! Acceptance (requirements.md): a stdio server killed mid-session is
+//! restarted on the next call; a call to a hung server fails with a timeout
+//! error naming the server within the configured limit; concurrency above
+//! the limit queues rather than fails. Details proposed on #18: lazy start,
+//! no retry of a call whose server died under it, `notifications/cancelled`
+//! after a timeout, health probes (`ping` on 2025-era connections,
+//! `server/discover` on 2026-07-28), the queue wait not counting toward the
+//! timeout, and a crash-loop backoff.
+
+use std::time::{Duration, Instant};
+
+use callgate_mcp::{Dispatcher, Health, ServerConfig};
+use callgate_testkit::stdio::{Crash, Scenario, StdioMock};
+use callgate_testkit::{MockServer, Response};
+use rstest::rstest;
+use serde_json::{Value, json};
+
+use crate::support::{call, github_mock, github_process, issue, permit, stdio_config, within};
+
+fn issue_number(n: u64) -> Value {
+    json!({"owner": "acme", "repo": "api", "issue_number": n})
+}
+
+/// Calls `github.get_issue` for issue `n`.
+async fn get_issue(
+    dispatcher: &Dispatcher,
+    n: u64,
+) -> Result<rmcp::model::CallToolResult, callgate_mcp::DispatchError> {
+    let call = call("github.get_issue", issue_number(n));
+    let permit = permit(&call).await;
+    within(dispatcher.call(permit, call)).await
+}
+
+/// A GitHub stdio scenario with `change` applied.
+fn github_scenario(change: impl FnOnce(&mut Scenario)) -> StdioMock {
+    let mut scenario = Scenario::from_json(
+        &json!({
+            "name": "github",
+            "tools": crate::support::github_tools(),
+            "responses": {"get_issue": {"json": issue()}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    change(&mut scenario);
+    StdioMock::new(&scenario)
+}
+
+/// The issue numbers of the calls each process received, process by process.
+fn calls_per_process(mock: &StdioMock) -> Vec<Vec<u64>> {
+    let mut processes: Vec<Vec<u64>> = Vec::new();
+    for request in mock.requests() {
+        if request.method == callgate_testkit::stdio::START_METHOD {
+            processes.push(Vec::new());
+        } else if request.method == "tools/call" {
+            let n = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a["issue_number"].as_u64())
+                .expect("an issue number");
+            processes.last_mut().expect("a start record first").push(n);
+        }
+    }
+    processes
+}
+
+// --- lazy start --------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_stdio_server_starts_at_first_use_and_is_reused() {
+    let mock = github_process(false);
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(mock.pids().is_empty(), "started before first use");
+
+    within(dispatcher.list_tools("github"))
+        .await
+        .expect("tools/list");
+    for n in 1..=3 {
+        get_issue(&dispatcher, n).await.expect("tools/call");
+    }
+
+    assert_eq!(mock.pids().len(), 1, "one process for every request");
+    assert_eq!(calls_per_process(&mock), [vec![1, 2, 3]]);
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_http_server_is_not_contacted_before_first_use() {
+    let server = github_mock(false);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        server.recorder().requests().is_empty(),
+        "contacted before first use"
+    );
+
+    get_issue(&dispatcher, 1).await.expect("tools/call");
+
+    assert_eq!(server.recorder().calls_to("get_issue").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_only_the_server_used_is_started() {
+    let github = github_process(false);
+    let other = github_process(false);
+    let dispatcher = Dispatcher::new(vec![
+        stdio_config("github", &github),
+        stdio_config("other", &other),
+    ])
+    .expect("a valid config");
+
+    get_issue(&dispatcher, 1).await.expect("tools/call");
+
+    assert_eq!(github.pids().len(), 1);
+    assert!(other.pids().is_empty(), "an unused server was started");
+    within(dispatcher.shutdown()).await;
+}
+
+// --- restart -----------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_killed_stdio_server_is_restarted_on_the_next_call() {
+    let mock = github_process(false);
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+    get_issue(&dispatcher, 1).await.expect("first call");
+    let first = mock.pids()[0];
+
+    StdioMock::kill(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let result = get_issue(&dispatcher, 2)
+        .await
+        .expect("the next call succeeds");
+
+    assert_eq!(result.structured_content, Some(issue()));
+    let pids = mock.pids();
+    assert_eq!(pids.len(), 2, "{pids:?}");
+    assert_ne!(pids[1], first);
+    assert_eq!(calls_per_process(&mock), [vec![1], vec![2]]);
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_crash_during_a_call_fails_that_call_without_retrying_it() {
+    let mock = github_scenario(|s| {
+        s.crash = Some(Crash {
+            after_calls: 1,
+            exit_code: 3,
+        });
+    });
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    get_issue(&dispatcher, 1).await.expect("first call");
+    let error = get_issue(&dispatcher, 2)
+        .await
+        .expect_err("the server died during the call");
+    let third = get_issue(&dispatcher, 3)
+        .await
+        .expect("the next call restarts the server");
+
+    assert_eq!(error.code(), "server_unavailable");
+    assert_eq!(error.server(), Some("github"));
+    assert!(error.to_string().contains("github"), "{error}");
+    assert_eq!(third.structured_content, Some(issue()));
+    // Call 2 reached the first process, which died before answering. Its
+    // outcome is unknown, so it is not sent again to the second process.
+    assert_eq!(calls_per_process(&mock), [vec![1, 2], vec![3]]);
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_crash_loop_backs_off_instead_of_respawning() {
+    // Every process exits at its first call.
+    let mock = github_scenario(|s| {
+        s.crash = Some(Crash {
+            after_calls: 0,
+            exit_code: 1,
+        });
+    });
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    for n in 1..=3 {
+        let error = get_issue(&dispatcher, n)
+            .await
+            .expect_err("the process crashes");
+        assert_eq!(error.code(), "server_unavailable");
+    }
+    let started = Instant::now();
+    let error = get_issue(&dispatcher, 4).await.expect_err("backing off");
+
+    assert_eq!(error.code(), "server_unavailable");
+    assert!(error.to_string().contains("github"), "{error}");
+    assert_eq!(
+        mock.pids().len(),
+        3,
+        "a fourth process started during the backoff"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the error waits for the backoff"
+    );
+    within(dispatcher.shutdown()).await;
+}
+
+// --- timeouts ----------------------------------------------------------------------
+
+#[rstest]
+#[case::stdio(true)]
+#[case::http(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case] stdio: bool) {
+    let limit = Duration::from_millis(500);
+    let process = github_scenario(|s| {
+        s.responses.insert(
+            "get_issue".into(),
+            serde_json::from_value(json!("hang")).expect("hang"),
+        );
+    });
+    let server = github_mock(false);
+    server.set_response(
+        "get_issue",
+        Response::delayed(Duration::from_secs(3600), Response::json(issue())),
+    );
+    let http = server.serve_http().await.expect("serve");
+    let config = if stdio {
+        stdio_config("github", &process)
+    } else {
+        ServerConfig::http("github", http.url())
+    };
+    let dispatcher = Dispatcher::new(vec![config.timeout(limit)]).expect("a valid config");
+    within(dispatcher.list_tools("github"))
+        .await
+        .expect("connected");
+
+    let started = Instant::now();
+    let error = get_issue(&dispatcher, 1).await.expect_err("a timeout");
+    let took = started.elapsed();
+
+    assert_eq!(error.code(), "timeout");
+    assert_eq!(error.server(), Some("github"));
+    assert!(error.to_string().contains("github"), "{error}");
+    assert!(took >= limit, "gave up early: {took:?}");
+    assert!(
+        took < limit + Duration::from_millis(1500),
+        "too late: {took:?}"
+    );
+    // On stdio the server is told that callgate gave up on the request. (A
+    // stateless 2026-07-28 HTTP request is cancelled by closing it instead.)
+    if stdio {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let requests = process.requests();
+            if requests
+                .iter()
+                .any(|r| r.method == "notifications/cancelled")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no notifications/cancelled: {requests:#?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_hung_tool_does_not_stop_the_server() {
+    let mock = github_scenario(|s| {
+        s.responses.insert(
+            "get_issue".into(),
+            serde_json::from_value(json!("hang")).expect("hang"),
+        );
+    });
+    let dispatcher = Dispatcher::new(vec![
+        stdio_config("github", &mock).timeout(Duration::from_millis(300)),
+    ])
+    .expect("a valid config");
+
+    get_issue(&dispatcher, 1).await.expect_err("a timeout");
+    let call = call(
+        "github.create_issue",
+        json!({"owner": "acme", "repo": "api", "title": "t"}),
+    );
+    let permit = permit(&call).await;
+    within(dispatcher.call(permit, call))
+        .await
+        .expect("another tool still answers");
+
+    assert_eq!(
+        mock.pids().len(),
+        1,
+        "the process was replaced after a tool timed out"
+    );
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_timeouts_are_per_server() {
+    let answer_after = Duration::from_millis(800);
+    let slow = |name: &str| {
+        MockServer::builder(name)
+            .tools_from_json(json!({"tools": crate::support::github_tools()}))
+            .expect("tools")
+            .respond(
+                "get_issue",
+                Response::delayed(answer_after, Response::json(issue())),
+            )
+            .build()
+    };
+    let (patient, impatient) = (slow("patient"), slow("impatient"));
+    let (patient_http, impatient_http) = (
+        patient.serve_http().await.expect("serve"),
+        impatient.serve_http().await.expect("serve"),
+    );
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::http("patient", patient_http.url()).timeout(Duration::from_secs(5)),
+        ServerConfig::http("impatient", impatient_http.url()).timeout(Duration::from_millis(300)),
+    ])
+    .expect("a valid config");
+
+    let ok = call("patient.get_issue", issue_number(1));
+    let permit_ok = permit(&ok).await;
+    let late = call("impatient.get_issue", issue_number(1));
+    let permit_late = permit(&late).await;
+    let (ok, late) = tokio::join!(
+        within(dispatcher.call(permit_ok, ok)),
+        within(dispatcher.call(permit_late, late)),
+    );
+
+    assert_eq!(
+        ok.expect("within its 5 s").structured_content,
+        Some(issue())
+    );
+    let error = late.expect_err("over its 300 ms");
+    assert_eq!(error.code(), "timeout");
+    assert_eq!(error.server(), Some("impatient"));
+}
+
+// --- concurrency -------------------------------------------------------------------
+
+/// Arrival times at the server of every `get_issue` call, sorted.
+fn arrivals(server: &MockServer) -> Vec<Duration> {
+    let mut times: Vec<Duration> = server
+        .recorder()
+        .requests()
+        .into_iter()
+        .filter(|r| r.is_call_to("get_issue"))
+        .map(|r| r.received_at)
+        .collect();
+    times.sort();
+    times
+}
+
+/// Fires `count` calls to `server_name.get_issue` at once and waits for all.
+async fn burst(
+    dispatcher: &Dispatcher,
+    server_name: &str,
+    count: u64,
+) -> Vec<Result<rmcp::model::CallToolResult, callgate_mcp::DispatchError>> {
+    let mut calls = Vec::new();
+    for n in 1..=count {
+        let call = call(&format!("{server_name}.get_issue"), issue_number(n));
+        let permit = permit(&call).await;
+        calls.push((permit, call));
+    }
+    let futures = calls
+        .into_iter()
+        .map(|(permit, call)| dispatcher.call(permit, call));
+    within(futures_util::future::join_all(futures)).await
+}
+
+fn slow_github(delay: Duration) -> MockServer {
+    let server = github_mock(false);
+    server.set_response(
+        "get_issue",
+        Response::delayed(delay, Response::json(issue())),
+    );
+    server
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_calls_above_the_concurrency_limit_queue_rather_than_fail() {
+    let delay = Duration::from_millis(300);
+    let server = slow_github(delay);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::http("github", http.url())
+            .concurrency(2)
+            .timeout(Duration::from_secs(5)),
+    ])
+    .expect("a valid config");
+
+    let results = burst(&dispatcher, "github", 6).await;
+
+    for result in &results {
+        assert!(result.is_ok(), "a call over the limit failed: {result:?}");
+    }
+    let times = arrivals(&server);
+    assert_eq!(times.len(), 6);
+    // At most 2 in flight: each call arrives no earlier than one answer after
+    // the call two places before it.
+    for k in 2..times.len() {
+        let gap = times[k] - times[k - 2];
+        assert!(
+            gap >= delay - Duration::from_millis(50),
+            "3 calls in flight: {times:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_waiting_in_the_queue_does_not_count_toward_the_timeout() {
+    // 4 calls of 300 ms through 1 slot: the last waits 900 ms in the queue,
+    // longer than the 500 ms timeout, and still succeeds.
+    let server = slow_github(Duration::from_millis(300));
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::http("github", http.url())
+            .concurrency(1)
+            .timeout(Duration::from_millis(500)),
+    ])
+    .expect("a valid config");
+
+    let results = burst(&dispatcher, "github", 4).await;
+
+    for result in &results {
+        assert!(result.is_ok(), "{result:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_concurrency_limits_are_per_server() {
+    let delay = Duration::from_millis(400);
+    let (a, b) = (slow_github(delay), slow_github(delay));
+    let (a_http, b_http) = (
+        a.serve_http().await.expect("serve"),
+        b.serve_http().await.expect("serve"),
+    );
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::http("a", a_http.url()).concurrency(1),
+        ServerConfig::http("b", b_http.url()).concurrency(1),
+    ])
+    .expect("a valid config");
+
+    let started = Instant::now();
+    let (first, second) = tokio::join!(burst(&dispatcher, "a", 1), burst(&dispatcher, "b", 1));
+    let took = started.elapsed();
+
+    assert!(first[0].is_ok() && second[0].is_ok());
+    assert!(
+        took < delay * 2,
+        "the two servers' calls ran one after the other: {took:?}"
+    );
+}
+
+// --- health checks -----------------------------------------------------------------
+
+#[rstest]
+#[case::stateless_2026(false)]
+#[case::session_2025(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_health_finds_a_hung_server_and_it_is_replaced(#[case] legacy: bool) {
+    let mock = github_scenario(|s| {
+        s.legacy_only = legacy;
+        s.freeze_after_calls = Some(1);
+    });
+    let dispatcher = Dispatcher::new(vec![
+        stdio_config("github", &mock).timeout(Duration::from_millis(500)),
+    ])
+    .expect("a valid config");
+    assert_eq!(
+        within(dispatcher.health("github")).await.expect("known"),
+        Health::NotStarted
+    );
+    assert!(mock.pids().is_empty(), "a health check started the server");
+
+    get_issue(&dispatcher, 1).await.expect("first call");
+    assert_eq!(
+        within(dispatcher.health("github")).await.expect("known"),
+        Health::Healthy
+    );
+    get_issue(&dispatcher, 2)
+        .await
+        .expect_err("the server froze");
+    let health = within(dispatcher.health("github")).await.expect("known");
+    assert!(matches!(health, Health::Unhealthy { .. }), "{health:?}");
+
+    let started = Instant::now();
+    get_issue(&dispatcher, 3)
+        .await
+        .expect("a new process answers");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the call waited on the hung process"
+    );
+    assert_eq!(mock.pids().len(), 2);
+    assert_eq!(calls_per_process(&mock), [vec![1, 2], vec![3]]);
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_health_checks_run_on_their_own() {
+    let mock = github_scenario(|s| s.freeze_after_calls = Some(1));
+    let dispatcher = Dispatcher::new(vec![
+        stdio_config("github", &mock).timeout(Duration::from_millis(300)),
+    ])
+    .expect("a valid config")
+    .with_health_interval(Duration::from_millis(200));
+
+    get_issue(&dispatcher, 1).await.expect("first call");
+    get_issue(&dispatcher, 2)
+        .await
+        .expect_err("the server froze");
+    // Nobody asks: the periodic check has to find the hung process.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let started = Instant::now();
+    get_issue(&dispatcher, 3)
+        .await
+        .expect("a new process answers");
+
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the call went to the hung process"
+    );
+    assert_eq!(calls_per_process(&mock), [vec![1, 2], vec![3]]);
+    within(dispatcher.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_health_of_an_unknown_server_is_an_error() {
+    let dispatcher = Dispatcher::new(Vec::new()).expect("an empty config");
+
+    let error = within(dispatcher.health("github"))
+        .await
+        .expect_err("unknown");
+
+    assert_eq!(error.code(), "unknown_server");
+}
+
+// --- shutdown ----------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_shutdown_stops_stdio_processes() {
+    let mock = github_process(false);
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+    get_issue(&dispatcher, 1).await.expect("first call");
+    let pid = mock.pids()[0];
+
+    within(dispatcher.shutdown()).await;
+
+    let alive = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill -0")
+        .success();
+    assert!(!alive, "process {pid} still runs after shutdown");
+}
