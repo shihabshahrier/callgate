@@ -21,6 +21,8 @@ doc = false
 [dependencies]
 callgate.workspace = true
 clap.workspace = true
+# The runtime for `callgate serve`, and its stop signals.
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

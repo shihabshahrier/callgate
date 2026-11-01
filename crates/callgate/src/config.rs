@@ -148,6 +148,84 @@ pub struct Diagnostic {
     pub hint: Option<String>,
 }
 
+/// Where a config was found, by [`discover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// `--config <path>` on the command line.
+    Flag,
+    /// The `CALLGATE_CONFIG` environment variable.
+    Environment,
+    /// `./callgate.toml` in the current directory.
+    CurrentDirectory,
+    /// `callgate/callgate.toml` in the user's config directory.
+    UserDirectory,
+}
+
+/// Finds the config file in DX-001's order, first found wins:
+/// `--config <path>` (`flag`), `CALLGATE_CONFIG`, `./callgate.toml`, then
+/// `callgate.toml` in the user's config directory: `$XDG_CONFIG_HOME/callgate`
+/// or `~/.config/callgate` on Linux and other Unix systems,
+/// `~/Library/Application Support/callgate` on macOS, `%APPDATA%\callgate`
+/// on Windows.
+///
+/// A path given by the flag or the variable is used as given, whether or not
+/// it exists, so a typo is reported rather than skipped. `Err` lists the
+/// places looked at when no config was found.
+pub fn discover(flag: Option<&Path>) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
+    discover_with(
+        flag,
+        &|name| std::env::var_os(name),
+        Path::new("."),
+        &|path| path.is_file(),
+    )
+}
+
+/// [`discover`] with the environment, the current directory and the file
+/// test given, for tests.
+fn discover_with(
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    current_dir: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
+    if let Some(path) = flag {
+        return Ok((path.to_path_buf(), ConfigSource::Flag));
+    }
+    if let Some(path) = env("CALLGATE_CONFIG").filter(|value| !value.is_empty()) {
+        return Ok((PathBuf::from(path), ConfigSource::Environment));
+    }
+    let mut looked = Vec::new();
+    let local = current_dir.join("callgate.toml");
+    if exists(&local) {
+        return Ok((local, ConfigSource::CurrentDirectory));
+    }
+    looked.push(local);
+    if let Some(dir) = user_config_dir(env) {
+        let user = dir.join("callgate").join("callgate.toml");
+        if exists(&user) {
+            return Ok((user, ConfigSource::UserDirectory));
+        }
+        looked.push(user);
+    }
+    Err(looked)
+}
+
+/// The user's config directory, as the platform defines it.
+fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        set("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        set("HOME").map(|home| home.join("Library").join("Application Support"))
+    } else {
+        set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|home| home.join(".config")))
+    }
+}
+
 /// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of the regular file `path`.
 ///
 /// Anything else is refused before it is opened: opening a named pipe that
@@ -1437,6 +1515,86 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DX-001's discovery order, first found wins.
+    #[test]
+    fn dx_001_config_discovery_order() {
+        let home = Path::new("/home/u");
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let only = |existing: &'static [&'static str]| {
+            move |path: &Path| existing.iter().any(|e| Path::new(e) == path)
+        };
+        let user = if cfg!(windows) {
+            PathBuf::from("C:/Users/u/AppData/Roaming/callgate/callgate.toml")
+        } else if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/callgate/callgate.toml")
+        } else {
+            home.join(".config/callgate/callgate.toml")
+        };
+        let vars: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("CALLGATE_CONFIG", "/etc/callgate.toml"),
+        ];
+        let no_var: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+        ];
+        let cwd = Path::new("/work");
+        let everything = |path: &Path| path == cwd.join("callgate.toml") || path == user;
+
+        // The flag wins, even over a variable and files that exist.
+        let found = discover_with(Some(Path::new("x.toml")), &env(vars), cwd, &everything);
+        assert_eq!(found, Ok((PathBuf::from("x.toml"), ConfigSource::Flag)));
+        // Then the variable, used as given.
+        let found = discover_with(None, &env(vars), cwd, &everything);
+        assert_eq!(
+            found,
+            Ok((
+                PathBuf::from("/etc/callgate.toml"),
+                ConfigSource::Environment
+            ))
+        );
+        // Then ./callgate.toml.
+        let found = discover_with(None, &env(no_var), cwd, &everything);
+        assert_eq!(
+            found,
+            Ok((cwd.join("callgate.toml"), ConfigSource::CurrentDirectory))
+        );
+        // Then the user's config directory.
+        let user_only = |path: &Path| path == user;
+        let found = discover_with(None, &env(no_var), cwd, &user_only);
+        assert_eq!(found, Ok((user.clone(), ConfigSource::UserDirectory)));
+        // Nothing found: the places looked at, in order.
+        let found = discover_with(None, &env(no_var), cwd, &only(&[]));
+        assert_eq!(found, Err(vec![cwd.join("callgate.toml"), user.clone()]));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn dx_001_config_discovery_honours_xdg_config_home() {
+        let env = |name: &str| match name {
+            "HOME" => Some("/home/u".into()),
+            "XDG_CONFIG_HOME" => Some("/xdg".into()),
+            _ => None,
+        };
+        let found = discover_with(None, &env, Path::new("/w"), &|p: &Path| {
+            p == Path::new("/xdg/callgate/callgate.toml")
+        });
+        assert_eq!(
+            found,
+            Ok((
+                PathBuf::from("/xdg/callgate/callgate.toml"),
+                ConfigSource::UserDirectory
+            ))
+        );
+    }
 
     #[test]
     fn dx_001_tool_patterns() {
