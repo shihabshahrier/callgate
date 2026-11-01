@@ -19,7 +19,7 @@ on:
 permissions: {}
 
 # A newer push to a pull request cancels its older run. Other events are keyed on
-# the commit, so every main commit and every nightly run gets its own run.
+# the commit, so every main commit gets its own run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -66,7 +66,7 @@ jobs:
   test:
     if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: test (${{ matrix.os }})
-    # macOS and Windows only on main and nightly while the repository is private.
+    # macOS and Windows only on manual dispatch while the repository is private.
     strategy:
       fail-fast: false
       matrix:
@@ -177,7 +177,7 @@ jobs:
       # The token lets zizmor run its online audits (for example, that each
       # pinned SHA belongs to the action's repository).
       - name: Lint workflows
-        run: pipx run zizmor==1.31.1 --format=github .github/
+        run: uvx zizmor==1.31.1 --format=github .github/
         env:
           GH_TOKEN: ${{ github.token }}
 

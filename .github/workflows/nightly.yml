@@ -4,7 +4,7 @@ name: nightly
 
 on:
   # Scheduled runs are paused while the repository is private (Actions minutes);
-  # the dev box runs the fuzz targets nightly instead. Run by hand when needed.
+  # run it by hand (or on the dev box) until the box schedule exists (#83).
   workflow_dispatch:
 
 permissions: {}
