@@ -43,11 +43,16 @@ impl Setup {
         let repo = StdioMock::new(&repo);
         let crm = StdioMock::new(&crm);
         let program = |mock: &StdioMock| format!("{:?}", mock.program().display().to_string());
+        let journal_url = format!("sqlite:{}", dir.path().join("journal.db").display());
+        let journal = format!("{journal_url:?}");
         let config = format!(
             r#"version = 1
 
 [expose]
 mode = "passthrough"
+
+[journal]
+store = {journal}
 
 [server.repo]
 command = {repo_cmd}
@@ -341,4 +346,116 @@ fn exp_003_the_test_config_is_valid() {
     let result = crate::support::callgate(setup.dir.path(), &["check", "callgate.toml"]);
 
     crate::support::assert_valid(&result, "callgate.toml");
+}
+
+/// `callgate runs <args> --json` in the setup's directory, parsed.
+fn runs_json(setup: &Setup, args: &[&str]) -> Value {
+    let mut all = vec!["runs"];
+    all.extend_from_slice(args);
+    all.push("--json");
+    let result = crate::support::callgate(setup.dir.path(), &all);
+    assert_eq!(
+        result.code,
+        Some(0),
+        "callgate {}: {}",
+        all.join(" "),
+        result.stderr
+    );
+    serde_json::from_str(&result.stdout).unwrap_or_else(|e| panic!("{e}: {}", result.stdout))
+}
+
+/// data.md "Canonical arguments" for arguments with ASCII keys and only
+/// strings and small integers: the sorted compact JSON, hashed.
+fn simple_args_hash(args: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = serde_json::to_string(args).expect("json");
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// EXP-003's criterion: every passthrough `tools/call` produces a gate
+/// decision record. Each passthrough call is its own one-call run (#36);
+/// allowed decisions pair one to one with the downstream calls, denied
+/// ones have none (testing.md, I1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exp_003_every_call_produces_exactly_one_decision_record() {
+    let setup = Setup::new();
+    let (mut child, client) = setup.serve().await;
+    let issues = json!({"owner": "acme", "repo": "site"});
+    let pull = json!({"owner": "acme", "repo": "site", "title": "t", "head": "h", "base": "main"});
+    let update = json!({"id": "c_77", "fields": {"email": "x@example.com"}});
+
+    call(&client, "repo__list_issues", issues.clone()).await;
+    call(&client, "repo__create_pull_request", pull.clone()).await;
+    call(&client, "crm__update_customer", update.clone()).await;
+    drop(client);
+    let _ = tokio::time::timeout(LIMIT, child.wait()).await;
+
+    let list = runs_json(&setup, &["list"]);
+    let runs = list["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 3, "one run per passthrough call: {list}");
+    let expected_keys: BTreeSet<&str> = [
+        "id",
+        "started_at",
+        "client",
+        "conversation_id",
+        "mode",
+        "status",
+        "calls",
+        "denials",
+        "duration_ms",
+    ]
+    .into_iter()
+    .collect();
+    let mut decisions = Vec::new();
+    for run in runs {
+        let keys: BTreeSet<&str> = run
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, expected_keys, "{run}");
+        assert_eq!(run["mode"], "passthrough", "{run}");
+        assert_eq!(run["calls"], 1, "{run}");
+        let id = run["id"].as_str().expect("an id");
+        let shown = runs_json(&setup, &["show", id]);
+        let calls = shown["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 1, "{shown}");
+        let call = &calls[0];
+        decisions.push((
+            call["tool"].as_str().expect("tool").to_owned(),
+            call["decision"]["verdict"]
+                .as_str()
+                .expect("verdict")
+                .to_owned(),
+            call["args_hash"].as_str().unwrap_or_default().to_owned(),
+        ));
+    }
+    decisions.sort();
+    assert_eq!(
+        decisions,
+        [
+            (
+                "crm.update_customer".to_owned(),
+                "deny".to_owned(),
+                simple_args_hash(&update)
+            ),
+            (
+                "repo.create_pull_request".to_owned(),
+                "deny".to_owned(),
+                simple_args_hash(&pull)
+            ),
+            (
+                "repo.list_issues".to_owned(),
+                "allow".to_owned(),
+                simple_args_hash(&issues)
+            ),
+        ]
+    );
+    // I1: the only downstream call is the allowed one.
+    assert_eq!(received(&setup.repo), [("list_issues".to_owned(), issues)]);
+    assert!(received(&setup.crm).is_empty());
 }
