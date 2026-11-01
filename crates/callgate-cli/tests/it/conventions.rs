@@ -347,3 +347,63 @@ fn dx_001_check_refuses_conditions_the_gate_refuses() {
         assert!(result.stderr.contains(needle), "{when}: {}", result.stderr);
     }
 }
+
+/// #31 (architect): `matches()` is supported with a string-literal pattern,
+/// compiled at load by a linear-time engine with a size limit. A
+/// non-literal pattern, a pattern that does not compile and one over the
+/// size limit are load errors, in `check` exactly as in the gate.
+#[test]
+fn dx_001_check_matches_needs_a_literal_pattern_that_compiles() {
+    let dir = tempfile::tempdir().expect("dir");
+    let config = |when: &str| {
+        format!(
+            "version = 1\n\n[server.shop]\nurl = \"https://shop.example/mcp\"\n\n[[rule]]\nid      = \"links\"\ntools   = [\"shop.chat_reply\"]\nwhen    = '{when}'\nverdict = \"ask\"\n"
+        )
+    };
+    // BikroyBuddy's link rule (bikroybuddy-v2 docs/architecture.md, `p1-links`).
+    let link = r#"args.text.matches("(?i)(https?://|www\\.|(^|[^@a-z0-9.-])[a-z0-9-]+(\\.[a-z0-9-]+)*\\.(com|net|org|info|biz|xyz|top|site|online|shop|store|link|click|live|app|io|me|co|bd|example)\\b)")"#;
+    write(dir.path(), "callgate.toml", &config(link));
+    let accepted = callgate(dir.path(), &["check", "callgate.toml"]);
+    assert_eq!(
+        accepted.code,
+        Some(0),
+        "a literal pattern was refused:\n{}",
+        accepted.stderr
+    );
+
+    let huge = format!(
+        r#"args.text.matches("{}")"#,
+        "(a|b|c|d|e|f|g|h){1000}".repeat(20)
+    );
+    for (when, why) in [
+        (
+            "args.text.matches(args.pattern)",
+            "a pattern taken from the arguments",
+        ),
+        (
+            r#"args.text.matches("(unclosed")"#,
+            "a pattern that does not compile",
+        ),
+        (huge.as_str(), "a pattern over the size limit"),
+    ] {
+        write(dir.path(), "callgate.toml", &config(when));
+        let result = callgate(dir.path(), &["check", "callgate.toml"]);
+        assert_eq!(
+            result.code,
+            Some(1),
+            "{why} was accepted:\n{}{}",
+            result.stdout,
+            result.stderr
+        );
+        assert!(
+            crate::support::names_position(&result.stderr, "callgate.toml", 9),
+            "{why}: not reported at its line:\n{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("matches"),
+            "{why}: {}",
+            result.stderr
+        );
+    }
+}
