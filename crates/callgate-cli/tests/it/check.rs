@@ -615,6 +615,97 @@ fn dx_001_check_label_kinds_typo_of_a_built_in_is_caught() {
     assert_mentions(&result.stderr, &["egres"]);
 }
 
+// --- [taint]: conversation taint lifetime (#10 second addendum) ---------------------
+
+/// `[taint]` with one `conversation_ttl` value; the value is on line 7.
+fn config_with_ttl(value: &str) -> String {
+    config_with(&format!("[taint]\nconversation_ttl = {value}\n"))
+}
+
+#[test]
+fn dx_001_check_taint_accepts_ttls_from_1m_to_30d() {
+    let mut wrong = Vec::new();
+    for ttl in ["1m", "60s", "90m", "24h", "30d", "720h", "43200m"] {
+        let result = check_text(&config_with_ttl(&format!("{ttl:?}")));
+        if result.code != Some(0) {
+            wrong.push(format!(
+                "{ttl:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "valid TTLs rejected:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_taint_rejects_bad_ttls() {
+    let mut wrong = Vec::new();
+    for ttl in [
+        "0h", "0m", "59s", "30s", "31d", "721h", "43201m", "24", "1w", "24 h", "01h", "", "-1h",
+        "1.5h", "24H",
+    ] {
+        let result = check_text(&config_with_ttl(&format!("{ttl:?}")));
+        let reported = result.code == Some(1)
+            && crate::support::names_position(&result.stderr, "callgate.toml", 7)
+            && crate::support::mentions(&result.stderr, "conversation_ttl");
+        if !reported {
+            wrong.push(format!(
+                "{ttl:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "bad TTLs not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_taint_ttl_over_30_days_is_error() {
+    let result = check_text(&config_with_ttl("\"31d\""));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["conversation_ttl", "31d"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_taint_ttl_must_be_a_string() {
+    let result = check_text(&config_with_ttl("24"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["conversation_ttl", "string"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_taint_unknown_key_is_error() {
+    let result = check_text(&config_with("[taint]\nconversation_tll = \"24h\"\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["conversation_tll", "conversation_ttl"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_taint_must_be_a_table() {
+    let result = check_text(&config_with("taint = \"24h\"\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(6));
+    assert_mentions(&result.stderr, &["taint"]);
+}
+
+#[test]
+fn dx_001_check_taint_is_optional_and_may_be_empty() {
+    assert_valid(&check_text(&config_with("[taint]\n")), "callgate.toml");
+}
+
 #[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
