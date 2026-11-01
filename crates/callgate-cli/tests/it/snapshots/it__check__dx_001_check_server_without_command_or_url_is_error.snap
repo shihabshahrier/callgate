@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+server-without-command-or-url.toml:4:1: error: server `github` has neither `command` nor `url`
+  hint: set `command` for a stdio server or `url` for an HTTP server

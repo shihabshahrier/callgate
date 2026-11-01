@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-duplicate.toml:8:23: error: duplicate label `finance` in `sources` in [label_kinds]
+  hint: list each label once

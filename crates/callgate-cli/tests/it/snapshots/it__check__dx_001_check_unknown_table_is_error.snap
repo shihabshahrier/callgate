@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+unknown-table.toml:7:2: error: unknown table `servers` at the top level
+  hint: did you mean `server`? Known keys: `version`, `include`, `server`, `expose`, `execute`, `label`, `label_kinds`, `policy`, `rule`, `taint`, `limits`, `approvals`, `journal`, `telemetry`

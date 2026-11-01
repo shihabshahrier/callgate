@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-undeclared.toml:9:21: error: custom label `finance` in `add` in [[label]] number 1 is not declared in [label_kinds]
+  hint: declare it under [label_kinds]: `sources = ["finance"]` for data a tool returns, or `sinks = ["finance"]` for what a call does
