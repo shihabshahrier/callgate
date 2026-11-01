@@ -1,0 +1,30 @@
+# PyPI package for the `callgate` binary (#6): a maturin `bin` wheel, as ruff
+# does, so `uvx callgate` and `pip install callgate` install the native tool.
+# If PyPI refuses the name, publish as `callgate-mcp` (docs/architecture/decisions.md, ADR-011).
+[build-system]
+requires = ["maturin>=1.16,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "callgate"
+description = "callgate: code mode with one gate for every MCP tool call (pre-alpha: config check only)"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.9"
+dynamic = ["version"]
+keywords = ["mcp", "agents", "policy", "sandbox", "code-mode"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Rust",
+    "Topic :: Security",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Repository = "https://github.com/shihabshahrier/callgate"
+
+[tool.maturin]
+bindings = "bin"
+strip = true

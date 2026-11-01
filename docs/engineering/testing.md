@@ -24,7 +24,7 @@ callgate is a security product. Its tests are the specification we can run. Ever
 | Snapshot | Exact text of stubs, decisions, `policy explain`, journal entries, MCP frames, model-facing messages | insta (with redactions for times and ids) | `tests/it`, `snapshots/` | Every PR (`cargo insta test --check`) |
 | Integration | One crate with real collaborators: in-process mock MCP servers, real worker processes, SQLite | nextest | `crates/<crate>/tests/it/` (one binary per crate) | Every PR |
 | End to end | The real `callgate` binary with mock servers and the scripted fake model, over stdio and HTTP | assert_cmd, testkit | `crates/callgate-cli/tests/it/` | Every PR |
-| MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `conformance/mcp/` | Every PR (Linux) |
+| MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `tests/mcp-conformance/` | Every PR (Linux) |
 | Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest profile `redteam` | A `redteam` module in a crate's `tests/it/`, starting with `crates/callgate-exec/tests/it/redteam/` | Every PR (Linux), nightly (macOS) |
 | Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | Nightly, 30 min per target |
 | Mutation | Whether tests notice broken logic in critical crates | cargo-mutants | `callgate-policy`, `callgate-gate` | PRs with `--in-diff`; full run weekly |
@@ -59,7 +59,7 @@ Red-team tests are the tests in any module named `redteam`. The `redteam` profil
 
 A non-published crate that every test layer uses.
 
-- **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1 and the conformance suite).
+- **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1). The harness conformance suite in `conformance/` is Python (ADR-017) and uses Python mock servers that record the same fields.
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool description after first listing), `slow`, `flaky`, `huge` (multi-megabyte results).
 - **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic.
@@ -124,7 +124,7 @@ cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
 cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
 cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
-cargo xtask conformance                       # MCP conformance, both revisions
+cargo xtask mcp-conformance                   # official MCP conformance, both revisions
 cargo xtask fuzz <target> --time 300          # one fuzz target
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info

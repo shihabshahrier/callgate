@@ -47,7 +47,14 @@ const TOP_LEVEL_KEYS: &[&str] = &[
 const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_annotations"];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
-const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_kb"];
+const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
+/// Keys that live elsewhere: where they are reported, the key, and where it
+/// belongs. Each setting has one home, so two copies cannot disagree.
+const MOVED_KEYS: &[(&str, &str, &str)] = &[(
+    "in [execute.limits]",
+    "calls",
+    "the per-run call limit is `calls_per_run` in [limits] (gate.md); move it there",
+)];
 const POLICY_KEYS: &[&str] = &["presets"];
 const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
 const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
@@ -84,14 +91,18 @@ const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
+    /// Downstream servers in `[server.*]`.
     pub servers: usize,
+    /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
 }
 
 /// A 1-based line and column (in characters) in the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
+    /// Line number, from 1.
     pub line: usize,
+    /// Column in characters, from 1.
     pub column: usize,
 }
 
@@ -102,7 +113,9 @@ pub struct Diagnostic {
     pub file: Option<PathBuf>,
     /// Where the problem is; `None` when it concerns the whole file.
     pub position: Option<Position>,
+    /// What is wrong, naming the key and, where it is not a credential, the value.
     pub message: String,
+    /// How to fix it, when there is a likely fix.
     pub hint: Option<String>,
 }
 
@@ -1197,12 +1210,19 @@ impl Checker {
             if known.contains(&name.as_ref()) {
                 continue;
             }
-            let hint = match closest(name, known) {
+            let moved = MOVED_KEYS
+                .iter()
+                .find(|(place, key, _)| *place == ctx && *key == name.as_ref())
+                .map(|(_, _, hint)| *hint);
+            let hint = match (moved, closest(name, known)) {
                 _ if name == "version" => {
                     "the file has one `version`, at the top level; sections have none".to_owned()
                 }
-                Some(close) => format!("did you mean `{close}`? Known keys: {}", list(known)),
-                None => format!("known keys: {}", list(known)),
+                (Some(hint), _) => hint.to_owned(),
+                (None, Some(close)) => {
+                    format!("did you mean `{close}`? Known keys: {}", list(known))
+                }
+                (None, None) => format!("known keys: {}", list(known)),
             };
             let kind = if value.get_ref().is_table() {
                 "table"
