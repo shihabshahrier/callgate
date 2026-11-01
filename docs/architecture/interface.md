@@ -24,7 +24,7 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
   - Requests must carry no `Origin` header, so no web page can reach the server; MCP clients outside a browser send none.
   - 2026-07-28 requests are served statelessly. A request with neither protocol metadata nor a session is refused, not served as an older revision.
   - 2025-11-25 clients get a session. Today the session lives in the process; replicas for them wait on the encrypted session id above.
-- It reads `./callgate.toml` and refuses to start if `callgate check` would refuse the file.
+- It finds its config in DX-001's order, and the first found wins: `--config <FILE>`, `CALLGATE_CONFIG`, `./callgate.toml`, then `callgate/callgate.toml` in the user's config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). It refuses to start if `callgate check` would refuse the file.
 
 ### Modes
 

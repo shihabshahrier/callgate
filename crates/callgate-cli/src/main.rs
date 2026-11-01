@@ -23,7 +23,9 @@ Exit status:
   2  usage error";
 
 const SERVE_EXIT_STATUS: &str = "\
-It reads ./callgate.toml and refuses to start if the file is not a valid config.
+Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
+callgate/callgate.toml in the user config directory. It refuses to start if
+the file is not a valid config.
 
 Exit status:
   0  the client closed stdin (--stdio), or the server was stopped (--http)
@@ -50,6 +52,13 @@ fn cli() -> Command {
         .subcommand(
             Command::new("serve")
                 .about("Run the MCP front end, on stdio (the default) or Streamable HTTP")
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("The config file [default: see below]"),
+                )
                 .arg(
                     Arg::new("stdio")
                         .long("stdio")
@@ -87,7 +96,10 @@ fn main() -> ExitCode {
                 );
                 ExitCode::from(2)
             }
-            http => serve(http),
+            http => serve(
+                args.get_one::<PathBuf>("config").map(PathBuf::as_path),
+                http,
+            ),
         },
         _ => unreachable!("clap requires a known subcommand"),
     }
@@ -143,9 +155,20 @@ fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
 /// until the client closes stdin, or on HTTP until a stop signal. Stdout
 /// carries only protocol messages (stdio) or the `listening <url>` line
 /// (HTTP); everything else goes to stderr.
-fn serve(http: Option<SocketAddr>) -> ExitCode {
-    let missing_hint = "run `callgate serve` in the directory that holds your callgate.toml";
-    if load(Path::new(DEFAULT_CONFIG), true, missing_hint).is_none() {
+fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
+    let path = match config::discover(config) {
+        Ok((path, _)) => path,
+        Err(looked) => {
+            let looked: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "callgate serve: error: no config found; looked for {}",
+                looked.join(" and ")
+            );
+            eprintln!("  hint: pass `--config <FILE>`, or set CALLGATE_CONFIG");
+            return ExitCode::FAILURE;
+        }
+    };
+    if load(&path, false, "").is_none() {
         return ExitCode::FAILURE;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
