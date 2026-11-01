@@ -31,6 +31,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "label_kinds",
     "policy",
     "rule",
+    "taint",
     "limits",
     "approvals",
     "journal",
@@ -43,6 +44,11 @@ const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_
 const POLICY_KEYS: &[&str] = &["presets"];
 const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
 const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
+const TAINT_KEYS: &[&str] = &["conversation_ttl"];
+
+/// Bounds of `[taint] conversation_ttl`, in seconds (1 minute to 30 days).
+const TTL_MIN_SECONDS: u64 = 60;
+const TTL_MAX_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// The labels callgate knows (gate.md, "Concepts"). Any other label must be
 /// declared in `[label_kinds]` as a source or a sink.
@@ -227,6 +233,14 @@ impl Checker<'_> {
         }
         if let Some(value) = root.get("rule") {
             summary.rules = self.rules(value);
+        }
+        if let Some(value) = root.get("taint")
+            && let Some(table) = self.table(value, "`taint`")
+        {
+            self.unknown_keys(table, "in [taint]", TAINT_KEYS);
+            if let Some(ttl) = table.get("conversation_ttl") {
+                self.conversation_ttl(ttl);
+            }
         }
         if let Some(value) = root.get("limits")
             && let Some(table) = self.table(value, "`limits`")
@@ -709,6 +723,33 @@ impl Checker<'_> {
         }
     }
 
+    /// How long conversation taint lasts: `<n><s|m|h|d>`, from 1m to 30d.
+    fn conversation_ttl(&mut self, value: &Value<'_>) {
+        let what = "`conversation_ttl` in [taint]";
+        let Some(text) = value.get_ref().as_str() else {
+            let found = value.get_ref().type_str();
+            self.error(
+                Some(value.span()),
+                format!("{what} must be a string, found {} {found}", article(found)),
+                Some("quote it, with a unit: `conversation_ttl = \"24h\"`".into()),
+            );
+            return;
+        };
+        match ttl_seconds(text) {
+            None => self.error(
+                Some(value.span()),
+                format!("{what} must be a positive whole number with a unit (`s`, `m`, `h` or `d`), found `{text}`"),
+                Some("for example `conversation_ttl = \"24h\"`".into()),
+            ),
+            Some(seconds) if !(TTL_MIN_SECONDS..=TTL_MAX_SECONDS).contains(&seconds) => self.error(
+                Some(value.span()),
+                format!("{what} is `{text}`, outside the allowed range of 1m to 30d"),
+                None,
+            ),
+            Some(_) => {}
+        }
+    }
+
     fn duration(&mut self, value: &Value<'_>, what: &str) {
         if let Some(text) = self.string(value, what)
             && !is_duration(text)
@@ -918,6 +959,26 @@ fn is_duration(text: &str) -> bool {
     digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
 }
 
+/// Seconds in `^[1-9][0-9]*(s|m|h|d)$`; `None` when the text does not match
+/// (or is too large to count).
+fn ttl_seconds(text: &str) -> Option<u64> {
+    let unit = text.chars().last()?;
+    let scale = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 60 * 60,
+        'd' => 24 * 60 * 60,
+        _ => return None,
+    };
+    let digits = &text[..text.len() - 1];
+    if !digits.starts_with(|c: char| ('1'..='9').contains(&c))
+        || !digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
 fn integer(value: &toml::de::DeInteger<'_>) -> Option<i64> {
     i64::from_str_radix(value.as_str(), value.radix()).ok()
 }
@@ -1016,6 +1077,21 @@ mod tests {
         for bad in ["", "m", "10", "10 m", "1.5h", "-1s", "10min"] {
             assert!(!is_duration(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn dx_001_taint_ttl_seconds() {
+        assert_eq!(ttl_seconds("60s"), Some(60));
+        assert_eq!(ttl_seconds("24h"), Some(86_400));
+        assert_eq!(ttl_seconds("30d"), Some(TTL_MAX_SECONDS));
+        for bad in [
+            "", "h", "0h", "01h", "24", "1w", "24H", "-1h", "1.5h", "24 h", "é",
+        ] {
+            assert_eq!(ttl_seconds(bad), None, "{bad}");
+        }
+        // Too large to count is not a match, never a wrap-around.
+        assert_eq!(ttl_seconds("99999999999999999999d"), None);
+        assert_eq!(ttl_seconds("999999999999999999d"), None);
     }
 
     #[test]

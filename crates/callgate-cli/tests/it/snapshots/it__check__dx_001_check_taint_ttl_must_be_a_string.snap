@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:20: error: `conversation_ttl` in [taint] must be a string, found an integer
+  hint: quote it, with a unit: `conversation_ttl = "24h"`
