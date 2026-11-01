@@ -301,6 +301,9 @@ name = "callgate-secrets"
 version = "0.0.1"
 dependencies = [
  "callgate-gate",
+ "rstest",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
