@@ -26,6 +26,12 @@ callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.0" }
 # External crates. Each one arrives with the feature that needs it.
 fs4 = { version = "1.1.0", default-features = false }
 
+# Test-only crates (dev-dependencies). Versions from docs/engineering/testing.md where listed.
+assert_cmd = "2.2.2"
+insta = "1.49.0"
+proptest = "1.12.0"
+rstest = "0.28.0"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

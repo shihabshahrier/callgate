@@ -25,12 +25,16 @@ callgate is a security product. Its tests are the specification we can run. Ever
 | Integration | One crate with real collaborators: in-process mock MCP servers, real worker processes, SQLite | nextest | `crates/<crate>/tests/it/` (one binary per crate) | Every PR |
 | End to end | The real `callgate` binary with mock servers and the scripted fake model, over stdio and HTTP | assert_cmd, testkit | `crates/callgate-cli/tests/it/` | Every PR |
 | MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `conformance/mcp/` | Every PR (Linux) |
-| Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest group `redteam` | `crates/callgate-exec/tests/it/redteam/`, `tests/redteam/` | Every PR (Linux), nightly (macOS) |
+| Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest profile `redteam` | A `redteam` module in a crate's `tests/it/`, starting with `crates/callgate-exec/tests/it/redteam/` | Every PR (Linux), nightly (macOS) |
 | Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | Nightly, 30 min per target |
 | Mutation | Whether tests notice broken logic in critical crates | cargo-mutants | `callgate-policy`, `callgate-gate` | PRs with `--in-diff`; full run weekly |
 | Performance | Budgets | criterion (CI regression), divan (micro) | `crates/<crate>/benches/` | Nightly; PRs touching hot paths |
 | Coverage | Untested code | cargo-llvm-cov | — | Nightly report |
 | Benchmark | Real models and real suites | `bench/` | — | Manually, per round |
+
+Every layer from unit to red team has at least one test, so CI runs each layer from the first commit. Where a crate has no real test of a layer yet, a placeholder named `layer_<layer>_placeholder` stands in; replace it when the first real test of that layer lands.
+
+Red-team tests are the tests in any module named `redteam`. The `redteam` profile in `.config/nextest.toml` selects them with the filter `test(/(^|::)redteam::/)`; the default profile runs them together with everything else. On Windows the group is empty until a red-team test that is not Unix-only exists, so run it there with `--no-tests=warn`.
 
 ### Tool versions (checked 2026-11-01)
 
@@ -117,7 +121,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ```sh
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
 cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
-cargo nextest run --profile redteam           # red-team group only
+cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
 cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
 cargo xtask conformance                       # MCP conformance, both revisions
