@@ -39,7 +39,8 @@ const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_a
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_kb"];
-const POLICY_KEYS: &[&str] = &["version", "presets"];
+const POLICY_KEYS: &[&str] = &["presets"];
+const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
 const RULE_KEYS: &[&str] = &["id", "tools", "when", "verdict", "reason"];
 const LIMITS_KEYS: &[&str] = &["calls_per_run", "denials_per_run"];
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
@@ -203,9 +204,6 @@ impl Checker<'_> {
             && let Some(table) = self.table(value, "`policy`")
         {
             self.unknown_keys(table, "in [policy]", POLICY_KEYS);
-            if let Some(version) = table.get("version") {
-                self.version(version, "`version` in [policy]");
-            }
             if let Some(presets) = table.get("presets") {
                 self.strings(presets, "`presets` in [policy]");
             }
@@ -391,10 +389,22 @@ impl Checker<'_> {
         };
         self.unknown_keys(table, "in [execute]", EXECUTE_KEYS);
         self.optional_string(table, "language", "[execute]");
-        if let Some(tier) = table.get("tier")
-            && !matches!(tier.get_ref(), DeValue::String(_) | DeValue::Integer(_))
-        {
-            self.wrong_type(tier, "`tier` in [execute]", "a string or an integer");
+        // Values are checked in Phase 1 (GAT-002); for now only the type.
+        match table.get("tier") {
+            Some(tier) if !tier.get_ref().is_str() => {
+                let found = tier.get_ref().type_str();
+                self.error(
+                    Some(tier.span()),
+                    format!(
+                        "`tier` in [execute] must be a string, found {} {found}",
+                        article(found)
+                    ),
+                    Some("quote it: `tier = \"auto\"`, `\"0\"`, `\"1\"` or `\"2\"`".into()),
+                );
+            }
+            _ => {
+                self.optional_string(table, "tier", "[execute]");
+            }
         }
         if let Some(limits) = table.get("limits")
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
@@ -408,33 +418,96 @@ impl Checker<'_> {
         }
     }
 
+    /// `[[label]]` entries (gate.md, "Where labels come from"): `tools` and `add`
+    /// are required, `when` is an optional condition that `check` does not evaluate.
     fn labels(&mut self, value: &Value<'_>) {
-        let Some(table) = self.table(value, "`label`") else {
+        if value.get_ref().is_table() {
+            self.error(
+                Some(value.span()),
+                "labels are `[[label]]` entries, not a `[label]` table".into(),
+                Some(
+                    "write one `[[label]]` per group of tools, with \
+                     `tools = [\"server.tool\"]` and `add = [\"label\"]`"
+                        .into(),
+                ),
+            );
+            return;
+        }
+        let Some(entries) = self.array(value, "`label`") else {
             return;
         };
-        for (pattern, labels) in table.iter() {
-            if let Err(why) = check_tool_pattern(pattern.get_ref()) {
-                self.error(
-                    Some(pattern.span()),
-                    pattern_message(pattern.get_ref(), "in [label]", why),
-                    Some(TOOL_PATTERN_HINT.into()),
-                );
-            }
-            let what = format!("labels for `{}` in [label]", pattern.get_ref());
-            let Some(items) = self.array(labels, &what) else {
+        for (index, entry) in entries.iter().enumerate() {
+            let ctx = format!("[[label]] number {}", index + 1);
+            let Some(table) = self.table(entry, &ctx) else {
                 continue;
             };
-            for item in items {
-                if let Some(label) = self.string(item, &what)
-                    && !is_name(label)
-                {
-                    self.error(
-                        Some(item.span()),
-                        format!("invalid label `{label}` in [label]"),
-                        Some("labels use letters, digits, `_` and `-`".into()),
-                    );
+            self.unknown_keys(table, &format!("in {ctx}"), LABEL_KEYS);
+
+            match table.get("tools") {
+                None => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `tools`"),
+                    Some("add `tools = [\"server.tool\"]`, the tools these labels apply to".into()),
+                ),
+                Some(tools) => {
+                    let what = format!("`tools` in {ctx}");
+                    self.non_empty(tools, &what, "name at least one tool pattern");
+                    self.tool_patterns(tools, &what);
                 }
             }
+            match table.get("add") {
+                None => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `add`"),
+                    Some("add `add = [\"label\"]`, the labels these tools get".into()),
+                ),
+                Some(add) => {
+                    let what = format!("`add` in {ctx}");
+                    self.non_empty(add, &what, "name at least one label");
+                    self.label_names(add, &what);
+                }
+            }
+            if let Some((when, span)) = self.optional_string(table, "when", &ctx)
+                && when.trim().is_empty()
+            {
+                self.error(
+                    Some(span),
+                    format!("`when` in {ctx} is empty"),
+                    Some("leave `when` out to label the tools on every call".into()),
+                );
+            }
+        }
+    }
+
+    fn label_names(&mut self, value: &Value<'_>, what: &str) {
+        let Some(items) = self.array_of(value, what, "an array of strings") else {
+            return;
+        };
+        for item in items {
+            if let Some(label) = self.string(item, &format!("each entry of {what}"))
+                && !is_label_name(label)
+            {
+                self.error(
+                    Some(item.span()),
+                    format!("invalid label name `{label}` in {what}"),
+                    Some(
+                        "a label name starts with a lowercase letter, then up to 31 lowercase \
+                         letters, digits, `_` or `-`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// An error when `value` is an empty array.
+    fn non_empty(&mut self, value: &Value<'_>, what: &str, hint: &str) {
+        if value.get_ref().as_array().is_some_and(|a| a.is_empty()) {
+            self.error(
+                Some(value.span()),
+                format!("{what} is empty"),
+                Some(hint.to_owned()),
+            );
         }
     }
 
@@ -654,6 +727,9 @@ impl Checker<'_> {
                 continue;
             }
             let hint = match closest(name, known) {
+                _ if name == "version" => {
+                    "the file has one `version`, at the top level; sections have none".to_owned()
+                }
                 Some(close) => format!("did you mean `{close}`? Known keys: {}", list(known)),
                 None => format!("known keys: {}", list(known)),
             };
@@ -688,10 +764,15 @@ fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
         return Err("expected `<server>.<tool>`");
     };
     let part = |s: &str, extra: char| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || c == extra)
+        s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || c == extra)
     };
+    if server.is_empty() {
+        return Err("the server part is empty");
+    }
+    if tool.is_empty() {
+        return Err("the tool part is empty");
+    }
     if !part(server, '*') {
         return Err("the server part may use only letters, digits, `_`, `-` and `*`");
     }
@@ -707,6 +788,15 @@ fn pattern_message(pattern: &str, place: &str, why: &str) -> String {
     } else {
         format!("invalid tool pattern `{pattern}` {place}: {why}")
     }
+}
+
+/// `^[a-z][a-z0-9_-]{0,31}$` (the six built-in labels and custom ones).
+fn is_label_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
 }
 
 fn is_name(name: &str) -> bool {
@@ -800,6 +890,29 @@ mod tests {
             "github.get issue",
         ] {
             assert!(check_tool_pattern(bad).is_err(), "{bad}");
+        }
+        assert_eq!(check_tool_pattern("github."), Err("the tool part is empty"));
+        assert_eq!(check_tool_pattern(".x"), Err("the server part is empty"));
+    }
+
+    #[test]
+    fn dx_001_label_names() {
+        let longest = format!("a{}", "b".repeat(31));
+        for ok in ["untrusted", "finance", "a", "team_ops-2", longest.as_str()] {
+            assert!(is_label_name(ok), "{ok}");
+        }
+        let too_long = format!("a{}", "b".repeat(32));
+        for bad in [
+            "",
+            "Private",
+            "1st",
+            "_x",
+            "-x",
+            "dot.ted",
+            "é",
+            too_long.as_str(),
+        ] {
+            assert!(!is_label_name(bad), "{bad}");
         }
     }
 

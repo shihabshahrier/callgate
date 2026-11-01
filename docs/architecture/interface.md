@@ -179,7 +179,7 @@ Secrets are referenced as `secret:<name>` and resolved from the configured store
 
 | Command | Does |
 |---|---|
-| `callgate check <file>` | Validate a `callgate.toml` without starting servers or resolving secrets; exit 0 valid, 1 invalid, 2 usage error |
+| `callgate check [FILE]` | Validate a `callgate.toml` (default `./callgate.toml`) without starting servers or resolving secrets; exit 0 valid, 1 invalid, 2 usage error |
 | `callgate init [--client <name>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
 | `callgate serve [--stdio \| --http <addr>] [--store <url>]` | Run the MCP front end |
 | `callgate doctor` | Check sandbox support, server health, policy validity, client wiring |

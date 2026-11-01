@@ -4,10 +4,10 @@ expression: result.stdout
 ---
 Validate a callgate.toml; starts no servers and resolves no secrets
 
-Usage: callgate check <FILE>
+Usage: callgate check [FILE]
 
 Arguments:
-  <FILE>  The config file to check
+  [FILE]  The config file to check [default: ./callgate.toml]
 
 Options:
   -h, --help  Print help
