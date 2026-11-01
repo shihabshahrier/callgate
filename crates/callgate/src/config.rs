@@ -1,0 +1,831 @@
+//! `callgate.toml`: strict validation of the configuration file
+//! (docs/architecture/interface.md, "Configuration", and the policy keys in
+//! docs/architecture/gate.md, "Policy file").
+//!
+//! [`check`] reads nothing but the bytes it is given: it resolves no secrets,
+//! starts no servers and opens no connections. Unknown keys are errors, input
+//! is limited to [`MAX_CONFIG_BYTES`], and every problem is reported with its
+//! position, the key it concerns and, where one exists, a hint.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use toml::Spanned;
+use toml::de::{DeTable, DeValue};
+
+/// Largest config file accepted, in bytes (1 MiB).
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// The only config format version so far.
+pub const CONFIG_VERSION: i64 = 1;
+
+/// Verdicts a rule can give (docs/architecture/gate.md, "Concepts").
+pub const VERDICTS: &[&str] = &["allow", "ask", "deny"];
+
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "version",
+    "server",
+    "expose",
+    "execute",
+    "label",
+    "policy",
+    "rule",
+    "limits",
+    "approvals",
+    "journal",
+    "telemetry",
+];
+const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_annotations"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
+const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "calls", "output_kb"];
+const POLICY_KEYS: &[&str] = &["version", "presets"];
+const RULE_KEYS: &[&str] = &["id", "tools", "when", "verdict", "reason"];
+const LIMITS_KEYS: &[&str] = &["calls_per_run", "denials_per_run"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
+const JOURNAL_KEYS: &[&str] = &["store", "redact"];
+const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
+
+/// What a valid config contains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub servers: usize,
+    pub rules: usize,
+}
+
+/// A 1-based line and column (in characters) in the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+/// One problem in a config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    /// Where the problem is; `None` when it concerns the whole file.
+    pub position: Option<Position>,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+/// Validates a `callgate.toml` given as raw bytes.
+///
+/// Returns every problem found, ordered by position, or a summary of a valid config.
+pub fn check(bytes: &[u8]) -> Result<Summary, Vec<Diagnostic>> {
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(vec![Diagnostic {
+            position: None,
+            message: format!("the file is larger than the 1 MiB limit ({MAX_CONFIG_BYTES} bytes)"),
+            hint: Some(
+                "a callgate.toml is a few kilobytes; check that this is the right file".into(),
+            ),
+        }]);
+    }
+    if bytes.is_empty() {
+        return Err(vec![Diagnostic {
+            position: None,
+            message: "the file is empty".into(),
+            hint: Some(format!("a config starts with `version = {CONFIG_VERSION}`")),
+        }]);
+    }
+    let source = match std::str::from_utf8(bytes) {
+        Ok(source) => source,
+        Err(err) => {
+            let at = err.valid_up_to();
+            return Err(vec![Diagnostic {
+                position: Some(position(bytes, at)),
+                message: format!("the file is not valid UTF-8 (byte 0x{:02X})", bytes[at]),
+                hint: Some("save the file as UTF-8".into()),
+            }]);
+        }
+    };
+    let root = match DeTable::parse(source) {
+        Ok(root) => root,
+        Err(err) => return Err(vec![syntax_error(source, &err)]),
+    };
+
+    let mut checker = Checker {
+        source,
+        diagnostics: Vec::new(),
+    };
+    let summary = checker.root(root.get_ref());
+    if checker.diagnostics.is_empty() {
+        Ok(summary)
+    } else {
+        let mut diagnostics = checker.diagnostics;
+        diagnostics.sort_by_key(|d| d.position.map(|p| (p.line, p.column)));
+        Err(diagnostics)
+    }
+}
+
+/// The position of byte `offset`; `bytes[..offset]` must be valid UTF-8.
+fn position(bytes: &[u8], offset: usize) -> Position {
+    let before = std::str::from_utf8(&bytes[..offset]).unwrap_or_default();
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Position {
+        line: before.matches('\n').count() + 1,
+        column: before[line_start..].chars().count() + 1,
+    }
+}
+
+fn syntax_error(source: &str, err: &toml::de::Error) -> Diagnostic {
+    let span = err.span();
+    let mut message = err.message().trim().replace('\n', "; ");
+    let mut hint = None;
+    if message == "duplicate key" {
+        if let Some(key) = span.as_ref().and_then(|s| source.get(s.clone())) {
+            message = format!("duplicate key `{}`", key.trim_matches('"'));
+        }
+        hint = Some("each table and key may appear only once; rename or merge them".into());
+    }
+    Diagnostic {
+        position: span.map(|s| position(source.as_bytes(), s.start.min(source.len()))),
+        message: format!("invalid TOML: {message}"),
+        hint,
+    }
+}
+
+type Value<'i> = Spanned<DeValue<'i>>;
+
+struct Checker<'s> {
+    source: &'s str,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl Checker<'_> {
+    fn error(&mut self, span: Option<Range<usize>>, message: String, hint: Option<String>) {
+        let position = span.map(|s| position(self.source.as_bytes(), s.start));
+        self.diagnostics.push(Diagnostic {
+            position,
+            message,
+            hint,
+        });
+    }
+
+    fn root(&mut self, root: &DeTable<'_>) -> Summary {
+        self.unknown_keys(root, "at the top level", TOP_LEVEL_KEYS);
+
+        match root.get("version") {
+            None => self.error(
+                None,
+                "missing key `version`".into(),
+                Some(format!(
+                    "add `version = {CONFIG_VERSION}` at the top of the file"
+                )),
+            ),
+            Some(value) => self.version(value, "`version`"),
+        }
+
+        let mut summary = Summary {
+            servers: 0,
+            rules: 0,
+        };
+        if let Some(servers) = root.get("server") {
+            summary.servers = self.servers(servers);
+        }
+        if let Some(value) = root.get("expose")
+            && let Some(table) = self.table(value, "`expose`")
+        {
+            self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
+            self.optional_string(table, "mode", "[expose]");
+            if let Some(direct) = table.get("direct") {
+                self.tool_patterns(direct, "`direct` in [expose]");
+            }
+        }
+        if let Some(value) = root.get("execute") {
+            self.execute(value);
+        }
+        if let Some(value) = root.get("label") {
+            self.labels(value);
+        }
+        if let Some(value) = root.get("policy")
+            && let Some(table) = self.table(value, "`policy`")
+        {
+            self.unknown_keys(table, "in [policy]", POLICY_KEYS);
+            if let Some(version) = table.get("version") {
+                self.version(version, "`version` in [policy]");
+            }
+            if let Some(presets) = table.get("presets") {
+                self.strings(presets, "`presets` in [policy]");
+            }
+        }
+        if let Some(value) = root.get("rule") {
+            summary.rules = self.rules(value);
+        }
+        if let Some(value) = root.get("limits")
+            && let Some(table) = self.table(value, "`limits`")
+        {
+            self.unknown_keys(table, "in [limits]", LIMITS_KEYS);
+            for key in LIMITS_KEYS {
+                if let Some(v) = table.get(*key) {
+                    self.count(v, &format!("`{key}` in [limits]"), 0);
+                }
+            }
+        }
+        if let Some(value) = root.get("approvals")
+            && let Some(table) = self.table(value, "`approvals`")
+        {
+            self.unknown_keys(table, "in [approvals]", APPROVALS_KEYS);
+            if let Some(channels) = table.get("channels") {
+                self.strings(channels, "`channels` in [approvals]");
+            }
+            if let Some(timeout) = table.get("timeout") {
+                self.duration(timeout, "`timeout` in [approvals]");
+            }
+        }
+        if let Some(value) = root.get("journal")
+            && let Some(table) = self.table(value, "`journal`")
+        {
+            self.unknown_keys(table, "in [journal]", JOURNAL_KEYS);
+            self.optional_string(table, "store", "[journal]");
+            if let Some(redact) = table.get("redact") {
+                self.strings(redact, "`redact` in [journal]");
+            }
+        }
+        if let Some(value) = root.get("telemetry")
+            && let Some(table) = self.table(value, "`telemetry`")
+        {
+            self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
+            self.optional_string(table, "otlp_endpoint", "[telemetry]");
+        }
+        summary
+    }
+
+    // --- sections ------------------------------------------------------------------
+
+    fn servers(&mut self, value: &Value<'_>) -> usize {
+        let Some(servers) = self.table(value, "`server`") else {
+            return 0;
+        };
+        for (name, server) in servers.iter() {
+            let ctx = format!("[server.{}]", name.get_ref());
+            if !is_name(name.get_ref()) {
+                self.error(
+                    Some(name.span()),
+                    format!("invalid server name `{}`", name.get_ref()),
+                    Some("server names use letters, digits, `_` and `-`".into()),
+                );
+            }
+            let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
+                continue;
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), SERVER_KEYS);
+
+            let command = self.optional_string(table, "command", &ctx);
+            let url = self.optional_string(table, "url", &ctx);
+            if let Some((url, span)) = &url {
+                // Messages never repeat the URL: it may carry a credential.
+                let rest = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"));
+                let authority = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or_default());
+                match authority {
+                    None | Some("") => self.error(
+                        Some(span.clone()),
+                        format!("`url` in {ctx} must be an http:// or https:// URL"),
+                        None,
+                    ),
+                    Some(authority) if authority.contains('@') => self.error(
+                        Some(span.clone()),
+                        format!("`url` in {ctx} contains a user name or password"),
+                        Some(
+                            "keep credentials out of the config: use `auth = \"secret:<name>\"`"
+                                .into(),
+                        ),
+                    ),
+                    Some(_) => {}
+                }
+            }
+            match (&command, &url) {
+                (None, None) => self.error(
+                    Some(server.span()),
+                    format!(
+                        "server `{}` has neither `command` nor `url`",
+                        name.get_ref()
+                    ),
+                    Some("set `command` for a stdio server or `url` for an HTTP server".into()),
+                ),
+                (Some(_), Some((_, span))) => self.error(
+                    Some(span.clone()),
+                    format!("server `{}` has both `command` and `url`", name.get_ref()),
+                    Some("a server is either stdio (`command`) or HTTP (`url`), not both".into()),
+                ),
+                _ => {}
+            }
+            if let Some(args) = table.get("args") {
+                self.strings(args, &format!("`args` in {ctx}"));
+            }
+            if let Some(env) = table.get("env") {
+                self.env(env, &ctx);
+            }
+            if let Some(auth) = table.get("auth") {
+                self.auth(auth, &ctx);
+            }
+            if let Some(trust) = table.get("trust_annotations")
+                && !matches!(trust.get_ref(), DeValue::Boolean(_))
+            {
+                self.wrong_type(trust, &format!("`trust_annotations` in {ctx}"), "a boolean");
+            }
+        }
+        servers.len()
+    }
+
+    fn env(&mut self, value: &Value<'_>, ctx: &str) {
+        let Some(env) = self.table(value, &format!("`env` in {ctx}")) else {
+            return;
+        };
+        for (name, value) in env.iter() {
+            if !is_env_name(name.get_ref()) {
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "invalid environment variable name `{}` in {ctx}",
+                        name.get_ref()
+                    ),
+                    Some("use letters, digits and `_`, not starting with a digit".into()),
+                );
+            }
+            let what = format!("`env.{}` in {ctx}", name.get_ref());
+            if let Some(text) = self.string(value, &what) {
+                self.secret_reference(text, value.span(), &what);
+            }
+        }
+    }
+
+    fn auth(&mut self, value: &Value<'_>, ctx: &str) {
+        let what = format!("`auth` in {ctx}");
+        let Some(auth) = self.string(value, &what) else {
+            return;
+        };
+        if auth.starts_with("secret:") {
+            self.secret_reference(auth, value.span(), &what);
+        } else if auth != "oauth" {
+            // The value is not repeated: it may be a credential pasted by mistake.
+            self.error(
+                Some(value.span()),
+                format!("{what} must be `oauth` or `secret:<name>`"),
+                Some(
+                    "never put a credential in the config; store it and use `secret:<name>`".into(),
+                ),
+            );
+        }
+    }
+
+    /// A `secret:<name>` reference is checked for form only, never resolved.
+    fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
+        if let Some(name) = text.strip_prefix("secret:")
+            && !is_secret_name(name)
+        {
+            self.error(
+                Some(span),
+                format!("{what}: invalid secret reference `{text}`"),
+                Some("write `secret:<name>`; names use letters, digits, `_`, `-` and `.`".into()),
+            );
+        }
+    }
+
+    fn execute(&mut self, value: &Value<'_>) {
+        let Some(table) = self.table(value, "`execute`") else {
+            return;
+        };
+        self.unknown_keys(table, "in [execute]", EXECUTE_KEYS);
+        self.optional_string(table, "language", "[execute]");
+        if let Some(tier) = table.get("tier")
+            && !matches!(tier.get_ref(), DeValue::String(_) | DeValue::Integer(_))
+        {
+            self.wrong_type(tier, "`tier` in [execute]", "a string or an integer");
+        }
+        if let Some(limits) = table.get("limits")
+            && let Some(limits) = self.table(limits, "`limits` in [execute]")
+        {
+            self.unknown_keys(limits, "in [execute.limits]", EXECUTE_LIMITS_KEYS);
+            for key in EXECUTE_LIMITS_KEYS {
+                if let Some(v) = limits.get(*key) {
+                    self.count(v, &format!("`{key}` in [execute.limits]"), 1);
+                }
+            }
+        }
+    }
+
+    fn labels(&mut self, value: &Value<'_>) {
+        let Some(table) = self.table(value, "`label`") else {
+            return;
+        };
+        for (pattern, labels) in table.iter() {
+            if let Err(why) = check_tool_pattern(pattern.get_ref()) {
+                self.error(
+                    Some(pattern.span()),
+                    pattern_message(pattern.get_ref(), "in [label]", why),
+                    Some(TOOL_PATTERN_HINT.into()),
+                );
+            }
+            let what = format!("labels for `{}` in [label]", pattern.get_ref());
+            let Some(items) = self.array(labels, &what) else {
+                continue;
+            };
+            for item in items {
+                if let Some(label) = self.string(item, &what)
+                    && !is_name(label)
+                {
+                    self.error(
+                        Some(item.span()),
+                        format!("invalid label `{label}` in [label]"),
+                        Some("labels use letters, digits, `_` and `-`".into()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn rules(&mut self, value: &Value<'_>) -> usize {
+        let Some(rules) = self.array(value, "`rule`") else {
+            return 0;
+        };
+        let mut ids = HashSet::new();
+        for (index, rule) in rules.iter().enumerate() {
+            let number = index + 1;
+            let Some(table) = self.table(rule, &format!("[[rule]] number {number}")) else {
+                continue;
+            };
+            let ctx = match table.get("id").and_then(|v| v.get_ref().as_str()) {
+                Some(id) => format!("[[rule]] `{id}`"),
+                None => format!("[[rule]] number {number}"),
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), RULE_KEYS);
+
+            match self.optional_string(table, "id", &ctx) {
+                None if !table.contains_key("id") => self.error(
+                    Some(rule.span()),
+                    format!("{ctx} has no `id`"),
+                    Some("give every rule a unique `id`; decisions record it".into()),
+                ),
+                Some((id, span)) if !ids.insert(id.clone()) => self.error(
+                    Some(span),
+                    format!("duplicate rule id `{id}`"),
+                    Some("rule ids must be unique".into()),
+                ),
+                _ => {}
+            }
+            if let Some(tools) = table.get("tools") {
+                let what = format!("`tools` in {ctx}");
+                if let Some(items) = self.array(tools, &what)
+                    && items.is_empty()
+                {
+                    self.error(
+                        Some(tools.span()),
+                        format!("{what} is empty, so the rule matches no tool"),
+                        Some("leave `tools` out to match every tool".into()),
+                    );
+                }
+                self.tool_patterns(tools, &what);
+            }
+            if let Some((when, span)) = self.optional_string(table, "when", &ctx)
+                && when.trim().is_empty()
+            {
+                self.error(
+                    Some(span),
+                    format!("`when` in {ctx} is empty"),
+                    Some("leave `when` out to match every call".into()),
+                );
+            }
+            self.optional_string(table, "reason", &ctx);
+            match table.get("verdict") {
+                None => self.error(
+                    Some(rule.span()),
+                    format!("{ctx} has no `verdict`"),
+                    Some(format!("add a `verdict`: one of {}", list(VERDICTS))),
+                ),
+                Some(verdict) => {
+                    let what = format!("`verdict` in {ctx}");
+                    if let Some(text) = self.string(verdict, &what)
+                        && !VERDICTS.contains(&text)
+                    {
+                        self.error(
+                            Some(verdict.span()),
+                            format!("unknown verdict `{text}` in {ctx}"),
+                            Some(format!("`verdict` is one of {}", list(VERDICTS))),
+                        );
+                    }
+                }
+            }
+        }
+        rules.len()
+    }
+
+    // --- values --------------------------------------------------------------------
+
+    fn version(&mut self, value: &Value<'_>, what: &str) {
+        match value.get_ref() {
+            DeValue::Integer(i) if integer(i) == Some(CONFIG_VERSION) => {}
+            DeValue::Integer(_) => self.error(
+                Some(value.span()),
+                format!("unsupported {what} {}", &self.source[value.span()]),
+                Some(format!("this callgate reads version {CONFIG_VERSION}")),
+            ),
+            _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    fn tool_patterns(&mut self, value: &Value<'_>, what: &str) {
+        let Some(items) = self.array(value, what) else {
+            return;
+        };
+        for item in items {
+            if let Some(pattern) = self.string(item, what)
+                && let Err(why) = check_tool_pattern(pattern)
+            {
+                self.error(
+                    Some(item.span()),
+                    pattern_message(pattern, &format!("in {what}"), why),
+                    Some(TOOL_PATTERN_HINT.into()),
+                );
+            }
+        }
+    }
+
+    fn duration(&mut self, value: &Value<'_>, what: &str) {
+        if let Some(text) = self.string(value, what)
+            && !is_duration(text)
+        {
+            self.error(
+                Some(value.span()),
+                format!("{what} must be a duration such as `30s`, `10m` or `1h`, found `{text}`"),
+                None,
+            );
+        }
+    }
+
+    fn count(&mut self, value: &Value<'_>, what: &str, min: i64) {
+        match value.get_ref() {
+            DeValue::Integer(i) if integer(i).is_some_and(|n| n >= min) => {}
+            DeValue::Integer(_) => self.error(
+                Some(value.span()),
+                format!(
+                    "{what} must be at least {min}, found {}",
+                    &self.source[value.span()]
+                ),
+                None,
+            ),
+            _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    fn strings(&mut self, value: &Value<'_>, what: &str) {
+        let Some(items) = self.array_of(value, what, "an array of strings") else {
+            return;
+        };
+        for item in items {
+            if !matches!(item.get_ref(), DeValue::String(_)) {
+                self.wrong_type(item, &format!("each entry of {what}"), "a string");
+            }
+        }
+    }
+
+    fn optional_string(
+        &mut self,
+        table: &DeTable<'_>,
+        key: &str,
+        ctx: &str,
+    ) -> Option<(String, Range<usize>)> {
+        let value = table.get(key)?;
+        let text = self.string(value, &format!("`{key}` in {ctx}"))?;
+        if text.is_empty() && key != "otlp_endpoint" {
+            self.error(
+                Some(value.span()),
+                format!("`{key}` in {ctx} is empty"),
+                None,
+            );
+        }
+        Some((text.to_owned(), value.span()))
+    }
+
+    fn string<'v>(&mut self, value: &'v Value<'_>, what: &str) -> Option<&'v str> {
+        let text = value.get_ref().as_str();
+        if text.is_none() {
+            self.wrong_type(value, what, "a string");
+        }
+        text
+    }
+
+    fn array<'v, 'i>(&mut self, value: &'v Value<'i>, what: &str) -> Option<&'v [Value<'i>]> {
+        self.array_of(value, what, "an array")
+    }
+
+    fn array_of<'v, 'i>(
+        &mut self,
+        value: &'v Value<'i>,
+        what: &str,
+        expected: &str,
+    ) -> Option<&'v [Value<'i>]> {
+        let items = value.get_ref().as_array().map(|a| &a[..]);
+        if items.is_none() {
+            self.wrong_type(value, what, expected);
+        }
+        items
+    }
+
+    fn table<'v, 'i>(&mut self, value: &'v Value<'i>, what: &str) -> Option<&'v DeTable<'i>> {
+        let table = value.get_ref().as_table();
+        if table.is_none() {
+            self.wrong_type(value, what, "a table");
+        }
+        table
+    }
+
+    fn wrong_type(&mut self, value: &Value<'_>, what: &str, expected: &str) {
+        let found = value.get_ref().type_str();
+        let hint = (expected.starts_with("an array") && found == "string")
+            .then(|| "put the value in square brackets to make it an array".to_owned());
+        self.error(
+            Some(value.span()),
+            format!(
+                "{what} must be {expected}, found {} {found}",
+                article(found)
+            ),
+            hint,
+        );
+    }
+
+    fn unknown_keys(&mut self, table: &DeTable<'_>, ctx: &str, known: &[&str]) {
+        for (key, value) in table.iter() {
+            let name = key.get_ref();
+            if known.contains(&name.as_ref()) {
+                continue;
+            }
+            let hint = match closest(name, known) {
+                Some(close) => format!("did you mean `{close}`? Known keys: {}", list(known)),
+                None => format!("known keys: {}", list(known)),
+            };
+            let kind = if value.get_ref().is_table() {
+                "table"
+            } else {
+                "key"
+            };
+            self.error(
+                Some(key.span()),
+                format!("unknown {kind} `{name}` {ctx}"),
+                Some(hint),
+            );
+        }
+    }
+}
+
+// --- grammar ---------------------------------------------------------------------------
+
+const TOOL_PATTERN_HINT: &str = "a tool pattern is `*` or `<server>.<tool>`, using letters, \
+     digits, `_` and `-` (and `.` in the tool part), with `*` as the only wildcard";
+
+/// `*`, or `<server>.<tool>` where `*` is the only wildcard.
+fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
+    if pattern.is_empty() {
+        return Err("the pattern is empty");
+    }
+    if pattern == "*" {
+        return Ok(());
+    }
+    let Some((server, tool)) = pattern.split_once('.') else {
+        return Err("expected `<server>.<tool>`");
+    };
+    let part = |s: &str, extra: char| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || c == extra)
+    };
+    if !part(server, '*') {
+        return Err("the server part may use only letters, digits, `_`, `-` and `*`");
+    }
+    if !part(tool, '.') {
+        return Err("the tool part may use only letters, digits, `_`, `-`, `.` and `*`");
+    }
+    Ok(())
+}
+
+fn pattern_message(pattern: &str, place: &str, why: &str) -> String {
+    if pattern.is_empty() {
+        format!("empty tool pattern {place}")
+    } else {
+        format!("invalid tool pattern `{pattern}` {place}: {why}")
+    }
+}
+
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn is_env_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// `<digits><unit>` with unit `ms`, `s`, `m`, `h` or `d`.
+fn is_duration(text: &str) -> bool {
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
+}
+
+fn integer(value: &toml::de::DeInteger<'_>) -> Option<i64> {
+    i64::from_str_radix(value.as_str(), value.radix()).ok()
+}
+
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+fn list(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|item| format!("`{item}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The known key closest to `name`, if it is a plausible typo.
+fn closest<'k>(name: &str, known: &[&'k str]) -> Option<&'k str> {
+    known
+        .iter()
+        .map(|k| (edit_distance(name, k), *k))
+        .filter(|(d, k)| *d <= 2.min(k.len() / 2).max(1))
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = previous + usize::from(ca != *cb);
+            previous = row[j + 1];
+            row[j + 1] = substitute.min(row[j] + 1).min(previous + 1);
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dx_001_tool_patterns() {
+        for ok in ["*", "github.*", "github.get_issue", "*.delete_*", "a-b.c.d"] {
+            assert_eq!(check_tool_pattern(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "github",
+            ".x",
+            "x.",
+            "github.[issues",
+            "git hub.x",
+            "github.get issue",
+        ] {
+            assert!(check_tool_pattern(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dx_001_durations() {
+        for ok in ["10m", "30s", "1h", "250ms", "2d"] {
+            assert!(is_duration(ok), "{ok}");
+        }
+        for bad in ["", "m", "10", "10 m", "1.5h", "-1s", "10min"] {
+            assert!(!is_duration(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dx_001_typo_hints() {
+        assert_eq!(closest("arg", SERVER_KEYS), Some("args"));
+        assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
+        assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
+        assert_eq!(closest("zzz", SERVER_KEYS), None);
+    }
+
+    #[test]
+    fn dx_001_positions_count_characters() {
+        assert_eq!(
+            position("a = 1\nb = \"é\" x".as_bytes(), 14),
+            Position { line: 2, column: 8 }
+        );
+    }
+}

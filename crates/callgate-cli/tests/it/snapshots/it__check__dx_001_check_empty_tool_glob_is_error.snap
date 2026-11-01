@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+empty-tool-glob.toml:9:12: error: empty tool pattern in `tools` in [[rule]] `empty-pattern`
+  hint: a tool pattern is `*` or `<server>.<tool>`, using letters, digits, `_` and `-` (and `.` in the tool part), with `*` as the only wildcard

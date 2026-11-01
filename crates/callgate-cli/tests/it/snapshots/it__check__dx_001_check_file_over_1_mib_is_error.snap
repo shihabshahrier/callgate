@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+too-big.toml: error: the file is larger than the 1 MiB limit (1048576 bytes)
+  hint: a callgate.toml is a few kilobytes; check that this is the right file

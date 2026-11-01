@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+invalid-utf8.toml:2:6: error: the file is not valid UTF-8 (byte 0xFF)
+  hint: save the file as UTF-8

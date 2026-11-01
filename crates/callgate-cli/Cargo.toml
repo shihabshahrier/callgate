@@ -15,6 +15,7 @@ doc = false
 
 [dependencies]
 callgate.workspace = true
+clap.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
