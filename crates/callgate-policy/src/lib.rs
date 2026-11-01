@@ -32,6 +32,15 @@ pub enum Verdict {
 }
 
 impl Verdict {
+    /// `allow`, `ask` or `deny`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+
     /// Restrictiveness: allow < ask < deny.
     fn rank(self) -> u8 {
         match self {
@@ -54,7 +63,8 @@ pub enum Caller {
 }
 
 impl Caller {
-    fn as_str(self) -> &'static str {
+    /// `direct`, `code` or `adapter`.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Code => "code",
@@ -208,6 +218,8 @@ struct Compiled {
     tools: Vec<ToolPattern>,
     when: Option<Arc<Program>>,
     reason: Option<String>,
+    /// The rule as written, for [`Policy::canonical`].
+    source: Rule,
 }
 
 impl Policy {
@@ -241,15 +253,39 @@ impl Policy {
                 .map_err(error)?
                 .map(Arc::new);
             compiled.push(Compiled {
-                id: rule.id,
+                id: rule.id.clone(),
                 verdict: rule.verdict,
                 tools,
                 when,
-                reason: rule.reason,
+                reason: rule.reason.clone(),
+                source: rule,
             });
         }
         compiled.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Policy { rules: compiled })
+    }
+
+    /// The policy as canonical text, for hashing: rules sorted by id, each
+    /// rule's patterns sorted. Two policies with the same rules, in any order,
+    /// give the same text; any change to a rule changes it.
+    pub fn canonical(&self) -> String {
+        let rules: Vec<Json> = self
+            .rules
+            .iter()
+            .map(|rule| {
+                let mut tools = rule.source.tools.clone();
+                tools.sort();
+                tools.dedup();
+                serde_json::json!({
+                    "id": rule.id,
+                    "verdict": rule.verdict.as_str(),
+                    "tools": tools,
+                    "when": rule.source.when,
+                    "reason": rule.source.reason,
+                })
+            })
+            .collect();
+        Json::Array(rules).to_string()
     }
 
     /// The policy with no rules: it denies every call.
@@ -609,6 +645,29 @@ mod tests {
                 "{pattern} {text}"
             );
         }
+    }
+
+    #[test]
+    fn gat_001_canonical_text_ignores_rule_and_pattern_order() {
+        let a = Policy::new(vec![
+            Rule::new("x", Verdict::Allow).tools(["b.*", "a.*"]),
+            Rule::new("y", Verdict::Deny)
+                .when("args.n > 1")
+                .reason("no"),
+        ])
+        .expect("valid");
+        let b = Policy::new(vec![
+            Rule::new("y", Verdict::Deny)
+                .when("args.n > 1")
+                .reason("no"),
+            Rule::new("x", Verdict::Allow).tools(["a.*", "b.*"]),
+        ])
+        .expect("valid");
+        let c =
+            Policy::new(vec![Rule::new("x", Verdict::Ask).tools(["a.*", "b.*"])]).expect("valid");
+
+        assert_eq!(a.canonical(), b.canonical());
+        assert_ne!(a.canonical(), c.canonical());
     }
 
     #[test]
