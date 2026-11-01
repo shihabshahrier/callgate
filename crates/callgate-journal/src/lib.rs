@@ -5,7 +5,10 @@
 //! [`Journal::call`], [`Journal::result`] and [`Journal::run_finished`] put
 //! their record on a bounded queue and return; one writer task builds the
 //! entries (hash chain, hashes, redaction) and appends them in batches. The
-//! queue never drops a record: a writer blocks only when the queue is full.
+//! queue never drops a record. When it is full, those methods wait for a slot
+//! asynchronously, so no runtime thread ever blocks and the writer always
+//! gets to run; each such wait is counted ([`Journal::queue_waits`]) and
+//! logged as a rate-limited warning.
 //!
 //! The only synchronous record is the gate's decision ([`DecisionLog`]): it
 //! goes through the same queue, so it follows the call records queued before
@@ -26,15 +29,16 @@ mod store;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use store::{MemoryStore, SqliteStore, Store, StoreError};
@@ -52,6 +56,9 @@ const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
+
+/// At most one full-queue warning per this interval.
+const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 // --- records ---------------------------------------------------------------------
 
@@ -398,11 +405,16 @@ impl fmt::Debug for Journal {
 
 struct Shared {
     queue: Mutex<Queue>,
-    /// Writers wait here while the queue is full.
-    not_full: Condvar,
+    /// One permit per free queue slot. A hot-path record takes one before it
+    /// is queued; the writer returns them when it takes the records.
+    slots: Semaphore,
     /// The writer task waits here while the queue is empty.
     wake: Notify,
     capacity: usize,
+    /// Hot-path writes that found the queue full and had to wait.
+    queue_waits: AtomicU64,
+    /// When the last full-queue warning was logged, and the waits since.
+    queue_warning: Mutex<(Option<Instant>, u64)>,
     /// Runs whose records the store refused.
     failed_runs: Mutex<HashSet<String>>,
     /// A store error not yet reported by `flush`.
@@ -412,7 +424,8 @@ struct Shared {
 #[derive(Default)]
 struct Queue {
     items: VecDeque<Item>,
-    /// Hot-path records in `items` (decisions and flush markers do not count).
+    /// Hot-path records in `items`, each holding a slot (decisions and flush
+    /// markers hold none).
     records: usize,
     closed: bool,
 }
@@ -452,13 +465,16 @@ fn now_ms() -> u64 {
 
 impl Journal {
     /// A journal over `store`. Starts the writer task, so it must be called
-    /// inside a tokio runtime.
+    /// inside a tokio runtime (of either flavour).
     pub fn new(store: Arc<dyn Store>, config: JournalConfig) -> Self {
+        let capacity = config.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
-            not_full: Condvar::new(),
+            slots: Semaphore::new(capacity),
             wake: Notify::new(),
-            capacity: config.queue_capacity.unwrap_or(DEFAULT_QUEUE_CAPACITY),
+            capacity,
+            queue_waits: AtomicU64::new(0),
+            queue_warning: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
             unreported_error: Mutex::new(None),
         });
@@ -474,29 +490,41 @@ impl Journal {
         Journal { shared, store }
     }
 
-    /// Records that a run started. Does not wait for the store.
-    pub fn run_started(&self, run: RunRecord) {
+    /// Records that a run started. Does not wait for the store; waits only
+    /// while the queue is full.
+    pub async fn run_started(&self, run: RunRecord) {
         let run_id = run.run_id.clone();
-        self.enqueue(run_id, Body::RunStarted(run));
+        self.enqueue(run_id, Body::RunStarted(run)).await;
     }
 
-    /// Records a tool call. Does not wait for the store. Call it before
-    /// `Gate::check`: the call record admits the gate's decision about it.
-    pub fn call(&self, call: CallRecord) {
+    /// Records a tool call. Does not wait for the store; waits only while the
+    /// queue is full. Call it, and let it finish, before `Gate::check`: the
+    /// call record admits the gate's decision about it. If this future is
+    /// dropped before it finishes, the record may not be queued, and then a
+    /// decision about the call is refused.
+    pub async fn call(&self, call: CallRecord) {
         let run_id = call.run_id.clone();
-        self.enqueue(run_id, Body::Call(call));
+        self.enqueue(run_id, Body::Call(call)).await;
     }
 
-    /// Records a call's result. Does not wait for the store.
-    pub fn result(&self, result: ResultRecord) {
+    /// Records a call's result. Does not wait for the store; waits only
+    /// while the queue is full.
+    pub async fn result(&self, result: ResultRecord) {
         let run_id = result.run_id.clone();
-        self.enqueue(run_id, Body::Result(result));
+        self.enqueue(run_id, Body::Result(result)).await;
     }
 
-    /// Records that a run ended. Does not wait for the store.
-    pub fn run_finished(&self, finished: RunFinished) {
+    /// Records that a run ended. Does not wait for the store; waits only
+    /// while the queue is full.
+    pub async fn run_finished(&self, finished: RunFinished) {
         let run_id = finished.run_id.clone();
-        self.enqueue(run_id, Body::RunFinished(finished));
+        self.enqueue(run_id, Body::RunFinished(finished)).await;
+    }
+
+    /// How many hot-path writes found the queue full and waited for a slot
+    /// (the full-queue metric).
+    pub fn queue_waits(&self) -> u64 {
+        self.shared.queue_waits.load(Ordering::Relaxed)
     }
 
     /// Waits until every record queued before this call is stored. Reports a
@@ -532,7 +560,9 @@ impl Journal {
         }
     }
 
-    fn enqueue(&self, run_id: String, body: Body) {
+    /// Queues a hot-path record once a slot is free.
+    async fn enqueue(&self, run_id: String, body: Body) {
+        self.take_slot().await;
         let item = Item::Record {
             run_id,
             at_ms: now_ms(),
@@ -541,17 +571,46 @@ impl Journal {
         self.push(item, true);
     }
 
-    /// Adds `item`; a hot-path record waits while the queue is full.
-    fn push(&self, item: Item, counts: bool) {
-        let mut queue = lock(&self.shared.queue);
-        if counts {
-            while queue.records >= self.shared.capacity && !queue.closed {
-                queue = self
-                    .shared
-                    .not_full
-                    .wait(queue)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Takes a queue slot, waiting (without blocking the thread) while there
+    /// is none. The writer returns the slot when it takes the record.
+    async fn take_slot(&self) {
+        let permit = match self.shared.slots.try_acquire() {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.queue_was_full();
+                match self.shared.slots.acquire().await {
+                    Ok(permit) => permit,
+                    // The semaphore is never closed.
+                    Err(_) => return,
+                }
             }
+        };
+        permit.forget();
+    }
+
+    /// Counts a full-queue wait, and logs a warning at most once per
+    /// [`QUEUE_WARNING_INTERVAL`].
+    fn queue_was_full(&self) {
+        self.shared.queue_waits.fetch_add(1, Ordering::Relaxed);
+        let mut warning = lock(&self.shared.queue_warning);
+        let (last, waits) = &mut *warning;
+        *waits += 1;
+        if last.is_none_or(|at| at.elapsed() >= QUEUE_WARNING_INTERVAL) {
+            // `waits` counts the waits since the last warning.
+            tracing::warn!(
+                capacity = self.shared.capacity,
+                waits = *waits,
+                "journal queue full: hot-path writes waited for the journal writer",
+            );
+            *last = Some(Instant::now());
+            *waits = 0;
+        }
+    }
+
+    /// Adds `item`. `holds_slot` marks a hot-path record that took a slot.
+    fn push(&self, item: Item, holds_slot: bool) {
+        let mut queue = lock(&self.shared.queue);
+        if holds_slot {
             queue.records += 1;
         }
         queue.items.push_back(item);
@@ -563,7 +622,6 @@ impl Journal {
 impl Drop for Journal {
     fn drop(&mut self) {
         lock(&self.shared.queue).closed = true;
-        self.shared.not_full.notify_all();
         self.shared.wake.notify_one();
     }
 }
@@ -634,17 +692,18 @@ impl Writer {
                     }
                     None
                 } else {
-                    queue.records = 0;
-                    Some(queue.items.drain(..).collect::<Vec<_>>())
+                    let freed = std::mem::take(&mut queue.records);
+                    Some((queue.items.drain(..).collect::<Vec<_>>(), freed))
                 }
             };
             // A push between the check above and this wait leaves a permit in
             // `wake`, so it is not missed.
-            let Some(items) = next else {
+            let Some((items, freed)) = next else {
                 self.shared.wake.notified().await;
                 continue;
             };
-            self.shared.not_full.notify_all();
+            // The records are out of the queue: their slots are free again.
+            self.shared.slots.add_permits(freed);
 
             let mut segment = Vec::new();
             for item in items {
@@ -959,7 +1018,9 @@ mod tests {
         let gate = Gate::new(policy, journal.clone());
         let args = json!({"user": "a", "password": "1234"});
 
-        journal.call(CallRecord::new("run_1", 1, "admin.login", args.clone()));
+        journal
+            .call(CallRecord::new("run_1", 1, "admin.login", args.clone()))
+            .await;
         let outcome = gate
             .check(
                 &Call::new("admin.login", args.clone()),
@@ -981,6 +1042,32 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// On a current-thread runtime the writer runs only when the caller
+    /// yields, so the queue fills deterministically. A full queue is an async
+    /// wait: the writer runs, frees the slots, and the wait is counted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn jrn_001_a_wait_for_a_queue_slot_is_counted_and_does_not_block() {
+        let journal = Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default().queue_capacity(100),
+        );
+        for seq in 0..100 {
+            journal
+                .call(CallRecord::new("run_1", seq, "a.b", json!({})))
+                .await;
+        }
+        assert_eq!(journal.queue_waits(), 0, "the queue had room");
+
+        journal
+            .call(CallRecord::new("run_1", 100, "a.b", json!({})))
+            .await;
+        assert_eq!(journal.queue_waits(), 1, "the 101st write waited");
+
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert_eq!(entries.len(), 101, "no record was dropped");
     }
 
     #[test]
