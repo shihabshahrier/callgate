@@ -19,7 +19,7 @@ callgate holds credentials for every connected service, so a compromised release
 
 ## Release process
 
-1. Update `CHANGELOG.md` and bump versions with `cargo xtask release prepare <version>` (one version for all artifacts).
+1. Bump versions with `cargo xtask release prepare <version>` (one version for all artifacts), then run `cargo xtask changelog --release`: it moves the `changelog.d/` fragments into `CHANGELOG.md` under that version and deletes them.
 2. Open a release pull request; CI must be green on all platforms.
 3. The owner merges, then dispatches the `release` workflow with the version.
 4. The workflow builds every artifact, generates SBOMs, attests provenance, and creates a **draft** release.
