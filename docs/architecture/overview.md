@@ -124,7 +124,7 @@ bindings/
   python              PyO3 package (Phase 4)
   node                napi-rs package (Phase 4)
 bench/                benchmark harness (Python)
-conformance/          harness conformance suite (Python)
+conformance/          harness conformance suite (Python); the official MCP conformance runner is in tests/mcp-conformance/
 xtask/                developer automation (cargo xtask ...)
 ```
 
