@@ -1,0 +1,5 @@
+# Invalid: only version 1 exists.
+version = 2
+
+[server.github]
+command = "github-mcp-server"

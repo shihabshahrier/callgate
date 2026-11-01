@@ -9,7 +9,6 @@ args    = ["stdio"]
 command = "postgres-mcp-server"
 
 [policy]
-version = 1
 presets = ["no-trifecta"]          # built-in rule sets, merged with the rules below
 
 [[rule]]

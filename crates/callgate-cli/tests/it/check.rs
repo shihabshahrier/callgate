@@ -1,13 +1,17 @@
-//! DX-001 (part): `callgate check <file>` validates a `callgate.toml`.
+//! DX-001 (part): `callgate check [FILE]` validates a `callgate.toml`.
 //!
-//! Contract (proposed on issue #10):
+//! Contract (answers on issue #10):
 //!
-//! - Exit codes: 0 valid, 1 the file is not a valid config (including unreadable,
-//!   too large, not UTF-8, empty), 2 usage error.
+//! - Exit codes: 0 valid, 1 the file is not a valid config (including missing,
+//!   unreadable, too large, not UTF-8, empty), 2 usage error.
+//! - Without a FILE argument, `check` reads `./callgate.toml`.
 //! - Valid: one line naming the file on stdout, nothing on stderr.
 //! - Invalid: nothing on stdout; stderr names the file as given on the command
 //!   line, the position as `<file>:<line>:<column>`, and the key, with a hint.
 //!   The exact text is pinned by insta snapshots in `snapshots/`.
+//! - Schema: one top-level `version = 1`; a server has exactly one of `command`
+//!   and `url`; labels are `[[label]]` entries (`tools`, `add`, optional `when`);
+//!   tool patterns are `*` or `<server>.<tool>`; enum fields are strings.
 //! - Input is bounded: files over 1 MiB are refused without reading them whole.
 //! - `check` never resolves secrets, starts servers or opens connections.
 //!
@@ -53,6 +57,20 @@ fn dx_001_check_accepts_minimal_config() {
 fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its servers.
     assert_valid(&check_fixture("valid", "policy.toml"), "policy.toml");
+}
+
+#[test]
+fn dx_001_check_accepts_labels() {
+    // [[label]] with and without `when`, and custom label names.
+    assert_valid(&check_fixture("valid", "labels.toml"), "labels.toml");
+}
+
+#[test]
+fn dx_001_check_without_a_file_checks_callgate_toml() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(dir.path(), "callgate.toml", MINIMAL);
+
+    assert_valid(&callgate(dir.path(), &["check"]), "callgate.toml");
 }
 
 #[test]
@@ -237,6 +255,268 @@ fn dx_001_check_toml_syntax_error_is_error() {
     let result = check_fixture("invalid", "toml-syntax-error.toml");
 
     assert_invalid(&result, "toml-syntax-error.toml", Some(4));
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_table_form_is_error() {
+    let result = check_fixture("invalid", "label-table-form.toml");
+
+    assert_invalid(&result, "label-table-form.toml", Some(7));
+    // Points to the form that is valid.
+    assert!(result.stderr.contains("[[label]]"), "{}", result.stderr);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_without_add_is_error() {
+    let result = check_fixture("invalid", "label-without-add.toml");
+
+    assert_invalid(&result, "label-without-add.toml", Some(7));
+    assert_mentions(&result.stderr, &["add"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_without_tools_is_error() {
+    let result = check_fixture("invalid", "label-without-tools.toml");
+
+    assert_invalid(&result, "label-without-tools.toml", Some(7));
+    assert_mentions(&result.stderr, &["tools"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_empty_add_is_error() {
+    let result = check_fixture("invalid", "label-empty-add.toml");
+
+    assert_invalid(&result, "label-empty-add.toml", Some(9));
+    assert_mentions(&result.stderr, &["add"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_bad_name_is_error() {
+    let result = check_fixture("invalid", "label-bad-name.toml");
+
+    assert_invalid(&result, "label-bad-name.toml", Some(9));
+    assert_mentions(&result.stderr, &["Untrusted"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_label_names_follow_the_pattern() {
+    // ^[a-z][a-z0-9_-]{0,31}$
+    let valid = [
+        "untrusted",
+        "finance",
+        "a",
+        "team_ops-2",
+        &format!("a{}", "b".repeat(31)),
+    ];
+    let invalid = [
+        "",
+        "Private",
+        "1st",
+        "_x",
+        "-x",
+        "has space",
+        "dot.ted",
+        &format!("a{}", "b".repeat(32)),
+    ];
+    let mut wrong = Vec::new();
+    for (name, should_pass) in valid
+        .iter()
+        .map(|n| (n, true))
+        .chain(invalid.iter().map(|n| (n, false)))
+    {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        write(
+            dir.path(),
+            "callgate.toml",
+            format!(
+                "version = 1\n\n[server.github]\ncommand = \"g\"\n\n[[label]]\ntools = [\"github.x\"]\nadd   = [{name:?}]\n"
+            ),
+        );
+        let result = callgate(dir.path(), &["check", "callgate.toml"]);
+        let passed = result.code == Some(0);
+        if passed != should_pass || (!passed && result.code != Some(1)) {
+            wrong.push(format!(
+                "{name:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "label names judged wrongly:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_server_with_command_and_url_is_error() {
+    let result = check_fixture("invalid", "server-with-command-and-url.toml");
+
+    // Either the server's header or one of the two keys is a fair position.
+    assert_invalid(&result, "server-with-command-and-url.toml", None);
+    assert!(
+        [4, 5, 6].iter().any(|line| names_position(
+            &result.stderr,
+            "server-with-command-and-url.toml",
+            *line
+        )),
+        "no position on lines 4-6:\n{}",
+        result.stderr
+    );
+    assert_mentions(&result.stderr, &["github", "command", "url"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_missing_version_is_error() {
+    let result = check_fixture("invalid", "missing-version.toml");
+
+    assert_invalid(&result, "missing-version.toml", None);
+    assert_mentions(&result.stderr, &["version"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_unsupported_version_is_error() {
+    let result = check_fixture("invalid", "unsupported-version.toml");
+
+    assert_invalid(&result, "unsupported-version.toml", Some(2));
+    assert_mentions(&result.stderr, &["version"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_section_version_is_error() {
+    // The file has one top-level version; `[policy] version` is an unknown key.
+    let result = check_fixture("invalid", "policy-version.toml");
+
+    assert_invalid(&result, "policy-version.toml", Some(8));
+    assert_mentions(&result.stderr, &["version", "policy"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_enum_field_must_be_a_string() {
+    let result = check_fixture("invalid", "enum-not-a-string.toml");
+
+    assert_invalid(&result, "enum-not-a-string.toml", Some(8));
+    assert_mentions(&result.stderr, &["tier", "string"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+/// A config whose only rule uses `pattern`; the pattern is on line 9.
+fn config_with_rule_pattern(pattern: &str) -> String {
+    format!(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\n\n[[rule]]\nid      = \"r\"\nverdict = \"allow\"\ntools   = [{pattern:?}]\n"
+    )
+}
+
+#[test]
+fn dx_001_check_accepts_valid_tool_patterns() {
+    let mut wrong = Vec::new();
+    for pattern in [
+        "*",
+        "github.*",
+        "*.delete_*",
+        "github.issues.list",
+        "git-hub_2.get_issue",
+        "*.*",
+        "github.get_*",
+    ] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        write(
+            dir.path(),
+            "callgate.toml",
+            config_with_rule_pattern(pattern),
+        );
+        let result = callgate(dir.path(), &["check", "callgate.toml"]);
+        if result.code != Some(0) {
+            wrong.push(format!(
+                "{pattern:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "valid patterns rejected:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_rejects_invalid_tool_patterns() {
+    let mut wrong = Vec::new();
+    for pattern in [
+        "",
+        "github",
+        "github.",
+        ".x",
+        "github.[issues",
+        "git hub.x",
+        "github.x?",
+        "github/x",
+        "github.é",
+    ] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        write(
+            dir.path(),
+            "callgate.toml",
+            config_with_rule_pattern(pattern),
+        );
+        let result = callgate(dir.path(), &["check", "callgate.toml"]);
+        let positioned = crate::support::names_position(&result.stderr, "callgate.toml", 9);
+        if result.code != Some(1)
+            || !positioned
+            || !crate::support::mentions(&result.stderr, "tools")
+        {
+            wrong.push(format!(
+                "{pattern:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "invalid patterns not reported at line 9:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_label_tool_patterns_are_checked() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\n\n[server.github]\ncommand = \"g\"\n\n[[label]]\ntools = [\"github.\"]\nadd   = [\"untrusted\"]\n",
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["tools"]);
+}
+
+#[test]
+fn dx_001_check_without_a_file_and_no_callgate_toml_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    let result = callgate(dir.path(), &["check"]);
+
+    // Says which file it looked for and how to pass a path instead.
+    assert_invalid(&result, "callgate.toml", None);
+    assert!(
+        result.stderr.contains("callgate check"),
+        "{}",
+        result.stderr
+    );
     insta::assert_snapshot!(result.stderr);
 }
 
