@@ -254,6 +254,7 @@ dependencies = [
  "callgate",
  "clap",
  "insta",
+ "serde_json",
  "tempfile",
 ]
 

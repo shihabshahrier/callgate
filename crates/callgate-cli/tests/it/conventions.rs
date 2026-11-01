@@ -1,0 +1,312 @@
+//! DX-001 (#40): conventions every Phase 1 command shares. Config
+//! discovery, `--json`, `--quiet`, `--color` and `NO_COLOR`, exit codes, help,
+//! and "no surprises": a command that does not need the network or secrets
+//! never touches them.
+
+use std::net::TcpListener;
+use std::path::Path;
+
+use crate::support::{Run, callgate, callgate_with_env};
+
+/// The Phase 1 commands (DX-001's list: `init`, `serve`, `doctor`, `tools`,
+/// `runs`, `secrets`, plus `check` from 0.0.1).
+const COMMANDS: &[&[&str]] = &[
+    &["check"],
+    &["init"],
+    &["serve"],
+    &["doctor"],
+    &["tools", "list"],
+    &["tools", "search"],
+    &["tools", "show"],
+    &["runs", "list"],
+    &["runs", "show"],
+    &["secrets", "set"],
+    &["secrets", "list"],
+    &["secrets", "rm"],
+];
+
+const VALID: &str = "version = 1\n";
+const INVALID: &str = "version = 1\nnot valid toml = \n";
+
+fn write(dir: &Path, name: &str, contents: &str) {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(path, contents).expect("write");
+}
+
+fn args<'a>(command: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
+    command.iter().chain(extra).copied().collect()
+}
+
+#[test]
+fn dx_001_every_phase_1_command_has_help_with_the_shared_flags() {
+    let dir = tempfile::tempdir().expect("dir");
+    for command in COMMANDS {
+        let result = callgate(dir.path(), &args(command, &["--help"]));
+        let name = command.join(" ");
+        assert_eq!(
+            result.code,
+            Some(0),
+            "callgate {name} --help:\n{}",
+            result.stderr
+        );
+        for flag in ["--json", "--quiet", "--color"] {
+            assert!(
+                result.stdout.contains(flag),
+                "callgate {name} --help does not mention {flag}:\n{}",
+                result.stdout
+            );
+        }
+        insta::assert_snapshot!(format!("help_{}", command.join("_")), result.stdout);
+    }
+}
+
+#[test]
+fn dx_001_an_unknown_flag_is_a_usage_error_on_every_command() {
+    let dir = tempfile::tempdir().expect("dir");
+    for command in COMMANDS {
+        let result = callgate(dir.path(), &args(command, &["--no-such-flag"]));
+        assert_eq!(
+            result.code,
+            Some(2),
+            "callgate {} --no-such-flag:\n{}",
+            command.join(" "),
+            result.stderr
+        );
+    }
+}
+
+// --- config discovery: --config, CALLGATE_CONFIG, ./callgate.toml, the user file
+
+/// `callgate tools list` in `project` with `home`: every candidate config is
+/// invalid, so the error names the one that was read.
+fn discovery(project: &Path, home: &Path, env: &[(&str, &str)], extra: &[&str]) -> Run {
+    callgate_with_env(project, home, env, &args(&["tools", "list"], extra))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dx_001_config_discovery_order() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let flag = elsewhere.path().join("from-flag.toml");
+    let env = elsewhere.path().join("from-env.toml");
+    write(elsewhere.path(), "from-flag.toml", INVALID);
+    write(elsewhere.path(), "from-env.toml", INVALID);
+    write(project.path(), "callgate.toml", INVALID);
+    write(home.path(), ".config/callgate/callgate.toml", INVALID);
+    let env_value = env.display().to_string();
+    let with_env = [("CALLGATE_CONFIG", env_value.as_str())];
+    let flag_value = flag.display().to_string();
+
+    let cases = [
+        (
+            "from-flag.toml",
+            discovery(
+                project.path(),
+                home.path(),
+                &with_env,
+                &["--config", &flag_value],
+            ),
+        ),
+        (
+            "from-env.toml",
+            discovery(project.path(), home.path(), &with_env, &[]),
+        ),
+        (
+            "[DIR]/callgate.toml",
+            discovery(project.path(), home.path(), &[], &[]),
+        ),
+    ];
+    for (expected, result) in &cases {
+        assert_eq!(result.code, Some(1), "{expected}: {}", result.stderr);
+        assert!(
+            result.stderr.contains(expected),
+            "expected {expected} to be read:\n{}",
+            result.stderr
+        );
+    }
+
+    std::fs::remove_file(project.path().join("callgate.toml")).expect("remove");
+    let user = discovery(project.path(), home.path(), &[], &[]);
+    assert_eq!(user.code, Some(1), "{}", user.stderr);
+    assert!(
+        user.stderr.contains(".config/callgate/callgate.toml"),
+        "expected the user config to be read:\n{}",
+        user.stderr
+    );
+
+    std::fs::remove_file(home.path().join(".config/callgate/callgate.toml")).expect("remove");
+    let none = discovery(project.path(), home.path(), &[], &[]);
+    assert_eq!(
+        none.code,
+        Some(1),
+        "no config anywhere is an error:\n{}",
+        none.stderr
+    );
+    assert!(none.stderr.contains("callgate.toml"), "{}", none.stderr);
+}
+
+#[test]
+fn dx_001_check_keeps_its_explicit_argument_and_ignores_callgate_config() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    write(project.path(), "other.toml", VALID);
+    let other = project.path().join("other.toml").display().to_string();
+
+    let result = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[("CALLGATE_CONFIG", &other)],
+        &["check"],
+    );
+
+    assert_eq!(
+        result.code,
+        Some(1),
+        "check read CALLGATE_CONFIG:\n{}{}",
+        result.stdout,
+        result.stderr
+    );
+}
+
+// --- output conventions ----------------------------------------------------------
+
+#[test]
+fn dx_001_json_prints_one_document_on_stdout() {
+    let dir = tempfile::tempdir().expect("dir");
+    write(dir.path(), "good.toml", VALID);
+    write(dir.path(), "bad.toml", INVALID);
+
+    for (file, code) in [("good.toml", 0), ("bad.toml", 1)] {
+        let result = callgate(dir.path(), &["check", file, "--json"]);
+        assert_eq!(result.code, Some(code), "{file}: {}", result.stderr);
+        let mut documents =
+            serde_json::Deserializer::from_str(&result.stdout).into_iter::<serde_json::Value>();
+        let first = documents.next().expect("a JSON document");
+        assert!(
+            first.is_ok(),
+            "{file}: stdout is not JSON:\n{}",
+            result.stdout
+        );
+        assert!(
+            documents.next().is_none(),
+            "{file}: more than one document:\n{}",
+            result.stdout
+        );
+    }
+}
+
+#[test]
+fn dx_001_quiet_prints_nothing_on_success() {
+    let dir = tempfile::tempdir().expect("dir");
+    write(dir.path(), "good.toml", VALID);
+    write(dir.path(), "bad.toml", INVALID);
+
+    let good = callgate(dir.path(), &["check", "good.toml", "--quiet"]);
+    let bad = callgate(dir.path(), &["check", "bad.toml", "--quiet"]);
+
+    assert_eq!(good.code, Some(0), "{}", good.stderr);
+    assert_eq!(good.stdout, "", "--quiet printed on success");
+    assert_eq!(bad.code, Some(1));
+    assert!(!bad.stderr.is_empty(), "--quiet hid the error");
+}
+
+#[test]
+fn dx_001_color_follows_the_flag_and_no_color() {
+    let dir = tempfile::tempdir().expect("dir");
+    write(dir.path(), "bad.toml", INVALID);
+    let has_color = |run: &Run| run.stderr.contains('\u{1b}');
+
+    // The test environment sets NO_COLOR=1.
+    let auto = callgate(dir.path(), &["check", "bad.toml", "--color", "auto"]);
+    let never = callgate(dir.path(), &["check", "bad.toml", "--color", "never"]);
+    let always = callgate(dir.path(), &["check", "bad.toml", "--color", "always"]);
+    let bogus = callgate(dir.path(), &["check", "bad.toml", "--color", "sometimes"]);
+
+    assert!(!has_color(&auto), "NO_COLOR was ignored:\n{}", auto.stderr);
+    assert!(!has_color(&never), "{}", never.stderr);
+    assert!(
+        has_color(&always),
+        "--color always printed no color:\n{}",
+        always.stderr
+    );
+    assert_eq!(bogus.code, Some(2), "{}", bogus.stderr);
+}
+
+// --- no surprises ------------------------------------------------------------------
+
+/// A config whose stdio server leaves a file behind if it is ever started,
+/// whose HTTP server is a listener that notices any connection, and whose
+/// secrets do not exist.
+#[cfg(unix)]
+struct Tripwires {
+    dir: tempfile::TempDir,
+    home: tempfile::TempDir,
+    marker: std::path::PathBuf,
+    listener: TcpListener,
+}
+
+#[cfg(unix)]
+impl Tripwires {
+    fn new() -> Tripwires {
+        let dir = tempfile::tempdir().expect("dir");
+        let home = tempfile::tempdir().expect("home");
+        let marker = dir.path().join("server-started");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        write(
+            dir.path(),
+            "callgate.toml",
+            &format!(
+                "version = 1\n\n[server.local]\ncommand = \"/bin/sh\"\nargs = [\"-c\", \"touch {}\"]\nenv = {{ TOKEN = \"secret:not-set-anywhere\" }}\n\n[server.remote]\nurl = \"http://127.0.0.1:{port}/mcp\"\nauth = \"secret:also-missing\"\n",
+                marker.display()
+            ),
+        );
+        Tripwires {
+            dir,
+            home,
+            marker,
+            listener,
+        }
+    }
+
+    #[track_caller]
+    fn assert_untouched(&self, what: &str) {
+        assert!(!self.marker.exists(), "{what} started a server");
+        assert!(
+            self.listener.accept().is_err(),
+            "{what} connected to a server"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_001_commands_that_need_no_network_or_secrets_touch_neither() {
+    let wires = Tripwires::new();
+    for command in [
+        &["check"][..],
+        &["runs", "list"],
+        &["runs", "list", "--json"],
+        &["--version"],
+        &["tools", "--help"],
+        &["secrets", "--help"],
+    ] {
+        let result = callgate_with_env(wires.dir.path(), wires.home.path(), &[], command);
+        assert!(
+            result.code == Some(0),
+            "callgate {} failed:\n{}",
+            command.join(" "),
+            result.stderr
+        );
+        wires.assert_untouched(&format!("callgate {}", command.join(" ")));
+        assert!(
+            !result.stderr.contains("not-set-anywhere"),
+            "{} resolved a secret",
+            command.join(" ")
+        );
+    }
+}
