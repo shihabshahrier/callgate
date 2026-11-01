@@ -14,7 +14,7 @@ uv run pytest -q                               # tests
 
 A dry run makes no network calls, starts no processes and reads no API keys.
 
-Exit codes: `0` success; `1` a round the harness will not run (over budget, or a real run, which is not implemented yet); `2` a config error or bad usage.
+Exit codes: `0` success; `1` a config, price table or estimates table is not valid; `2` bad usage; `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run, which is not implemented yet.
 
 ## Round config
 
@@ -36,7 +36,7 @@ id = "exact-model-id"
 - **Suites:** `mcpmark`, `mcp-universe`, `livemcpbench`, `agentdojo`, `mcptox`, `mcpsecbench`, `sandboxescapebench`, `dogfood`.
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
-- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the `prices` and `estimates` paths as written, not the contents of those tables. So `prices.toml` and `./prices.toml` hash differently, and a changed price table does not change the hash.
+- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not.
 
 ### Price table
 
@@ -69,6 +69,8 @@ Each record carries:
 - the round, the config hash, the suite, the task, the condition, the model, the repetition, the seed and the start time
 - `harness_error`, so an attempt that failed in the harness is recorded rather than dropped
 - every measure from the plan, under `efficiency`, `success`, `safety`, `burden` and `runtime`
-- the callgate `journal` and the `transcript`
+- references to the `transcript` and, when callgate is in the path, the `journal` export: `{"path": "raw/<attempt-id>.jsonl", "sha256": "<hex>"}`
 
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
+
+Transcripts and journal exports are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.

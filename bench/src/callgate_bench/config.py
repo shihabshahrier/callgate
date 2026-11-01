@@ -142,7 +142,28 @@ def load_config(path: str | Path) -> RoundConfig:
         "suites": list(suites),
         "conditions": list(conditions),
         "models": [{"provider": m.provider, "id": m.id} for m in models],
-        **{key: raw[key] for key in OPTIONAL_KEYS if key in raw},
+        # The numbers the round uses, not where they came from: a changed price
+        # or estimate changes the hash, a moved or renamed table does not.
+        "prices": {
+            str(m): {
+                "input_usd_per_mtok": prices[m].input_usd_per_mtok,
+                "output_usd_per_mtok": prices[m].output_usd_per_mtok,
+            }
+            for m in models
+        },
+        "estimates": {
+            suite: {
+                "tasks": tasks[suite],
+                **{
+                    condition: {
+                        "input_tokens": estimates[suite, condition].input_tokens,
+                        "output_tokens": estimates[suite, condition].output_tokens,
+                    }
+                    for condition in conditions
+                },
+            }
+            for suite in suites
+        },
     }
     return RoundConfig(
         path=path,
@@ -163,7 +184,11 @@ def load_config(path: str | Path) -> RoundConfig:
 
 
 def config_hash(canonical: dict[str, Any]) -> str:
-    """``sha256:<hex>`` over the parsed config, independent of formatting and location."""
+    """``sha256:<hex>`` over the parsed config and the table entries it uses.
+
+    Independent of formatting, of where the files are, and of table entries the
+    round does not use.
+    """
     text = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -210,8 +235,8 @@ def _estimates(
         if not isinstance(entry, dict):
             raise ConfigError(f"{path}: no estimates for suite {suite!r} (add a [{suite}] table)")
         count = entry.get("tasks")
-        if not _is_int(count) or count < 0:
-            raise ConfigError(f"{path}: [{suite}] tasks must be an integer >= 0, got {count!r}")
+        if not _is_int(count) or count < 1:
+            raise ConfigError(f"{path}: [{suite}] tasks must be an integer >= 1, got {count!r}")
         tasks[suite] = count
         for condition in conditions:
             numbers = entry.get(condition)

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
+import re
 from functools import cache
 from os import PathLike
+from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -29,6 +33,21 @@ def _object(properties: dict[str, Any]) -> dict[str, Any]:
         "additionalProperties": False,
     }
 
+
+# A path relative to the results directory that stays inside it: no leading
+# "/", no "." or ".." segment, no empty segment, no backslash.
+_RELATIVE_PATH = r"^(?:(?!\.\.?/)[^/\\]+/)*(?!\.\.?$)[^/\\]+$"
+
+# A raw file (transcript or journal export) the record points to.
+_RAW_FILE: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "path": {"type": "string", "pattern": _RELATIVE_PATH},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    },
+    "required": ["path", "sha256"],
+    "additionalProperties": False,
+}
 
 _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
@@ -112,11 +131,13 @@ _SCHEMA: dict[str, Any] = {
                 }
             ),
             "journal": {
-                "description": "The callgate journal; null when callgate is not in the path.",
-                "type": ["array", "null"],
-                "items": {"type": "object"},
+                "description": "The callgate journal export; null without callgate in the path.",
+                "anyOf": [_RAW_FILE, {"type": "null"}],
             },
-            "transcript": {"type": "array", "items": {"type": "object"}},
+            "transcript": {
+                "description": "The full model transcript.",
+                **_RAW_FILE,
+            },
         }
     ),
 }
@@ -156,3 +177,50 @@ def _to_line(record: dict[str, Any]) -> str:
     except ValueError as err:  # NaN or Infinity: not JSON
         raise ResultValidationError(f"record: {err}") from None
     return text + "\n"
+
+
+# A raw file name: an attempt id, optionally with a suffix such as ".journal".
+_RAW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def write_raw(results_dir: str | PathLike[str], name: str, entries: list[Any]) -> dict[str, str]:
+    """Write ``entries`` to ``<results_dir>/raw/<name>.jsonl``, one JSON line each.
+
+    Returns the reference a record stores (``{"path": "raw/<name>.jsonl",
+    "sha256": <hex of the file's bytes>}``). Raises ``ValueError`` for a name
+    that would leave ``raw/`` or for entries that are not JSON (NaN, Infinity),
+    and ``FileExistsError`` rather than overwrite a file an earlier record
+    points to. A failed write leaves no file behind.
+    """
+    if not _RAW_NAME.fullmatch(name) or ".." in name:
+        raise ValueError(
+            f"invalid raw file name {name!r}: use letters, digits, '.', '_' and '-',"
+            " starting with a letter or digit"
+        )
+    try:
+        lines = [
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            for entry in entries
+        ]
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"raw file {name!r}: an entry is not JSON: {err}") from None
+    data = "".join(line + "\n" for line in lines).encode("utf-8")
+
+    raw = Path(results_dir) / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    target = raw / f"{name}.jsonl"
+    # Write a private temporary file, then link it into place: the link fails
+    # if the target exists, and readers never see a half-written file.
+    temporary = raw / f".{name}.{os.getpid()}.tmp"
+    try:
+        with open(temporary, "xb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {
+        "path": f"raw/{name}.jsonl",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }

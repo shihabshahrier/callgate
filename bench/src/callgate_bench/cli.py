@@ -11,8 +11,10 @@ from callgate_bench.plan import build_plan, usd
 
 # Exit codes.
 OK = 0
-REFUSED = 1  # the round cannot run: over budget, or real runs not available yet
-CONFIG_ERROR = 2  # also argparse's code for bad usage
+CONFIG_ERROR = 1  # the config, price table or estimates table is not valid
+USAGE_ERROR = 2  # argparse's code for bad arguments
+OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before any call
+NOT_AVAILABLE = 4  # real runs are not implemented yet
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,12 +42,12 @@ def main(argv: list[str] | None = None) -> int:
             f" (budget_usd in {config.path.name}); see `bench run --dry-run`",
             file=sys.stderr,
         )
-        return REFUSED
+        return OVER_BUDGET
     print(
         "bench: error: real runs are not implemented yet; use `bench run --dry-run`",
         file=sys.stderr,
     )
-    return REFUSED
+    return NOT_AVAILABLE
 
 
 def _parser() -> argparse.ArgumentParser:
