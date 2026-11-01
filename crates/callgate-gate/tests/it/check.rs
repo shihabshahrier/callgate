@@ -37,6 +37,35 @@ async fn gat_001_allow_returns_a_permit_bound_to_the_call() {
     assert_eq!(record.rules, ["allow-all"]);
 }
 
+/// #30 (architect): a permit carries the namespaced tool it was issued for,
+/// so it can never dispatch another tool with the same arguments.
+#[tokio::test]
+async fn gat_001_permit_is_bound_to_the_tool() {
+    let (gate, log) = gate(allow_all());
+    let args = json!({"owner": "acme", "repo": "api"});
+
+    let mut tools = Vec::new();
+    for tool in ["github.get_issue", "github.delete_repo", "linear.get_issue"] {
+        let Outcome::Allowed(permit) = gate.check(&call(tool, args.clone()), &run("run_1")).await
+        else {
+            panic!("expected a permit for {tool}");
+        };
+        // Same arguments, same args hash: only the tool tells the permits apart.
+        assert_eq!(permit.args_hash(), &args_hash(&args));
+        tools.push(permit.tool().to_owned());
+    }
+
+    assert_eq!(
+        tools,
+        ["github.get_issue", "github.delete_repo", "linear.get_issue"]
+    );
+    let recorded: Vec<String> = log.records().into_iter().map(|r| r.tool).collect();
+    assert_eq!(
+        recorded, tools,
+        "each permit names the tool of its decision record"
+    );
+}
+
 #[tokio::test]
 async fn gat_001_deny_records_and_returns_no_permit() {
     let rules = vec![
