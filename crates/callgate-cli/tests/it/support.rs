@@ -125,6 +125,52 @@ pub fn assert_valid(run: &Run, file: &str) {
     assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
 }
 
+/// A valid config whose rules use taint or labels (#31): exit code 0, the
+/// `ok` line on stdout, and on stderr exactly one fail-closed warning per
+/// `(file, line)` in `warnings`, each at its condition's position, and
+/// nothing else (no error).
+#[track_caller]
+pub fn assert_valid_with_warnings(run: &Run, file: &str, warnings: &[(&str, u32)]) {
+    assert_no_panic(run);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected exit code 0 (valid config); stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains(file),
+        "a valid config prints a line naming {file} on stdout; stdout:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.stderr.contains("error"),
+        "a valid config has no errors:\n{}",
+        run.stderr
+    );
+    let warning_lines: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|l| l.contains(": warning:"))
+        .collect();
+    assert_eq!(
+        warning_lines.len(),
+        warnings.len(),
+        "expected {} warnings:\n{}",
+        warnings.len(),
+        run.stderr
+    );
+    for (warned_file, line) in warnings {
+        assert!(
+            warning_lines
+                .iter()
+                .any(|l| names_position(l, warned_file, *line) && l.contains("fail-closed")),
+            "no fail-closed warning at {warned_file}:{line}:\n{}",
+            run.stderr
+        );
+    }
+}
+
 /// An invalid config: exit code 1, nothing on stdout, and stderr names the file
 /// and, when `line` is given, the position as `<file>:<line>:<column>`.
 #[track_caller]

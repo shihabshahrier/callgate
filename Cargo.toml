@@ -33,8 +33,12 @@ fs4 = { version = "1.1.0", default-features = false }
 base64 = "0.23.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
-# CEL without chrono (no clock functions: decisions are deterministic) or regex.
+# CEL without chrono (no clock functions: decisions are deterministic) or its
+# regex feature: policies get their own matches(), with literal patterns
+# compiled once at load (#31).
 cel = { version = "0.15.0", default-features = false }
+# Linear-time regular expressions (no backtracking, so no ReDoS) for matches().
+regex = "1.13.1"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 rmcp = { version = "3.8.0", default-features = false }

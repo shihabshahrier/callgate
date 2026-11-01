@@ -14,6 +14,9 @@ categories = ["development-tools", "config"]
 # features land; 0.0.1 ships only the config check (crates.io needs every
 # dependency published, so unused ones would have to be published empty).
 [dependencies]
+# The gate's policy compiler: `check` validates rules with the same
+# `Policy::new` the gate loads them with (#31).
+callgate-policy.workspace = true
 # Secret names follow the secret store's own rule (CRD-001).
 callgate-secrets.workspace = true
 toml.workspace = true
