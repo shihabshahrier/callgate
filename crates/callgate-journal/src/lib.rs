@@ -9,9 +9,16 @@
 //!
 //! The only synchronous record is the gate's decision ([`DecisionLog`]): it
 //! goes through the same queue, so it follows the call records queued before
-//! it in its run's chain, and `record` returns only once it is stored. A store
-//! error marks the run `journal_error` ([`Journal::ensure_writable`]): no
-//! audit, no action.
+//! it in its run's chain, and `record` returns only once it is stored.
+//!
+//! Per call the order is fixed: the call record (queued before
+//! `Gate::check`), the decision, then after dispatch the result record. Each
+//! call record admits one decision about the same tool and arguments; a
+//! decision with no such call record before it is refused, not stored.
+//!
+//! A refused decision, a store error, or a store operation that does not
+//! finish within [`JournalConfig::write_timeout`] marks the run
+//! `journal_error` ([`Journal::ensure_writable`]): no audit, no action.
 
 mod chain;
 mod store;
@@ -20,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
@@ -40,6 +47,11 @@ const REDACTED: &str = "[redacted]";
 /// Default and bounds of [`JournalConfig::queue_capacity`].
 const DEFAULT_QUEUE_CAPACITY: usize = 10_000;
 const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
+
+/// Default and bounds of [`JournalConfig::write_timeout`].
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
+    (Duration::from_secs(1), Duration::from_secs(10 * 60));
 
 // --- records ---------------------------------------------------------------------
 
@@ -284,6 +296,7 @@ pub struct JournalConfig {
     redact: Vec<Vec<String>>,
     mac_key: Option<[u8; 32]>,
     queue_capacity: Option<usize>,
+    write_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for JournalConfig {
@@ -293,6 +306,7 @@ impl fmt::Debug for JournalConfig {
             // The key itself is never shown.
             .field("mac_key", &self.mac_key.map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
+            .field("write_timeout", &self.write_timeout)
             .finish()
     }
 }
@@ -325,6 +339,14 @@ impl JournalConfig {
     pub fn queue_capacity(mut self, capacity: usize) -> Self {
         let (min, max) = QUEUE_CAPACITY_RANGE;
         self.queue_capacity = Some(capacity.clamp(min, max));
+        self
+    }
+
+    /// How long one store operation may take before it counts as a store
+    /// error (`[journal] write_timeout`; default 30 s, clamped to 1 s..=10 min).
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        let (min, max) = WRITE_TIMEOUT_RANGE;
+        self.write_timeout = Some(timeout.clamp(min, max));
         self
     }
 }
@@ -409,8 +431,11 @@ enum Body {
     Call(CallRecord),
     Result(ResultRecord),
     RunFinished(RunFinished),
-    Decision(Box<Decision>, oneshot::Sender<Result<(), StoreError>>),
+    Decision(Box<Decision>, Stored),
 }
+
+/// Where the writer reports whether a decision was stored, or why not.
+type Stored = oneshot::Sender<Result<(), String>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -440,9 +465,10 @@ impl Journal {
         let writer = Writer {
             shared: shared.clone(),
             store: store.clone(),
+            write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config,
             chains: HashMap::new(),
-            redacted_hashes: HashMap::new(),
+            unmatched_calls: HashMap::new(),
         };
         tokio::spawn(writer.run());
         Journal { shared, store }
@@ -454,7 +480,8 @@ impl Journal {
         self.enqueue(run_id, Body::RunStarted(run));
     }
 
-    /// Records a tool call. Does not wait for the store.
+    /// Records a tool call. Does not wait for the store. Call it before
+    /// `Gate::check`: the call record admits the gate's decision about it.
     pub fn call(&self, call: CallRecord) {
         let run_id = call.run_id.clone();
         self.enqueue(run_id, Body::Call(call));
@@ -492,8 +519,9 @@ impl Journal {
             .map_err(|e| JournalError::failed(e.to_string()))
     }
 
-    /// `Err(journal_error)` once the store has refused a record of `run_id`.
-    /// The run manager checks this before each dispatch: no audit, no action.
+    /// `Err(journal_error)` once a record of `run_id` was not stored (a store
+    /// error, a timeout, or a decision with no call record before it). The run
+    /// manager checks this before each dispatch: no audit, no action.
     pub fn ensure_writable(&self, run_id: &str) -> Result<(), JournalError> {
         if lock(&self.shared.failed_runs).contains(run_id) {
             Err(JournalError::failed(format!(
@@ -552,7 +580,7 @@ impl DecisionLog for Journal {
         self.push(item, false);
         match stored.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(LogError::new(error.to_string())),
+            Ok(Err(message)) => Err(LogError::new(message)),
             Err(_) => Err(LogError::new("the journal writer stopped")),
         }
     }
@@ -563,19 +591,36 @@ impl DecisionLog for Journal {
 struct Writer {
     shared: Arc<Shared>,
     store: Arc<dyn Store>,
+    write_timeout: Duration,
     config: JournalConfig,
     /// Per run: the next index and the last hash, once known.
     chains: HashMap<String, (u64, Option<String>)>,
-    /// Per run: the plain args hash of each redacted call, and what to store in
-    /// a decision about that call instead (the call's `args_mac`, if any).
-    redacted_hashes: HashMap<String, HashMap<String, Option<String>>>,
+    /// Per run: call records no decision has used yet, by tool and plain args
+    /// hash.
+    unmatched_calls: HashMap<String, HashMap<(String, String), Unmatched>>,
+}
+
+/// Call records with the same tool and arguments that wait for decisions.
+struct Unmatched {
+    count: usize,
+    args: CallArgs,
+}
+
+/// How a decision refers to its call's arguments.
+#[derive(Clone)]
+enum CallArgs {
+    /// By the plain args hash.
+    Plain,
+    /// By the call's `args_mac` (`None` without a MAC key), never the plain
+    /// hash: the call was redacted.
+    Redacted(Option<String>),
 }
 
 /// One run's entries in a batch, and the decisions waiting for them.
 struct Group {
     run_id: String,
     entries: Vec<Entry>,
-    waiting: Vec<oneshot::Sender<Result<(), StoreError>>>,
+    waiting: Vec<Stored>,
 }
 
 impl Writer {
@@ -624,7 +669,8 @@ impl Writer {
         let mut groups: Vec<Group> = Vec::new();
         for (run_id, at_ms, body) in records {
             if !self.chains.contains_key(&run_id) {
-                match self.store.entries(&run_id).await {
+                let stored = self.within_timeout(self.store.entries(&run_id)).await;
+                match stored {
                     Ok(entries) => {
                         let state = entries
                             .last()
@@ -632,15 +678,18 @@ impl Writer {
                         self.chains.insert(run_id.clone(), state);
                     }
                     Err(error) => {
-                        self.fail(&run_id, &error);
+                        let message = error.to_string();
+                        self.fail(&run_id, &message);
                         if let Body::Decision(_, done) = body {
-                            let _ = done.send(Err(error));
+                            let _ = done.send(Err(message));
                         }
                         continue;
                     }
                 }
             }
-            let (kind, data, waiting) = self.entry_data(&run_id, at_ms, body);
+            let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
+                continue;
+            };
             let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
             let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
             self.chains
@@ -670,12 +719,15 @@ impl Writer {
         }
 
         for group in groups {
-            let result = self.store.append(&group.entries).await;
-            if let Err(error) = &result {
-                // Not stored: the cached chain state is wrong now; reload it
-                // from the store next time.
+            let result = self
+                .within_timeout(self.store.append(&group.entries))
+                .await
+                .map_err(|error| error.to_string());
+            if let Err(message) = &result {
+                // Not stored, or not known to be: the cached chain state may be
+                // wrong now; reload it from the store next time.
                 self.chains.remove(&group.run_id);
-                self.fail(&group.run_id, error);
+                self.fail(&group.run_id, message);
             }
             for done in group.waiting {
                 let _ = done.send(result.clone());
@@ -683,33 +735,57 @@ impl Writer {
         }
     }
 
-    fn fail(&self, run_id: &str, error: &StoreError) {
-        lock(&self.shared.failed_runs).insert(run_id.to_owned());
-        lock(&self.shared.unreported_error).get_or_insert_with(|| error.to_string());
+    /// `operation`, or a store error once it has taken `write_timeout`.
+    async fn within_timeout<T>(
+        &self,
+        operation: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        tokio::time::timeout(self.write_timeout, operation)
+            .await
+            .unwrap_or_else(|_| {
+                Err(StoreError::new(format!(
+                    "a store operation did not finish within the write timeout ({:?})",
+                    self.write_timeout
+                )))
+            })
     }
 
+    fn fail(&self, run_id: &str, message: &str) {
+        lock(&self.shared.failed_runs).insert(run_id.to_owned());
+        lock(&self.shared.unreported_error).get_or_insert_with(|| message.to_owned());
+    }
+
+    /// The entry for `body`, or `None` when it is refused (a decision with no
+    /// call record before it), which fails the run.
     fn entry_data(
         &mut self,
         run_id: &str,
         at_ms: u64,
         body: Body,
-    ) -> (
-        EntryKind,
-        Value,
-        Option<oneshot::Sender<Result<(), StoreError>>>,
-    ) {
-        match body {
+    ) -> Option<(EntryKind, Value, Option<Stored>)> {
+        Some(match body {
             Body::RunStarted(run) => (
                 EntryKind::RunStarted,
                 json!({"language": run.language, "user": run.user, "at_ms": at_ms}),
                 None,
             ),
             Body::Call(call) => (EntryKind::Call, self.call_data(&call, at_ms), None),
-            Body::Decision(decision, done) => (
-                EntryKind::Decision,
-                self.decision_data(run_id, &decision, at_ms),
-                Some(done),
-            ),
+            Body::Decision(decision, done) => {
+                let Some(args) = self.take_call(run_id, &decision) else {
+                    let message = format!(
+                        "refused a decision about {} in run {run_id}: no call record before it",
+                        decision.tool
+                    );
+                    self.fail(run_id, &message);
+                    let _ = done.send(Err(message));
+                    return None;
+                };
+                (
+                    EntryKind::Decision,
+                    decision_data(&decision, args, at_ms),
+                    Some(done),
+                )
+            }
             Body::Result(result) => {
                 let canonical = canonical_json(&result.result);
                 (
@@ -727,7 +803,7 @@ impl Writer {
                 )
             }
             Body::RunFinished(finished) => {
-                self.redacted_hashes.remove(run_id);
+                self.unmatched_calls.remove(run_id);
                 (
                     EntryKind::RunFinished,
                     json!({
@@ -738,7 +814,21 @@ impl Writer {
                     None,
                 )
             }
+        })
+    }
+
+    /// Uses up one call record that `decision` is about, and says how the
+    /// decision refers to the call's arguments.
+    fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<CallArgs> {
+        let calls = self.unmatched_calls.get_mut(run_id)?;
+        let key = (decision.tool.clone(), decision.args_hash.to_string());
+        let unmatched = calls.get_mut(&key)?;
+        let args = unmatched.args.clone();
+        unmatched.count -= 1;
+        if unmatched.count == 0 {
+            calls.remove(&key);
         }
+        Some(args)
     }
 
     fn call_data(&mut self, call: &CallRecord, at_ms: u64) -> Value {
@@ -764,11 +854,9 @@ impl Writer {
                     json!(mac(&key, key_input.as_bytes())),
                 );
             }
-            self.redacted_hashes
-                .entry(call.run_id.clone())
-                .or_default()
-                .insert(hash.to_string(), args_mac);
+            self.admit_decision(call, &hash, CallArgs::Redacted(args_mac));
         } else {
+            self.admit_decision(call, &hash, CallArgs::Plain);
             data.insert("args_hash".into(), json!(hash.to_string()));
             data.insert(
                 "idempotency_key".into(),
@@ -784,36 +872,42 @@ impl Writer {
         Value::Object(data)
     }
 
-    fn decision_data(&self, run_id: &str, decision: &Decision, at_ms: u64) -> Value {
-        let mut data = json!({
-            "decision_id": decision.id.to_string(),
-            "tool": decision.tool,
-            "caller": decision.caller.as_str(),
-            "verdict": decision.verdict.as_str(),
-            "code": decision.code,
-            "rules": decision.rules,
-            "reason": decision.reason,
-            "policy_hash": decision.policy_hash.to_string(),
-            "at_ms": at_ms,
-        });
-        let plain = decision.args_hash.to_string();
-        // A decision about a redacted call carries the call's MAC, never the
-        // plain hash of its arguments.
-        match self
-            .redacted_hashes
-            .get(run_id)
-            .and_then(|hashes| hashes.get(&plain))
-        {
-            Some(args_mac) => {
-                data["redacted"] = json!(true);
-                if let Some(args_mac) = args_mac {
-                    data["args_mac"] = json!(args_mac);
-                }
-            }
-            None => data["args_hash"] = json!(plain),
-        }
-        data
+    /// Lets one decision about `call` follow it.
+    fn admit_decision(&mut self, call: &CallRecord, hash: &ArgsHash, args: CallArgs) {
+        self.unmatched_calls
+            .entry(call.run_id.clone())
+            .or_default()
+            .entry((call.tool.clone(), hash.to_string()))
+            .or_insert(Unmatched { count: 0, args })
+            .count += 1;
     }
+}
+
+/// The data of a decision entry.
+fn decision_data(decision: &Decision, args: CallArgs, at_ms: u64) -> Value {
+    let mut data = json!({
+        "decision_id": decision.id.to_string(),
+        "tool": decision.tool,
+        "caller": decision.caller.as_str(),
+        "verdict": decision.verdict.as_str(),
+        "code": decision.code,
+        "rules": decision.rules,
+        "reason": decision.reason,
+        "policy_hash": decision.policy_hash.to_string(),
+        "at_ms": at_ms,
+    });
+    // A decision about a redacted call carries the call's MAC, never the
+    // plain hash of its arguments.
+    match args {
+        CallArgs::Redacted(args_mac) => {
+            data["redacted"] = json!(true);
+            if let Some(args_mac) = args_mac {
+                data["args_mac"] = json!(args_mac);
+            }
+        }
+        CallArgs::Plain => data["args_hash"] = json!(decision.args_hash.to_string()),
+    }
+    data
 }
 
 /// `arguments` with each path in `paths` replaced by `"[redacted]"`, and
