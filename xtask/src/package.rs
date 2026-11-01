@@ -1,0 +1,463 @@
+//! Release packaging (#6): `cargo xtask package --check` and
+//! `cargo xtask npm-platform`. Nothing here publishes; the owner publishes by hand.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use serde_json::{Value, json};
+
+/// The workspace version, which every package carries.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
+
+/// maturin version used when `maturin` is not on the PATH (release.md).
+const MATURIN: &str = "maturin@1.16.0";
+
+/// One npm platform package: `@shahriar-labs/callgate-<name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NpmPlatform {
+    /// `<process.platform>-<process.arch>`, as Node reports them.
+    pub name: &'static str,
+    /// The Rust target the binary is built for.
+    pub target: &'static str,
+    pub os: &'static str,
+    pub cpu: &'static str,
+    pub exe: &'static str,
+    pub label: &'static str,
+}
+
+/// The 0.0.1 targets (#6). Linux binaries are static (musl), so they run on
+/// glibc and musl systems alike.
+pub const NPM_PLATFORMS: &[NpmPlatform] = &[
+    NpmPlatform {
+        name: "darwin-arm64",
+        target: "aarch64-apple-darwin",
+        os: "darwin",
+        cpu: "arm64",
+        exe: "callgate",
+        label: "macOS arm64",
+    },
+    NpmPlatform {
+        name: "darwin-x64",
+        target: "x86_64-apple-darwin",
+        os: "darwin",
+        cpu: "x64",
+        exe: "callgate",
+        label: "macOS x64",
+    },
+    NpmPlatform {
+        name: "linux-arm64",
+        target: "aarch64-unknown-linux-musl",
+        os: "linux",
+        cpu: "arm64",
+        exe: "callgate",
+        label: "Linux arm64, static",
+    },
+    NpmPlatform {
+        name: "linux-x64",
+        target: "x86_64-unknown-linux-musl",
+        os: "linux",
+        cpu: "x64",
+        exe: "callgate",
+        label: "Linux x64, static",
+    },
+    NpmPlatform {
+        name: "win32-x64",
+        target: "x86_64-pc-windows-msvc",
+        os: "win32",
+        cpu: "x64",
+        exe: "callgate.exe",
+        label: "Windows x64",
+    },
+];
+
+impl NpmPlatform {
+    pub fn package(&self) -> String {
+        format!("@shahriar-labs/callgate-{}", self.name)
+    }
+
+    /// The `package.json` of this platform's package.
+    pub fn manifest(&self) -> Value {
+        json!({
+            "name": self.package(),
+            "version": VERSION,
+            "description": format!(
+                "The callgate binary for {}. Installed by the `callgate` package.",
+                self.label
+            ),
+            "license": "Apache-2.0",
+            "repository": { "type": "git", "url": format!("git+{REPOSITORY}.git") },
+            "os": [self.os],
+            "cpu": [self.cpu],
+            "files": ["bin/", "README.md"],
+            "preferUnplugged": true,
+            "publishConfig": { "access": "public" },
+        })
+    }
+}
+
+/// The platform npm would install on this machine, if it is one of ours.
+pub fn host_platform() -> Option<&'static NpmPlatform> {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let cpu = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    NPM_PLATFORMS.iter().find(|p| p.os == os && p.cpu == cpu)
+}
+
+/// Problems with the root npm package's `package.json`: its version and its
+/// optional dependencies must match [`VERSION`] and [`NPM_PLATFORMS`] exactly.
+pub fn root_manifest_problems(manifest: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    if manifest["name"] != "callgate" {
+        problems.push(format!(
+            "name is {}, expected \"callgate\"",
+            manifest["name"]
+        ));
+    }
+    if manifest["version"] != VERSION {
+        problems.push(format!(
+            "version is {}, expected \"{VERSION}\" (the workspace version)",
+            manifest["version"]
+        ));
+    }
+    if manifest["bin"]["callgate"] != "bin/callgate.js" {
+        problems.push("bin.callgate must be \"bin/callgate.js\"".into());
+    }
+    let expected: Vec<String> = NPM_PLATFORMS.iter().map(NpmPlatform::package).collect();
+    let optional = manifest["optionalDependencies"].as_object();
+    let mut listed: Vec<String> = optional
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+    listed.sort();
+    let mut wanted = expected.clone();
+    wanted.sort();
+    if listed != wanted {
+        problems.push(format!(
+            "optionalDependencies are {listed:?}, expected exactly {wanted:?}"
+        ));
+    }
+    for (name, version) in optional.into_iter().flatten() {
+        if version != VERSION {
+            problems.push(format!(
+                "optionalDependencies.{name} is {version}, expected \"{VERSION}\""
+            ));
+        }
+    }
+    problems
+}
+
+/// `cargo xtask npm-platform <name> <binary> <out-dir>`: writes the platform
+/// package for `name` with `binary` in it, ready for `npm pack`.
+pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
+    let Some(platform) = NPM_PLATFORMS.iter().find(|p| p.name == name) else {
+        let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
+        eprintln!(
+            "error: unknown platform {name:?}; one of {}",
+            names.join(", ")
+        );
+        return ExitCode::from(2);
+    };
+    match write_platform_package(platform, binary, out) {
+        Ok(()) => {
+            println!("{} {VERSION} in {}", platform.package(), out.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: cannot write {}: {err}", out.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn write_platform_package(
+    platform: &NpmPlatform,
+    binary: &Path,
+    out: &Path,
+) -> std::io::Result<()> {
+    let bin = out.join("bin");
+    fs::create_dir_all(&bin)?;
+    let target = bin.join(platform.exe);
+    fs::copy(binary, &target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    }
+    let mut manifest = serde_json::to_string_pretty(&platform.manifest())?;
+    manifest.push('\n');
+    fs::write(out.join("package.json"), manifest)?;
+    fs::write(
+        out.join("README.md"),
+        format!(
+            "# {}\n\nThe `callgate` binary for {} (pre-alpha). Install the \
+             [`callgate`](https://www.npmjs.com/package/callgate) package instead; it \
+             depends on this one.\n",
+            platform.package(),
+            platform.label
+        ),
+    )?;
+    Ok(())
+}
+
+/// `cargo xtask package --check`: validates every package without publishing.
+pub fn check(root: &Path) -> ExitCode {
+    let mut failed = Vec::new();
+    let mut step = |name: &str, ok: bool| {
+        println!("{} {name}", if ok { "ok  " } else { "FAIL" });
+        if !ok {
+            failed.push(name.to_owned());
+        }
+    };
+
+    step("npm root package.json", npm_root_ok(root));
+    step("READMEs say pre-alpha", readmes_ok(root));
+    if !root.join("LICENSE").is_file() {
+        println!(
+            "warn no LICENSE file: the packages declare Apache-2.0, but the file text must be \
+             added before publishing (owner item O1)"
+        );
+    }
+
+    let scratch = root.join("target/package-check");
+    let _ = fs::remove_dir_all(&scratch);
+    step(
+        "cargo package -p callgate -p callgate-cli",
+        run(Command::new("cargo").current_dir(root).args([
+            "package",
+            "-p",
+            "callgate",
+            "-p",
+            "callgate-cli",
+            "--locked",
+            "--allow-dirty",
+        ])),
+    );
+    let manifest = root.join("crates/callgate-cli/Cargo.toml");
+    let wheels = scratch.join("wheels");
+    step(
+        "maturin build (wheel)",
+        run(maturin(root)
+            .args(["build", "--release", "--locked", "-m"])
+            .arg(&manifest)
+            .arg("-o")
+            .arg(&wheels)),
+    );
+    step(
+        "maturin sdist",
+        run(maturin(root)
+            .args(["sdist", "-m"])
+            .arg(&manifest)
+            .arg("-o")
+            .arg(&wheels)),
+    );
+    step(
+        "npm pack --dry-run (callgate)",
+        run(Command::new(npm())
+            .current_dir(root.join("packaging/npm/callgate"))
+            .args(["pack", "--dry-run"])),
+    );
+    match host_platform() {
+        Some(platform) => {
+            let built = run(Command::new("cargo").current_dir(root).args([
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "callgate-cli",
+            ]));
+            let binary = root.join("target/release").join(platform.exe);
+            let out = scratch.join("npm").join(platform.name);
+            let packed = built
+                && write_platform_package(platform, &binary, &out).is_ok()
+                && run(Command::new(npm())
+                    .current_dir(&out)
+                    .args(["pack", "--dry-run"]));
+            step(
+                &format!("npm pack --dry-run ({})", platform.package()),
+                packed,
+            );
+        }
+        None => println!("skip npm platform package: this machine is not one of the 0.0.1 targets"),
+    }
+
+    if failed.is_empty() {
+        println!("all package checks passed");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "error: {} package check(s) failed: {}",
+            failed.len(),
+            failed.join(", ")
+        );
+        ExitCode::FAILURE
+    }
+}
+
+fn npm_root_ok(root: &Path) -> bool {
+    let path = root.join("packaging/npm/callgate/package.json");
+    let manifest = fs::read_to_string(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()));
+    match manifest {
+        Ok(manifest) => {
+            let problems = root_manifest_problems(&manifest);
+            for problem in &problems {
+                eprintln!("  {}: {problem}", path.display());
+            }
+            problems.is_empty()
+        }
+        Err(err) => {
+            eprintln!("  {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+fn readmes_ok(root: &Path) -> bool {
+    let mut ok = true;
+    for readme in [
+        "crates/callgate/README.md",
+        "crates/callgate-cli/README.md",
+        "packaging/npm/callgate/README.md",
+    ] {
+        let text = fs::read_to_string(root.join(readme)).unwrap_or_default();
+        if !text.contains("Pre-alpha") {
+            eprintln!("  {readme}: missing, or not marked pre-alpha");
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// `maturin` from the PATH, or the pinned version through `uvx`.
+fn maturin(root: &Path) -> Command {
+    let on_path = Command::new("maturin")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let mut command = if on_path {
+        Command::new("maturin")
+    } else {
+        let mut uvx = Command::new("uvx");
+        uvx.arg(MATURIN);
+        uvx
+    };
+    command.current_dir(root);
+    command
+}
+
+fn npm() -> PathBuf {
+    PathBuf::from(if cfg!(windows) { "npm.cmd" } else { "npm" })
+}
+
+fn run(command: &mut Command) -> bool {
+    match command.status() {
+        Ok(status) => status.success(),
+        Err(err) => {
+            eprintln!("  cannot run {:?}: {err}", command.get_program());
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root_manifest() -> Value {
+        let text = include_str!("../../packaging/npm/callgate/package.json");
+        serde_json::from_str(text).expect("valid JSON")
+    }
+
+    #[test]
+    fn committed_root_package_matches_the_workspace() {
+        assert_eq!(
+            root_manifest_problems(&root_manifest()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn root_package_drift_is_reported() {
+        let mut manifest = root_manifest();
+        manifest["version"] = json!("9.9.9");
+        manifest["optionalDependencies"]["@shahriar-labs/callgate-linux-x64"] = json!("0.0.0");
+        manifest["optionalDependencies"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("@shahriar-labs/callgate-win32-x64");
+
+        let problems = root_manifest_problems(&manifest);
+
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("version is \"9.9.9\"")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("optionalDependencies are")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("callgate-linux-x64 is \"0.0.0\"")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn platform_manifests_restrict_os_and_cpu() {
+        let linux = NPM_PLATFORMS
+            .iter()
+            .find(|p| p.name == "linux-x64")
+            .expect("linux-x64");
+        let manifest = linux.manifest();
+        assert_eq!(manifest["name"], "@shahriar-labs/callgate-linux-x64");
+        assert_eq!(manifest["version"], VERSION);
+        assert_eq!(manifest["os"], json!(["linux"]));
+        assert_eq!(manifest["cpu"], json!(["x64"]));
+        assert_eq!(manifest["publishConfig"]["access"], "public");
+    }
+
+    #[test]
+    fn platform_names_are_node_platform_and_arch() {
+        for p in NPM_PLATFORMS {
+            assert_eq!(p.name, format!("{}-{}", p.os, p.cpu));
+            assert_eq!(p.exe == "callgate.exe", p.os == "win32", "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn writes_a_platform_package() {
+        let dir = std::env::temp_dir().join(format!("xtask-npm-platform-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create a directory");
+        let binary = dir.join("callgate-binary");
+        fs::write(&binary, b"binary").expect("write");
+        let platform = &NPM_PLATFORMS[0];
+
+        write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
+
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("out/package.json")).expect("read package.json"),
+        )
+        .expect("valid JSON");
+        let copied = fs::read(dir.join("out/bin").join(platform.exe)).expect("read the binary");
+        fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(manifest, platform.manifest());
+        assert_eq!(copied, b"binary");
+    }
+}
