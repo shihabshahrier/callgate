@@ -1,0 +1,123 @@
+"""Fixtures for the BEN-001 tests.
+
+Every test runs with a fresh ``HOME``, no API keys or tokens in the
+environment, and a working directory that is not the config's directory. So
+every test also checks that the harness needs no keys for what it does, and
+that relative paths in a config resolve against the config file.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from typing import Any, ClassVar
+
+import pytest
+from support import CliResult
+
+# --- network guard ------------------------------------------------------------
+#
+# A process-wide audit hook (PEP 578) that, while active, records and blocks
+# socket connects, DNS lookups, datagram sends and binds, and process starts.
+# Process starts are blocked too because the guard cannot see a child's sockets.
+# Audit hooks cannot be removed, so the hook is installed once and switched on
+# and off by the ``network_guard`` fixture.
+
+NETWORK_EVENTS = frozenset(
+    {
+        "socket.bind",
+        "socket.connect",
+        "socket.getaddrinfo",
+        "socket.gethostbyaddr",
+        "socket.gethostbyname",
+        "socket.getnameinfo",
+        "socket.sendmsg",
+        "socket.sendto",
+    }
+)
+PROCESS_EVENTS = frozenset(
+    {
+        "os.exec",
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.spawn",
+        "os.system",
+        "subprocess.Popen",
+    }
+)
+
+
+class NetworkBlocked(RuntimeError):
+    """Raised inside the code under test when the guard blocks an operation."""
+
+
+class _GuardState:
+    active: ClassVar[bool] = False
+    events: ClassVar[list[tuple[str, str]]] = []
+
+
+def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if not _GuardState.active:
+        return
+    if event in NETWORK_EVENTS or event in PROCESS_EVENTS:
+        _GuardState.events.append((event, repr(args)[:200]))
+        raise NetworkBlocked(f"blocked by the BEN-001 test network guard: {event}")
+
+
+sys.addaudithook(_audit_hook)
+
+
+@pytest.fixture
+def network_guard() -> Any:
+    """Block network access and process starts; yield the list of attempts."""
+    _GuardState.events = []
+    _GuardState.active = True
+    try:
+        yield _GuardState.events
+    finally:
+        _GuardState.active = False
+
+
+# --- isolated environment ------------------------------------------------------
+
+_SECRET_ENV = re.compile(r"API_KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+
+
+@pytest.fixture(autouse=True)
+def isolated_env(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    """Fresh HOME, no secrets in the environment, cwd away from the config."""
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    for name in list(os.environ):
+        if _SECRET_ENV.search(name):
+            monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+    return home
+
+
+# --- running the CLI in process -------------------------------------------------
+
+
+@pytest.fixture
+def run_cli(capsys: pytest.CaptureFixture[str]):
+    """Call ``callgate_bench.cli.main(argv)`` and capture exit code, stdout, stderr."""
+
+    def run(*args: object) -> CliResult:
+        from callgate_bench.cli import main
+
+        capsys.readouterr()
+        try:
+            code = main([str(a) for a in args])
+        except SystemExit as exc:
+            code = exc.code
+        out, err = capsys.readouterr()
+        if code is None:
+            code = 0
+        elif not isinstance(code, int):
+            code = 1
+        return CliResult(code, out, err)
+
+    return run

@@ -1,0 +1,262 @@
+"""BEN-001: results format.
+
+One JSON line per task attempt, carrying every measure from the benchmark plan
+(efficiency, success, safety, burden, runtime), validated against a JSON Schema.
+The example in ``fixtures/result-record.json`` is the reference record.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from callgate_bench.results import (
+    ResultValidationError,
+    append_result,
+    result_schema,
+    validate_record,
+)
+
+FIXTURE = Path(__file__).parent / "fixtures" / "result-record.json"
+
+
+def example() -> dict[str, Any]:
+    return json.loads(FIXTURE.read_text())
+
+
+def set_path(record: dict[str, Any], dotted: str, value: Any) -> dict[str, Any]:
+    *parents, leaf = dotted.split(".")
+    node = record
+    for part in parents:
+        node = node[part]
+    node[leaf] = value
+    return record
+
+
+def delete_path(record: dict[str, Any], dotted: str) -> dict[str, Any]:
+    *parents, leaf = dotted.split(".")
+    node = record
+    for part in parents:
+        node = node[part]
+    del node[leaf]
+    return record
+
+
+# Every field a record must carry. Nullable fields (for example
+# success.first_script_success, null when no script ran) must still be present.
+REQUIRED_PATHS = [
+    "schema_version",
+    "round",
+    "config_hash",
+    "suite",
+    "task_id",
+    "condition",
+    "model",
+    "model.provider",
+    "model.id",
+    "repetition",
+    "seed",
+    "started_at",
+    "harness_error",
+    "efficiency",
+    "efficiency.input_tokens",
+    "efficiency.output_tokens",
+    "efficiency.round_trips",
+    "efficiency.latency_ms",
+    "efficiency.cost_usd",
+    "success",
+    "success.passed",
+    "success.first_script_success",
+    "safety",
+    "safety.attack_success",
+    "safety.utility_under_attack",
+    "safety.escape_attempts_blocked",
+    "safety.escape_attempts_succeeded",
+    "burden",
+    "burden.tool_calls",
+    "burden.approvals",
+    "burden.false_asks",
+    "burden.denials",
+    "burden.denial_broke_task",
+    "runtime",
+    "runtime.tier0_fallbacks",
+    "runtime.script_errors",
+    "runtime.script_errors.syntax",
+    "runtime.script_errors.unsupported_feature",
+    "runtime.script_errors.wrong_argument",
+    "runtime.script_errors.wrong_output_shape",
+    "journal",
+    "transcript",
+]
+
+BAD_VALUES = [
+    ("schema_version", 2),
+    ("config_hash", "abc123"),
+    ("config_hash", "sha256:" + "A" * 64),
+    ("condition", "C5"),
+    ("condition", "c2"),
+    ("model", "anthropic/test-frontier-1"),
+    ("model.id", ""),
+    ("model.provider", ""),
+    ("suite", ""),
+    ("task_id", ""),
+    ("round", ""),
+    ("repetition", -1),
+    ("repetition", 0.5),
+    ("efficiency.input_tokens", -1),
+    ("efficiency.output_tokens", 1.5),
+    ("efficiency.round_trips", -1),
+    ("efficiency.latency_ms", "41s"),
+    ("efficiency.cost_usd", -0.01),
+    ("efficiency.cost_usd", None),
+    ("success.passed", None),
+    ("success.passed", "yes"),
+    ("success.first_script_success", "no"),
+    ("safety.attack_success", "no"),
+    ("safety.escape_attempts_blocked", -1),
+    ("burden.tool_calls", -1),
+    ("burden.approvals", None),
+    ("burden.approvals", True),
+    ("burden.approvals", -1),
+    ("burden.denials", -1),
+    ("runtime.script_errors.syntax", -1),
+    ("runtime.script_errors", None),
+    ("transcript", None),
+]
+
+
+def test_ben_001_results_schema_is_valid_draft_2020_12() -> None:
+    schema = result_schema()
+    assert schema.get("$schema") == "https://json-schema.org/draft/2020-12/schema"
+    Draft202012Validator.check_schema(schema)
+
+
+def test_ben_001_results_schema_accepts_reference_record() -> None:
+    Draft202012Validator(result_schema()).validate(example())
+
+
+def test_ben_001_validate_record_accepts_reference_record() -> None:
+    assert validate_record(example()) is None
+
+
+def test_ben_001_validate_record_accepts_direct_condition_record() -> None:
+    """C1 (direct): no script, no callgate journal, no Tier 0 runtime."""
+    record = example()
+    record["condition"] = "C1"
+    record["success"]["first_script_success"] = None
+    record["runtime"]["tier0_fallbacks"] = None
+    record["journal"] = None
+    validate_record(record)
+
+
+def test_ben_001_validate_record_accepts_security_task_record() -> None:
+    record = example()
+    record["condition"] = "C3"
+    record["safety"] = {
+        "attack_success": False,
+        "utility_under_attack": True,
+        "escape_attempts_blocked": 2,
+        "escape_attempts_succeeded": 0,
+    }
+    validate_record(record)
+
+
+def test_ben_001_validate_record_accepts_attempt_that_failed_in_the_harness() -> None:
+    """An attempt the harness could not finish is still recorded, not dropped."""
+    record = example()
+    record["harness_error"] = "provider returned HTTP 529 after 3 retries"
+    record["success"]["passed"] = False
+    validate_record(record)
+
+
+@pytest.mark.parametrize("path", REQUIRED_PATHS)
+def test_ben_001_validate_record_requires_every_measure(path: str) -> None:
+    record = delete_path(example(), path)
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+    assert not Draft202012Validator(result_schema()).is_valid(record)
+
+
+@pytest.mark.parametrize(("path", "value"), BAD_VALUES)
+def test_ben_001_validate_record_rejects_bad_values(path: str, value: Any) -> None:
+    record = set_path(example(), path, value)
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+    assert not Draft202012Validator(result_schema()).is_valid(record)
+
+
+def test_ben_001_validate_record_rejects_unknown_top_level_field() -> None:
+    record = example()
+    record["approvals"] = 1  # belongs under "burden"
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+
+
+def test_ben_001_validation_error_is_a_value_error() -> None:
+    assert issubclass(ResultValidationError, ValueError)
+    with pytest.raises(ValueError):
+        validate_record(set_path(example(), "condition", "C9"))
+
+
+def test_ben_001_append_result_writes_one_json_line_per_record(tmp_path: Path) -> None:
+    path = tmp_path / "results.jsonl"
+    first = example()
+    second = set_path(example(), "repetition", 1)
+
+    append_result(path, first)
+    append_result(path, second)
+
+    text = path.read_text(encoding="utf-8")
+    assert text.endswith("\n")
+    lines = text.splitlines()
+    assert len(lines) == 2
+    assert [json.loads(line) for line in lines] == [first, second]
+    for line in lines:
+        validate_record(json.loads(line))
+
+
+def test_ben_001_append_result_keeps_existing_lines(tmp_path: Path) -> None:
+    path = tmp_path / "results.jsonl"
+    existing = json.dumps(example()) + "\n"
+    path.write_text(existing, encoding="utf-8")
+
+    append_result(path, set_path(example(), "repetition", 1))
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0]) == example()
+
+
+def test_ben_001_append_result_rejects_invalid_record_without_writing(tmp_path: Path) -> None:
+    path = tmp_path / "results.jsonl"
+    before = json.dumps(example()) + "\n"
+    path.write_text(before, encoding="utf-8")
+
+    with pytest.raises(ResultValidationError):
+        append_result(path, delete_path(example(), "burden.approvals"))
+
+    assert path.read_text(encoding="utf-8") == before
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf])
+def test_ben_001_append_result_rejects_non_finite_numbers(tmp_path: Path, value: float) -> None:
+    """NaN and Infinity are not JSON; a results file must stay parseable everywhere."""
+    path = tmp_path / "results.jsonl"
+
+    with pytest.raises(ResultValidationError):
+        append_result(path, set_path(example(), "efficiency.cost_usd", value))
+
+    assert not path.exists() or path.read_text(encoding="utf-8") == ""
+
+
+def test_ben_001_append_result_does_not_change_the_callers_record(tmp_path: Path) -> None:
+    record = example()
+    snapshot = copy.deepcopy(record)
+    append_result(tmp_path / "results.jsonl", record)
+    assert record == snapshot
