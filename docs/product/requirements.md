@@ -92,7 +92,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | ID | Feature | Pri | Phase |
 |---|---|---|---|
 | EXE-001 | Executor interface and sandbox protocol: length-prefixed JSON messages over the worker's stdin and stdout (call, result, error, log, done) | P0 | 1 |
-| EXE-002 | Tier 0 Python: Monty interpreter in a pool of OS-sandboxed worker processes (Linux: seccomp, Landlock, namespaces, cgroups; macOS: Seatbelt) | P0 | 1 |
+| EXE-002 | Tier 0 Python: Monty interpreter in a pool of OS-sandboxed worker processes (Linux: `no_new_privs`, Landlock, seccomp allowlist, rlimits; macOS: Seatbelt; as in runtime.md and ADR-007) | P0 | 1 |
 | EXE-003 | Limits: wall time, CPU time (Linux), memory, number of tool calls, output size, recursion depth | P0 | 1 |
 | EXE-004 | Results: only printed output and the final expression return to the model; oversized output is truncated with a handle the script can page through | P0 | 1 |
 | EXE-005 | Type-check scripts against generated stubs before running; return line-numbered errors | P1 | 2 |
@@ -280,7 +280,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | BEN-002 | Utility suites: MCPMark, MCP-Universe; discovery: LiveMCPBench | P0 | 0–2 |
 | BEN-003 | Security suites: AgentDojo wrapped as MCP servers, MCPTox, MCPSecBench | P0 | 2 |
 | BEN-004 | Sandbox escape suite (SandboxEscapeBench plus our own) | P0 | 2 |
-| BEN-005 | Harness conformance suite (about 25 checks) runnable against any agent harness | P0 | 0 (draft) · 3 (publish) |
+| BEN-005 | Harness conformance suite (33 checks, [conformance/SPEC.md](../../conformance/SPEC.md)) runnable against any agent harness | P0 | 0 (spec) · 2 (runs against callgate, part of the Phase 2 gate) · 3 (third-party harnesses, publish) |
 | BEN-006 | Public report with reproducible configs and raw results | P0 | 3 |
 
 Details: [benchmark plan](../benchmark/plan.md).

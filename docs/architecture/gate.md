@@ -113,7 +113,7 @@ No clock, randomness or I/O is available in expressions, which keeps decisions d
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
    No matching rule → deny (`no_matching_rule`).
-   Until approvals exist (Phase 1), an ask verdict is enforced as deny (`approval_unavailable`), so
+   During Phase 1, before approvals exist (they arrive in Phase 2), an ask verdict is enforced as deny (`approval_unavailable`), so
    policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.

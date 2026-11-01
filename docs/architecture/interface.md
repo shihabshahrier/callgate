@@ -40,7 +40,7 @@ Errors returned to the model say what failed, why, and what to try next (DX-002)
 ```
 denied: github.delete_repo is not allowed (rule never-delete, policy 3f2a…). Do not retry; ask the user.
 type error, line 4: github.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body.
-failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. Re-running will not repeat them.
+failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. resume_run(run_id) continues without repeating them; submitting the script again starts a new run and would repeat them.
 ```
 
 ## Catalog and types
@@ -118,7 +118,7 @@ direct = ["linear.get_issue"]
 [execute]
 language = "python"
 tier     = "auto"          # auto | 0 | 1 | 2
-limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
+limits   = { wall_ms = 30000, memory_mb = 256, output_kb = 64 }   # calls per run: [limits] calls_per_run (gate.md)
 
 # Operator labels (gate.md). An entry without `when` sets a tool's labels;
 # an entry with `when` adds labels when the condition holds.
@@ -232,4 +232,4 @@ Adapters translate between a vendor's or framework's tool-calling loop and a cal
 - **OpenAI programmatic tool calling:** the same pattern with OpenAI's callers setting and its approval pauses.
 - **Frameworks** (Pydantic AI, deepagents, Vercel AI SDK, Mastra): a toolset or middleware that exposes callgate's meta-tools and routes their calls through a session.
 
-Vendor runtimes impose their own timeouts on pending calls (Anthropic's is about 4 minutes), so approvals that take longer are denied with `approval_pending_retry` inside those runtimes; durable waits are available only on callgate's own executors.
+Vendor runtimes impose their own timeouts on pending calls (Anthropic's is about 4 minutes), so approvals that take longer are denied with `approval_pending_retry` (an error code in the DX-002 catalog) inside those runtimes; durable waits are available only on callgate's own executors.
