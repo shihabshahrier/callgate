@@ -25,7 +25,12 @@ callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
 async-trait = "0.1.92"
+# Secret values held zeroized-on-drop, with redacting Debug (CRD-001).
+secrecy = "0.10.3"
 fs4 = { version = "1.1.0", default-features = false }
+# Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
+# numbers as the workspace's arbitrary-precision serde_json holds them.
+jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
