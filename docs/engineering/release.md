@@ -12,7 +12,7 @@ callgate holds credentials for every connected service, so a compromised release
 | Installers | shell, PowerShell, Homebrew formula | `dist` | GitHub Release, `Shahriar-Labs/homebrew-tap` |
 | Python package | abi3 wheels (CPython 3.10+) for the same targets, plus sdist | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
 | npm package | `callgate` (root, with a `bin` shim) and one package per platform under `@shahriar-labs/` | napi-rs 3.16, @napi-rs/cli 3.10 | npm |
-| Rust crates | `callgate` and the public library crates | cargo | crates.io |
+| Rust crates | `callgate-cli` (the binary, installed with `cargo install callgate-cli`), `callgate` (library facade) and the crates they depend on | cargo | crates.io |
 | Container image | linux/amd64, linux/arm64 | Docker Buildx | `ghcr.io/shahriar-labs/callgate` |
 
 `dist` is installed from its GitHub release (crates.io lags behind). Following uv's setup, `dist` orchestrates the release while custom jobs build the binaries and wheels with maturin and the container image (`build-local-artifacts = false`, custom `local-artifacts-jobs` and `publish-jobs`). We skip `dist`'s own npm installer because the napi-rs package owns the `callgate` name on npm.
