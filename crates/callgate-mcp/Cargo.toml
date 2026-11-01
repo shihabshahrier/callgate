@@ -10,7 +10,19 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+axum.workspace = true
 callgate-gate.workspace = true
+# The MCP server side of the front end (EXP-001): stdio and Streamable HTTP.
+rmcp = { workspace = true, features = [
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
+] }
+tokio = { workspace = true, features = ["net", "rt"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
