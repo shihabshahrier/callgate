@@ -643,3 +643,108 @@ fn con_002_an_unset_variable_reference_stops_the_import() {
     assert!(!machine.callgate_toml().exists());
     assert!(machine.backups(&machine.claude_project()).is_empty());
 }
+
+// --- choosing the secret store: `init --secrets <keychain|env|file>` (#17) -------------
+
+#[test]
+fn con_002_the_default_store_is_the_keychain_and_is_written_into_the_config() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(
+        toml.contains("[secrets]") && toml.contains(r#"backend = "keychain""#),
+        "{toml}"
+    );
+}
+
+#[test]
+fn con_002_with_the_env_store_init_lists_the_variables_to_export_and_changes_nothing() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+
+    let result = machine.init(&["--secrets", "env"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    let said = format!("{}{}", result.stdout, result.stderr);
+    for name in [
+        "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+        "CALLGATE_SECRET_LINEAR_AUTHORIZATION",
+    ] {
+        assert!(said.contains(name), "{name} is not listed:\n{said}");
+    }
+    assert!(!said.contains("CANARY"), "a value was printed:\n{said}");
+    assert_eq!(machine.client_files(), before, "a client changed");
+    assert!(
+        !machine.callgate_toml().exists(),
+        "callgate.toml was written"
+    );
+    assert!(
+        machine.backups(&machine.claude_project()).is_empty(),
+        "a backup was made"
+    );
+}
+
+#[test]
+fn con_002_with_the_env_store_init_succeeds_once_the_variables_exist() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let env = [
+        (
+            "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+            "ghp_CANARYset0123456789",
+        ),
+        ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+    ];
+
+    let result = machine.init_with_env(&env, &["--secrets", "env"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(toml.contains(r#"backend = "env""#), "{toml}");
+    for reference in [
+        "secret:github-github-personal-access-token",
+        "secret:linear-authorization",
+    ] {
+        assert!(toml.contains(reference), "{reference} missing:\n{toml}");
+    }
+    assert!(!toml.contains("CANARY"), "{toml}");
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+}
+
+#[test]
+fn con_002_with_the_file_store_init_prints_the_lines_without_values_and_changes_nothing() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+
+    let result = machine.init(&["--secrets", "file"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    let said = format!("{}{}", result.stdout, result.stderr);
+    for name in [
+        "github-github-personal-access-token",
+        "linear-authorization",
+        "secrets.toml",
+    ] {
+        assert!(said.contains(name), "{name} is not named:\n{said}");
+    }
+    assert!(!said.contains("CANARY"), "a value was printed:\n{said}");
+    assert_eq!(machine.client_files(), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+#[test]
+fn con_002_an_unknown_store_is_a_usage_error() {
+    let machine = Machine::new().with_claude_code();
+    let before = machine.client_files();
+
+    let result = machine.init(&["--secrets", "vault"]);
+
+    assert_eq!(result.code, Some(2), "{}", result.stderr);
+    assert_eq!(machine.client_files(), before);
+}
