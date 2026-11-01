@@ -1,0 +1,8 @@
+# Invalid: labels are [[label]] entries, not a [label] table.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[label]
+"github.get_issue" = ["untrusted"]

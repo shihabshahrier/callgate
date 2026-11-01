@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+missing-version.toml: error: missing key `version`
+  hint: add `version = 1` at the top of the file

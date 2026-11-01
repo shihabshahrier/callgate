@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-table-form.toml:7:1: error: labels are `[[label]]` entries, not a `[label]` table
+  hint: write one `[[label]]` per group of tools, with `tools = ["server.tool"]` and `add = ["label"]`

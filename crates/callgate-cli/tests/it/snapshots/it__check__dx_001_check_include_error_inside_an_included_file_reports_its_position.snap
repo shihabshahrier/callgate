@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+policy/shop.toml:4:11: error: unknown verdict `maybe` in [[rule]] `shop-reads`
+  hint: `verdict` is one of `allow`, `ask`, `deny`

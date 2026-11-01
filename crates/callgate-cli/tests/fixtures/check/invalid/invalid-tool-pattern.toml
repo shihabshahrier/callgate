@@ -1,0 +1,10 @@
+# Invalid: `github.[issues` is not a valid tool pattern.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[rule]]
+id      = "bad-pattern"
+tools   = ["github.[issues"]
+verdict = "allow"

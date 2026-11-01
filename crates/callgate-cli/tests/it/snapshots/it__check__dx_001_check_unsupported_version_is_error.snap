@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+unsupported-version.toml:2:11: error: unsupported `version` 2
+  hint: this callgate reads version 1

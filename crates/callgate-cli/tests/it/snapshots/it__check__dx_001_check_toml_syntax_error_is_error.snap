@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+toml-syntax-error.toml:4:15: error: invalid TOML: unclosed table, expected `]`

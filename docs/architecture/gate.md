@@ -35,7 +35,11 @@ sources = ["customer_message", "finance"]   # enter run and conversation taint, 
 sinks   = ["notify", "bulk"]                # describe what a call does, appear in tool.sinks
 ```
 
-A label used in a `[[label]]` entry that is neither built in nor declared here is a configuration error. Declared names follow the label-name grammar and may not redefine a built-in label. The built-in presets use only the six built-in labels; operators add rules for their own.
+A label used in a `[[label]]` entry that is neither built in nor declared here is a configuration error.
+
+When several `when`-less entries match one tool through different patterns, the most specific wins: an exact name (no `*`) beats any wildcard pattern, then the pattern with more literal characters wins; a tie is a configuration error reported when the catalog loads (and by `callgate doctor`). This lets `github.*` set defaults and `github.get_issue` override them.
+
+An entry without `when` sets the tool's operator labels, and `add = []` is allowed there: it states that the tool has no labels, overriding annotations and the pessimistic default (use it for reads the operator has checked). An entry with `when` adds labels and must name at least one. Declared names follow the label-name grammar and may not redefine a built-in label. The built-in presets use only the six built-in labels; operators add rules for their own.
 
 ## Where labels come from
 
@@ -56,7 +60,7 @@ add   = ["private"]
 
 ## Policy file
 
-Policies live in `callgate.toml` (or files it includes). The file has one top-level `version = 1`; sections do not carry their own versions. Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
+Policies live in `callgate.toml` or in files it includes ([interface.md](interface.md#included-files)). The file has one top-level `version = 1`; sections do not carry their own versions. Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
 
 ```toml
 [policy]
@@ -89,6 +93,7 @@ verdict  = "deny"
 [limits]
 calls_per_run    = 100
 denials_per_run  = 3               # APP-008
+denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 ```
 
 ### Expression context
@@ -211,6 +216,7 @@ verdict = "deny"
 
 - **Run taint** (GAT-004) grows when the host receives a result: the tool's source labels are added. It never shrinks within a run.
 - **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
+- **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server), because error text can carry untrusted content. Errors produced by callgate itself (denials, limits, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
 - The conversation id comes from the client: `_meta["io.callgate/conversation"]` on each request, or the `Callgate-Conversation` HTTP header. Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
 - Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`).
@@ -268,7 +274,7 @@ Waiting for a person must not hold resources or break on restarts (APP-006). A s
 
 ### Escalation and fatigue
 
-- After `denials_per_run` denials the run stops with `too_many_denials` and a message telling the model what was refused (APP-008).
+- After `denials_per_run` denials the run stops with `too_many_denials` and a message telling the model what was refused (APP-008). Direct calls are one-call runs, so for them the counter is per conversation: after `denials_per_conversation` denials (default 5) within the conversation TTL, further direct calls in that conversation are denied with `too_many_denials` until an approval or a new conversation.
 - The journal records each approval's latency and outcome; `callgate runs stats` reports approvals per task and approve rate (APP-009).
 
 ### Receipts
@@ -306,7 +312,7 @@ pub enum Outcome {
 pub struct Permit { decision: DecisionId, run: RunId, args_hash: ArgsHash, _private: () }
 ```
 
-The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks `hash(call.args) == permit.args_hash`.
+The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.
 
 ## Testing the gate
 

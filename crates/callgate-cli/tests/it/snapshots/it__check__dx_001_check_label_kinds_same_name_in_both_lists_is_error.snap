@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+label-kinds-both.toml:9:12: error: `finance` is declared in both `sources` and `sinks` in [label_kinds]
+  hint: a label is either a source (data a tool returns) or a sink (what a call does)
