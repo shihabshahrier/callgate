@@ -1,0 +1,42 @@
+{
+  "tools": [
+    {
+      "name": "get_issue",
+      "description": "Get an issue in a GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {"type": "string", "description": "Repository owner"},
+          "repo": {"type": "string", "description": "Repository name"},
+          "issue_number": {"type": "integer", "description": "Issue number"}
+        },
+        "required": ["owner", "repo", "issue_number"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "number": {"type": "integer"},
+          "title": {"type": "string"},
+          "state": {"type": "string", "enum": ["open", "closed"]}
+        },
+        "required": ["number", "title", "state"]
+      },
+      "annotations": {"readOnlyHint": true, "openWorldHint": true}
+    },
+    {
+      "name": "create_issue",
+      "description": "Create an issue in a GitHub repository.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "owner": {"type": "string"},
+          "repo": {"type": "string"},
+          "title": {"type": "string"},
+          "body": {"type": "string"}
+        },
+        "required": ["owner", "repo", "title"]
+      },
+      "annotations": {"readOnlyHint": false, "destructiveHint": false}
+    }
+  ]
+}
