@@ -3,3 +3,4 @@
 mod mock_server;
 mod property;
 mod snapshot;
+mod stdio;

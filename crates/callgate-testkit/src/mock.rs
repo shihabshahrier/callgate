@@ -34,12 +34,12 @@ use rmcp::service::{ClientInitializeError, ClientLifecycleMode, RequestContext, 
 use rmcp::transport::async_rw::TransportAdapterAsyncCombinedRW;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use rmcp::transport::{IntoTransport, StreamableHttpClientTransport};
+use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, Transport};
 use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capture::{RecordId, RecordIds, RecordingTransport, record_http};
+use crate::capture::{CallHook, RecordId, RecordIds, RecordingTransport, record_http};
 use crate::recorder::Recorder;
 
 /// A client connected to a mock server (or to anything else), as returned by
@@ -64,7 +64,8 @@ impl Revision {
         }
     }
 
-    fn lifecycle(self) -> ClientLifecycleMode {
+    /// The client lifecycle for this revision (initialize, or discover with 2026-07-28).
+    pub fn lifecycle(self) -> ClientLifecycleMode {
         match self {
             Revision::V2025_11_25 => ClientLifecycleMode::Initialize,
             Revision::V2026_07_28 => ClientLifecycleMode::Discover {
@@ -377,26 +378,37 @@ impl MockServer {
         let (server_end, client_end) = tokio::io::duplex(64 * 1024);
         let server = self.clone();
         tokio::spawn(async move {
-            let transport = RecordingTransport::new(
-                IntoTransport::<RoleServer, std::io::Error, TransportAdapterAsyncCombinedRW>::into_transport(
-                    server_end,
-                ),
-                server.inner.recorder.clone(),
-            );
-            let recorder = server.inner.recorder.clone();
-            let name = server.inner.name.clone();
-            match server.serve(transport).await {
-                Ok(running) => {
-                    let _ = running.waiting().await;
-                }
-                Err(error) => {
-                    let message = format!("mock server {name}: connection failed: {error}");
-                    eprintln!("{message}");
-                    recorder.record_server_error(message);
-                }
-            }
+            let transport = IntoTransport::<
+                RoleServer,
+                std::io::Error,
+                TransportAdapterAsyncCombinedRW,
+            >::into_transport(server_end);
+            server.serve_recorded(transport, None).await;
         });
         client_end
+    }
+
+    /// Serves one connection on `transport`, recording every message, until
+    /// the client goes away. `on_call` runs after each `tools/call` is
+    /// recorded and before it is handled. A connection that fails before it
+    /// is established is printed and kept in [`Recorder::server_errors`].
+    pub(crate) async fn serve_recorded<T>(&self, transport: T, on_call: Option<CallHook>)
+    where
+        T: Transport<RoleServer, Error = std::io::Error> + 'static,
+    {
+        let transport = RecordingTransport::new(transport, self.inner.recorder.clone(), on_call);
+        let recorder = self.inner.recorder.clone();
+        let name = self.inner.name.clone();
+        match self.clone().serve(transport).await {
+            Ok(running) => {
+                let _ = running.waiting().await;
+            }
+            Err(error) => {
+                let message = format!("mock server {name}: connection failed: {error}");
+                eprintln!("{message}");
+                recorder.record_server_error(message);
+            }
+        }
     }
 
     /// An rmcp client connected over an in-process pipe with `revision`'s lifecycle.

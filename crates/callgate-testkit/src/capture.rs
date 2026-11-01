@@ -39,7 +39,11 @@ struct Pending {
     initialize: bool,
 }
 
-/// Wraps the server end of the pipe transport and records every message.
+/// Called with the number of `tools/call` requests received so far, right
+/// after each one is recorded and before the server handles it.
+pub(crate) type CallHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Wraps the server end of a transport and records every message.
 pub(crate) struct RecordingTransport<T> {
     inner: T,
     recorder: Recorder,
@@ -47,15 +51,19 @@ pub(crate) struct RecordingTransport<T> {
     /// The version `initialize` negotiated on this connection, for requests
     /// that carry no version of their own.
     session_protocol: Option<String>,
+    calls: u64,
+    on_call: Option<CallHook>,
 }
 
 impl<T> RecordingTransport<T> {
-    pub(crate) fn new(inner: T, recorder: Recorder) -> Self {
+    pub(crate) fn new(inner: T, recorder: Recorder, on_call: Option<CallHook>) -> Self {
         Self {
             inner,
             recorder,
             pending: HashMap::new(),
             session_protocol: None,
+            calls: 0,
+            on_call,
         }
     }
 
@@ -84,6 +92,12 @@ impl<T> RecordingTransport<T> {
                     },
                 );
                 request.request.extensions_mut().insert(RecordId(index));
+                if method == "tools/call" {
+                    self.calls += 1;
+                    if let Some(hook) = &self.on_call {
+                        hook(self.calls);
+                    }
+                }
             }
             JsonRpcMessage::Notification(_) => {
                 let mut recorded = Request::from_message(method, params, true);

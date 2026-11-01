@@ -1,0 +1,347 @@
+//! The mock MCP server as a child process (`mock-mcp-server`): what CON-001
+//! and CON-003 will start and restart.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest, mock_server_path};
+use callgate_testkit::{Client, Outcome, Revision, connect_http};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use rstest::rstest;
+use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
+use tokio::process::Child;
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn github_scenario() -> Scenario {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../fixtures/github-tools.json")).expect("fixture");
+    Scenario::from_json(
+        &json!({
+            "name": "github",
+            "tools": fixture["tools"],
+            "responses": {
+                "get_issue": {"json": {"number": 7, "title": "Crash on start", "state": "open"}},
+                "create_issue": {"sequence": [{"tool_error": "rate limited"}, {"text": "created"}]}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// Starts the process and connects an rmcp client to its stdio.
+async fn start(mock: &StdioMock, revision: Revision) -> (Child, Client) {
+    let mut child = mock
+        .command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn mock-mcp-server");
+    let stdout = child.stdout.take().expect("stdout");
+    let stdin = child.stdin.take().expect("stdin");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            stdout, stdin,
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, revision.lifecycle()),
+    )
+    .await
+    .expect("handshake within the limit")
+    .expect("handshake");
+    (child, client)
+}
+
+async fn call(client: &Client, tool: &'static str, args: Value) -> rmcp::model::CallToolResult {
+    let Value::Object(map) = args else {
+        panic!("arguments must be an object")
+    };
+    tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool).with_arguments(map)),
+    )
+    .await
+    .expect("answer within the limit")
+    .expect("tools/call")
+}
+
+async fn stop(child: &mut Child, client: Client) -> Option<i32> {
+    drop(client);
+    tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("the process ends when its client goes away")
+        .expect("wait")
+        .code()
+}
+
+#[test]
+fn the_binary_is_found() {
+    assert!(
+        mock_server_path().is_file(),
+        "{}",
+        mock_server_path().display()
+    );
+}
+
+#[rstest]
+#[case::session(Revision::V2025_11_25)]
+#[case::stateless(Revision::V2026_07_28)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serves_and_records_over_stdio(#[case] revision: Revision) {
+    let mock = StdioMock::new(&github_scenario());
+    let (mut child, client) = start(&mock, revision).await;
+
+    let tools = client.list_all_tools().await.expect("tools/list");
+    let issue = call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 7}),
+    )
+    .await;
+    let first = call(
+        &client,
+        "create_issue",
+        json!({"owner": "acme", "repo": "api", "title": "t"}),
+    )
+    .await;
+    let second = call(
+        &client,
+        "create_issue",
+        json!({"owner": "acme", "repo": "api", "title": "t"}),
+    )
+    .await;
+    let status = stop(&mut child, client).await;
+
+    assert_eq!(tools.len(), 2);
+    assert_eq!(
+        issue.structured_content,
+        Some(json!({"number": 7, "title": "Crash on start", "state": "open"}))
+    );
+    assert_eq!(first.is_error, Some(true));
+    assert_ne!(second.is_error, Some(true));
+    assert_eq!(status, Some(0), "a closed client is a clean exit");
+
+    let requests = mock.requests();
+    assert_eq!(requests[0].method, START_METHOD);
+    let calls: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[0].arguments,
+        Some(json!({"owner": "acme", "repo": "api", "issue_number": 7}))
+    );
+    assert!(calls.iter().all(|c| c.outcome == Some(Outcome::Result)));
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.protocol.as_deref() == Some(revision.as_str()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_environment_digests_never_values() {
+    let mut scenario = github_scenario();
+    scenario.record_env = vec!["GITHUB_TOKEN".into(), "NOT_SET_ANYWHERE".into()];
+    let mock = StdioMock::new(&scenario);
+    let mut command = mock.command();
+    command
+        .env("GITHUB_TOKEN", "ghp-CANARY-secret")
+        .env_remove("NOT_SET_ANYWHERE");
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+
+    // The start record is written before the handshake.
+    let wait = async {
+        loop {
+            if !mock.requests().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, wait)
+        .await
+        .expect("the start record appears");
+    drop(child);
+
+    let start = &mock.requests()[0];
+    let env = &start.params.as_ref().expect("params")["env"];
+    assert_eq!(env["GITHUB_TOKEN"], env_digest("ghp-CANARY-secret"));
+    assert_eq!(env["NOT_SET_ANYWHERE"], Value::Null);
+    let log = std::fs::read_to_string(mock.record_path()).expect("record file");
+    assert!(
+        !log.contains("CANARY"),
+        "the record file holds an environment value"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashes_after_the_configured_number_of_calls() {
+    let mut scenario = github_scenario();
+    scenario.crash = Some(callgate_testkit::stdio::Crash {
+        after_calls: 2,
+        exit_code: 3,
+    });
+    let mock = StdioMock::new(&scenario);
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 1}),
+    )
+    .await;
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 2}),
+    )
+    .await;
+    let third = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new("get_issue")),
+    )
+    .await
+    .expect("the client notices the crash");
+
+    assert!(third.is_err(), "the third call gets no answer: {third:?}");
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("exit")
+        .expect("wait");
+    assert_eq!(status.code(), Some(3));
+    let calls: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(
+        calls.len(),
+        3,
+        "the third call was recorded before the crash"
+    );
+    assert_eq!(calls[2].outcome, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hanging_tool_never_answers() {
+    let mut scenario = github_scenario();
+    scenario.responses.insert(
+        "get_issue".into(),
+        serde_json::from_value(json!("hang")).expect("hang"),
+    );
+    let mock = StdioMock::new(&scenario);
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.call_tool(CallToolRequestParams::new("get_issue")),
+    )
+    .await;
+
+    assert!(answer.is_err(), "a hanging tool answered: {answer:?}");
+    let _ = child.start_kill();
+    let calls: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].outcome, None,
+        "a call without an answer has no outcome"
+    );
+}
+
+#[rstest]
+#[case::unknown_field(r#"{"name": "x", "tools": [], "colour": "blue"}"#, "colour")]
+#[case::response_for_unknown_tool(
+    r#"{"name": "x", "tools": [], "responses": {"ghost": {"text": "boo"}}}"#,
+    "ghost"
+)]
+#[case::empty_name(r#"{"name": "", "tools": []}"#, "name")]
+#[case::bad_response(r#"{"name": "x", "tools": [{"name": "t", "inputSchema": {"type": "object"}}], "responses": {"t": {"shout": "x"}}}"#, "shout")]
+fn invalid_scenarios_are_usage_errors(#[case] text: &str, #[case] needle: &str) {
+    let dir = std::env::temp_dir().join(format!(
+        "callgate-bad-scenario-{}-{needle}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("scenario.json");
+    std::fs::write(&path, text).expect("write");
+
+    let output = std::process::Command::new(mock_server_path())
+        .arg("--scenario")
+        .arg(&path)
+        .arg("--record")
+        .arg(dir.join("record.jsonl"))
+        .output()
+        .expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(needle), "{stderr}");
+}
+
+#[rstest]
+#[case::session(Revision::V2025_11_25)]
+#[case::stateless(Revision::V2026_07_28)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serves_http_as_a_process(#[case] revision: Revision) {
+    let mock = StdioMock::new(&github_scenario());
+    let mut child = mock
+        .command()
+        .args(["--http", "127.0.0.1:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("the URL line")
+        .expect("read")
+        .expect("a line");
+    let url = first
+        .strip_prefix("listening ")
+        .expect("listening <url>")
+        .to_owned();
+
+    let client = connect_http(&url, revision).await.expect("connect");
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 7}),
+    )
+    .await;
+    drop(client);
+    drop(child.stdin.take()); // closing stdin stops the server
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("exit")
+        .expect("wait");
+
+    assert_eq!(status.code(), Some(0));
+    let calls: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].channel, callgate_testkit::Channel::Http);
+}
