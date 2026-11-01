@@ -52,7 +52,12 @@ fn gat_002_conditions_on_arguments_and_context() {
 
 #[test]
 fn gat_002_conditions_see_labels_and_run_calls() {
-    let reads = call("github.get_issue", json!({}));
+    // Labels known to be empty (#31: labels are only "known" when the call
+    // gives them, even empty).
+    let reads = call("github.get_issue", json!({}))
+        .sources(Vec::<&str>::new())
+        .sinks(Vec::<&str>::new());
+    let unknown = call("github.get_issue", json!({}));
     let send = call("mail.send", json!({}))
         .sources(["private"])
         .sinks(["egress"])
@@ -64,6 +69,10 @@ fn gat_002_conditions_see_labels_and_run_calls() {
     assert!(allows(r#""private" in tool.sources"#, &send));
     assert!(allows("run.calls > 10", &send));
     assert!(!allows("run.calls > 10", &reads));
+    // Unknown labels: a label condition fails closed (#31), so an allow
+    // rule never matches on them.
+    assert!(!allows("tool.sinks.size() == 0", &unknown));
+    assert!(!allows(r#"!("egress" in tool.sinks)"#, &unknown));
 }
 
 /// `args.missing == 1` raises an error (no such key) when the call has no
