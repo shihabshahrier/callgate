@@ -54,8 +54,10 @@ channels = ["mcp", "terminal"]
 timeout  = "10m"
 
 [journal]
-store  = "sqlite:~/.local/share/callgate/journal.db"
-redact = ["args.password", "args.token"]
+store          = "sqlite:~/.local/share/callgate/journal.db"
+redact         = ["args.password", "args.token"]
+queue_capacity = 10000     # records; 100 to 1,000,000; the hot path waits when full, never drops
+write_timeout  = "30s"     # 1s to 10m; a slower write fails the run closed (journal_error)
 
 [telemetry]
 otlp_endpoint = ""          # off unless set
