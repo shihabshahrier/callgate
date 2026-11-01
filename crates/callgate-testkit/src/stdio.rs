@@ -3,9 +3,11 @@
 //! credential tests that need a real process environment.
 //!
 //! A **scenario** (JSON, parsed strictly) describes the server: its name,
-//! tools, per-tool responses, an optional crash, and environment variables
-//! whose SHA-256 it records at start-up. The `mock-mcp-server` binary serves
-//! a scenario and appends every request it records to a JSON Lines file:
+//! tools, per-tool responses, an optional crash or freeze, and environment
+//! variables whose SHA-256 it records at start-up. The `mock-mcp-server`
+//! binary serves a scenario and appends every request it records to a JSON
+//! Lines file, one `{"pid": ..., "request": ...}` object per line, so the
+//! processes of a restarted server can share one file:
 //!
 //! ```text
 //! mock-mcp-server --scenario github.json --record calls.jsonl            # stdio
@@ -55,6 +57,11 @@ pub struct Scenario {
     /// Speak only the 2025-era protocol ([`MockServerBuilder::legacy_only`](crate::MockServerBuilder::legacy_only)).
     #[serde(default)]
     pub legacy_only: bool,
+    /// Stop reading stdin when a call arrives after this many calls
+    /// ([`MockServerBuilder::freeze_after_calls`](crate::MockServerBuilder::freeze_after_calls)):
+    /// a hung server, as opposed to a hung tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_after_calls: Option<u64>,
 }
 
 /// A crash: after `after_calls` calls have been answered, the next
@@ -142,6 +149,9 @@ impl Scenario {
         if self.legacy_only {
             builder = builder.legacy_only();
         }
+        if let Some(calls) = self.freeze_after_calls {
+            builder = builder.freeze_after_calls(calls);
+        }
         let mut tools = Vec::new();
         for tool in &self.tools {
             if let Some(name) = tool.get("name").and_then(Value::as_str) {
@@ -219,10 +229,14 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         Err(error) => return usage(&format!("{record_path}: {error}")),
     };
     let sink_file = file.clone();
+    let pid = std::process::id();
     server
         .recorder()
         .set_sink(Arc::new(move |request: &Request| {
-            if let Ok(line) = serde_json::to_string(request) {
+            if let Ok(line) = serde_json::to_string(&LogLine {
+                pid,
+                request: request.clone(),
+            }) {
                 let mut file = sink_file.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = writeln!(file, "{line}");
                 let _ = file.flush();
@@ -288,20 +302,40 @@ fn usage(error: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Reads a record file: the latest version of each request, in order.
+/// One line of a record file.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogLine {
+    pid: u32,
+    request: Request,
+}
+
+/// Reads a record file: the latest version of each request, process by
+/// process in the order they started, each in its own order. Every process's
+/// log starts with its [`START_METHOD`] record.
 pub fn read_log(path: &Path) -> std::io::Result<Vec<Request>> {
     let text = std::fs::read_to_string(path)?;
-    let mut latest: BTreeMap<usize, Request> = BTreeMap::new();
+    let mut processes: Vec<(u32, BTreeMap<usize, Request>)> = Vec::new();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let request: Request = serde_json::from_str(line).map_err(|e| {
+        let LogLine { pid, request } = serde_json::from_str(line).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("{}: {e}", path.display()),
             )
         })?;
-        latest.insert(request.index, request);
+        let position = match processes.iter().position(|(p, _)| *p == pid) {
+            Some(position) => position,
+            None => {
+                processes.push((pid, BTreeMap::new()));
+                processes.len() - 1
+            }
+        };
+        processes[position].1.insert(request.index, request);
     }
-    Ok(latest.into_values().collect())
+    Ok(processes
+        .into_iter()
+        .flat_map(|(_, requests)| requests.into_values())
+        .collect())
 }
 
 /// Path of the `mock-mcp-server` binary: `CALLGATE_MOCK_SERVER` if set, else
@@ -376,12 +410,50 @@ impl StdioMock {
     /// environment variables or `--http 127.0.0.1:0` as needed.
     pub fn command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(mock_server_path());
+        command.args(self.args());
         command
-            .arg("--scenario")
-            .arg(&self.scenario)
-            .arg("--record")
-            .arg(&self.record);
-        command
+    }
+
+    /// The program to start: [`mock_server_path`].
+    pub fn program(&self) -> PathBuf {
+        mock_server_path()
+    }
+
+    /// The arguments after the program, for code under test that builds its
+    /// own command line (a `[server.<name>]` entry's `command` and `args`).
+    pub fn args(&self) -> Vec<String> {
+        vec![
+            "--scenario".into(),
+            self.scenario.display().to_string(),
+            "--record".into(),
+            self.record.display().to_string(),
+        ]
+    }
+
+    /// The process ids that served this scenario, in the order they started
+    /// (from their `process/start` records).
+    pub fn pids(&self) -> Vec<u32> {
+        self.requests()
+            .iter()
+            .filter(|r| r.method == START_METHOD)
+            .filter_map(|r| r.params.as_ref()?.get("pid")?.as_u64())
+            .filter_map(|pid| u32::try_from(pid).ok())
+            .collect()
+    }
+
+    /// Kills process `pid` at once (SIGKILL; `taskkill /F` on Windows), as an
+    /// operator or the OOM killer would. Panics if the kill command fails.
+    pub fn kill(pid: u32) {
+        #[cfg(unix)]
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        #[cfg(windows)]
+        let status = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .status();
+        let status = status.expect("run the kill command");
+        assert!(status.success(), "killing process {pid} failed: {status}");
     }
 
     /// The record file.

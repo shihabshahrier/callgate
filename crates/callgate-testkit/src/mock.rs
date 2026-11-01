@@ -213,6 +213,7 @@ pub struct MockServerBuilder {
     name: String,
     tools: Vec<MockTool>,
     legacy_only: bool,
+    freeze_after_calls: Option<u64>,
 }
 
 impl MockServerBuilder {
@@ -272,6 +273,15 @@ impl MockServerBuilder {
         self
     }
 
+    /// Hangs the whole server, not one tool: when a `tools/call` arrives after
+    /// `calls` calls on a connection, the server records it and then stops
+    /// reading, so neither that call nor any later request (a `ping`
+    /// included) is answered. On the pipe and over stdio only.
+    pub fn freeze_after_calls(mut self, calls: u64) -> Self {
+        self.freeze_after_calls = Some(calls);
+        self
+    }
+
     /// The server.
     pub fn build(self) -> MockServer {
         let server = MockServer {
@@ -280,6 +290,7 @@ impl MockServerBuilder {
                 state: Mutex::new(State::default()),
                 recorder: Recorder::new(),
                 legacy_only: self.legacy_only,
+                freeze_after_calls: self.freeze_after_calls,
             }),
         };
         for tool in self.tools {
@@ -316,6 +327,7 @@ struct Inner {
     state: Mutex<State>,
     recorder: Recorder,
     legacy_only: bool,
+    freeze_after_calls: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -339,6 +351,7 @@ impl MockServer {
             name: name.into(),
             tools: Vec::new(),
             legacy_only: false,
+            freeze_after_calls: None,
         }
     }
 
@@ -411,7 +424,8 @@ impl MockServer {
         T: Transport<RoleServer, Error = std::io::Error> + 'static,
     {
         let transport = RecordingTransport::new(transport, self.inner.recorder.clone(), on_call)
-            .legacy_only(self.inner.legacy_only);
+            .legacy_only(self.inner.legacy_only)
+            .freeze_after_calls(self.inner.freeze_after_calls);
         let recorder = self.inner.recorder.clone();
         let name = self.inner.name.clone();
         match self.clone().serve(transport).await {

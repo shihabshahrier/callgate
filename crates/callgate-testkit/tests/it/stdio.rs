@@ -394,3 +394,147 @@ async fn a_legacy_only_process_falls_back_to_initialize() {
         ]
     );
 }
+
+async fn ping(client: &Client) -> Result<rmcp::model::ServerResult, rmcp::ServiceError> {
+    client
+        .send_request(rmcp::model::ClientRequest::PingRequest(Default::default()))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn processes_of_a_restarted_server_share_one_record_file() {
+    let mock = StdioMock::new(&github_scenario());
+    for issue in [1, 2] {
+        let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+        call(
+            &client,
+            "get_issue",
+            json!({"owner": "acme", "repo": "api", "issue_number": issue}),
+        )
+        .await;
+        stop(&mut child, client).await;
+    }
+
+    let pids = mock.pids();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1]);
+    let requests = mock.requests();
+    let calls: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "both processes' calls are kept: {requests:#?}"
+    );
+    assert_eq!(
+        calls[0].arguments.as_ref().expect("arguments")["issue_number"],
+        1
+    );
+    assert_eq!(
+        calls[1].arguments.as_ref().expect("arguments")["issue_number"],
+        2
+    );
+    let starts: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.method == START_METHOD)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        starts[0], 0,
+        "each process's records follow its start record"
+    );
+    assert!(
+        requests[starts[1]..]
+            .iter()
+            .any(|r| r.is_call_to("get_issue"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill_ends_the_process_at_once() {
+    let mock = StdioMock::new(&github_scenario());
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 7}),
+    )
+    .await;
+
+    let pid = mock.pids()[0];
+    assert_eq!(Some(pid), child.id());
+    StdioMock::kill(pid);
+    let status = tokio::time::timeout(LIMIT, child.wait())
+        .await
+        .expect("exit")
+        .expect("wait");
+
+    assert!(!status.success(), "{status}");
+    let failed = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new("get_issue")),
+    )
+    .await
+    .expect("the client notices");
+    assert!(failed.is_err(), "a killed server answered: {failed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_server_answers_nothing_but_stays_alive() {
+    let mut scenario = github_scenario();
+    scenario.freeze_after_calls = Some(1);
+    let mock = StdioMock::new(&scenario);
+    // A 2025-era session, because 2026-07-28 has no `ping`.
+    let (mut child, client) = start(&mock, Revision::V2025_11_25).await;
+
+    call(
+        &client,
+        "get_issue",
+        json!({"owner": "acme", "repo": "api", "issue_number": 1}),
+    )
+    .await;
+    let before = ping(&client).await;
+    assert!(before.is_ok(), "answers before the freeze: {before:?}");
+    let frozen = tokio::time::timeout(
+        Duration::from_millis(500),
+        client.call_tool(CallToolRequestParams::new("get_issue")),
+    )
+    .await;
+    let pinged = tokio::time::timeout(Duration::from_millis(500), ping(&client)).await;
+
+    assert!(
+        frozen.is_err(),
+        "the call after the freeze was answered: {frozen:?}"
+    );
+    assert!(
+        pinged.is_err(),
+        "a ping after the freeze was answered: {pinged:?}"
+    );
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "the process exited"
+    );
+    let calls: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].outcome, None);
+    let _ = child.start_kill();
+}
+
+#[test]
+fn args_name_the_scenario_and_the_record() {
+    let mock = StdioMock::new(&github_scenario());
+    let args = mock.args();
+
+    assert_eq!(args[0], "--scenario");
+    assert!(std::path::Path::new(&args[1]).is_file());
+    assert_eq!(args[2], "--record");
+    assert_eq!(std::path::Path::new(&args[3]), mock.record_path());
+    assert_eq!(mock.program(), mock_server_path());
+}

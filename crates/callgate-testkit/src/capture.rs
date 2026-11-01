@@ -55,6 +55,8 @@ pub(crate) struct RecordingTransport<T> {
     on_call: Option<CallHook>,
     /// Answer `server/discover` as a 2025-era server does: method not found.
     legacy_only: bool,
+    /// Stop reading when a call arrives after this many calls.
+    freeze_after_calls: Option<u64>,
 }
 
 impl<T> RecordingTransport<T> {
@@ -67,7 +69,15 @@ impl<T> RecordingTransport<T> {
             calls: 0,
             on_call,
             legacy_only: false,
+            freeze_after_calls: None,
         }
+    }
+
+    /// Makes the transport stop reading for good when a `tools/call` arrives
+    /// after `calls` calls: the server hangs, answering nothing more.
+    pub(crate) fn freeze_after_calls(mut self, calls: Option<u64>) -> Self {
+        self.freeze_after_calls = calls;
+        self
     }
 
     /// Makes the transport answer `server/discover` itself with "method not
@@ -158,6 +168,13 @@ where
             let JsonRpcMessage::Request(request) = &message else {
                 return Some(message);
             };
+            if request.request.method() == "tools/call"
+                && self
+                    .freeze_after_calls
+                    .is_some_and(|limit| self.calls > limit)
+            {
+                std::future::pending::<()>().await;
+            }
             if !self.legacy_only || request.request.method() != "server/discover" {
                 return Some(message);
             }

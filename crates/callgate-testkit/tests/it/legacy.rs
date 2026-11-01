@@ -194,3 +194,31 @@ async fn expire_sessions_without_sessions_ends_none() {
         "2026-07-28 requests have no session"
     );
 }
+
+#[tokio::test]
+async fn a_frozen_server_on_the_pipe_answers_nothing() {
+    let server = MockServer::builder("github")
+        .tools_from_file(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github-tools.json"),
+        )
+        .expect("fixture")
+        .freeze_after_calls(0)
+        .build();
+    let client = server
+        .connect(callgate_testkit::Revision::V2026_07_28)
+        .await
+        .expect("connect");
+
+    let call = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        client.call_tool(CallToolRequestParams::new("get_issue")),
+    )
+    .await;
+
+    assert!(call.is_err(), "answered: {call:?}");
+    assert_eq!(
+        server.recorder().calls().len(),
+        1,
+        "the call is recorded before the freeze"
+    );
+}
