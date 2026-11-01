@@ -117,3 +117,40 @@ fn gat_002_conditions_see_arguments_of_every_json_type() {
         assert!(allows(when, &facts), "{when}");
     }
 }
+
+/// Determinism (CLAUDE.md, gate.md): the same policy and the same call give
+/// the same evaluation, every time. Iterating an object's keys in a
+/// condition must not leak an unstable order into the verdict. A condition
+/// the policy cannot evaluate deterministically may be refused at load
+/// instead; what may not happen is a verdict that changes between calls.
+/// The iteration variables reuse the names of real context variables, so a
+/// check that only looks for unknown variable names does not catch them.
+#[test]
+fn gat_002_conditions_over_object_keys_are_deterministic() {
+    let object: serde_json::Map<String, Value> = ('a'..='h')
+        .enumerate()
+        .map(|(i, key)| (key.to_string(), json!(i)))
+        .collect();
+    let facts = call("crm.update", json!({"m": object}));
+    let conditions = [
+        r#"args.m.map(args, args)[0] == "a""#,
+        r#"args.m.filter(tool, true)[0] == "a""#,
+        r#"args.m.map(run, run).size() == 8 && args.m.map(run, run)[7] == "h""#,
+        r#"args.m.exists(caller, caller == "a" || args.m[caller] / 0 == 1)"#,
+        r#"args.m.all(args, args != "a" && 1 / 0 == 1)"#,
+    ];
+    for when in conditions {
+        for verdict in [Verdict::Allow, Verdict::Ask, Verdict::Deny] {
+            let Ok(policy) = callgate_policy::Policy::new(vec![
+                rule("r", verdict, &["*"], Some(when)),
+                rule("base", Verdict::Allow, &["*"], None),
+            ]) else {
+                continue; // refused at load: deterministic by construction
+            };
+            let first = policy.evaluate(&facts);
+            for _ in 0..256 {
+                assert_eq!(policy.evaluate(&facts), first, "{verdict:?} when {when}");
+            }
+        }
+    }
+}

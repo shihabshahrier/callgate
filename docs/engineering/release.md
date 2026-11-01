@@ -57,6 +57,28 @@ All three registries remove packages that exist only to hold a name. We reserve 
 
 Registry accounts needed before this step: crates.io (GitHub login, verified email), PyPI (account with 2FA), npm (account with 2FA, and the `@shahriar-labs` organization).
 
+### Building and publishing 0.0.1 (owner)
+
+What ships:
+
+| Registry | Packages |
+|---|---|
+| crates.io | `callgate` (the library, with `callgate::config`) and `callgate-cli` (the binary). They are the only crates published; the others have `publish = false` until they have content. |
+| PyPI | `callgate`: maturin `bin` wheels for five targets, plus the sdist. Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
+| npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with the binary. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
+
+Steps:
+
+1. Locally, run `cargo xtask package --check`. It validates versions, READMEs, `cargo package`, the wheel and sdist builds, and `npm pack --dry-run`. It warns while the `LICENSE` file is missing (O1). Add that file before publishing.
+2. Dispatch the `prerelease-build` workflow. It builds every artifact on its own runner, smoke-tests it there, and uploads it. It cannot publish: its token is read-only and it has no secrets.
+3. Download the artifacts: `crates`, `wheel-*`, `sdist`, `binary-*` (platform `.tgz` files) and `npm-callgate`.
+4. Publish, in this order:
+   1. `cargo publish -p callgate -p callgate-cli`, with a one-day token scoped to those crates.
+   2. Upload the wheels and the sdist to PyPI (`uv publish` or `twine upload`).
+   3. `npm publish` for each platform `.tgz`.
+   4. `npm publish` for `callgate-0.0.1.tgz` last, because it depends on the platform packages.
+5. Then set up trusted publishing for later releases, as described above.
+
 ## CI and supply-chain rules
 
 | Rule | Why |
