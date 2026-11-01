@@ -24,6 +24,8 @@ callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
+# Matching every secret pattern in one pass, longest match first (CRD-003).
+aho-corasick = "1.1.5"
 async-trait = "0.1.92"
 # Secret values held zeroized-on-drop, with redacting Debug (CRD-001).
 secrecy = "0.10.3"
