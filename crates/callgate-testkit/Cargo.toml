@@ -8,10 +8,24 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[dependencies]
+axum.workspace = true
+futures-util.workspace = true
+rmcp = { workspace = true, features = [
+    "client",
+    "server",
+    "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-server",
+] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
 rstest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

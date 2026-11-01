@@ -1,17 +1,18 @@
 //! Test kit: instrumented mock MCP servers, scripted fake model and fixtures. Not published.
+//!
+//! - [`MockServer`]: an in-process MCP server with scripted tools that records
+//!   every request, for both protocol generations (2025-11-25 sessions and
+//!   2026-07-28 stateless), over an in-process pipe or Streamable HTTP.
+//! - [`Recorder`]: the request log, with assertions such as
+//!   [`Recorder::assert_called_once_with`] and [`Recorder::assert_never_called`].
 
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
+#![warn(missing_docs)]
 
-    /// Unit layer placeholder (inline `mod tests`, rstest). Replace it with the
-    /// first real unit test in this crate. Tools are addressed as
-    /// `server.tool`, split at the first dot.
-    #[rstest]
-    #[case("github.get_issue", Some(("github", "get_issue")))]
-    #[case("admin.users.list", Some(("admin", "users.list")))]
-    #[case("no_server", None)]
-    fn layer_unit_placeholder(#[case] name: &str, #[case] expected: Option<(&str, &str)>) {
-        assert_eq!(name.split_once('.'), expected);
-    }
-}
+mod capture;
+mod mock;
+mod recorder;
+
+pub use mock::{
+    Client, HttpServer, MockServer, MockServerBuilder, MockTool, Response, Revision, connect_http,
+};
+pub use recorder::{Call, Channel, Outcome, Recorder, Request};
