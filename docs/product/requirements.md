@@ -124,7 +124,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | GAT-002 | Default deny; allow, ask and deny rules matched on tool name patterns and argument conditions | P0 | 1 |
 | GAT-003 | Labels: operators label tools as sources (`untrusted`, `private`) and sinks (`write`, `egress`, `public`, `destructive`), optionally depending on arguments; MCP annotations are used only for servers the operator marks trusted; other unlabeled tools get pessimistic labels | P0 | 2 |
 | GAT-004 | Run taint: a run accumulates the labels of results it has read; rules can test them (for example "untrusted and private seen, now an egress call") | P0 | 2 |
-| GAT-005 | Conversation taint: track whether untrusted output has been returned to the model in this conversation, across runs | P1 | 2 |
+| GAT-005 | Conversation taint: track every source label (`untrusted`, `private`, custom sources) that reached the model in this conversation, across runs and direct calls, persisted in the store | P0 | 2 |
 | GAT-006 | Built-in presets: `read-only`, `ask-on-write`, `no-trifecta` (Rule of Two), `strict` | P0 | 2 |
 | GAT-007 | Budgets and rate limits per run, per user and per tool | P1 | 2 |
 | GAT-008 | `callgate policy test` (fixtures of calls and expected decisions) and `callgate policy explain` (why a decision was made) | P0 | 2 |
@@ -138,7 +138,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - GAT-002: With an empty policy, every call is denied with `no_matching_rule`; property tests show rule order and glob semantics are as documented.
 - GAT-003: An annotation `readOnlyHint: true` on a tool the operator labeled `write` does not change its decision; on an untrusted server, an unlabeled tool annotated `readOnlyHint: true` still gets the pessimistic labels; on a server marked `trust_annotations = true`, the same tool gets no sink labels.
 - GAT-004: The GitHub-leak replay (read untrusted issue, read private file, create public PR) is blocked or sent for approval under `no-trifecta`; the same calls in a run without the untrusted read are allowed.
-- GAT-005: Untrusted output printed in run 1 causes an egress call in run 2 of the same conversation to require approval.
+- GAT-005: Untrusted output printed in run 1 causes an egress call in run 2 of the same conversation to require approval; the same holds in passthrough mode across direct calls; taint survives a callgate restart and is visible to a second replica; a different conversation id is unaffected; taint expires after the configured TTL.
 - GAT-006: Each preset has a fixture suite of at least 30 calls with expected decisions.
 - GAT-007: The 11th call in a run with a limit of 10 fails with `budget_exceeded`.
 - GAT-008: `policy test` exits non-zero on any mismatch; `policy explain` names the matching rule and the labels it used.

@@ -92,7 +92,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Proposed
 
-- **crates.io:** `callgate` (free on 2026-11-01).
+- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, `cargo install callgate-cli`, following `sqlx-cli` and `wasm-bindgen-cli`); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
 - **npm:** `callgate` (free) for the main package; platform packages under the `@shahriar-labs` scope.
 - **PyPI:** `callgate` is likely refused because the existing project `call-gate` normalizes to the same name. Try `callgate` once; otherwise publish as `callgate-mcp`. The import name is `callgate` either way.
 - **Containers:** `ghcr.io/shahriar-labs/callgate`. **Homebrew:** `shahriar-labs/tap/callgate`.
@@ -164,4 +164,4 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Python bindings | pyo3 (abi3-py310), maturin | 0.30, 1.16 | MIT OR Apache-2.0 |
 | Node bindings | napi, @napi-rs/cli | 3.16, 3.10 | MIT |
 
-Every new dependency needs a line in the pull request saying why, and passes `cargo deny` (licenses, advisories, duplicate versions, allowed sources).
+Every new dependency needs a line in the pull request saying why, and passes `cargo deny` (licenses, advisories, duplicate versions, allowed sources). Allowed licences: the ones above plus `Unicode-3.0` (used by `unicode-ident`; permissive). Duplicate versions are denied; each unavoidable duplicate is listed under `skip` in `deny.toml` with its reason.

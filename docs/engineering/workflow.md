@@ -84,7 +84,7 @@ Rules for each step:
 3. **Green.** The builder makes the tests pass with the simplest correct implementation. If a test looks wrong, the builder does not edit it silently: it either asks on the issue or makes a separate commit whose message starts with `test-change:` and explains why; the tester must approve that commit in review.
 4. **Refactor.** Allowed only with every test green.
 5. **Review.** The tester checks that the implementation meets the requirement, not just the tests, and adds tests for gaps found. The architect checks the design, the docs and the threat model.
-6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review and the architect's design review done. Squash merge, message `GAT-004: run taint (#123)`. The owner can review any merged pull request and revert it.
+6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review and the architect's design review done. Squash merge, subject `GAT-004: run taint (#123)`, keeping GitHub's default body so the commits' `Signed-off-by` lines stay in the squash commit (the DCO job checks the pull-request commits). The owner can review any merged pull request and revert it.
 
 The two box sessions run as a pipeline: while the builder implements feature N, the tester writes tests for feature N+1. When a phase's work is merged, the tester runs the phase's end-to-end test (the roadmap gate); once it passes, the architect loads the next phase's queue without waiting.
 

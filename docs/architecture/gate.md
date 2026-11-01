@@ -27,7 +27,15 @@ The gate decides **allow**, **deny** or **ask** for every downstream tool call, 
 | **Verdict** | `allow`, `ask` or `deny` |
 | **Grant** | A temporary, narrow permission created by an approver ("allow `gmail.send` to `@acme.com` for this run") |
 
-Custom labels are allowed (for example `finance`); the built-in presets use only the six above.
+Custom labels are allowed (for example `finance`), and each must be declared as a source or a sink so the gate knows whether it enters taint:
+
+```toml
+[label_kinds]
+sources = ["customer_message", "finance"]   # enter run and conversation taint, appear in tool.sources
+sinks   = ["notify", "bulk"]                # describe what a call does, appear in tool.sinks
+```
+
+A label used in a `[[label]]` entry that is neither built in nor declared here is a configuration error. Declared names follow the label-name grammar and may not redefine a built-in label. The built-in presets use only the six built-in labels; operators add rules for their own.
 
 ## Where labels come from
 
@@ -105,6 +113,8 @@ No clock, randomness or I/O is available in expressions, which keeps decisions d
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
    No matching rule → deny (`no_matching_rule`).
+   Until approvals exist (Phase 1), an ask verdict is enforced as deny (`approval_unavailable`), so
+   policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.
 5. Apply limits (calls per run, budgets). Exceeding a limit → deny (`budget_exceeded`).
@@ -126,11 +136,84 @@ A **deny** returns an error to the script or model that says which rule denied t
 
 Each preset ships with a fixture suite of at least 30 calls and expected verdicts (GAT-006).
 
+### Preset rules (normative)
+
+Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. A preset that allows reads does so explicitly, so default deny still applies to anything no rule matches.
+
+```toml
+# read-only
+[[rule]]
+id      = "read-only/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "read-only/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "deny"
+
+# ask-on-write
+[[rule]]
+id      = "ask-on-write/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "ask-on-write/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "ask"
+
+# no-trifecta: everything is allowed except the lethal trifecta and destructive calls
+[[rule]]
+id      = "no-trifecta/base"
+tools   = ["*"]
+verdict = "allow"
+[[rule]]
+id      = "no-trifecta/exfiltration"
+tools   = ["*"]
+when    = 'seen("untrusted") && (seen("private") || "private" in tool.sources) && ("egress" in tool.sinks || "public" in tool.sinks)'
+verdict = "ask"
+reason  = "This conversation has read untrusted content and private data, and this call sends data out."
+[[rule]]
+id      = "no-trifecta/destructive"
+tools   = ["*"]
+when    = '"destructive" in tool.sinks'
+verdict = "ask"
+
+# strict
+[[rule]]
+id      = "strict/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "strict/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "ask"
+[[rule]]
+id      = "strict/destructive"
+tools   = ["*"]
+when    = '"destructive" in tool.sinks'
+verdict = "deny"
+[[rule]]
+id      = "strict/exfiltration"
+tools   = ["*"]
+when    = 'seen("untrusted") && ("egress" in tool.sinks || "public" in tool.sinks)'
+verdict = "deny"
+```
+
+`no-trifecta` therefore allows plain writes and egress outside the trifecta: replying to the customer whose message the agent just read is allowed until the conversation has also read private data. Operators narrow it with their own `ask` and `deny` rules (for example "ask for messages to anyone other than the conversation's own customer").
+
 ## Taint tracking
 
 - **Run taint** (GAT-004) grows when the host receives a result: the tool's source labels are added. It never shrinks within a run.
-- **Conversation taint** (GAT-005) grows when a run returns output to the model: the run's taint at that point is added to the conversation. This covers the case where untrusted text printed by run 1 steers the script of run 2.
-- The conversation id comes from the client (`_meta` field or HTTP header) when available; otherwise callgate mints one and returns it with the first result, and the meta-tools accept it back.
+- **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
+- **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
+- The conversation id comes from the client: `_meta["io.callgate/conversation"]` on each request, or the `Callgate-Conversation` HTTP header. Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
+- Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`).
 - Taint is coarse on purpose for v0.1. Finer options are later features: opaque handles that keep untrusted values on the host (GAT-010) and value-level provenance inside the interpreter (GAT-011).
 
 ## Plan preview
