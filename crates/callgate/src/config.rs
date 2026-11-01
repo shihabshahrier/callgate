@@ -494,7 +494,24 @@ impl Checker<'_> {
                 ),
                 Some(add) => {
                     let what = format!("`add` in {ctx}");
-                    self.non_empty(add, &what, "name at least one label");
+                    // `add = []` without `when` says "these tools have no labels";
+                    // a conditional entry must add something (#10, third addendum).
+                    if table.contains_key("when")
+                        && add.get_ref().as_array().is_some_and(|a| a.is_empty())
+                    {
+                        self.error(
+                            Some(add.span()),
+                            format!(
+                                "{what} is empty, but an entry with `when` must add at least \
+                                 one label"
+                            ),
+                            Some(
+                                "name the labels the condition adds, or leave out `when` to \
+                                 say these tools have no labels"
+                                    .into(),
+                            ),
+                        );
+                    }
                     for (label, span) in self.label_names(add, &what) {
                         if !BUILT_IN_LABELS.contains(&label.as_str()) && !declared.contains(&label)
                         {
