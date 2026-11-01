@@ -24,7 +24,11 @@ confidence-threshold = 0.93
 unused-allowed-license = "allow"
 
 [bans]
-multiple-versions = "warn"
+# Two versions of one crate must be a visible decision (decisions.md, crate stack):
+# list each unavoidable duplicate under `skip` with the reason, for example
+#   { crate = "syn@2", reason = "rmcp's macros still use syn 2; our other deps use syn 3" },
+multiple-versions = "deny"
+skip = []
 wildcards = "deny"
 
 [sources]
