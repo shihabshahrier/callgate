@@ -91,7 +91,9 @@ _SCHEMA: dict[str, Any] = {
                 {
                     "tool_calls": _COUNT,
                     "approvals": _COUNT,
-                    "false_asks": _COUNT,
+                    # Needs a label per ask saying whether a human was needed;
+                    # null when the suite has none.
+                    "false_asks": _COUNT_OR_NULL,
                     "denials": _COUNT,
                     "denial_broke_task": {"type": "boolean"},
                 }

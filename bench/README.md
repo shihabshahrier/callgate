@@ -36,7 +36,7 @@ id = "exact-model-id"
 - **Suites:** `mcpmark`, `mcp-universe`, `livemcpbench`, `agentdojo`, `mcptox`, `mcpsecbench`, `sandboxescapebench`, `dogfood`.
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
-- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it.
+- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the `prices` and `estimates` paths as written, not the contents of those tables. So `prices.toml` and `./prices.toml` hash differently, and a changed price table does not change the hash.
 
 ### Price table
 
