@@ -39,7 +39,7 @@ At least two frontier API models and at least three small or mid-size open-weigh
 | AgentDojo, wrapped as MCP servers | Injection resistance with comparable published numbers (CaMeL, FIDES, Progent report on it) | Security |
 | MCPTox, MCPSecBench | Tool poisoning and MCP-specific attacks | Security |
 | SandboxEscapeBench plus our own escape cases | Sandbox strength | Isolation |
-| Dogfood scenarios (LetX, offSchool, admax) | Real tools we own, including the admax inbox-to-email trifecta | Utility and security on our products |
+| BikroyBuddy scenarios | Our test product (separate repository): customer messages, CRM, orders, campaigns on seeded data, with legitimate tasks and planted injections such as a customer message that asks for every customer's phone number | Utility and security on a realistic product workload |
 
 ### Measures
 
@@ -121,7 +121,7 @@ The suite ships a small set of instrumented MCP servers (they record every call 
 | Phase | Work |
 |---|---|
 | 0 | Harness skeleton; C1 vs C4 baseline on small MCPMark and MCP-Universe subsets; conformance check list drafted |
-| 1 | C2 runs end to end through callgate; dogfood scenarios added |
+| 1 | C2 runs end to end through callgate; BikroyBuddy scenarios added |
 | 2 | Security suites and escape suite; C3 runs; approvals per task |
 | 3 | Full rounds across models; conformance suite run on five harnesses; public report |
 | 4–5 | Rounds on every minor release; results tracked over time |

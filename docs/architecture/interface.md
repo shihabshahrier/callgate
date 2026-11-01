@@ -106,9 +106,9 @@ env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the sec
 url      = "https://mcp.linear.app/mcp"
 auth     = "oauth"                                       # per-user tokens (CRD-004)
 
-[server.admax]
-url               = "https://admax.example/mcp"
-auth              = "secret:admax-ops"
+[server.shop]                                            # BikroyBuddy's tools
+url               = "https://bikroybuddy.example/mcp"
+auth              = "secret:bikroybuddy-agent"
 trust_annotations = false
 
 [expose]
@@ -120,12 +120,27 @@ language = "python"
 tier     = "auto"          # auto | 0 | 1 | 2
 limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
 
-[label]                    # tool pattern → labels
-"github.get_issue"           = ["untrusted"]
-"github.create_pull_request" = ["write", "public"]
-"admax.ops_inbox"            = ["untrusted", "private"]
-"admax.ops_email_send"       = ["egress"]
-"admax.ops_close_account"    = ["write", "destructive"]
+# Operator labels (gate.md). An entry without `when` sets a tool's labels;
+# an entry with `when` adds labels when the condition holds.
+[[label]]
+tools = ["github.get_issue", "shop.inbox_read_conversation"]
+add   = ["untrusted"]
+
+[[label]]
+tools = ["github.create_pull_request"]
+add   = ["write", "public"]
+
+[[label]]
+tools = ["shop.crm_get_customer", "shop.orders_list"]
+add   = ["private"]
+
+[[label]]
+tools = ["shop.inbox_send_reply", "shop.campaign_send"]
+add   = ["egress"]
+
+[[label]]
+tools = ["shop.orders_refund"]
+add   = ["write", "destructive"]
 
 [policy]
 presets = ["no-trifecta"]

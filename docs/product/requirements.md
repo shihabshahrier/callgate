@@ -219,7 +219,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 
 **Acceptance criteria**
 
-- TYP-001/002: Snapshot tests of generated stubs for 30 real-world tool schemas (GitHub, Linear, Slack, filesystem, LetX, offSchool, admax).
+- TYP-001/002: Snapshot tests of generated stubs for 30 real-world tool schemas (GitHub, Linear, Slack, filesystem, BikroyBuddy).
 - TYP-003: A text result containing JSON is returned to the script as a parsed object; an `isError` result raises `ToolError` with the server's message.
 - TYP-004: After three differently shaped results, the observed type marks fields present in all samples as required and others optional; benchmark shows first-try script success improves over untyped stubs.
 
