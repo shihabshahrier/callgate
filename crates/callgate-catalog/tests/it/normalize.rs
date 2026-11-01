@@ -112,12 +112,35 @@ fn typ_003_tool_error_message_is_bounded() {
         panic!("an error result is a ToolError");
     };
 
+    // #39: 2,000 characters of the server's message, then a truncation
+    // marker (whose wording is the builder's; it gets a little room).
+    let kept = message.chars().take_while(|&c| c == 'x').count();
+    assert_eq!(kept, 2_000, "{} characters of the message were kept", kept);
     assert!(
-        message.chars().count() <= 2_001,
-        "{} characters",
+        message.chars().count() <= 2_000 + 40,
+        "{} characters in all",
         message.chars().count()
     );
-    assert!(message.starts_with("xxxx"));
+    assert!(
+        message.chars().count() > 2_000,
+        "no truncation marker: the cut is silent"
+    );
+}
+
+#[test]
+fn typ_003_a_short_tool_error_message_has_no_marker() {
+    let exact = "y".repeat(2_000);
+    let Normalized::ToolError { message } = normalize(
+        &result(json!({"content": [text(&exact)], "isError": true})),
+        None,
+    ) else {
+        panic!("an error result is a ToolError");
+    };
+
+    assert_eq!(
+        message, exact,
+        "a message of exactly 2,000 characters is kept whole"
+    );
 }
 
 #[test]
