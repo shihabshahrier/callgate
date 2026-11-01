@@ -455,6 +455,43 @@ const FUNCTIONS: &[&str] = &[
     "dyn",
 ];
 
+/// Whether the expression has a comprehension anywhere. The macros (`exists`,
+/// `all`, `exists_one`, `map`, `filter`) expand into one, whatever their
+/// iteration variable is called. Walks with an explicit stack.
+fn contains_comprehension(root: &cel::IdedExpr) -> bool {
+    use cel::common::ast::{EntryExpr, Expr};
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.expr {
+            Expr::Comprehension(_) => return true,
+            Expr::Call(call) => {
+                stack.extend(call.target.as_deref());
+                stack.extend(call.args.iter());
+            }
+            Expr::List(list) => stack.extend(list.elements.iter()),
+            Expr::Map(map) => {
+                for entry in &map.entries {
+                    match &entry.expr {
+                        EntryExpr::MapEntry(e) => stack.extend([&e.key, &e.value]),
+                        EntryExpr::StructField(f) => stack.push(&f.value),
+                    }
+                }
+            }
+            Expr::Struct(structure) => {
+                for entry in &structure.entries {
+                    match &entry.expr {
+                        EntryExpr::MapEntry(e) => stack.extend([&e.key, &e.value]),
+                        EntryExpr::StructField(f) => stack.push(&f.value),
+                    }
+                }
+            }
+            Expr::Select(select) => stack.push(&select.operand),
+            Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
+        }
+    }
+    false
+}
+
 /// CEL's operators, as the parser names them.
 fn is_operator(name: &str) -> bool {
     name.starts_with('_') || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
@@ -463,6 +500,13 @@ fn is_operator(name: &str) -> bool {
 fn compile_condition(source: &str) -> Result<Program, String> {
     let program =
         Program::compile(source).map_err(|e| format!("invalid condition `{source}`: {e}"))?;
+    if contains_comprehension(program.expression()) {
+        return Err(format!(
+            "condition `{source}` uses a comprehension (`exists`, `all`, `exists_one`, `map` or \
+             `filter`), which policies cannot use yet: CEL maps iterate in a random order, so \
+             decisions would not be deterministic"
+        ));
+    }
     let references = program.references();
     let mut variables = references.variables();
     variables.sort_unstable();
@@ -514,7 +558,11 @@ fn call_context(call: &CallFacts) -> Option<Context<'static, 'static>> {
     tool.insert("sources", list(&call.sources));
     tool.insert("sinks", list(&call.sinks));
     let mut run: HashMap<&str, cel::Value> = HashMap::new();
-    run.insert("calls", cel::Value::UInt(call.run_calls));
+    // `int`, as gate.md's expression table says.
+    run.insert(
+        "calls",
+        cel::Value::Int(i64::try_from(call.run_calls).unwrap_or(i64::MAX)),
+    );
 
     let mut context = Context::with_env(Arc::clone(environment()));
     context.add_variable_from_value("args", args);
@@ -567,6 +615,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gat_002_run_calls_is_an_int() {
+        // Negation is defined for int, not uint: on a uint the condition errors
+        // and the allow rule fails closed.
+        let policy = Policy::new(vec![Rule::new("r", Verdict::Allow).when("-run.calls < 0")])
+            .expect("valid");
+        let evaluation =
+            policy.evaluate(&CallFacts::new("a.b", serde_json::json!({})).run_calls(3));
+        assert_eq!(evaluation.verdict, Verdict::Allow);
+    }
+
+    #[test]
     fn gat_002_glob_is_whole_part_and_backtracks() {
         for (pattern, text, expected) in [
             ("*", "", true),
@@ -613,8 +672,18 @@ mod tests {
 
     #[test]
     fn gat_002_comprehensions_are_rejected_with_a_clear_message() {
-        let error = compile_condition(r#"args.tags.exists(t, t == "bug")"#).unwrap_err();
-        assert!(error.contains("comprehensions"), "{error}");
+        for source in [
+            r#"args.tags.exists(t, t == "bug")"#,
+            // Named after context variables, which the variable lint allows.
+            r#"args.tags.exists(args, args == "bug")"#,
+            r#"args.m.map(args, args)[0] == "a""#,
+            r#"[1, 2].all(run, run > 0) && true"#,
+            r#"{"k": args.m.filter(tool, tool == "x")}.size() > 0"#,
+        ] {
+            let error = compile_condition(source).unwrap_err();
+            assert!(error.contains("comprehension"), "{source}: {error}");
+        }
+        assert!(compile_condition("has(args.repo) && size(args.tags) > 0").is_ok());
     }
 
     /// Not a budget test (those are criterion benchmarks): a rough guard that
