@@ -35,6 +35,8 @@ skip = [
     { crate = "syn@2", reason = "rstest_macros 0.28 and tracing-attributes 0.1.31 have no syn 3 release yet" },
 ]
 wildcards = "deny"
+# Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

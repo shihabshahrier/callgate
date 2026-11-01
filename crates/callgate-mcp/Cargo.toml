@@ -10,5 +10,16 @@ rust-version.workspace = true
 [dependencies]
 callgate-gate.workspace = true
 
+[dev-dependencies]
+# Path only, no version: cargo strips such dev-dependencies when publishing,
+# and the test kit is never published.
+callgate-testkit = { path = "../callgate-testkit" }
+callgate-policy.workspace = true
+rmcp = { workspace = true, features = ["client", "server"] }
+rstest.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+trybuild.workspace = true
+
 [lints]
 workspace = true

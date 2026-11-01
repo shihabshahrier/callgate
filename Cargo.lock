@@ -325,6 +325,13 @@ name = "callgate-mcp"
 version = "0.0.0"
 dependencies = [
  "callgate-gate",
+ "callgate-policy",
+ "callgate-testkit",
+ "rmcp",
+ "rstest",
+ "serde_json",
+ "tokio",
+ "trybuild",
 ]
 
 [[package]]
