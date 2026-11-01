@@ -106,9 +106,18 @@ pub struct Diagnostic {
     pub hint: Option<String>,
 }
 
-/// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of `path`, so an endless or
-/// huge input (for example `/dev/zero`) is refused without reading it whole.
+/// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of the regular file `path`.
+///
+/// Anything else is refused before it is opened: opening a named pipe that
+/// nobody writes to blocks forever, and a device such as `/dev/zero` never
+/// ends. The bound also covers a file that grows while it is read.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file (a directory, pipe or device)",
+        ));
+    }
     let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
