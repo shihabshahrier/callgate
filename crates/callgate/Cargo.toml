@@ -1,0 +1,18 @@
+[package]
+name = "callgate"
+description = "callgate: code mode with one gate for every MCP tool call."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+callgate-catalog.workspace = true
+callgate-exec.workspace = true
+callgate-journal.workspace = true
+callgate-mcp.workspace = true
+callgate-secrets.workspace = true
+
+[lints]
+workspace = true
