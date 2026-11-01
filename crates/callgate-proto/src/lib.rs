@@ -58,7 +58,6 @@ pub enum WorkerMessage {
         /// The tool, as `server.tool`.
         tool: String,
         /// The call's arguments (a JSON object).
-        #[serde(deserialize_with = "strict::object")]
         arguments: Map<String, Value>,
         /// Where in the script the call is.
         position: Position,
@@ -83,7 +82,6 @@ pub enum WorkerMessage {
         /// Everything the script printed.
         output: String,
         /// The script's final value.
-        #[serde(deserialize_with = "strict::value")]
         value: Value,
         /// Interpreter statistics.
         stats: Stats,
@@ -223,7 +221,7 @@ pub enum FailureKind {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CallOutcome {
     /// The tool's result.
-    Value(#[serde(deserialize_with = "strict::value")] Value),
+    Value(Value),
     /// No result; the script sees an exception.
     Error {
         /// Why there is no result.
@@ -462,6 +460,7 @@ fn parse<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ProtocolError> {
         reason: "the payload is not UTF-8".into(),
     })?;
     check_nesting(payload)?;
+    check_duplicate_keys(payload)?;
     let mut values = serde_json::Deserializer::from_slice(payload).into_iter::<T>();
     let message = match values.next() {
         Some(message) => message.map_err(malformed)?,
@@ -602,31 +601,25 @@ mod base64_bytes {
     }
 }
 
-/// JSON values that, unlike `serde_json::Value`, refuse duplicate object keys
-/// (the last one would otherwise win silently) and non-finite numbers.
+/// Refuses an object with the same key twice, anywhere in the payload:
+/// `serde_json::Value` would keep the last one silently. A pass of its own
+/// that looks only at keys, so the values themselves are decoded by serde_json
+/// (which keeps working whether or not its `arbitrary_precision` is enabled).
+fn check_duplicate_keys(payload: &[u8]) -> Result<(), ProtocolError> {
+    use serde::de::DeserializeSeed as _;
+    let mut deserializer = serde_json::Deserializer::from_slice(payload);
+    strict::NoDuplicateKeys
+        .deserialize(&mut deserializer)
+        .map_err(malformed)
+}
+
 mod strict {
+    use std::collections::HashSet;
     use std::fmt;
 
     use serde::de::{
         self, Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
     };
-    use serde_json::{Map, Number, Value};
-
-    pub fn value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-        deserializer.deserialize_any(ValueVisitor)
-    }
-
-    pub fn object<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Map<String, Value>, D::Error> {
-        match deserializer.deserialize_any(ValueVisitor)? {
-            Value::Object(map) => Ok(map),
-            other => Err(de::Error::invalid_type(
-                unexpected(&other),
-                &"a JSON object",
-            )),
-        }
-    }
 
     /// An `Option` that must be present (as `null` or a value), not omitted.
     pub fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -635,93 +628,66 @@ mod strict {
         Option::<T>::deserialize(deserializer)
     }
 
-    fn unexpected(value: &Value) -> de::Unexpected<'static> {
-        match value {
-            Value::Null => de::Unexpected::Unit,
-            Value::Bool(b) => de::Unexpected::Bool(*b),
-            Value::Number(_) => de::Unexpected::Other("number"),
-            Value::String(_) => de::Unexpected::Other("string"),
-            Value::Array(_) => de::Unexpected::Seq,
-            Value::Object(_) => de::Unexpected::Map,
-        }
-    }
+    /// Walks a JSON value and fails on the first object with a repeated key.
+    /// Nesting is already bounded by `check_nesting`, so the recursion is too.
+    pub struct NoDuplicateKeys;
 
-    struct ValueVisitor;
+    impl<'de> DeserializeSeed<'de> for NoDuplicateKeys {
+        type Value = ();
 
-    impl<'de> DeserializeSeed<'de> for ValueVisitor {
-        type Value = Value;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
             deserializer.deserialize_any(self)
         }
     }
 
-    impl<'de> Visitor<'de> for ValueVisitor {
-        type Value = Value;
+    impl<'de> Visitor<'de> for NoDuplicateKeys {
+        type Value = ();
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a JSON value")
         }
 
-        fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-            Ok(Value::Bool(v))
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-            Ok(Value::Number(v.into()))
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-            Ok(Value::Number(v.into()))
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-            Number::from_f64(v)
-                .map(Value::Number)
-                .ok_or_else(|| E::custom("a number that is not finite"))
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-            Ok(Value::String(v.to_owned()))
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_string<E>(self, v: String) -> Result<Value, E> {
-            Ok(Value::String(v))
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
         }
 
-        fn visit_unit<E>(self) -> Result<Value, E> {
-            Ok(Value::Null)
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while seq.next_element_seed(NoDuplicateKeys)?.is_some() {}
+            Ok(())
         }
 
-        fn visit_none<E>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-            let mut items = Vec::new();
-            while let Some(item) = seq.next_element_seed(ValueVisitor)? {
-                items.push(item);
-            }
-            Ok(Value::Array(items))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-            let mut object = Map::new();
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut keys = HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                if object.contains_key(&key) {
+                if !keys.insert(key.clone()) {
                     return Err(de::Error::custom(format_args!(
                         "duplicate key `{}`",
                         key.chars().take(64).collect::<String>()
                     )));
                 }
-                let value = map.next_value_seed(ValueVisitor)?;
-                object.insert(key, value);
+                map.next_value_seed(NoDuplicateKeys)?;
             }
-            Ok(Value::Object(object))
+            Ok(())
         }
     }
 }
