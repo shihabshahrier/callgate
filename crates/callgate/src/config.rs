@@ -84,14 +84,18 @@ const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
+    /// Downstream servers in `[server.*]`.
     pub servers: usize,
+    /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
 }
 
 /// A 1-based line and column (in characters) in the config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
+    /// Line number, from 1.
     pub line: usize,
+    /// Column in characters, from 1.
     pub column: usize,
 }
 
@@ -102,7 +106,9 @@ pub struct Diagnostic {
     pub file: Option<PathBuf>,
     /// Where the problem is; `None` when it concerns the whole file.
     pub position: Option<Position>,
+    /// What is wrong, naming the key and, where it is not a credential, the value.
     pub message: String,
+    /// How to fix it, when there is a likely fix.
     pub hint: Option<String>,
 }
 
