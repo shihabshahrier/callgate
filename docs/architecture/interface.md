@@ -167,9 +167,9 @@ version = 1
 include = ["labels/shop.toml", "policy/shop.toml"]
 ```
 
-- `include` is a top-level list of paths, allowed only in the main file (included files cannot include others). Relative paths resolve against the directory of the main file.
+- `include` is a top-level list of paths, allowed only in the main file (included files cannot include others). Relative paths resolve against the directory of the main file; absolute paths and `..` are allowed, because the config is operator-controlled (threat model I4).
 - An included file may contain only `[[label]]`, `[label_kinds]` and `[[rule]]`. Anything else (including `version`) is an error that names the file.
-- Entries are merged in include order after the main file's own entries. Rule ids must be unique across all files; a label name declared in `[label_kinds]` twice, or a tool given two operator label sets without `when`, is an error.
+- Entries are merged in include order after the main file's own entries. Rule ids must be unique across all files; a label name declared in `[label_kinds]` twice, or the same tool pattern given two operator label sets without `when`, is an error.
 - Limits: at most 32 included files, each at most 1 MiB; the same file twice, a missing file or a non-UTF-8 file is an error. Every error names the file, line and column.
 - The policy hash recorded with each decision covers the merged content, so a change in any included file changes the hash.
 

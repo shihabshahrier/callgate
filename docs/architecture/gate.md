@@ -37,6 +37,8 @@ sinks   = ["notify", "bulk"]                # describe what a call does, appear 
 
 A label used in a `[[label]]` entry that is neither built in nor declared here is a configuration error.
 
+When several `when`-less entries match one tool through different patterns, the most specific wins: an exact name (no `*`) beats any wildcard pattern, then the pattern with more literal characters wins; a tie is a configuration error reported when the catalog loads (and by `callgate doctor`). This lets `github.*` set defaults and `github.get_issue` override them.
+
 An entry without `when` sets the tool's operator labels, and `add = []` is allowed there: it states that the tool has no labels, overriding annotations and the pessimistic default (use it for reads the operator has checked). An entry with `when` adds labels and must name at least one. Declared names follow the label-name grammar and may not redefine a built-in label. The built-in presets use only the six built-in labels; operators add rules for their own.
 
 ## Where labels come from
@@ -91,7 +93,7 @@ verdict  = "deny"
 [limits]
 calls_per_run    = 100
 denials_per_run  = 3               # APP-008
-denials_per_conversation = 5       # APP-008, direct calls
+denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 ```
 
 ### Expression context
