@@ -4,11 +4,14 @@
 name: ci
 
 on:
+  # Draft pull requests do not run CI (the box runs the same checks locally);
+  # CI runs when a PR is opened ready, marked ready, or pushed to while ready.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  schedule:
-    - cron: "17 3 * * *" # nightly, 03:17 UTC
+  # No nightly schedule while the repository is private: Actions minutes are
+  # limited. macOS and Windows run only when dispatched by hand.
   workflow_dispatch:
 
 permissions: {}
@@ -25,6 +28,7 @@ env:
 
 jobs:
   fmt:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: fmt
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -39,6 +43,7 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -57,12 +62,13 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: test (${{ matrix.os }})
     # macOS and Windows only on main and nightly while the repository is private.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'schedule') && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -111,6 +117,7 @@ jobs:
           retention-days: 14
 
   deny:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: cargo-deny
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -129,6 +136,7 @@ jobs:
       - run: cargo deny --locked check
 
   bench:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: bench
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -154,6 +162,7 @@ jobs:
         run: uvx ruff@0.14.0 check bench
 
   zizmor:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: zizmor
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -173,7 +182,7 @@ jobs:
   dco:
     name: dco
     # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+    if: (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -197,7 +206,7 @@ jobs:
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
     name: changelog
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

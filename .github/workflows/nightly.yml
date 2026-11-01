@@ -3,8 +3,8 @@
 name: nightly
 
 on:
-  schedule:
-    - cron: "41 2 * * *" # 02:41 UTC, before the ci workflow's nightly run
+  # Scheduled runs are paused while the repository is private (Actions minutes);
+  # the dev box runs the fuzz targets nightly instead. Run by hand when needed.
   workflow_dispatch:
 
 permissions: {}

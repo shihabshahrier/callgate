@@ -105,13 +105,19 @@ debug = false
 
 ## CI pipelines
 
-The repository is private until launch, so runner minutes cost money (Linux x64 $0.006/min, macOS $0.062/min). Until launch: Linux on every pull request; macOS and Windows on merges to `main` and nightly. After the repository is public, standard runners are free and every pull request runs the full matrix.
+The repository is private until launch, so Actions minutes are limited (the free plan's quota counts macOS minutes 10× and Windows 2×, and every job is rounded up to a whole minute). The quota ran out on 2026-11-02, so until launch:
+
+- `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only.
+- macOS and Windows test runs, the packaging build and the fuzz workflow run only when dispatched by hand.
+- The dev box runs the same checks locally (`cargo xtask ci`), nightly fuzzing and the macOS-independent heavy suites; a pull request's evidence of green checks may be a `cargo xtask ci` run on the box, posted on the pull request with its commit, when GitHub Actions cannot run.
+
+After the repository is public, standard runners are free and every pull request runs the full matrix again.
 
 | Pipeline | Trigger | Jobs |
 |---|---|---|
 | `ci` | Pull request, push to `main` | fmt, clippy (`-D warnings`), nextest (unit, property, integration, e2e, red team), doctests, `cargo insta test --check`, cargo-deny, zizmor, MCP conformance (both revisions), mutants `--in-diff` on policy and gate |
-| `ci-platforms` | Push to `main`, nightly | macOS arm64 and Windows x64 test runs, macOS red team |
-| `nightly` | Schedule | Fuzz targets (30 min each), full mutation run (weekly), coverage, performance benchmarks against budgets |
+| `ci` (dispatched) | Manual dispatch | The same jobs plus macOS arm64 and Windows x64 test runs |
+| `nightly` | Manual dispatch while private (the box runs it on a schedule) | Fuzz targets (30 min each), full mutation run (weekly), coverage, performance benchmarks against budgets |
 | `release` | Manual dispatch | See [release.md](release.md) |
 
 All workflow actions are pinned by commit SHA, workflows default to `permissions: {}`, and no workflow uses `pull_request_target` or `workflow_run` (see [release.md](release.md#ci-and-supply-chain-rules)).
