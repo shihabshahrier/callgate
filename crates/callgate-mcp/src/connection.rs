@@ -17,6 +17,8 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
+use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
+
 use crate::error::{DispatchError, bounded, init_error, unavailable};
 use crate::server::{ServerConfig, Transport};
 
@@ -139,18 +141,24 @@ impl Server {
     }
 
     /// Waits for a concurrency slot, then for the server to be running.
-    pub(crate) async fn lease(&self) -> Result<Lease<'_>, DispatchError> {
+    pub(crate) async fn lease(
+        &self,
+        secrets: Option<&dyn SecretStore>,
+    ) -> Result<Lease<'_>, DispatchError> {
         let slot = self
             .slots
             .acquire()
             .await
             .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
-        let peer = self.peer().await?;
+        let peer = self.peer(secrets).await?;
         Ok(Lease { peer, _slot: slot })
     }
 
     /// A handle for requests, starting the server first if it is not running.
-    async fn peer(&self) -> Result<Peer<RoleClient>, DispatchError> {
+    async fn peer(
+        &self,
+        secrets: Option<&dyn SecretStore>,
+    ) -> Result<Peer<RoleClient>, DispatchError> {
         let mut state = self.state.lock().await;
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
@@ -172,7 +180,7 @@ impl Server {
         // handshake must not hold this caller, or the callers queued behind
         // it on the state lock, for longer.
         let limit = self.config.timeout;
-        let started = match tokio::time::timeout(limit, connect(&self.config)).await {
+        let started = match tokio::time::timeout(limit, connect(&self.config, secrets)).await {
             Ok(started) => started,
             Err(_) => Err(DispatchError::new(
                 "timeout",
@@ -331,7 +339,11 @@ async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
 }
 
 /// Starts `config`'s server and sets up the MCP lifecycle.
-async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
+/// `secret:` references are resolved here, in this process only (#16).
+async fn connect(
+    config: &ServerConfig,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<Client, DispatchError> {
     let name = config.name.as_str();
     let started = match &config.transport {
         Transport::Stdio { command, args, env } => {
@@ -340,8 +352,18 @@ async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
                 .args(args)
                 .env_clear()
                 .envs(inherited_env())
-                .envs(env.iter().map(|(key, value)| (key, value)))
                 .kill_on_drop(true);
+            for (key, value) in env {
+                match value.strip_prefix(SECRET_PREFIX) {
+                    Some(reference) => {
+                        let secret = resolve(name, reference, secrets).await?;
+                        process.env(key, secret.expose_secret());
+                    }
+                    None => {
+                        process.env(key, value);
+                    }
+                }
+            }
             let transport = TokioChildProcess::new(process).map_err(|error| {
                 unavailable(
                     name,
@@ -352,10 +374,13 @@ async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
-        Transport::Http { url } => {
-            let transport = StreamableHttpClientTransport::from_config(
-                StreamableHttpClientTransportConfig::with_uri(url.as_str()),
-            );
+        Transport::Http { url, auth } => {
+            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
+                let token = resolve(name, reference, secrets).await?;
+                transport_config = transport_config.auth_header(token.expose_secret().to_owned());
+            }
+            let transport = StreamableHttpClientTransport::from_config(transport_config);
             client_config()
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
@@ -395,5 +420,41 @@ fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {
     INHERITED_ENV.iter().filter_map(|&name| {
         let value = std::env::var_os(name)?;
         (!value.as_encoded_bytes().starts_with(b"()")).then_some((name, value))
+    })
+}
+
+/// The prefix of a reference to a secret in a server setting.
+pub(crate) const SECRET_PREFIX: &str = "secret:";
+
+/// The value of secret `reference` from `secrets`. The error names the secret
+/// and the store's backend, never a value; its code is the store's
+/// (`secret_missing`, `value_too_short`, ...).
+async fn resolve(
+    server: &str,
+    reference: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<SecretString, DispatchError> {
+    let Some(store) = secrets else {
+        return Err(DispatchError::new(
+            "secret_missing",
+            Some(server),
+            format!(
+                "it needs secret `{reference}`, and no secret store is configured to resolve it"
+            ),
+        ));
+    };
+    let name = SecretName::parse(reference).map_err(|error| {
+        DispatchError::new(
+            "invalid_config",
+            Some(server),
+            format!("`secret:{reference}`: {error}"),
+        )
+    })?;
+    store.get(&name, None).await.map_err(|error| {
+        DispatchError::new(
+            error.code(),
+            Some(server),
+            format!("it needs a secret that is not available: {error}"),
+        )
     })
 }

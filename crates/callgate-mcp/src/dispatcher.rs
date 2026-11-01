@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use callgate_gate::{Call, Permit, args_hash};
+use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams, Tool,
 };
@@ -16,6 +17,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Server};
 use crate::error::{DispatchError, service_error, timed_out};
 use crate::server::{ServerConfig, Transport, is_server_name};
@@ -43,6 +45,8 @@ pub struct Dispatcher {
 }
 
 struct Inner {
+    /// Where `secret:<name>` references in server settings are resolved.
+    secrets: std::sync::RwLock<Option<Arc<dyn SecretStore>>>,
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
@@ -62,8 +66,9 @@ impl Dispatcher {
     /// A dispatcher for `servers`. Starts nothing. Refuses (`invalid_config`)
     /// a server name that is not letters, digits, `_` and `-`, a name used
     /// twice, an HTTP URL that is not `http://` or `https://`, an empty
-    /// command, `args` or `env` on an HTTP server, a zero timeout, and a
-    /// concurrency of zero.
+    /// command, `args` or `env` on an HTTP server, `auth` on a stdio one, an
+    /// `auth` that is not `secret:<name>`, a `secret:` reference whose name is
+    /// not a valid secret name, a zero timeout, and a concurrency of zero.
     pub fn new(servers: Vec<ServerConfig>) -> Result<Self, DispatchError> {
         let mut map = HashMap::with_capacity(servers.len());
         for config in servers {
@@ -78,8 +83,21 @@ impl Dispatcher {
                 servers: map,
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
+                secrets: std::sync::RwLock::new(None),
             }),
         })
+    }
+
+    /// The store that resolves `secret:<name>` references in servers' `env`
+    /// and `auth` (CRD-001), when a server starts. Without one, a server with
+    /// such a reference fails to start.
+    pub fn with_secrets(self, store: Arc<dyn SecretStore>) -> Self {
+        *self
+            .inner
+            .secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        self
     }
 
     /// How often started stdio servers are health-checked (default 30 s, at
@@ -221,7 +239,13 @@ impl Dispatcher {
         &self,
         server: &'s Server,
     ) -> Result<crate::connection::Lease<'s>, DispatchError> {
-        let lease = server.lease().await?;
+        let secrets = self
+            .inner
+            .secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let lease = server.lease(secrets.as_deref()).await?;
         self.start_health_checks();
         Ok(lease)
     }
@@ -291,11 +315,44 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
             "a server name uses letters, digits, `_` and `-`",
         ));
     }
-    if let Some(setting) = config.stdio_only_setting {
+    if let Some(setting) = config.misplaced_setting {
+        let applies = if setting == "auth" {
+            "HTTP servers, and this is a stdio server (give it the secret through `env`)"
+        } else {
+            "stdio servers, and this is an HTTP server"
+        };
         return Err(invalid_config(
             name,
-            format!("`{setting}` applies to stdio servers, and this is an HTTP server"),
+            format!("`{setting}` applies to {applies}"),
         ));
+    }
+    let references = match &config.transport {
+        Transport::Stdio { env, .. } => env
+            .iter()
+            .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
+            .collect::<Vec<_>>(),
+        Transport::Http { auth, .. } => {
+            if let Some(auth) = auth
+                && !auth.starts_with(SECRET_PREFIX)
+            {
+                return Err(invalid_config(
+                    name,
+                    "`auth` takes `secret:<name>` (a bearer token from the secret store); \
+                     OAuth arrives with CRD-004",
+                ));
+            }
+            auth.iter()
+                .filter_map(|a| a.strip_prefix(SECRET_PREFIX))
+                .collect()
+        }
+    };
+    for reference in references {
+        if let Err(error) = SecretName::parse(reference) {
+            return Err(invalid_config(
+                name,
+                format!("`secret:{reference}`: {error}"),
+            ));
+        }
     }
     if config.timeout.is_zero() {
         return Err(invalid_config(name, "the timeout is zero"));
@@ -313,7 +370,9 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         Transport::Stdio { command, .. } if command.as_os_str().is_empty() => {
             Err(invalid_config(name, "the command is empty"))
         }
-        Transport::Http { url } if !(url.starts_with("http://") || url.starts_with("https://")) => {
+        Transport::Http { url, .. }
+            if !(url.starts_with("http://") || url.starts_with("https://")) =>
+        {
             Err(invalid_config(
                 name,
                 format!("`{url}` is not an `http://` or `https://` URL"),
@@ -361,5 +420,138 @@ fn json_kind(value: &Value) -> &'static str {
         Value::String(_) => "a string",
         Value::Array(_) => "an array",
         Value::Object(_) => "an object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_secrets::EnvStore;
+    use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
+    use serde_json::json;
+
+    use super::*;
+
+    const TOKEN: &str = "ghp-CANARY-spawn-0123";
+
+    fn store() -> Arc<dyn SecretStore> {
+        Arc::new(EnvStore::from_vars([(
+            "CALLGATE_SECRET_GITHUB_READONLY".to_owned(),
+            TOKEN.to_owned(),
+        )]))
+    }
+
+    /// A stdio mock that records the digests of `vars` when it starts.
+    fn recording(vars: &[&str]) -> StdioMock {
+        let scenario =
+            Scenario::from_json(&json!({"name": "github", "record_env": vars}).to_string())
+                .expect("a valid scenario");
+        StdioMock::new(&scenario)
+    }
+
+    /// #16: `secret:` in `env` is resolved from the store when the process
+    /// starts; the process gets the value, the config and errors never do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_secret_references_in_env_are_resolved_at_spawn() {
+        let mock = recording(&["GITHUB_TOKEN", "PLAIN"]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("GITHUB_TOKEN", "secret:github-readonly")
+            .env("PLAIN", "not-a-secret");
+        assert!(!format!("{config:?}").contains("CANARY"));
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        dispatcher.list_tools("github").await.expect("started");
+        dispatcher.shutdown().await;
+
+        let start = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == START_METHOD)
+            .expect("the start record");
+        let env = &start.params.expect("params")["env"];
+        assert_eq!(env["GITHUB_TOKEN"], json!(env_digest(TOKEN)));
+        assert_eq!(env["PLAIN"], json!(env_digest("not-a-secret")));
+        assert!(!format!("{dispatcher:?}").contains("CANARY"));
+    }
+
+    /// #16: a missing secret fails the connection, naming the secret and the
+    /// backend, never a value; the process is not started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_a_missing_secret_fails_the_connection_naming_it() {
+        let mock = recording(&[]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("LINEAR_TOKEN", "secret:linear-token");
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        let error = dispatcher.list_tools("github").await.expect_err("missing");
+        let text = error.to_string();
+
+        assert_eq!(error.code(), "secret_missing");
+        assert_eq!(error.server(), Some("github"));
+        for needle in ["linear-token", "env", "CALLGATE_SECRET_LINEAR_TOKEN"] {
+            assert!(text.contains(needle), "names {needle}: {text}");
+        }
+        assert!(!text.contains("CANARY"), "{text}");
+        assert!(mock.pids().is_empty(), "started without its secret");
+
+        let without_store = Dispatcher::new(vec![
+            ServerConfig::stdio("github", mock.program()).env("T", "secret:github-readonly"),
+        ])
+        .expect("valid");
+        let error = without_store
+            .list_tools("github")
+            .await
+            .expect_err("no store");
+        assert_eq!(error.code(), "secret_missing");
+        assert!(error.to_string().contains("github-readonly"), "{error}");
+    }
+
+    #[test]
+    fn con_001_secret_references_and_auth_are_checked_at_new() {
+        let refused = |config: ServerConfig| {
+            Dispatcher::new(vec![config])
+                .expect_err("refused")
+                .to_string()
+        };
+        let bad_name = refused(ServerConfig::stdio("s", "x").env("T", "secret:GitHub"));
+        assert!(bad_name.contains("a-z0-9"), "{bad_name}");
+        let literal_auth =
+            refused(ServerConfig::http("h", "https://h.example/mcp").auth("ghp-literal"));
+        assert!(literal_auth.contains("secret:<name>"), "{literal_auth}");
+        let stdio_auth = refused(ServerConfig::stdio("s", "x").auth("secret:a-b"));
+        assert!(
+            stdio_auth.contains("`auth` applies to HTTP servers"),
+            "{stdio_auth}"
+        );
+        Dispatcher::new(vec![
+            ServerConfig::http("h", "https://h.example/mcp").auth("secret:shop-token"),
+        ])
+        .expect("an auth reference is valid");
+    }
+
+    /// #16: an HTTP server's `auth` reference becomes its bearer token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_an_auth_reference_is_sent_as_the_bearer_token() {
+        let server = callgate_testkit::MockServer::builder("shop").build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher = Dispatcher::new(vec![
+            ServerConfig::http("shop", http.url()).auth("secret:github-readonly"),
+        ])
+        .expect("valid")
+        .with_secrets(store());
+
+        dispatcher.list_tools("shop").await.expect("listed");
+
+        let requests = server.recorder().requests();
+        let authorization = requests
+            .iter()
+            .find_map(|r| r.headers.get("authorization"))
+            .expect("an Authorization header");
+        assert_eq!(authorization, &format!("Bearer {TOKEN}"));
     }
 }

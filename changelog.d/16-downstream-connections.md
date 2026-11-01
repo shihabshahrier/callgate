@@ -9,6 +9,10 @@
 
 ### Security
 
+- `secret:<name>` references in a server's `env`, and in an HTTP server's `auth` (a bearer
+  token), are resolved from the secret store when the server starts, in callgate's process
+  only; a missing secret fails the start, naming the secret and its backend.
+
 - stdio servers inherit only a short list of environment variables (`PATH`, `HOME` and a
   few others) plus their own `env`, so no server sees callgate's or another server's
   credentials.
