@@ -42,14 +42,14 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: false
+      # Packages (and verifies) every crate in PUBLISHED_CRATES
+      # (xtask/src/package.rs) into target/package-check/cargo/package.
       - name: cargo xtask package --check
         run: cargo xtask package --check
-      - name: Package the crates
-        run: cargo package -p callgate -p callgate-cli --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
-          path: target/package/*.crate
+          path: target/package-check/cargo/package/*.crate
           if-no-files-found: error
 
   binary:
