@@ -15,6 +15,9 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
     "MIT",
+    # unicode-ident (via proc-macro2, so every proc-macro crate) is
+    # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
+    "Unicode-3.0",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
