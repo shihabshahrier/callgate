@@ -1,0 +1,6 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:7:29: error: unknown key `calls` in [execute.limits]
+  hint: the per-run call limit is `calls_per_run` in [limits] (gate.md); move it there
