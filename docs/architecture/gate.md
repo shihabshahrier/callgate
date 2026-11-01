@@ -111,6 +111,15 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 
 No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable.
 
+Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`, `uint`, `double`, `string`, `bool`, `type`, `dyn`), and `matches()`.
+- **`matches()`** (`s.matches("p")` or `matches(s, "p")`) takes a **string-literal** pattern in the syntax of Rust's `regex` crate. Matching is linear time, with no backtracking, so no ReDoS.
+- Each pattern is compiled once, when the policy loads. It must compile to at most 1 MiB and nest at most 64 deep.
+- A pattern that is not a literal, or does not compile, is a load error.
+- Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
+- `run.seen()` and `conv.seen()` need taint tracking and are refused until it exists.
+
+`callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
+
 ## How a decision is made
 
 ```
