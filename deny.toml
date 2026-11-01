@@ -28,7 +28,12 @@ unused-allowed-license = "allow"
 # list each unavoidable duplicate under `skip` with the reason, for example
 #   { crate = "syn@2", reason = "rmcp's macros still use syn 2; our other deps use syn 3" },
 multiple-versions = "deny"
-skip = []
+skip = [
+    # rstest_macros 0.28 (dev-only) and tracing-attributes 0.1.31 (tracing, via
+    # rmcp, axum and hyper) are the newest releases and still use syn 2; the rest
+    # of the tree uses syn 3. Both are proc-macros, so syn never ships in a binary.
+    { crate = "syn@2", reason = "rstest_macros 0.28 and tracing-attributes 0.1.31 have no syn 3 release yet" },
+]
 wildcards = "deny"
 
 [sources]
