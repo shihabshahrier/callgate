@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from support import base_config, write_round
+from support import FRONTIER, OPEN, base_config, write_round
 
 # (suite, condition, provider, model id) -> (tasks, attempts, input tokens, output tokens, cost USD)
 EXPECTED = {
@@ -141,10 +141,41 @@ def test_ben_001_run_over_budget_refuses_before_any_network_call(
 
     result = run_cli("run", path)
 
-    assert result.code != 0
+    # Exit 3: a valid round refused for its cost, not a config error (1) or usage (2).
+    assert result.code == 3, result.err
     assert "budget" in result.err.lower(), result.err
     assert "6.08" in result.err, result.err
+    assert "5.00" in result.err, result.err
     assert network_guard == []
+
+
+def test_ben_001_budget_equal_to_the_estimate_is_within_budget(run_cli, tmp_path: Path) -> None:
+    estimate = plan(run_cli, write_round(tmp_path / "probe"))["estimated_cost_usd"]
+
+    result = plan(run_cli, write_round(tmp_path / "exact", base_config(budget_usd=estimate)))
+
+    assert result["estimated_cost_usd"] == estimate
+    assert result["within_budget"] is True
+
+
+def test_ben_001_dry_run_is_deterministic_and_in_config_order(run_cli, tmp_path: Path) -> None:
+    path = write_round(tmp_path)
+
+    first = run_cli("run", "--dry-run", "--json", path)
+    second = run_cli("run", "--dry-run", "--json", path)
+    text_first = run_cli("run", "--dry-run", path)
+    text_second = run_cli("run", "--dry-run", path)
+
+    assert first.out == second.out
+    assert text_first.out == text_second.out
+    # suites, then conditions, then models, each in the order the config lists them
+    order = [cell_key(c) for c in first.json()["cells"]]
+    assert order == [
+        (suite, condition, model["provider"], model["id"])
+        for suite in ["mcpmark", "mcp-universe"]
+        for condition in ["C1", "C4"]
+        for model in [FRONTIER, OPEN]
+    ]
 
 
 # --- human-readable output -----------------------------------------------------------

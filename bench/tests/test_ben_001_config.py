@@ -9,6 +9,7 @@ Config errors are checked through ``bench run --dry-run``.
 
 from __future__ import annotations
 
+import copy
 import re
 import shutil
 from pathlib import Path
@@ -19,6 +20,7 @@ from support import (
     ESTIMATES,
     FRONTIER,
     OPEN,
+    PRICES,
     assert_clear_error,
     base_config,
     write_round,
@@ -151,6 +153,7 @@ def test_ben_001_config_unknown_key_is_clear_error(run_cli, tmp_path: Path) -> N
         ("budget_usd", -1.0),
         ("budget_usd", "10"),
         ("seed", "seven"),
+        ("seed", True),
         ("name", ""),
         ("suites", []),
         ("suites", "mcpmark"),
@@ -215,6 +218,39 @@ def test_ben_001_config_paths_are_relative_to_the_config_file(run_cli, tmp_path:
     assert result.code == 0, result.err
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_ben_001_config_budget_must_be_finite(run_cli, tmp_path: Path, value: str) -> None:
+    path = write_round(tmp_path)
+    text = path.read_text().replace("budget_usd = 10.0", f"budget_usd = {value}")
+    assert f"budget_usd = {value}" in text
+    path.write_text(text)
+
+    assert_clear_error(dry_run(run_cli, path), "budget_usd")
+
+
+def test_ben_001_config_unknown_key_in_a_model_is_clear_error(run_cli, tmp_path: Path) -> None:
+    model = {**OPEN, "temprature": 0}
+    path = write_round(tmp_path, base_config(models=[FRONTIER, model]))
+
+    assert_clear_error(dry_run(run_cli, path), "models", "temprature")
+
+
+def test_ben_001_config_negative_price_is_clear_error(run_cli, tmp_path: Path) -> None:
+    prices = copy.deepcopy(PRICES)
+    prices["openrouter"]["test-open-1"]["output_usd_per_mtok"] = -0.6
+    path = write_round(tmp_path, prices=prices)
+
+    assert_clear_error(dry_run(run_cli, path), "prices.toml", "output_usd_per_mtok")
+
+
+def test_ben_001_config_suite_with_no_tasks_is_clear_error(run_cli, tmp_path: Path) -> None:
+    estimates = copy.deepcopy(ESTIMATES)
+    estimates["mcpmark"]["tasks"] = 0
+    path = write_round(tmp_path, estimates=estimates)
+
+    assert_clear_error(dry_run(run_cli, path), "estimates.toml", "mcpmark", "tasks")
+
+
 # --- usage errors ---------------------------------------------------------------
 
 
@@ -274,6 +310,34 @@ def test_ben_001_config_hash_ignores_location(run_cli, tmp_path: Path) -> None:
 
     copied = tmp_path / "elsewhere" / "copy" / "round.toml"
     assert config_hash(run_cli, original) == config_hash(run_cli, copied)
+
+
+def test_ben_001_config_hash_covers_the_prices_and_estimates_used(run_cli, tmp_path: Path) -> None:
+    """A round's cost inputs are part of its identity: a changed price changes the hash."""
+    original = write_round(tmp_path / "a")
+    prices = copy.deepcopy(PRICES)
+    prices["anthropic"]["test-frontier-1"]["input_usd_per_mtok"] = 3.5
+    repriced = write_round(tmp_path / "b", prices=prices)
+    estimates = copy.deepcopy(ESTIMATES)
+    estimates["mcpmark"]["C1"]["input_tokens"] = 120_000
+    re_estimated = write_round(tmp_path / "c", estimates=estimates)
+
+    hashes = {config_hash(run_cli, p) for p in (original, repriced, re_estimated)}
+
+    assert len(hashes) == 3
+
+
+def test_ben_001_config_hash_ignores_table_paths(run_cli, tmp_path: Path) -> None:
+    """Moving or renaming the tables, with the same contents, keeps the hash."""
+    original = write_round(tmp_path / "a")
+    moved = write_round(
+        tmp_path / "b", base_config(prices="tables/p.toml", estimates="tables/e.toml")
+    )
+    (tmp_path / "b" / "tables").mkdir()
+    (tmp_path / "b" / "prices.toml").rename(tmp_path / "b" / "tables" / "p.toml")
+    (tmp_path / "b" / "estimates.toml").rename(tmp_path / "b" / "tables" / "e.toml")
+
+    assert config_hash(run_cli, original) == config_hash(run_cli, moved)
 
 
 @pytest.mark.parametrize(

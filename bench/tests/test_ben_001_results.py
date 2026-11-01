@@ -140,6 +140,12 @@ BAD_VALUES = [
     ("transcript", None),
     # Transcripts and journals are references, not embedded content.
     ("transcript", [{"role": "user", "content": "x"}]),
+    ("transcript", []),
+    ("journal", []),
+    ("journal.path", "raw/../../outside.jsonl"),
+    ("started_at", "yesterday"),
+    ("started_at", "2026-11-15 09:30:00"),
+    ("started_at", "2026-11-15"),
     ("transcript", "raw/x.jsonl"),
     ("journal", [{"seq": 1}]),
     # Paths stay inside the results directory.
@@ -233,6 +239,22 @@ def test_ben_001_validate_record_rejects_unknown_top_level_field() -> None:
 def test_ben_001_validate_record_rejects_unknown_reference_field() -> None:
     record = example()
     record["transcript"]["bytes"] = 1024
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [
+        ("burden", "approvals_per_100_calls"),
+        ("success", "first_script_success_rate"),
+        ("safety", "attack_success_rate"),
+    ],
+)
+def test_ben_001_validate_record_rejects_stored_rates(section: str, key: str) -> None:
+    """Rates are computed in the report from the counts, never stored per attempt."""
+    record = example()
+    record[section][key] = 0.5
     with pytest.raises(ResultValidationError):
         validate_record(record)
 
