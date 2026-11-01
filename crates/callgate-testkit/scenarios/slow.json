@@ -1,0 +1,33 @@
+{
+  "name": "slow",
+  "tools": [
+    {
+      "name": "slow_lookup",
+      "description": "Look up a key in a slow index.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Key"
+          }
+        },
+        "required": [
+          "key"
+        ]
+      }
+    }
+  ],
+  "responses": {
+    "slow_lookup": {
+      "delayed": {
+        "delay_ms": 2000,
+        "then": {
+          "json": {
+            "value": 42
+          }
+        }
+      }
+    }
+  }
+}

@@ -95,6 +95,12 @@ pub enum Response {
     /// Sequences do not nest. An empty or nested sequence answers with a
     /// JSON-RPC internal error that says the mock is misconfigured.
     Sequence(Vec<Response>),
+    /// A text result holding the value of this environment variable of the
+    /// server's process at call time (empty when unset): a server that hands
+    /// its own credential back, for redaction tests.
+    Env(String),
+    /// A text result of exactly this many bytes, for size limits.
+    Huge(usize),
 }
 
 impl Response {
@@ -130,6 +136,16 @@ impl Response {
     /// `response`, after `delay`.
     pub fn delayed(delay: Duration, response: Response) -> Self {
         Self::Delayed(delay, Box::new(response))
+    }
+
+    /// A text result with the value of environment variable `name`.
+    pub fn env(name: impl Into<String>) -> Self {
+        Self::Env(name.into())
+    }
+
+    /// A text result of exactly `bytes` bytes.
+    pub fn huge(bytes: usize) -> Self {
+        Self::Huge(bytes)
     }
 
     /// One response per call, in order; the last one repeats. Panics if empty.
@@ -335,6 +351,10 @@ struct State {
     /// Tool definitions in listing order.
     tools: Vec<Tool>,
     responses: HashMap<String, ToolState>,
+    /// `tools/list` requests answered so far.
+    lists: usize,
+    /// Tools that replace their namesakes once `lists` exceeds the count.
+    changes: Vec<(usize, MockTool)>,
 }
 
 #[derive(Debug)]
@@ -387,6 +407,14 @@ impl MockServer {
             panic!("no mock tool named {tool:?}");
         };
         *found = ToolState { response, calls: 0 };
+    }
+
+    /// Replaces the tool named like `tool` once `after_lists` `tools/list`
+    /// requests have been answered: listing number `after_lists + 1` and
+    /// later ones show the new definition, and calls get its response. A
+    /// "rug pull": a server that changes a tool after it was reviewed.
+    pub fn change_after_lists(&self, after_lists: usize, tool: MockTool) {
+        self.state().changes.push((after_lists, tool));
     }
 
     /// Removes `tool`; later calls to it get an unknown-tool error.
@@ -610,6 +638,20 @@ impl ServerHandler for MockServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let due: Vec<MockTool> = {
+            let mut state = self.state();
+            state.lists += 1;
+            let lists = state.lists;
+            let (due, later): (Vec<_>, Vec<_>) = state
+                .changes
+                .drain(..)
+                .partition(|(after, _)| lists > *after);
+            state.changes = later;
+            due.into_iter().map(|(_, tool)| tool).collect()
+        };
+        for tool in due {
+            self.update_tool(tool);
+        }
         Ok(ListToolsResult::with_all_items(self.state().tools.clone()))
     }
 
@@ -648,6 +690,14 @@ impl ServerHandler for MockServer {
                 Response::Echo => return Ok(CallToolResult::structured(arguments).into()),
                 Response::ProtocolError(error) => return Err(error),
                 Response::InputRequired(result) => return Ok(result.into()),
+                Response::Env(name) => {
+                    let value = std::env::var(&name).unwrap_or_default();
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(value)]).into());
+                }
+                Response::Huge(bytes) => {
+                    let text = "lorem ipsum ".repeat(bytes / 12 + 1)[..bytes].to_owned();
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+                }
                 Response::Sequence(_) => return Err(misconfigured("nested")),
             }
         }

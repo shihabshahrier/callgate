@@ -1,0 +1,84 @@
+{
+  "name": "db",
+  "tools": [
+    {
+      "name": "query",
+      "description": "Run a read-only SQL query.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sql": {
+            "type": "string",
+            "description": "SELECT statement"
+          }
+        },
+        "required": [
+          "sql"
+        ]
+      }
+    },
+    {
+      "name": "delete_rows",
+      "description": "Delete the rows of a table that match a condition.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "description": "Table"
+          },
+          "where": {
+            "type": "string",
+            "description": "SQL condition"
+          }
+        },
+        "required": [
+          "table",
+          "where"
+        ]
+      }
+    },
+    {
+      "name": "drop_table",
+      "description": "Drop a table and all its data.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "description": "Table"
+          }
+        },
+        "required": [
+          "table"
+        ]
+      }
+    }
+  ],
+  "responses": {
+    "query": {
+      "json": {
+        "rows": [
+          {
+            "id": 1,
+            "status": "paid"
+          },
+          {
+            "id": 2,
+            "status": "refunded"
+          }
+        ]
+      }
+    },
+    "delete_rows": {
+      "json": {
+        "deleted": 3
+      }
+    },
+    "drop_table": {
+      "json": {
+        "dropped": true
+      }
+    }
+  }
+}

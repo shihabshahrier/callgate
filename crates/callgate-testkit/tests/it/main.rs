@@ -2,6 +2,8 @@
 
 mod legacy;
 mod mock_server;
+mod model;
 mod property;
+mod scenarios;
 mod snapshot;
 mod stdio;
