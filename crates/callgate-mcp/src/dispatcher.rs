@@ -198,14 +198,18 @@ impl Server {
     /// A handle for requests, starting the server first if it is not running.
     async fn peer(&self) -> Result<Peer<RoleClient>, DispatchError> {
         let mut client = self.client.lock().await;
+        // `is_closed` covers cancellation only; a service loop that ended
+        // because the transport closed (a stdio process exited) shows as a
+        // closed transport.
         if let Some(running) = client.as_ref()
             && !running.is_closed()
+            && !running.peer().is_transport_closed()
         {
             return Ok(running.peer().clone());
         }
         if let Some(closed) = client.take() {
             // Its transport is gone; cancelling reaps a stdio child.
-            let _ = closed.cancel().await;
+            tokio::spawn(closed.cancel());
         }
         let running = connect(&self.config).await?;
         let peer = running.peer().clone();
