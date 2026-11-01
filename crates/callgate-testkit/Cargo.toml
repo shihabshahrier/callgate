@@ -14,11 +14,14 @@ futures-util.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "server",
+    "transport-io",
     "transport-streamable-http-client-reqwest",
     "transport-streamable-http-server",
 ] }
+serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
