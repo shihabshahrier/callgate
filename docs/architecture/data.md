@@ -87,6 +87,8 @@ Records are appended in order and hash-chained per run (each record includes the
 
 `idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded, it is returned without contacting the server. This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. Calls whose results were never recorded (crash between dispatch and record) are reported to the operator as "unknown outcome" rather than silently retried.
 
+The dispatcher sends the key downstream on every call as `_meta["io.callgate/idempotency-key"]` (hex), so a server that honours it can deduplicate a call that callgate dispatched but never saw complete. The key identifies one call: it is the lowercase hex SHA-256 (64 characters) of the run id, the call's sequence number, the tool and the arguments hash, so the same call gets the same key on replay or resume, and every other call (later calls in the same run, or any call in another run) gets a different key.
+
 ### Partial-failure report (JRN-003)
 
 When a script fails, the model receives the list of calls that completed (id, tool, short result summary) and the call that failed, plus the sentence "Re-running this script will not repeat completed calls" when resume is possible.
