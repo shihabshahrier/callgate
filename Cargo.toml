@@ -25,6 +25,8 @@ callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
 async-trait = "0.1.92"
+# Secret values held zeroized-on-drop, with redacting Debug (CRD-001).
+secrecy = "0.10.3"
 fs4 = { version = "1.1.0", default-features = false }
 base64 = "0.23.1"
 schemars = "1.2.3"
