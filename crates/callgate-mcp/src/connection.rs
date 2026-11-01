@@ -43,9 +43,6 @@ pub const INHERITED_ENV: &[&str] = if cfg!(windows) {
     &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
 };
 
-/// Starting a server may take its timeout or this long, whichever is longer:
-/// a server that is slow to boot (`npx` fetching a package) is not hung.
-const START_TIMEOUT_FLOOR: Duration = Duration::from_secs(30);
 /// A stdio process that ends this soon after it started (or fails to start)
 /// counts toward a crash loop.
 const QUICK_EXIT: Duration = Duration::from_secs(10);
@@ -171,11 +168,15 @@ impl Server {
 
         state.started = true;
         let started_at = Instant::now();
-        let limit = self.config.timeout.max(START_TIMEOUT_FLOOR);
+        // The timeout bounds the start too: a server that never answers its
+        // handshake must not hold this caller, or the callers queued behind
+        // it on the state lock, for longer.
+        let limit = self.config.timeout;
         let started = match tokio::time::timeout(limit, connect(&self.config)).await {
             Ok(started) => started,
-            Err(_) => Err(unavailable(
-                self.name(),
+            Err(_) => Err(DispatchError::new(
+                "timeout",
+                Some(self.name()),
                 format!("it did not finish starting within {} ms", limit.as_millis()),
             )),
         };

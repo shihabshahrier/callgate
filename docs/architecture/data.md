@@ -31,7 +31,7 @@ For each call it:
 - Both transports use `Auto`. A server that cannot be started or reached is `server_unavailable`, a JSON-RPC error from it is `protocol_error`, and a tool that answers `isError: true` is a result, not an error. The dispatcher asks the server on every `tools/list`: rmcp's response cache is off, because the catalog has its own (CON-005).
 - Connection manager (CON-003), per server:
   - **Lazy start.** Nothing starts before the first request that needs the server. One process (or HTTP session) then serves every later request.
-  - **Timeout** (default 60 s). It bounds one request (a tool call, one page of `tools/list`, a health check) from when it is sent. Waiting for a concurrency slot does not count. Starting the server may take the timeout or 30 s, whichever is longer.
+  - **Timeout** (default 60 s). It bounds one request (starting the server, a tool call, one page of `tools/list`, a health check) from when it is sent. Waiting for a concurrency slot does not count. A server that never finishes its handshake fails with `timeout`, and the next request tries again.
   - **On timeout.** The call fails with `timeout`, naming the server and the limit, and the request is cancelled (`notifications/cancelled`). The process is kept: one hung tool does not prove the server is dead.
   - **Concurrency limit** (default 8). Requests beyond it wait for a slot, in order; they do not fail.
   - **Restart.** A stdio process that exits is restarted by the next request. The call that was in flight fails with `server_unavailable` and is never sent again, because its outcome is unknown.

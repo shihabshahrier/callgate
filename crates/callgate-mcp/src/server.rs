@@ -79,11 +79,10 @@ impl ServerConfig {
         self
     }
 
-    /// How long one request to the server may take (default 60 s): a tool
-    /// call, one page of `tools/list`, or a health check. It counts from when
-    /// the request is sent, not while it waits for a
-    /// [`concurrency`](Self::concurrency) slot. Starting the server may take
-    /// this long or 30 s, whichever is longer.
+    /// How long one request to the server may take (default 60 s): starting
+    /// the server, a tool call, one page of `tools/list`, or a health check.
+    /// It counts from when the request is sent, not while it waits for a
+    /// [`concurrency`](Self::concurrency) slot.
     pub fn timeout(mut self, limit: Duration) -> Self {
         self.timeout = limit;
         self
