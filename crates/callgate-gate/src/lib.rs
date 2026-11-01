@@ -1,1 +1,365 @@
-//! The gate: decisions, permits, approvals engine and plan preview.
+//! The gate: decisions, permits, approvals engine and plan preview
+//! (docs/architecture/gate.md; GAT-001).
+//!
+//! [`Gate::check`] is the single decision point. For every call it evaluates
+//! the policy, writes exactly one [`Decision`] to the [`DecisionLog`] before
+//! returning, and hands out a [`Permit`] only for an allow whose record was
+//! written. A `Permit` cannot be built, cloned or defaulted outside this crate
+//! (threat-model invariant I1); the dispatcher will take one per call.
+
+mod canonical;
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub use canonical::canonical_json;
+
+/// A SHA-256 digest, shown as 64 lowercase hex characters.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Digest32([u8; 32]);
+
+impl Digest32 {
+    fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+impl fmt::Display for Digest32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Digest32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// The hash of a call's canonical arguments (data.md, "Canonical arguments").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArgsHash(Digest32);
+
+impl fmt::Display for ArgsHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The hash of a policy's canonical text; the same for the same rules in any
+/// order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PolicyHash(Digest32);
+
+impl fmt::Display for PolicyHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// `args_hash`: lowercase hex SHA-256 of the canonical JSON of `args`.
+pub fn args_hash(args: &Value) -> ArgsHash {
+    ArgsHash(Digest32::of(canonical_json(args).as_bytes()))
+}
+
+/// Identifies one decision.
+///
+/// Unique among the decisions of one [`Gate`]: a per-gate counter. Ids that
+/// stay unique across restarts and replicas come with the journal (JRN-001).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DecisionId(String);
+
+impl fmt::Display for DecisionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One call presented to the gate.
+#[derive(Debug, Clone)]
+pub struct Call {
+    tool: String,
+    args: Value,
+    caller: Caller,
+}
+
+impl Call {
+    /// A call to `tool` (`server.tool`) with `args`, made directly.
+    pub fn new(tool: impl Into<String>, args: Value) -> Self {
+        Self {
+            tool: tool.into(),
+            args,
+            caller: Caller::Direct,
+        }
+    }
+
+    /// Who made the call (default: [`Caller::Direct`]).
+    pub fn caller(mut self, caller: Caller) -> Self {
+        self.caller = caller;
+        self
+    }
+
+    /// The tool, as `server.tool`.
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+
+    /// The call's arguments.
+    pub fn args(&self) -> &Value {
+        &self.args
+    }
+}
+
+/// What the gate knows about the run a call belongs to.
+#[derive(Debug, Clone)]
+pub struct RunState {
+    run_id: String,
+    calls: u64,
+}
+
+impl RunState {
+    /// A run with no calls yet.
+    pub fn new(run_id: impl Into<String>) -> Self {
+        Self {
+            run_id: run_id.into(),
+            calls: 0,
+        }
+    }
+
+    /// Calls already made in this run (`run.calls` in conditions).
+    pub fn calls(mut self, calls: u64) -> Self {
+        self.calls = calls;
+        self
+    }
+
+    /// The run's id.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+/// The decision record written for every call (gate.md, "How a decision is
+/// made", step 6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    /// Unique per check.
+    pub id: DecisionId,
+    /// The run the call belongs to.
+    pub run_id: String,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// Who made the call.
+    pub caller: Caller,
+    /// What the policy decided. An ask stays an ask in the record even while it
+    /// is enforced as a deny.
+    pub verdict: Verdict,
+    /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
+    /// `approval_unavailable` or `decision_log_unavailable`.
+    pub code: Option<String>,
+    /// The ids of the matching rules, sorted.
+    pub rules: Vec<String>,
+    /// The deciding rule's reason, for the model.
+    pub reason: Option<String>,
+    /// The hash of the call's canonical arguments.
+    pub args_hash: ArgsHash,
+    /// The hash of the policy that decided.
+    pub policy_hash: PolicyHash,
+}
+
+/// Proof that the gate allowed one exact call, and recorded the decision.
+///
+/// Not `Clone`, not `Default`, and with no public constructor: the only way to
+/// get one is an [`Outcome::Allowed`] from [`Gate::check`].
+#[derive(Debug)]
+pub struct Permit {
+    decision: DecisionId,
+    run: String,
+    args_hash: ArgsHash,
+}
+
+impl Permit {
+    /// The decision that allowed the call.
+    pub fn decision_id(&self) -> &DecisionId {
+        &self.decision
+    }
+
+    /// The run the call belongs to.
+    pub fn run_id(&self) -> &str {
+        &self.run
+    }
+
+    /// The hash of the arguments the call was allowed with.
+    pub fn args_hash(&self) -> &ArgsHash {
+        &self.args_hash
+    }
+}
+
+/// A call waiting for an approval. Approvals arrive in Phase 2; until then
+/// [`Gate::check`] never returns one.
+#[derive(Debug)]
+pub struct ApprovalTicket {
+    decision: Decision,
+}
+
+impl ApprovalTicket {
+    /// The recorded decision the approval would resolve.
+    pub fn decision(&self) -> &Decision {
+        &self.decision
+    }
+}
+
+/// What [`Gate::check`] decided.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The call may go downstream with this permit.
+    Allowed(Permit),
+    /// The call is refused.
+    Denied(Decision),
+    /// The call needs an approval first.
+    NeedsApproval(ApprovalTicket),
+}
+
+/// Where decision records go. [`Gate::check`] waits for `record` to finish,
+/// and treats an error as "not recorded": the call is denied.
+#[async_trait]
+pub trait DecisionLog: Send + Sync {
+    /// Durably records one decision.
+    async fn record(&self, decision: &Decision) -> Result<(), LogError>;
+}
+
+/// A decision record that could not be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogError {
+    message: String,
+}
+
+impl LogError {
+    /// An error with this message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "decision log: {}", self.message)
+    }
+}
+
+impl std::error::Error for LogError {}
+
+/// A [`DecisionLog`] in memory, for tests and embedding.
+#[derive(Debug, Default)]
+pub struct MemoryDecisionLog {
+    records: Mutex<Vec<Decision>>,
+}
+
+impl MemoryDecisionLog {
+    /// An empty log.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every record so far, in order.
+    pub fn records(&self) -> Vec<Decision> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+#[async_trait]
+impl DecisionLog for MemoryDecisionLog {
+    async fn record(&self, decision: &Decision) -> Result<(), LogError> {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(decision.clone());
+        Ok(())
+    }
+}
+
+/// The single decision point for downstream calls.
+pub struct Gate {
+    policy: Policy,
+    policy_hash: PolicyHash,
+    log: Arc<dyn DecisionLog>,
+    next_id: AtomicU64,
+}
+
+impl fmt::Debug for Gate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gate")
+            .field("policy_hash", &self.policy_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Gate {
+    /// A gate deciding with `policy` and recording to `log`.
+    pub fn new(policy: Policy, log: Arc<dyn DecisionLog>) -> Gate {
+        let policy_hash = PolicyHash(Digest32::of(policy.canonical().as_bytes()));
+        Gate {
+            policy,
+            policy_hash,
+            log,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Decides on `call`. The decision record is written before this returns;
+    /// a permit is issued only for an allow whose record was written.
+    pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
+        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
+            .caller(call.caller)
+            .run_calls(run.calls);
+        let evaluation = self.policy.evaluate(&facts);
+        let code = match (evaluation.verdict, evaluation.code) {
+            (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
+            (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
+            // gate.md, step 3: until approvals exist, an ask is enforced as a deny.
+            (Verdict::Ask, None) => Some("approval_unavailable"),
+            (Verdict::Allow | Verdict::Deny, None) => None,
+        };
+        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut decision = Decision {
+            id: DecisionId(format!("dec_{sequence}")),
+            run_id: run.run_id.clone(),
+            tool: call.tool.clone(),
+            caller: call.caller,
+            verdict: evaluation.verdict,
+            code: code.map(str::to_owned),
+            rules: evaluation.matched,
+            reason: evaluation.reason,
+            args_hash: args_hash(&call.args),
+            policy_hash: self.policy_hash,
+        };
+
+        if self.log.record(&decision).await.is_err() {
+            // I1: no record, no permit.
+            decision.code = Some("decision_log_unavailable".to_owned());
+            return Outcome::Denied(decision);
+        }
+        match decision.verdict {
+            Verdict::Allow => Outcome::Allowed(Permit {
+                decision: decision.id,
+                run: decision.run_id,
+                args_hash: decision.args_hash,
+            }),
+            Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
+        }
+    }
+}
