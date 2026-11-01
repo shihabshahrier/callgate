@@ -61,7 +61,7 @@ A non-published crate that every test layer uses.
 
 - **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1 and the conformance suite).
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool description after first listing), `slow`, `flaky`, `huge` (multi-megabyte results).
-- **Real tool schemas** from LetX, offSchool and admax, plus GitHub, Linear and Slack, as fixtures for stub and search tests.
+- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic.
 - **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
 
@@ -80,7 +80,7 @@ A non-published crate that every test layer uses.
 
 ## Build hygiene on the box
 
-The box has 8 vCPUs, 30 GB of RAM and about 22 GB of free disk, shared with other projects.
+The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
 
 ```toml
 # Cargo.toml (workspace)
@@ -92,8 +92,13 @@ debug = false
 ```
 
 - One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
-- `sccache` as `RUSTC_WRAPPER` with `SCCACHE_CACHE_SIZE=5G`, shared by the builder and tester worktrees.
-- Cargo's `build.build-dir` (stable since 1.91) set to a shared location so the two worktrees reuse dependency builds; each worktree keeps its own final artifacts.
+- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in `~/github/callgate-wt/.cargo/config.toml`, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
+  ```toml
+  [build]
+  rustc-wrapper = "sccache"
+  jobs = 4
+  ```
+- Each worktree keeps its own `target/`. We do not share Cargo's `build.build-dir` between worktrees: Cargo locks it during a build, so the builder and tester would wait on each other. sccache already shares compiled dependencies.
 - `cargo sweep --time 14` weekly; `docker system prune` after container-based test runs.
 - `cargo xtask disk` prints target-directory sizes and free space; agents run it before heavy jobs and stop if free space is under 8 GB.
 - Rust 1.90+ links with LLD on x86_64 Linux by default; no extra linker setup needed on the box.

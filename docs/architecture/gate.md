@@ -48,11 +48,10 @@ add   = ["private"]
 
 ## Policy file
 
-Policies live in `callgate.toml` (or files it includes). Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
+Policies live in `callgate.toml` (or files it includes). The file has one top-level `version = 1`; sections do not carry their own versions. Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
 
 ```toml
 [policy]
-version = 1
 presets = ["no-trifecta"]          # built-in rule sets, merged with the rules below
 
 [[rule]]
