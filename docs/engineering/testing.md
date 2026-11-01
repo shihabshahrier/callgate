@@ -119,6 +119,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ## Commands
 
 ```sh
+cargo xtask ci                                # every check ci.yml runs on a pull request (base origin/main)
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
 cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
 cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
@@ -129,3 +130,5 @@ cargo xtask fuzz <target> --time 300          # one fuzz target
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
+
+`cargo xtask ci [--base <rev>]` runs the `ci` workflow's pull-request checks on this machine, in its job order: no committed pending snapshots, fmt, clippy, `cargo insta test` with the nextest `ci` profile (tests, doctests and snapshots), cargo-deny, the bench harness tests and lint, zizmor, the DCO script's lint and tests and the DCO check of `<rev>..HEAD`, and both changelog checks. It runs every step even after one fails, prints `ok` or `FAIL` with each step's command and time (and the end of a failing step's output), and exits non-zero if any step failed or the tree has uncommitted or untracked changes. The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. A unit test in `xtask/src/ci.rs` reads `.github/workflows/ci.yml` and fails if the workflow runs a command the xtask does not, so the two stay in step. zizmor runs offline unless `GH_TOKEN` or `GITHUB_TOKEN` is set.

@@ -93,7 +93,7 @@ The two box sessions run as a pipeline: while the builder implements feature N, 
 A pull request is done when:
 
 - Every acceptance criterion of its requirement IDs is covered by a test that failed before the change and passes after it.
-- CI is green: format, lint with warnings as errors, all test layers, dependency checks, performance budgets.
+- CI is green: format, lint with warnings as errors, all test layers, dependency checks, performance budgets. While GitHub Actions cannot run (see [testing.md](testing.md#ci-pipelines)), the evidence is a passing `cargo xtask ci` report for the pull request's head commit, posted on the pull request.
 - Snapshot changes are intentional and explained in the description.
 - User-facing behaviour is documented; architecture docs updated if the design changed.
 - Security-relevant changes cite the threat they address or update [threat-model.md](../security/threat-model.md).
