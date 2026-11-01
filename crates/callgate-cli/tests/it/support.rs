@@ -64,6 +64,25 @@ pub fn callgate_with_env(cwd: &Path, home: &Path, env: &[(&str, &str)], args: &[
     )
 }
 
+/// [`callgate_with_env`] with `stdin` piped to the process.
+pub fn callgate_with_stdin(
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    stdin: &str,
+) -> Run {
+    run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(args)
+            .write_stdin(stdin.to_owned()),
+        cwd,
+        home,
+        env,
+        TIMEOUT,
+    )
+}
+
 /// [`run_within`] with a given home directory and extra variables.
 pub fn run_with_env(
     command: &mut assert_cmd::Command,
