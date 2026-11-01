@@ -1,0 +1,12 @@
+# Starts callgate-nightly.service every night (#83). A night the box was off
+# runs once when it is back (Persistent).
+[Unit]
+Description=callgate nightly checks at 02:41 UTC
+
+[Timer]
+OnCalendar=*-*-* 02:41:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

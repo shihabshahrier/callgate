@@ -23,6 +23,7 @@ The box is `letx-devbox` (EC2 `m8i.2xlarge`, ap-south-1, Ubuntu 24.04, 8 vCPU, 3
 - Repositories live in `~/github`. callgate's main checkout is `~/github/callgate`; agents work in worktrees under `~/github/callgate-wt/`.
 - Rust: rustup toolchain in `~/.cargo` (installed 2026-11-01, Rust 1.99.1).
 - The box also runs other projects (for example tmux sessions `film-a`, `film-b`, `music`). callgate sessions never touch them, and nobody runs `box down` while those are working without asking the owner.
+- Nightly checks: `callgate-nightly.timer` runs the red-team suite and every fuzz target on `main` at 02:41 UTC as `ghrunner`, posts a summary on the pinned tracking issue and opens an issue for each new crash ([testing.md](testing.md#box-nightly)). A crash issue is a bug in `main`: fix it before new work in that area.
 - Disk: 500 GB root volume (grown from 200 GB on 2026-11-01; about 319 GB free after the resize). Build-cache rules are in [testing.md](testing.md#build-hygiene-on-the-box).
 
 ### Session layout

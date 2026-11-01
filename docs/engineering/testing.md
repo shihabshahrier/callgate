@@ -78,6 +78,37 @@ A non-published crate that every test layer uses.
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
 
+## Box nightly
+
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). `callgate-nightly.timer` starts `callgate-nightly.service` at 02:41 UTC every night, and a night the box was off runs once when it is back. The service runs `scripts/box-nightly.sh` as `ghrunner`, the Actions runner's user, behind the runner's firewall (`ghrunner-firewall.service`) and with the runner's limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`). It can write only `/home/ghrunner/nightly` and the toolchain directories.
+
+Each run:
+
+1. Stops if less than 8 GB is free.
+2. Fetches `main` into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
+3. Installs the nightly toolchain and the cargo-fuzz version that `.github/workflows/nightly.yml` names, so the box fuzzes with what CI would use.
+4. Runs `cargo nextest run --profile redteam`.
+5. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+6. Posts a `[box-nightly]` summary on the pinned tracking issue: the commit, each check's result, and for each target its runs and corpus size, or its crash.
+7. Opens an issue (labels `bug` and `area/tru`) for each new crash. The issue has the input (in base64, up to 4 KiB), the command that reproduces it, and the log. A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it.
+
+Logs, summaries and crash inputs stay in `/home/ghrunner/nightly/runs/<time>/` for 30 days. The service exits non-zero when a check fails, so `systemctl --failed` shows a bad night.
+
+The service runs a root-owned copy of the script, so a run cannot change what runs the next night. Install it, or update it after these files change on `main`, from a checkout of `main`:
+
+```sh
+sudo scripts/box-nightly-install.sh <tracking issue>                # installs; enables the timer once the token is there
+sudo sh -c 'umask 077; cat > /etc/callgate-nightly/github-token'    # paste the token, then Ctrl-D
+sudo systemctl start --no-block callgate-nightly.service            # a run now
+journalctl -u callgate-nightly.service                              # its output
+systemctl list-timers callgate-nightly.timer                        # the next run
+sudo systemctl disable --now callgate-nightly.timer                 # stop the nightly runs
+```
+
+The token is a fine-grained personal access token for this repository only, with Contents read and Issues read and write; the owner creates it. It is stored root-only and handed to the run with systemd's `LoadCredential`. Only `git` and `gh` get it, never the build, the tests or the fuzz targets, and CI jobs running as `ghrunner` cannot read it.
+
+To run it by hand without posting anything, using your own git and gh login: `BOX_NIGHTLY_DRY_RUN=1 BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`. The script's header lists its other settings. `scripts/box-nightly.test.sh` tests whole runs against a fixture repository with fake cargo, rustup and gh, and the `dco` job runs it with shellcheck.
+
 ## Build hygiene on the box
 
 The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
