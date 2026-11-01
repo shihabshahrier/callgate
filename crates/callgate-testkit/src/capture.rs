@@ -57,6 +57,9 @@ pub(crate) struct RecordingTransport<T> {
     legacy_only: bool,
     /// Stop reading when a call arrives after this many calls.
     freeze_after_calls: Option<u64>,
+    /// Set once frozen. rmcp may drop a pending `receive` and call it again,
+    /// so the freeze has to outlive the future that started it.
+    frozen: bool,
 }
 
 impl<T> RecordingTransport<T> {
@@ -70,6 +73,7 @@ impl<T> RecordingTransport<T> {
             on_call,
             legacy_only: false,
             freeze_after_calls: None,
+            frozen: false,
         }
     }
 
@@ -163,6 +167,9 @@ where
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
         loop {
+            if self.frozen {
+                std::future::pending::<()>().await;
+            }
             let mut message = self.inner.receive().await?;
             self.observe_incoming(&mut message);
             let JsonRpcMessage::Request(request) = &message else {
@@ -173,7 +180,8 @@ where
                     .freeze_after_calls
                     .is_some_and(|limit| self.calls > limit)
             {
-                std::future::pending::<()>().await;
+                self.frozen = true;
+                continue;
             }
             if !self.legacy_only || request.request.method() != "server/discover" {
                 return Some(message);
