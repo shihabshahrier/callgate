@@ -18,6 +18,7 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-policy",
     "callgate-gate",
     "callgate-mcp",
+    "callgate-secrets",
     "callgate",
     "callgate-cli",
 ];

@@ -26,3 +26,41 @@ pub mod config;
 pub mod serve {
     pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 }
+
+/// Secret stores (CRD-001): the backend `[secrets]` names, opened.
+pub mod secrets {
+    pub use callgate_secrets::{
+        ENV_PREFIX, EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretError, SecretName,
+        SecretStore, SecretString, UserId, env_var_name,
+    };
+
+    use crate::config::SecretsSettings;
+
+    /// An opened secrets backend.
+    #[derive(Debug)]
+    pub enum Backend {
+        /// `CALLGATE_SECRET_*` variables of this process.
+        Env(EnvStore),
+        /// The secrets file.
+        File(FileStore),
+    }
+
+    /// Opens the backend `settings` names. The `keychain` backend arrives with
+    /// CRD-001's second part (#32).
+    pub fn open(settings: &SecretsSettings) -> Result<Backend, SecretError> {
+        match settings.backend.as_str() {
+            "env" => Ok(Backend::Env(EnvStore::from_process())),
+            "file" => match &settings.file {
+                Some(path) => FileStore::open(path).map(Backend::File),
+                None => Err(SecretError::unavailable(
+                    "the `file` backend needs `file` in [secrets]: no user config directory \
+                     was found for the default",
+                )),
+            },
+            other => Err(SecretError::unavailable(format!(
+                "the `{other}` secrets backend is not available in this build yet; use \
+                 `backend = \"env\"` or `backend = \"file\"` in [secrets]"
+            ))),
+        }
+    }
+}

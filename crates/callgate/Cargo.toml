@@ -19,6 +19,8 @@ categories = ["development-tools", "config"]
 callgate-policy.workspace = true
 # The MCP front end, for `callgate serve` (EXP-001).
 callgate-mcp.workspace = true
+# Secret names follow the secret store's own rule (CRD-001).
+callgate-secrets.workspace = true
 toml.workspace = true
 
 [lints]
