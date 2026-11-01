@@ -2,80 +2,59 @@
 //! (data.md, "Dispatcher"; overview.md, "The central invariant").
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use callgate_gate::{Call, Permit, args_hash};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-    Implementation, ProtocolVersion, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams, Tool,
 };
-use rmcp::service::{
-    ClientCacheConfig, ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer,
-    RoleClient, RunningService, ServiceError,
-};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::service::ServiceError;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
-use crate::error::DispatchError;
+use crate::connection::{Health, Server};
+use crate::error::{DispatchError, service_error, timed_out};
 use crate::server::{ServerConfig, Transport, is_server_name};
 
-/// The environment variables a stdio server inherits from callgate, when
-/// they are set. Everything else is withheld, so one server never sees
-/// another's credentials or callgate's own; a server gets more only through
-/// [`ServerConfig::env`]. The lists are the MCP SDKs' defaults.
-pub const INHERITED_ENV: &[&str] = if cfg!(windows) {
-    &[
-        "APPDATA",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "LOCALAPPDATA",
-        "PATH",
-        "PROCESSOR_ARCHITECTURE",
-        "SYSTEMDRIVE",
-        "SYSTEMROOT",
-        "TEMP",
-        "USERNAME",
-        "USERPROFILE",
-        "PROGRAMFILES",
-    ]
-} else {
-    &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
-};
-
-/// Longest server-supplied error text kept in a [`DispatchError`]; the rest
-/// is cut, so a server cannot flood the model with an error message.
-const MAX_SERVER_MESSAGE_CHARS: usize = 500;
-
-/// A running MCP client for one server.
-type Client = RunningService<RoleClient, ClientConfig>;
+/// How often started stdio servers are health-checked, unless
+/// [`Dispatcher::with_health_interval`] says otherwise.
+const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+/// The shortest health-check interval, so a check loop never spins.
+const MIN_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
+/// Most `tools/list` pages read from one server; a server that keeps
+/// returning a cursor is cut off instead of read for ever.
+const MAX_TOOL_PAGES: usize = 100;
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
 ///
 /// Servers start on first use: a stdio server's process is spawned, an HTTP
 /// server's connection opened, and the protocol generation found by probing
 /// with `server/discover` and falling back to a 2025-era `initialize`
-/// session. A connection that has closed is replaced on its next use.
+/// session. A connection that has closed is replaced on its next use; a stdio
+/// server that keeps exiting soon after it starts is held back for a while
+/// instead. Each server has its own request timeout and concurrency limit,
+/// and started stdio servers are health-checked in the background.
 pub struct Dispatcher {
-    servers: HashMap<String, Server>,
+    inner: Arc<Inner>,
 }
 
-struct Server {
-    config: ServerConfig,
-    /// The client, once started. Held across a start, so concurrent first
-    /// uses start the server once.
-    client: Mutex<Option<Client>>,
+struct Inner {
+    servers: HashMap<String, Server>,
+    health_interval_ms: AtomicU64,
+    health_checks_started: AtomicBool,
 }
 
 impl fmt::Debug for Dispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut names: Vec<&str> = self.servers.keys().map(String::as_str).collect();
+        let mut names: Vec<&str> = self.inner.servers.keys().map(String::as_str).collect();
         names.sort_unstable();
         f.debug_struct("Dispatcher")
             .field("servers", &names)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -83,7 +62,8 @@ impl Dispatcher {
     /// A dispatcher for `servers`. Starts nothing. Refuses (`invalid_config`)
     /// a server name that is not letters, digits, `_` and `-`, a name used
     /// twice, an HTTP URL that is not `http://` or `https://`, an empty
-    /// command, and `args` or `env` on an HTTP server.
+    /// command, `args` or `env` on an HTTP server, a zero timeout, and a
+    /// concurrency of zero.
     pub fn new(servers: Vec<ServerConfig>) -> Result<Self, DispatchError> {
         let mut map = HashMap::with_capacity(servers.len());
         for config in servers {
@@ -91,32 +71,60 @@ impl Dispatcher {
             if map.contains_key(&config.name) {
                 return Err(invalid_config(&config.name, "two servers have this name"));
             }
-            map.insert(
-                config.name.clone(),
-                Server {
-                    config,
-                    client: Mutex::new(None),
-                },
-            );
+            map.insert(config.name.clone(), Server::new(config));
         }
-        Ok(Self { servers: map })
+        Ok(Self {
+            inner: Arc::new(Inner {
+                servers: map,
+                health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
+                health_checks_started: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// How often started stdio servers are health-checked (default 30 s, at
+    /// least 10 ms). A server that does not answer is stopped, and the next
+    /// request starts it again.
+    pub fn with_health_interval(self, interval: Duration) -> Self {
+        let interval = interval.max(MIN_HEALTH_INTERVAL);
+        self.inner
+            .health_interval_ms
+            .store(millis(interval), Ordering::Relaxed);
+        self
     }
 
     /// Every tool `server` offers, following pagination. Listing is not a
-    /// tool call, so it needs no permit.
+    /// tool call, so it needs no permit. Each page is one request, bounded by
+    /// the server's timeout.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
         let server = self.server(server)?;
-        let peer = server.peer().await?;
-        peer.list_all_tools()
-            .await
-            .map_err(|error| service_error(server.name(), error))
+        let lease = self.lease(server).await?;
+        let mut tools = Vec::new();
+        let mut cursor = None;
+        for _ in 0..MAX_TOOL_PAGES {
+            let params = cursor
+                .take()
+                .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let page = request(server, lease.peer.list_tools(params)).await?;
+            tools.extend(page.tools);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(tools),
+            }
+        }
+        Err(DispatchError::new(
+            "protocol_error",
+            Some(server.name()),
+            format!("the tool list goes on past {MAX_TOOL_PAGES} pages"),
+        ))
     }
 
     /// Sends `call` (`<server>.<tool>`) downstream. The permit is consumed:
     /// one permit, one call. A call whose arguments are not the ones the
     /// permit was issued for is refused (`args_mismatch`) before anything
     /// leaves the process. A tool that reports an error (`isError: true`)
-    /// is an `Ok` result.
+    /// is an `Ok` result. A call whose server dies under it fails
+    /// (`server_unavailable`) and is not sent again: its outcome is unknown.
     pub async fn call(&self, permit: Permit, call: Call) -> Result<CallToolResult, DispatchError> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one.
         if args_hash(call.args()) != *permit.args_hash() {
@@ -148,35 +156,43 @@ impl Dispatcher {
             }
         };
 
-        let peer = server.peer().await?;
+        let lease = self.lease(server).await?;
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
-        match peer.call_tool_once(params).await {
-            Ok(CallToolResponse::Complete(result)) => Ok(result),
-            Ok(CallToolResponse::InputRequired(_)) => Err(unsupported_response(
+        // Dropping the request on a timeout sends `notifications/cancelled`.
+        match request(server, lease.peer.call_tool_once(params)).await? {
+            CallToolResponse::Complete(result) => Ok(result),
+            CallToolResponse::InputRequired(_) => Err(unsupported_response(
                 server_name,
                 "the server asked for input during the call",
             )),
-            Ok(CallToolResponse::Task(_)) => Err(unsupported_response(
+            CallToolResponse::Task(_) => Err(unsupported_response(
                 server_name,
                 "the server answered with a task to poll",
             )),
-            Ok(_) => Err(unsupported_response(
+            _ => Err(unsupported_response(
                 server_name,
                 "the server answered with a response kind callgate does not know",
             )),
-            Err(error) => Err(service_error(server_name, error)),
         }
+    }
+
+    /// Checks `server` now: `ping` on a 2025-era connection, `server/discover`
+    /// on a 2026-07-28 one, bounded by the server's timeout. A server that
+    /// does not answer is stopped, and the next request starts it again. A
+    /// server that was never started is reported as such, and not started.
+    pub async fn health(&self, server: &str) -> Result<Health, DispatchError> {
+        Ok(self.server(server)?.health().await)
     }
 
     /// Stops every started server: closes connections and ends stdio
     /// processes (killed if they do not exit after their stdin closes).
     pub async fn shutdown(&self) {
-        let mut stopping = tokio::task::JoinSet::new();
-        for server in self.servers.values() {
-            if let Some(client) = server.client.lock().await.take() {
+        let mut stopping = JoinSet::new();
+        for server in self.inner.servers.values() {
+            if let Some(client) = server.take_for_shutdown().await {
                 stopping.spawn(client.cancel());
             }
         }
@@ -184,102 +200,75 @@ impl Dispatcher {
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
-        self.servers.get(name).ok_or_else(|| {
+        self.inner.servers.get(name).ok_or_else(|| {
             DispatchError::new("unknown_server", Some(name), "no server has this name")
         })
     }
-}
 
-impl Server {
-    fn name(&self) -> &str {
-        &self.config.name
+    async fn lease<'s>(
+        &self,
+        server: &'s Server,
+    ) -> Result<crate::connection::Lease<'s>, DispatchError> {
+        let lease = server.lease().await?;
+        self.start_health_checks();
+        Ok(lease)
     }
 
-    /// A handle for requests, starting the server first if it is not running.
-    async fn peer(&self) -> Result<Peer<RoleClient>, DispatchError> {
-        let mut client = self.client.lock().await;
-        if let Some(running) = client.as_ref()
-            && !running.is_closed()
+    /// Starts the background health checks, once, when the first server
+    /// starts (inside the runtime; `new` may run outside one).
+    fn start_health_checks(&self) {
+        if self
+            .inner
+            .health_checks_started
+            .swap(true, Ordering::AcqRel)
         {
-            return Ok(running.peer().clone());
+            return;
         }
-        if let Some(closed) = client.take() {
-            // Its transport is gone; cancelling reaps a stdio child.
-            let _ = closed.cancel().await;
-        }
-        let running = connect(&self.config).await?;
-        let peer = running.peer().clone();
-        *client = Some(running);
-        Ok(peer)
+        tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
     }
 }
 
-/// Starts `config`'s server and sets up the MCP lifecycle.
-async fn connect(config: &ServerConfig) -> Result<Client, DispatchError> {
-    let name = config.name.as_str();
-    let started = match &config.transport {
-        Transport::Stdio { command, args, env } => {
-            let mut process = tokio::process::Command::new(command);
-            process
-                .args(args)
-                .env_clear()
-                .envs(inherited_env())
-                .envs(env.iter().map(|(key, value)| (key, value)))
-                .kill_on_drop(true);
-            let transport = TokioChildProcess::new(process).map_err(|error| {
-                unavailable(
-                    name,
-                    format!("could not start `{}`: {error}", command.display()),
-                )
-            })?;
-            client_config()
-                .serve_with_lifecycle(transport, lifecycle())
-                .await
+/// Every interval, checks each running stdio server, until the dispatcher
+/// is dropped.
+async fn health_checks(inner: Weak<Inner>) {
+    loop {
+        let Some(interval) = inner
+            .upgrade()
+            .map(|inner| Duration::from_millis(inner.health_interval_ms.load(Ordering::Relaxed)))
+        else {
+            return;
+        };
+        tokio::time::sleep(interval).await;
+        let Some(dispatcher) = inner.upgrade() else {
+            return;
+        };
+        // In parallel, so one hung server does not delay the others' checks.
+        let mut checks = JoinSet::new();
+        for (name, server) in &dispatcher.servers {
+            if server.is_stdio() && server.is_running().await {
+                let dispatcher = Arc::clone(&dispatcher);
+                let name = name.clone();
+                checks.spawn(async move {
+                    if let Some(server) = dispatcher.servers.get(&name) {
+                        server.health().await;
+                    }
+                });
+            }
         }
-        Transport::Http { url } => {
-            let transport = StreamableHttpClientTransport::from_config(
-                StreamableHttpClientTransportConfig::with_uri(url.as_str()),
-            );
-            client_config()
-                .serve_with_lifecycle(transport, lifecycle())
-                .await
-        }
-    };
-    let running = started.map_err(|error| init_error(name, error))?;
-    // rmcp caches listings and serves stale ones on error; the catalog has
-    // its own cache (CON-005), so the dispatcher always asks the server.
-    running
-        .peer()
-        .set_response_cache_config(ClientCacheConfig::disabled())
-        .await;
-    Ok(running)
-}
-
-/// Probe with `server/discover` (2026-07-28); a server that refuses it gets
-/// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
-fn lifecycle() -> ClientLifecycleMode {
-    ClientLifecycleMode::Auto {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        drop(dispatcher);
+        while checks.join_next().await.is_some() {}
     }
 }
 
-/// callgate as an MCP client: no client capabilities (no sampling, roots or
-/// elicitation are offered to downstream servers).
-fn client_config() -> ClientConfig {
-    ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("callgate", env!("CARGO_PKG_VERSION")),
-    )
-}
-
-/// The [`INHERITED_ENV`] variables that are set, without shell functions
-/// (values starting with `()`).
-fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {
-    INHERITED_ENV.iter().filter_map(|&name| {
-        let value = std::env::var_os(name)?;
-        (!value.as_encoded_bytes().starts_with(b"()")).then_some((name, value))
-    })
+/// One request to `server`, bounded by its timeout.
+async fn request<T>(
+    server: &Server,
+    request: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, DispatchError> {
+    match tokio::time::timeout(server.timeout(), request).await {
+        Ok(result) => result.map_err(|error| service_error(server.name(), error)),
+        Err(_) => Err(timed_out(server.name(), server.timeout())),
+    }
 }
 
 fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
@@ -294,6 +283,18 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         return Err(invalid_config(
             name,
             format!("`{setting}` applies to stdio servers, and this is an HTTP server"),
+        ));
+    }
+    if config.timeout.is_zero() {
+        return Err(invalid_config(name, "the timeout is zero"));
+    }
+    if !(1..=Semaphore::MAX_PERMITS).contains(&config.concurrency) {
+        return Err(invalid_config(
+            name,
+            format!(
+                "the concurrency is {}; it must be at least 1",
+                config.concurrency
+            ),
         ));
     }
     match &config.transport {
@@ -322,56 +323,8 @@ fn split_tool(tool: &str) -> Result<(&str, &str), DispatchError> {
     }
 }
 
-fn service_error(server: &str, error: ServiceError) -> DispatchError {
-    match error {
-        ServiceError::McpError(data) => DispatchError::new(
-            "protocol_error",
-            Some(server),
-            format!(
-                "the server answered with error {}: {}",
-                data.code.0,
-                bounded(&data.message)
-            ),
-        ),
-        ServiceError::TransportSend(error) => {
-            unavailable(server, format!("could not send the request: {error}"))
-        }
-        ServiceError::TransportClosed => unavailable(server, "the connection closed"),
-        ServiceError::Cancelled { .. } => unavailable(server, "the connection was shut down"),
-        ServiceError::Timeout { timeout } => DispatchError::new(
-            "timeout",
-            Some(server),
-            format!("no answer within {} ms", timeout.as_millis()),
-        ),
-        other => DispatchError::new("protocol_error", Some(server), bounded(&other.to_string())),
-    }
-}
-
-fn init_error(server: &str, error: ClientInitializeError) -> DispatchError {
-    match error {
-        ClientInitializeError::TransportError { .. }
-        | ClientInitializeError::ConnectionClosed(_)
-        | ClientInitializeError::Cancelled => unavailable(
-            server,
-            format!("could not connect: {}", bounded(&error.to_string())),
-        ),
-        other => DispatchError::new(
-            "protocol_error",
-            Some(server),
-            format!(
-                "could not set up the MCP session: {}",
-                bounded(&other.to_string())
-            ),
-        ),
-    }
-}
-
 fn invalid_config(server: &str, message: impl Into<String>) -> DispatchError {
     DispatchError::new("invalid_config", Some(server), message)
-}
-
-fn unavailable(server: &str, message: impl Into<String>) -> DispatchError {
-    DispatchError::new("server_unavailable", Some(server), message)
 }
 
 /// A response callgate cannot pass on yet: input requests and tasks reach
@@ -384,12 +337,8 @@ fn unsupported_response(server: &str, what: &str) -> DispatchError {
     )
 }
 
-/// `text`, cut at [`MAX_SERVER_MESSAGE_CHARS`].
-fn bounded(text: &str) -> String {
-    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
-        Some((cut, _)) => format!("{}…", &text[..cut]),
-        None => text.to_owned(),
-    }
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn json_kind(value: &Value) -> &'static str {

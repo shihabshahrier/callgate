@@ -1,6 +1,12 @@
 //! One downstream server, as a `[server.<name>]` entry describes it.
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// Default for [`ServerConfig::timeout`].
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default for [`ServerConfig::concurrency`].
+pub const DEFAULT_CONCURRENCY: usize = 8;
 
 /// How to reach one downstream server: a child process speaking MCP on its
 /// stdin and stdout, or a Streamable HTTP endpoint.
@@ -8,6 +14,8 @@ use std::path::PathBuf;
 pub struct ServerConfig {
     pub(crate) name: String,
     pub(crate) transport: Transport,
+    pub(crate) timeout: Duration,
+    pub(crate) concurrency: usize,
     /// `args` or `env` given for an HTTP server, where they mean nothing;
     /// [`Dispatcher::new`](crate::Dispatcher::new) refuses the config.
     pub(crate) stdio_only_setting: Option<&'static str>,
@@ -35,6 +43,8 @@ impl ServerConfig {
                 args: Vec::new(),
                 env: Vec::new(),
             },
+            timeout: DEFAULT_TIMEOUT,
+            concurrency: DEFAULT_CONCURRENCY,
             stdio_only_setting: None,
         }
     }
@@ -44,6 +54,8 @@ impl ServerConfig {
         Self {
             name: name.into(),
             transport: Transport::Http { url: url.into() },
+            timeout: DEFAULT_TIMEOUT,
+            concurrency: DEFAULT_CONCURRENCY,
             stdio_only_setting: None,
         }
     }
@@ -64,6 +76,23 @@ impl ServerConfig {
             Transport::Stdio { env, .. } => env.push((key.into(), value.into())),
             Transport::Http { .. } => self.stdio_only_setting = Some("env"),
         }
+        self
+    }
+
+    /// How long one request to the server may take (default 60 s): a tool
+    /// call, one page of `tools/list`, or a health check. It counts from when
+    /// the request is sent, not while it waits for a
+    /// [`concurrency`](Self::concurrency) slot. Starting the server may take
+    /// this long or 30 s, whichever is longer.
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = limit;
+        self
+    }
+
+    /// The most requests in flight to the server at once (default 8). More
+    /// wait for a slot, in order; they do not fail.
+    pub fn concurrency(mut self, limit: usize) -> Self {
+        self.concurrency = limit;
         self
     }
 

@@ -1,6 +1,9 @@
 //! Why a dispatch did not produce a tool result.
 
 use std::fmt;
+use std::time::Duration;
+
+use rmcp::service::{ClientInitializeError, ServiceError};
 
 /// A call or listing that did not reach a tool result. A tool that answers
 /// with `isError: true` is not a `DispatchError`: that is a result.
@@ -61,3 +64,70 @@ impl fmt::Display for DispatchError {
 }
 
 impl std::error::Error for DispatchError {}
+
+/// Longest server-supplied text kept in a [`DispatchError`]; the rest is
+/// cut, so a server cannot flood the model with an error message.
+const MAX_SERVER_MESSAGE_CHARS: usize = 500;
+
+pub(crate) fn unavailable(server: &str, message: impl Into<String>) -> DispatchError {
+    DispatchError::new("server_unavailable", Some(server), message)
+}
+
+/// A failed request, by what went wrong.
+pub(crate) fn service_error(server: &str, error: ServiceError) -> DispatchError {
+    match error {
+        ServiceError::McpError(data) => DispatchError::new(
+            "protocol_error",
+            Some(server),
+            format!(
+                "the server answered with error {}: {}",
+                data.code.0,
+                bounded(&data.message)
+            ),
+        ),
+        ServiceError::TransportSend(error) => {
+            unavailable(server, format!("could not send the request: {error}"))
+        }
+        ServiceError::TransportClosed => unavailable(server, "the connection closed"),
+        ServiceError::Cancelled { .. } => unavailable(server, "the connection was shut down"),
+        ServiceError::Timeout { timeout } => timed_out(server, timeout),
+        other => DispatchError::new("protocol_error", Some(server), bounded(&other.to_string())),
+    }
+}
+
+/// A server that did not answer within `limit`.
+pub(crate) fn timed_out(server: &str, limit: Duration) -> DispatchError {
+    DispatchError::new(
+        "timeout",
+        Some(server),
+        format!("no answer within {} ms", limit.as_millis()),
+    )
+}
+
+/// A connection that could not be set up.
+pub(crate) fn init_error(server: &str, error: ClientInitializeError) -> DispatchError {
+    match error {
+        ClientInitializeError::TransportError { .. }
+        | ClientInitializeError::ConnectionClosed(_)
+        | ClientInitializeError::Cancelled => unavailable(
+            server,
+            format!("could not connect: {}", bounded(&error.to_string())),
+        ),
+        other => DispatchError::new(
+            "protocol_error",
+            Some(server),
+            format!(
+                "could not set up the MCP session: {}",
+                bounded(&other.to_string())
+            ),
+        ),
+    }
+}
+
+/// `text`, cut at [`MAX_SERVER_MESSAGE_CHARS`].
+pub(crate) fn bounded(text: &str) -> String {
+    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
