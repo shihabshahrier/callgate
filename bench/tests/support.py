@@ -97,8 +97,8 @@ class CliResult:
         return json.loads(self.out)
 
 
-def assert_clear_error(result: CliResult, *needles: str, code: int = 2) -> None:
-    """A config error: exit code 2, every needle in stderr, no traceback."""
+def assert_clear_error(result: CliResult, *needles: str, code: int = 1) -> None:
+    """A config error: exit code 1, every needle in stderr, no traceback."""
     assert "Traceback" not in result.err + result.out, result.err
     assert result.code == code, f"exit code {result.code}, stderr:\n{result.err}"
     for needle in needles:

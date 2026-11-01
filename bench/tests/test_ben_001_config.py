@@ -2,7 +2,8 @@
 
 A round config (TOML) names suites x conditions (C1 to C4) x models x
 repetitions, plus a seed and a budget cap. Mistakes are reported as clear
-errors: exit code 2, the offending field and value on stderr, no traceback.
+errors: exit code 1, the offending field and value on stderr, no traceback.
+Usage errors (bad arguments) exit 2, like ``callgate check``.
 Config errors are checked through ``bench run --dry-run``.
 """
 
@@ -212,6 +213,22 @@ def test_ben_001_config_paths_are_relative_to_the_config_file(run_cli, tmp_path:
     result = dry_run(run_cli, path)
 
     assert result.code == 0, result.err
+
+
+# --- usage errors ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["run"], ["frobnicate"], ["run", "--no-such-flag", "round.toml"], []],
+    ids=["run-without-config", "unknown-command", "unknown-flag", "no-command"],
+)
+def test_ben_001_usage_error_exits_2(run_cli, args: list[str]) -> None:
+    """Exit 2 is for usage errors only; a bad config is exit 1."""
+    result = run_cli(*args)
+
+    assert result.code == 2, result.err
+    assert "Traceback" not in result.err
 
 
 # --- config hash --------------------------------------------------------------------

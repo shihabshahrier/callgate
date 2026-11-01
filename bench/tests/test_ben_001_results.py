@@ -3,11 +3,17 @@
 One JSON line per task attempt, carrying every measure from the benchmark plan
 (efficiency, success, safety, burden, runtime), validated against a JSON Schema.
 The example in ``fixtures/result-record.json`` is the reference record.
+
+Transcripts and journal exports are not embedded (answer on #11): each is a
+JSON Lines file under ``<results dir>/raw/`` (gitignored), and the record holds
+``{"path": <relative path>, "sha256": <hex>}``. ``journal`` is null when
+callgate is not in the path.
 """
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -92,7 +98,11 @@ REQUIRED_PATHS = [
     "runtime.script_errors.wrong_argument",
     "runtime.script_errors.wrong_output_shape",
     "journal",
+    "journal.path",
+    "journal.sha256",
     "transcript",
+    "transcript.path",
+    "transcript.sha256",
 ]
 
 BAD_VALUES = [
@@ -128,6 +138,20 @@ BAD_VALUES = [
     ("runtime.script_errors.syntax", -1),
     ("runtime.script_errors", None),
     ("transcript", None),
+    # Transcripts and journals are references, not embedded content.
+    ("transcript", [{"role": "user", "content": "x"}]),
+    ("transcript", "raw/x.jsonl"),
+    ("journal", [{"seq": 1}]),
+    # Paths stay inside the results directory.
+    ("transcript.path", ""),
+    ("transcript.path", "/etc/passwd"),
+    ("transcript.path", "../outside.jsonl"),
+    ("transcript.path", "raw/../../outside.jsonl"),
+    ("transcript.path", "raw\\x.jsonl"),
+    ("journal.path", "/var/log/journal.jsonl"),
+    ("transcript.sha256", "abc"),
+    ("transcript.sha256", "D7E1F2A3B4C5D6E7F8091A2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F"),
+    ("journal.sha256", None),
 ]
 
 
@@ -206,6 +230,13 @@ def test_ben_001_validate_record_rejects_unknown_top_level_field() -> None:
         validate_record(record)
 
 
+def test_ben_001_validate_record_rejects_unknown_reference_field() -> None:
+    record = example()
+    record["transcript"]["bytes"] = 1024
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+
+
 def test_ben_001_validation_error_is_a_value_error() -> None:
     assert issubclass(ResultValidationError, ValueError)
     with pytest.raises(ValueError):
@@ -268,3 +299,66 @@ def test_ben_001_append_result_does_not_change_the_callers_record(tmp_path: Path
     snapshot = copy.deepcopy(record)
     append_result(tmp_path / "results.jsonl", record)
     assert record == snapshot
+
+
+# --- raw files (transcripts, journal exports) -------------------------------------
+
+
+def raw_entries() -> list[dict[str, Any]]:
+    return [
+        {"role": "user", "content": "Write release notes for the latest tag."},
+        {"role": "assistant", "content": "Calling execute_code.", "tokens": 812},
+    ]
+
+
+def test_ben_001_write_raw_writes_jsonl_and_returns_its_reference(tmp_path: Path) -> None:
+    from callgate_bench.results import write_raw
+
+    ref = write_raw(tmp_path, "mcpmark-task-C2-r0", raw_entries())
+
+    file = tmp_path / "raw" / "mcpmark-task-C2-r0.jsonl"
+    data = file.read_bytes()
+    assert ref == {
+        "path": "raw/mcpmark-task-C2-r0.jsonl",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    lines = data.decode("utf-8").splitlines()
+    assert [json.loads(line) for line in lines] == raw_entries()
+    record = example()
+    record["transcript"] = ref
+    record["journal"] = write_raw(tmp_path, "mcpmark-task-C2-r0.journal", [{"seq": 1}])
+    validate_record(record)
+
+
+@pytest.mark.parametrize("name", ["", "..", "../evil", "a/b", "a\\b", ".hidden", "x/../y"])
+def test_ben_001_write_raw_rejects_names_that_leave_raw(tmp_path: Path, name: str) -> None:
+    from callgate_bench.results import write_raw
+
+    results = tmp_path / "results"
+    results.mkdir()
+    with pytest.raises(ValueError):
+        write_raw(results, name, raw_entries())
+
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
+def test_ben_001_write_raw_never_overwrites(tmp_path: Path) -> None:
+    """An earlier record holds the hash of the existing file."""
+    from callgate_bench.results import write_raw
+
+    write_raw(tmp_path, "attempt-1", raw_entries())
+    before = (tmp_path / "raw" / "attempt-1.jsonl").read_bytes()
+
+    with pytest.raises(FileExistsError):
+        write_raw(tmp_path, "attempt-1", [{"role": "user", "content": "other"}])
+
+    assert (tmp_path / "raw" / "attempt-1.jsonl").read_bytes() == before
+
+
+def test_ben_001_write_raw_leaves_no_file_on_failure(tmp_path: Path) -> None:
+    from callgate_bench.results import write_raw
+
+    with pytest.raises(ValueError):
+        write_raw(tmp_path, "attempt-1", [{"ok": 1}, {"cost": math.nan}])
+
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []

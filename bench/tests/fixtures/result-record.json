@@ -43,12 +43,12 @@
       "wrong_output_shape": 0
     }
   },
-  "journal": [
-    {"seq": 1, "tool": "github.list_releases", "decision": "allow"},
-    {"seq": 2, "tool": "github.create_release", "decision": "ask", "approved": true}
-  ],
-  "transcript": [
-    {"role": "user", "content": "Write release notes for the latest tag."},
-    {"role": "assistant", "content": "Calling execute_code."}
-  ]
+  "journal": {
+    "path": "raw/mcpmark-github-create-release-notes-C2-r0.journal.jsonl",
+    "sha256": "4b9a1c0e7d2f3a5b6c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+  },
+  "transcript": {
+    "path": "raw/mcpmark-github-create-release-notes-C2-r0.jsonl",
+    "sha256": "d7e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+  }
 }
