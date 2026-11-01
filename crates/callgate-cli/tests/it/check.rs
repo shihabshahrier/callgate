@@ -1319,6 +1319,38 @@ fn dx_001_check_reads_at_most_the_size_limit() {
     assert_invalid(&result, "/dev/zero", None);
 }
 
+/// A named pipe nobody writes to: opening it for reading would block forever.
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_001_check_fifo_without_a_writer_is_an_error_not_a_hang() {
+    // The main file and an included file: `check` must finish (exit 1), not wait.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    mkfifo(&dir.path().join("pipe.toml"));
+    std::fs::create_dir(dir.path().join("labels")).expect("create directory");
+    mkfifo(&dir.path().join("labels/pipe.toml"));
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\ninclude = [\"labels/pipe.toml\"]\n\n[server.s]\ncommand = \"s\"\n",
+    );
+
+    let limit = std::time::Duration::from_secs(10);
+    let main = crate::support::callgate_within(dir.path(), &["check", "pipe.toml"], limit);
+    let included = crate::support::callgate_within(dir.path(), &["check", "callgate.toml"], limit);
+
+    assert_invalid(&main, "pipe.toml", None);
+    assert_invalid(&included, "labels/pipe.toml", None);
+}
+
 #[test]
 fn dx_001_check_invalid_utf8_is_error() {
     let dir = tempfile::tempdir().expect("temporary directory");

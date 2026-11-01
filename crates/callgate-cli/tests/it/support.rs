@@ -29,14 +29,25 @@ pub fn fixture_dir(kind: &str) -> PathBuf {
 /// Occurrences of `cwd` in the output are replaced with `[DIR]`, so snapshots
 /// do not depend on where the test runs.
 pub fn callgate(cwd: &Path, args: &[&str]) -> Run {
-    run(
+    callgate_within(cwd, args, TIMEOUT)
+}
+
+/// [`callgate`] with its own time limit, for tests where a hang is the failure.
+pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
+    run_within(
         assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
         cwd,
+        limit,
     )
 }
 
 /// Runs an arbitrary program the same way as [`callgate`].
 pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
+    run_within(command, cwd, TIMEOUT)
+}
+
+/// [`run`] with its own time limit.
+pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration) -> Run {
     let home = tempfile::tempdir().expect("create a temporary home directory");
     let output = command
         .current_dir(cwd)
@@ -47,7 +58,7 @@ pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
         .env("USERPROFILE", home.path())
         .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .timeout(TIMEOUT)
+        .timeout(limit)
         .output()
         .expect("start the process");
     let redact = |bytes: &[u8]| {
