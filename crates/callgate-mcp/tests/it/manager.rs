@@ -271,6 +271,37 @@ async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case
     within(dispatcher.shutdown()).await;
 }
 
+/// A server that never answers its handshake (a wrong command, a wrapper
+/// waiting on a prompt) must not hold its callers, or the next caller,
+/// beyond the server's timeout: the limit covers starting the server too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
+    let limit = Duration::from_millis(500);
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::stdio("mute", "/bin/sleep")
+            .args(["3600"])
+            .timeout(limit),
+    ])
+    .expect("a valid config");
+
+    for attempt in 0..2 {
+        let started = Instant::now();
+        let error = within(dispatcher.list_tools("mute"))
+            .await
+            .expect_err("no handshake");
+        let took = started.elapsed();
+
+        assert_eq!(error.code(), "timeout", "attempt {attempt}: {error}");
+        assert_eq!(error.server(), Some("mute"));
+        assert!(
+            took < limit + Duration::from_millis(1500),
+            "attempt {attempt} waited {took:?}"
+        );
+    }
+    within(dispatcher.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_hung_tool_does_not_stop_the_server() {
     let mock = github_scenario(|s| {
