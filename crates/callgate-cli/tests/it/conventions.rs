@@ -310,3 +310,40 @@ fn dx_001_commands_that_need_no_network_or_secrets_touch_neither() {
         );
     }
 }
+
+/// `check` and the gate must agree: a condition the policy refuses at load
+/// (GAT-002: no clock, no comprehensions, only the context variables) is an
+/// error for `check` too, or a config passes `check` and then fails to
+/// serve. Found while planning the Phase 1 gate with BikroyBuddy, whose CI
+/// relies on `callgate check`.
+#[test]
+fn dx_001_check_refuses_conditions_the_gate_refuses() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (when, needle) in [
+        ("now() > 0", "now"),
+        (r#"args.tags.exists(t, t == "x")"#, "comprehension"),
+        (r#"user.id == "u_1""#, "user"),
+    ] {
+        write(
+            dir.path(),
+            "callgate.toml",
+            &format!(
+                "version = 1\n\n[server.shop]\nurl = \"https://shop.example/mcp\"\n\n[[rule]]\nid      = \"r\"\ntools   = [\"shop.chat_reply\"]\nwhen    = '{when}'\nverdict = \"deny\"\n"
+            ),
+        );
+        let result = callgate(dir.path(), &["check", "callgate.toml"]);
+        assert_eq!(
+            result.code,
+            Some(1),
+            "{when}: check accepted it:\n{}{}",
+            result.stdout,
+            result.stderr
+        );
+        assert!(
+            crate::support::names_position(&result.stderr, "callgate.toml", 9),
+            "{when}: not reported at its line:\n{}",
+            result.stderr
+        );
+        assert!(result.stderr.contains(needle), "{when}: {}", result.stderr);
+    }
+}
