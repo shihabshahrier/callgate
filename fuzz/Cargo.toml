@@ -1,0 +1,33 @@
+# Fuzz targets (cargo-fuzz, nightly toolchain). Outside the main workspace:
+# docs/engineering/testing.md, "Fuzz". Run one with
+#   cargo +nightly fuzz run sandbox_host_parser -- -max_total_time=300
+[package]
+name = "callgate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+callgate-proto = { path = "../crates/callgate-proto" }
+libfuzzer-sys = "0.4.13"
+
+# Its own workspace, so the main workspace does not try to include it.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "sandbox_host_parser"
+path = "fuzz_targets/sandbox_host_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sandbox_round_trip"
+path = "fuzz_targets/sandbox_round_trip.rs"
+test = false
+doc = false
+bench = false
