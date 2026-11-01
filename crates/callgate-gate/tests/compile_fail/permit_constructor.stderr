@@ -1,0 +1,5 @@
+error[E0277]: the trait bound `Permit: Default` is not satisfied
+ --> tests/compile_fail/permit_constructor.rs:3:42
+  |
+3 |     let _permit: callgate_gate::Permit = Default::default();
+  |                                          ^^^^^^^^^^^^^^^^^^ the trait `Default` is not implemented for `Permit`
