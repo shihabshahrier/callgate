@@ -152,3 +152,22 @@ fn crd_001_a_missing_secrets_file_is_an_error_naming_it() {
     );
     assert!(!Path::new(&path).exists());
 }
+
+/// #34: the file backend refuses short values too, at open or at use,
+/// naming the secret and never the value.
+#[tokio::test]
+async fn crd_001_file_values_shorter_than_four_characters_are_refused() {
+    let (_dir, path) = secrets_file("short = \"a9z\"\npin = \"4821\"\n", 0o600);
+
+    let error = match FileStore::open(&path) {
+        Err(error) => error,
+        Ok(store) => store
+            .get(&name("short"), None)
+            .await
+            .expect_err("3 characters is refused"),
+    };
+    let text = error.to_string();
+
+    assert!(text.contains("short"), "{text}");
+    assert!(!text.contains("a9z"), "the error shows the value: {text}");
+}

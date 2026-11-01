@@ -89,3 +89,27 @@ async fn crd_001_env_backend_is_read_only() {
     let still = store.get(&secret, None).await.expect("unchanged");
     assert_eq!(still.expose_secret(), "ghp-CANARY-env");
 }
+
+/// #34 (architect): a value shorter than 4 characters is refused when it is
+/// loaded, naming the secret and never the value; 4 characters is accepted.
+#[tokio::test]
+async fn crd_001_env_values_shorter_than_four_characters_are_refused() {
+    let store = store(&[
+        ("CALLGATE_SECRET_PIN", "4821"),
+        ("CALLGATE_SECRET_SHORT", "a9z"),
+    ]);
+
+    let pin = store
+        .get(&name("pin"), None)
+        .await
+        .expect("4 characters is accepted");
+    let error = store
+        .get(&name("short"), None)
+        .await
+        .expect_err("3 characters is refused");
+    let text = error.to_string();
+
+    assert_eq!(pin.expose_secret(), "4821");
+    assert!(text.contains("short") && text.contains('4'), "{text}");
+    assert!(!text.contains("a9z"), "the error shows the value: {text}");
+}
