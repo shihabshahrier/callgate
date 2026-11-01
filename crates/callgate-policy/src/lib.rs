@@ -580,10 +580,10 @@ mod tests {
 
     #[test]
     fn gat_002_run_calls_is_an_int() {
-        let policy = Policy::new(vec![
-            Rule::new("r", Verdict::Allow).when("type(run.calls) == int"),
-        ])
-        .expect("valid");
+        // Negation is defined for int, not uint: on a uint the condition errors
+        // and the allow rule fails closed.
+        let policy = Policy::new(vec![Rule::new("r", Verdict::Allow).when("-run.calls < 0")])
+            .expect("valid");
         let evaluation =
             policy.evaluate(&CallFacts::new("a.b", serde_json::json!({})).run_calls(3));
         assert_eq!(evaluation.verdict, Verdict::Allow);
