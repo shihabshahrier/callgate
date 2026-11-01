@@ -97,6 +97,10 @@ jobs:
           printf 'version = 2\n' > bad.toml
           status=0; "$bin" check bad.toml || status=$?
           test "$status" = 1
+      # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
+      - name: Test the npm launcher
+        if: matrix.platform != 'win32-x64'
+        run: node --test packaging/npm/callgate/test/launcher.test.js
       - name: Build and pack the npm packages
         run: |
           mkdir -p dist
