@@ -2,5 +2,5 @@
 source: crates/callgate-cli/tests/it/check.rs
 expression: result.stderr
 ---
-empty-tool-glob.toml:9:12: error: empty tool pattern in `tools` in [[rule]] `empty-pattern`
+invalid-tool-pattern.toml:9:12: error: invalid tool pattern `github.[issues` in `tools` in [[rule]] `bad-pattern`: the tool part may use only letters, digits, `_`, `-`, `.` and `*`
   hint: a tool pattern is `*` or `<server>.<tool>`, using letters, digits, `_` and `-` (and `.` in the tool part), with `*` as the only wildcard

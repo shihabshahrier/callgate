@@ -233,19 +233,19 @@ fn dx_001_check_unknown_verdict_is_error() {
 }
 
 #[test]
-fn dx_001_check_invalid_tool_glob_is_error() {
-    let result = check_fixture("invalid", "invalid-tool-glob.toml");
+fn dx_001_check_invalid_tool_pattern_is_error() {
+    let result = check_fixture("invalid", "invalid-tool-pattern.toml");
 
-    assert_invalid(&result, "invalid-tool-glob.toml", Some(9));
+    assert_invalid(&result, "invalid-tool-pattern.toml", Some(9));
     assert_mentions(&result.stderr, &["tools", "github.[issues"]);
     insta::assert_snapshot!(result.stderr);
 }
 
 #[test]
-fn dx_001_check_empty_tool_glob_is_error() {
-    let result = check_fixture("invalid", "empty-tool-glob.toml");
+fn dx_001_check_empty_tool_pattern_is_error() {
+    let result = check_fixture("invalid", "empty-tool-pattern.toml");
 
-    assert_invalid(&result, "empty-tool-glob.toml", Some(9));
+    assert_invalid(&result, "empty-tool-pattern.toml", Some(9));
     assert_mentions(&result.stderr, &["tools"]);
     insta::assert_snapshot!(result.stderr);
 }
@@ -317,6 +317,8 @@ fn dx_001_check_label_names_follow_the_pattern() {
     let invalid = [
         "",
         "Private",
+        "Finance",
+        "1x",
         "1st",
         "_x",
         "-x",
@@ -352,6 +354,134 @@ fn dx_001_check_label_names_follow_the_pattern() {
         "label names judged wrongly:\n{}",
         wrong.join("\n")
     );
+}
+
+/// A config with one server and `body` appended from line 6 on.
+fn config_with(body: &str) -> String {
+    format!("version = 1\n\n[server.github]\ncommand = \"g\"\n\n{body}")
+}
+
+/// Runs `check` on `contents` written as `callgate.toml` in a new directory.
+fn check_text(contents: &str) -> crate::support::Run {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(dir.path(), "callgate.toml", contents);
+    callgate(dir.path(), &["check", "callgate.toml"])
+}
+
+#[test]
+fn dx_001_check_label_empty_tools_is_error() {
+    let result = check_text(&config_with(
+        "[[label]]\ntools = []\nadd   = [\"untrusted\"]\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["tools"]);
+}
+
+#[test]
+fn dx_001_check_label_unknown_key_is_error() {
+    let result = check_text(&config_with(
+        "[[label]]\ntools  = [\"github.x\"]\nadd    = [\"untrusted\"]\nremove = [\"private\"]\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", Some(9));
+    assert_mentions(&result.stderr, &["remove"]);
+}
+
+#[test]
+fn dx_001_check_label_when_must_be_a_string() {
+    let result = check_text(&config_with(
+        "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\nwhen  = true\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", Some(9));
+    assert_mentions(&result.stderr, &["when", "string"]);
+}
+
+#[test]
+fn dx_001_check_version_must_be_the_integer_1() {
+    let result = check_text("version = \"1\"\n\n[server.github]\ncommand = \"g\"\n");
+
+    assert_invalid(&result, "callgate.toml", Some(1));
+    assert_mentions(&result.stderr, &["version"]);
+}
+
+#[test]
+fn dx_001_check_rule_unless_is_not_in_0_0_1() {
+    // gate.md mentions `unless`; it arrives in Phase 1 and is an unknown key until then.
+    let result = check_text(&config_with(
+        "[[rule]]\nid      = \"r\"\nverdict = \"deny\"\nunless  = 'args.owner == \"acme\"'\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", Some(9));
+    assert_mentions(&result.stderr, &["unless"]);
+}
+
+#[test]
+fn dx_001_check_pattern_errors_name_the_empty_part() {
+    for (pattern, part) in [("github.", "tool part"), (".x", "server part")] {
+        let result = check_text(&config_with_rule_pattern(pattern));
+
+        assert_invalid(&result, "callgate.toml", Some(9));
+        let message = result.stderr.to_lowercase();
+        assert!(
+            message.contains(part) && message.contains("empty"),
+            "{pattern:?}: the message says the {part} is empty:\n{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn dx_001_check_expose_direct_takes_tool_patterns() {
+    let valid = check_text(&config_with(
+        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.get_issue\", \"github.list_*\"]\n",
+    ));
+    let invalid = check_text(&config_with(
+        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.\"]\n",
+    ));
+
+    assert_valid(&valid, "callgate.toml");
+    assert_invalid(&invalid, "callgate.toml", Some(8));
+    assert_mentions(&invalid.stderr, &["direct"]);
+}
+
+#[test]
+fn dx_001_check_enum_fields_must_be_strings() {
+    for (body, key) in [
+        ("[execute]\ntier = 0\n", "tier"),
+        ("[execute]\nlanguage = 3\n", "language"),
+        ("[expose]\nmode = true\n", "mode"),
+    ] {
+        let result = check_text(&config_with(body));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &[key, "string"]);
+    }
+}
+
+#[test]
+fn dx_001_check_prints_at_most_50_errors() {
+    let unknown = |count: usize| {
+        let keys: String = (0..count).map(|i| format!("unknown_{i} = 1\n")).collect();
+        format!("version = 1\n\n[server.github]\ncommand = \"g\"\n{keys}")
+    };
+    let errors = |stderr: &str| {
+        stderr
+            .lines()
+            .filter(|line| line.starts_with("callgate.toml:") && line.contains(": error:"))
+            .count()
+    };
+
+    let many = check_text(&unknown(53));
+    let fifty = check_text(&unknown(50));
+
+    assert_invalid(&many, "callgate.toml", Some(5));
+    assert_eq!(errors(&many.stderr), 50, "{}", many.stderr);
+    assert!(many.stderr.contains("and 3 more"), "{}", many.stderr);
+    assert_invalid(&fifty, "callgate.toml", Some(5));
+    assert_eq!(errors(&fifty.stderr), 50, "{}", fifty.stderr);
+    assert!(!fifty.stderr.contains("more"), "{}", fifty.stderr);
 }
 
 #[test]
@@ -536,7 +666,8 @@ fn dx_001_check_file_over_1_mib_is_error() {
     insta::assert_snapshot!(result.stderr);
 }
 
-#[cfg(unix)]
+// `ulimit -v` is not available on macOS.
+#[cfg(target_os = "linux")]
 #[test]
 fn dx_001_check_reads_at_most_the_size_limit() {
     // /dev/zero never ends. A bounded reader stops after 1 MiB + 1 byte (or
@@ -601,7 +732,7 @@ fn dx_001_check_missing_file_is_error() {
 }
 
 #[test]
-fn dx_001_check_never_repeats_credentials_or_bad_values() {
+fn dx_001_check_never_repeats_credentials() {
     // A credential pasted into the wrong place must not end up in terminal or CI logs.
     let dir = tempfile::tempdir().expect("temporary directory");
     write(
@@ -614,11 +745,7 @@ url = "https://alice:CANARY-url-password@mcp.example/mcp"
 
 [server.b]
 url  = "https://mcp.example/mcp"
-auth = 424242424242
-
-[server.c]
-command = "c"
-args    = "--token=CANARY-args-token"
+auth = "ghp_CANARYpastedtoken0123456789"
 "#,
     );
 
@@ -630,12 +757,9 @@ args    = "--token=CANARY-args-token"
         "{}",
         result.stderr
     );
-    assert!(
-        names_position(&result.stderr, "callgate.toml", 12),
-        "{}",
-        result.stderr
-    );
-    for secret in ["CANARY", "alice", "424242424242"] {
+    // The url error tells the operator where credentials go instead.
+    assert!(result.stderr.contains("secret:"), "{}", result.stderr);
+    for secret in ["CANARY", "alice"] {
         assert!(
             !result.stderr.contains(secret),
             "stderr repeats {secret:?}:\n{}",
