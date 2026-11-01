@@ -1116,6 +1116,139 @@ fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     }
 }
 
+// --- [journal]: queue capacity and write timeout (#60) --------------------------------
+
+/// `[journal]` with `key = value`; the value is on line 7.
+fn config_with_journal(key: &str, value: &str) -> String {
+    config_with(&format!("[journal]\n{key} = {value}\n"))
+}
+
+/// Each of `values` is an error at line 7 that names `key`; returns a report of
+/// the ones that are not.
+fn not_reported(key: &str, values: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for value in values {
+        let result = check_text(&config_with_journal(key, value));
+        let reported = result.code == Some(1)
+            && crate::support::names_position(&result.stderr, "callgate.toml", 7)
+            && crate::support::mentions(&result.stderr, key);
+        if !reported {
+            wrong.push(format!(
+                "{value}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_accepts_100_to_1000000() {
+    for value in ["100", "10000", "1000000", "1_000_000"] {
+        let result = check_text(&config_with_journal("queue_capacity", value));
+        assert_valid(&result, "callgate.toml");
+    }
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_rejects_other_values() {
+    let wrong = not_reported(
+        "queue_capacity",
+        &["99", "0", "-1", "1000001", "\"10000\"", "10000.0", "true"],
+    );
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_queue_capacity_below_100_is_error() {
+    let result = check_text(&config_with_journal("queue_capacity", "99"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result.stderr.contains("100")
+            && (result.stderr.contains("1000000") || result.stderr.contains("1,000,000")),
+        "states the range:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_accepts_1s_to_10m() {
+    let mut wrong = Vec::new();
+    for value in ["1s", "30s", "1000ms", "1500ms", "90s", "600s", "10m"] {
+        let result = check_text(&config_with_journal("write_timeout", &format!("{value:?}")));
+        if result.code != Some(0) {
+            wrong.push(format!(
+                "{value:?}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "valid timeouts rejected:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_rejects_other_values() {
+    let wrong = not_reported(
+        "write_timeout",
+        &[
+            "\"999ms\"",
+            "\"0s\"",
+            "\"601s\"",
+            "\"11m\"",
+            "\"1h\"",
+            "\"1d\"",
+            "\"30\"",
+            "\"\"",
+            "\"-1s\"",
+            "\"1.5s\"",
+            "\"30S\"",
+            "\"1w\"",
+            "30",
+        ],
+    );
+    assert!(
+        wrong.is_empty(),
+        "not reported at line 7:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_over_10m_is_error() {
+    let result = check_text(&config_with_journal("write_timeout", "\"11m\""));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["write_timeout", "11m", "10m"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_write_timeout_must_be_a_string() {
+    let result = check_text(&config_with_journal("write_timeout", "30"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["write_timeout", "string"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_journal_unknown_key_names_the_known_ones() {
+    let result = check_text(&config_with_journal("queue_capacty", "10000"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["queue_capacty", "queue_capacity"]);
+}
+
 #[test]
 fn dx_001_check_execute_limits_calls_is_error() {
     // The per-run call limit has one home, [limits] calls_per_run (#57); a
