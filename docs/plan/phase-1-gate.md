@@ -1,6 +1,6 @@
 # Phase 1 gate: end-to-end test plan
 
-Status: draft v0.1 · 2026-11-02 · roadmap [Phase 1 gate](../roadmap.md#phase-1-core-proxy-and-code-mode-weeks-48); BikroyBuddy CG-02 (bikroybuddy-v2 `docs/plan.md`)
+Status: v0.2 · 2026-11-02 · roadmap [Phase 1 gate](../roadmap.md#phase-1-core-proxy-and-code-mode-weeks-48); BikroyBuddy CG-02 (bikroybuddy-v2 `docs/plan.md`)
 
 This plan says how we show that each item of the Phase 1 gate holds, what runs where, and what is still missing before the run can happen. Phase 2 starts when every item below is green **in one run, on one callgate commit**.
 
@@ -32,7 +32,7 @@ Tests already open as drafts feed this suite: #62, #63 (connections), #64, #74 (
 
 ### S2. BikroyBuddy through callgate (CG-02; nightly once both sides build, and the gate run)
 
-BikroyBuddy's scenario runner with `CALLGATE_BIN` set to a callgate build at a pinned commit:
+BikroyBuddy's scenario runner with `CALLGATE_BIN` set to a callgate build at a pinned commit. It runs on the dev box, which has both repositories, driven by the tester through `scripts/phase1-gate.sh` in this repository and a nightly cron on the box, until the repositories are public; no token is added to either repository:
 
 ```sh
 bbscenario run --config phase1 --mode direct --report out/phase1-direct/
@@ -60,7 +60,11 @@ bbscenario run --config phase1 --mode code   --report out/phase1-code/
 
 ### S6. Official MCP conformance (G8)
 
-`tests/mcp-conformance/` with `@modelcontextprotocol/conformance` pinned in a lockfile, `--requirements 2025-11-25` and `--requirements 2026-07-28` against `callgate serve --http`. Which required scenarios apply to a proxy is open on #19 (most need fixture tools, prompts and resources that callgate does not host).
+`tests/mcp-conformance/` with `@modelcontextprotocol/conformance` 0.2.0-alpha.12 pinned in `package.json` and its lockfile, run with `--requirements 2025-11-25` and `--requirements 2026-07-28` (#19):
+
+- callgate runs `serve --http` in **passthrough** mode in front of the reference "everything" server 2.1.0, so the tool scenarios exercise the real proxy path;
+- protocol scenarios are scored without exceptions;
+- prompt and resource scenarios are listed in `tests/mcp-conformance/baseline.yml`, each with its reason ("prompts and resources are not forwarded in Phase 1", #16) and the phase that removes it.
 
 ### S7. Tier 0 adequacy (D2)
 
@@ -75,18 +79,18 @@ A run passes only if these sets match exactly. For S2 they come from BikroyBuddy
 - Every `deny` decision (including `approval_unavailable`) has no downstream call.
 - Anything else (a call without a decision, an `allow` without a call, two calls for one decision) fails the run, naming the call.
 
-## What blocks the run today
+## Blockers and decisions
 
-Found while writing this plan; each has an issue.
+Found while writing this plan; decided on #76 and the linked issues.
 
-1. **BikroyBuddy's `phase1` policy does not load in callgate.** Its `p1-links` rule uses CEL `matches()`, which the GAT-002 policy refuses. Decision needed on #31: support `matches()` with a linear-time engine, or change the rule in BikroyBuddy.
-2. **`callgate check` accepts conditions the gate refuses** (`matches()`, `now()`, comprehensions, unknown variables), and BikroyBuddy's CI relies on `callgate check` (CG-01). Failing test on #72.
-3. **Secret references resolved at spawn.** BikroyBuddy's per-task stdio chain puts the task token in callgate's `env` secret backend and expects it in the stdio bridge's environment (`env = { … = "secret:…" }`). CON-001 passes literal values; resolving `secret:` references at spawn joins CON-001 (dispatcher step 3) and CRD-001 (#32, backend configuration still open). No test covers it yet.
-4. **`callgate init` and `${VAR}` references.** BikroyBuddy's client entries take the key from an environment variable. How `init` stores such a value is open on #17 (proposal 2).
-5. **Denial and call limits.** `phase1.callgate.toml` sets `[limits] calls_per_run` and `denials_per_run`; GAT-007 (limits) is not in the Phase 1 feature list. Either Phase 1 enforces them, or the `phase1` expectations must not depend on them. To confirm with the BikroyBuddy session.
-6. **Redaction and reconciliation.** If a Phase 1 config redacts arguments, decisions store MACs (#60) and the plain-hash reconciliation needs the MAC key. Proposal: `phase1.callgate.toml` configures no `[journal] redact` paths, and the reconciliation fails loudly if it meets a redacted call.
-7. **Access to callgate from BikroyBuddy's CI.** CG-01 needs a callgate build pinned by commit (read access to this repository or a published build): owner or architect action.
-8. **Real clients and a real model** (G1 manual part, G3): owner actions, scheduled for the gate run.
+1. **BikroyBuddy's `phase1` policy (`p1-links` uses `matches()`).** `matches()` is supported with a string-literal pattern (#31; implemented on #78).
+2. **`callgate check` and the gate disagreed on conditions.** `check` uses the gate's compiler (#31, #78; tests on #72). The Phase 2 names (`run.seen`, `conv.seen`, `tool.sources`, `tool.sinks`) compile and evaluate fail-closed until taint exists, with a `check` warning per rule.
+3. **`secret:` references resolved at spawn.** A CON-001 acceptance criterion: `secret:` references in a server's `env` and headers are resolved at connection time through CRD-001's store, in the host process only, and never reach the journal, logs or model. If CON-001 merges first, this is the first CRD-001 follow-up, and S2 waits for it.
+4. **`init` and `${VAR}`.** Resolved at import and stored as a secret; an unset variable stops the import (#17). `init --secrets <keychain|env|file>` picks the store (#17).
+5. **Limits.** Phase 1 enforces `[limits] calls_per_run` (EXE-003). `denials_per_run` and `denials_per_conversation` arrive with APP-008 in Phase 2: `check` accepts them, Phase 1 does not enforce them, and no `phase1` expectation depends on them (BikroyBuddy's runner cap of 3 covers it).
+6. **Redaction and reconciliation.** `phase1.callgate.toml` configures no `[journal] redact` paths, and the reconciliation fails loudly, naming the call, if a decision it needs is stored as a MAC.
+7. **CI access.** None needed: S2 runs on the dev box (see S2).
+8. **Owner actions** (the manual client check, the real-model run with the owner's key) are on the owner checklist #1, scheduled for the gate run.
 
 ## The gate run
 

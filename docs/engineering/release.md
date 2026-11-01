@@ -19,7 +19,7 @@ callgate holds credentials for every connected service, so a compromised release
 
 ## Release process
 
-1. Update `CHANGELOG.md` and bump versions with `cargo xtask release prepare <version>` (one version for all artifacts).
+1. Bump versions with `cargo xtask release prepare <version>` (one version for all artifacts), then run `cargo xtask changelog --release`: it moves the `changelog.d/` fragments into `CHANGELOG.md` under that version and deletes them.
 2. Open a release pull request; CI must be green on all platforms.
 3. The owner merges, then dispatches the `release` workflow with the version.
 4. The workflow builds every artifact, generates SBOMs, attests provenance, and creates a **draft** release.
@@ -63,7 +63,7 @@ What ships:
 
 | Registry | Packages |
 |---|---|
-| crates.io | `callgate` (the library, with `callgate::config`) and `callgate-cli` (the binary). They are the only crates published; the others have `publish = false` until they have content. |
+| crates.io | `callgate` (the library) and `callgate-cli` (the binary), with the workspace crates they depend on: today `callgate-proto`, `callgate-policy` and `callgate-secrets` (decisions.md: each release publishes the dependency closure). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
 | PyPI | `callgate`: maturin `bin` wheels for five targets, plus the sdist. Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
 | npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with the binary. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
 
@@ -73,7 +73,7 @@ Steps:
 2. Dispatch the `prerelease-build` workflow. It builds every artifact on its own runner, smoke-tests it there, and uploads it. It cannot publish: its token is read-only and it has no secrets.
 3. Download the artifacts: `crates`, `wheel-*`, `sdist`, `binary-*` (platform `.tgz` files) and `npm-callgate`.
 4. Publish, in this order:
-   1. `cargo publish -p callgate -p callgate-cli`, with a one-day token scoped to those crates.
+   1. `cargo publish` with a `-p` for each crate in `PUBLISHED_CRATES` (cargo publishes them in dependency order), with a one-day token scoped to those crates. Each crate's first publish creates its name on crates.io.
    2. Upload the wheels and the sdist to PyPI (`uv publish` or `twine upload`).
    3. `npm publish` for each platform `.tgz`.
    4. `npm publish` for `callgate-0.0.1.tgz` last, because it depends on the platform packages.
