@@ -74,6 +74,24 @@ Monty does not support class inheritance, metaclasses, `@property`/`@classmethod
 
 Before running, the script is checked with `monty-type-checking` (which embeds Astral's `ty`) against the generated `.pyi` stubs for the tools in the catalog. Errors return to the model with line numbers and the expected signature, and no tool call is made. The checker is not `Sync`, so each run-manager task keeps its own instance. Observed (inferred) types never cause a type error; they only add hints.
 
+## Executor interface (EXE-001)
+
+```rust
+pub trait Executor: Send + Sync {
+    async fn run<H: ToolHost>(&self, request: RunRequest, host: &H) -> Result<RunOutcome, ExecError>;
+}
+pub trait ToolHost: Send + Sync {
+    // Called concurrently for parallel calls (EXE-006); seq is assigned by the executor in request order.
+    async fn call(&self, seq: u64, tool: &str, arguments: Map<String, Value>, position: Position) -> CallOutcome;
+    fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
+}
+#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub limits, pub seed, pub clock_start }
+#[non_exhaustive] pub enum CallOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
+#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, stats } } // Phase 2 adds Suspended
+```
+
+The executor enforces wall time, memory, CPU and output size; the gate enforces the number of calls (`[limits] calls_per_run`), and the host returns a `ModelError` past it. Time and randomness come from the host (`clock_start`, `seed`) so a script replays identically (ADR-008).
+
 ## Worker pool
 
 - One pool per tier per replica, pre-warmed to a configurable size (default: number of CPUs).
