@@ -32,9 +32,9 @@ callgate is a security product. Its tests are the specification we can run. Ever
 | Coverage | Untested code | cargo-llvm-cov | — | Nightly report |
 | Benchmark | Real models and real suites | `bench/` | — | Manually, per round |
 
-Every layer from unit to red team has a placeholder test named `layer_<layer>_placeholder`, so CI runs each layer from the first commit. Replace a placeholder when the first real test of its layer lands in that crate.
+Every layer from unit to red team has at least one test, so CI runs each layer from the first commit. Where a crate has no real test of a layer yet, a placeholder named `layer_<layer>_placeholder` stands in; replace it when the first real test of that layer lands.
 
-Red-team tests are the tests in any module named `redteam`. The `redteam` profile in `.config/nextest.toml` selects them with the filter `test(/(^|::)redteam::/)`; the default profile runs them together with everything else.
+Red-team tests are the tests in any module named `redteam`. The `redteam` profile in `.config/nextest.toml` selects them with the filter `test(/(^|::)redteam::/)`; the default profile runs them together with everything else. On Windows the group is empty until a red-team test that is not Unix-only exists, so run it there with `--no-tests=warn`.
 
 ### Tool versions (checked 2026-11-01)
 
