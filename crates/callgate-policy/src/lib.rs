@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use cel::{Context, Env, Program};
+use cel::extractors::This;
+use cel::{Context, Env, ExecutionError, Program};
+use regex::{Regex, RegexBuilder};
 use serde_json::Value as Json;
 
 /// A rule's or a decision's verdict.
@@ -208,6 +210,8 @@ impl std::error::Error for PolicyError {}
 pub struct Policy {
     /// Sorted by id, so evaluation does not depend on rule order.
     rules: Vec<Compiled>,
+    /// Every `matches()` pattern in the conditions, compiled at load.
+    regexes: Arc<HashMap<String, Regex>>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +232,7 @@ impl Policy {
     pub fn new(rules: Vec<Rule>) -> Result<Policy, PolicyError> {
         let mut ids = HashSet::new();
         let mut compiled = Vec::with_capacity(rules.len());
+        let mut regexes = HashMap::new();
         for rule in rules {
             let error = |message: String| PolicyError {
                 rule: rule.id.clone(),
@@ -245,13 +250,14 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let when = rule
-                .when
-                .as_deref()
-                .map(compile_condition)
-                .transpose()
-                .map_err(error)?
-                .map(Arc::new);
+            let when = match rule.when.as_deref() {
+                Some(source) => {
+                    let (program, patterns) = compile_condition(source).map_err(error)?;
+                    regexes.extend(patterns);
+                    Some(Arc::new(program))
+                }
+                None => None,
+            };
             compiled.push(Compiled {
                 id: rule.id.clone(),
                 verdict: rule.verdict,
@@ -262,7 +268,10 @@ impl Policy {
             });
         }
         compiled.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Policy { rules: compiled })
+        Ok(Policy {
+            rules: compiled,
+            regexes: Arc::new(regexes),
+        })
     }
 
     /// The policy as canonical text, for hashing: rules sorted by id, each
@@ -296,7 +305,7 @@ impl Policy {
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
-        let context = call_context(call);
+        let context = call_context(call, &self.regexes);
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
@@ -362,39 +371,12 @@ struct ToolPattern {
 
 impl ToolPattern {
     fn parse(pattern: &str) -> Result<ToolPattern, String> {
-        if pattern == "*" {
-            return Ok(ToolPattern { parts: None });
-        }
-        let invalid = |why: &str| format!("invalid tool pattern `{pattern}`: {why}");
-        if pattern.is_empty() {
-            return Err(invalid("it is empty"));
-        }
-        let Some((server, tool)) = pattern.split_once('.') else {
-            return Err(invalid("expected `<server>.<tool>` or `*`"));
-        };
-        let allowed = |part: &str, dot: bool| {
-            part.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || (dot && c == '.')
-            })
-        };
-        if server.is_empty() {
-            return Err(invalid("the server part is empty"));
-        }
-        if tool.is_empty() {
-            return Err(invalid("the tool part is empty"));
-        }
-        if !allowed(server, false) {
-            return Err(invalid(
-                "the server part may use only letters, digits, `_`, `-` and `*`",
-            ));
-        }
-        if !allowed(tool, true) {
-            return Err(invalid(
-                "the tool part may use only letters, digits, `_`, `-`, `.` and `*`",
-            ));
-        }
+        check_tool_pattern(pattern)
+            .map_err(|why| format!("invalid tool pattern `{pattern}`: {why}"))?;
         Ok(ToolPattern {
-            parts: Some((server.to_owned(), tool.to_owned())),
+            parts: pattern
+                .split_once('.')
+                .map(|(server, tool)| (server.to_owned(), tool.to_owned())),
         })
     }
 
@@ -407,6 +389,39 @@ impl ToolPattern {
         };
         glob(p_server.as_bytes(), server.as_bytes()) && glob(p_tool.as_bytes(), name.as_bytes())
     }
+}
+
+/// Whether `pattern` is a tool pattern a rule may use: `*`, or
+/// `<server>.<tool>` with letters, digits, `_`, `-` and `*` (and `.` in the
+/// tool part). The reason when it is not. `callgate check` uses this same
+/// function, so it accepts exactly the patterns the gate loads (#31).
+pub fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
+    if pattern == "*" {
+        return Ok(());
+    }
+    if pattern.is_empty() {
+        return Err("it is empty");
+    }
+    let Some((server, tool)) = pattern.split_once('.') else {
+        return Err("expected `<server>.<tool>` or `*`");
+    };
+    let allowed = |part: &str, dot: bool| {
+        part.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || (dot && c == '.'))
+    };
+    if server.is_empty() {
+        return Err("the server part is empty");
+    }
+    if tool.is_empty() {
+        return Err("the tool part is empty");
+    }
+    if !allowed(server, false) {
+        return Err("the server part may use only letters, digits, `_`, `-` and `*`");
+    }
+    if !allowed(tool, true) {
+        return Err("the tool part may use only letters, digits, `_`, `-`, `.` and `*`");
+    }
+    Ok(())
 }
 
 /// Whole-text match where `*` matches any run of bytes (empty included).
@@ -442,6 +457,7 @@ const VARIABLES: &[&str] = &["args", "caller", "tool", "run"];
 /// clock, random numbers or the outside world, and nothing iterates a map:
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
+    "matches",
     "size",
     "contains",
     "startsWith",
@@ -455,15 +471,30 @@ const FUNCTIONS: &[&str] = &[
     "dyn",
 ];
 
+/// Most bytes one compiled `matches()` pattern may take (#31).
+const MAX_REGEX_BYTES: usize = 1024 * 1024;
+/// Deepest nesting of groups, repetitions and classes in a `matches()` pattern.
+const MAX_REGEX_NESTING: u32 = 64;
+
 /// Whether the expression has a comprehension anywhere. The macros (`exists`,
 /// `all`, `exists_one`, `map`, `filter`) expand into one, whatever their
-/// iteration variable is called. Walks with an explicit stack.
+/// iteration variable is called.
 fn contains_comprehension(root: &cel::IdedExpr) -> bool {
+    nodes(root)
+        .iter()
+        .any(|node| matches!(node.expr, cel::common::ast::Expr::Comprehension(_)))
+}
+
+/// Every node of the expression, from an explicit stack (no recursion).
+fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
     use cel::common::ast::{EntryExpr, Expr};
     let mut stack = vec![root];
+    let mut all = Vec::new();
     while let Some(node) = stack.pop() {
+        all.push(node);
         match &node.expr {
-            Expr::Comprehension(_) => return true,
+            // Refused before anything else looks inside a condition.
+            Expr::Comprehension(_) => {}
             Expr::Call(call) => {
                 stack.extend(call.target.as_deref());
                 stack.extend(call.args.iter());
@@ -489,7 +520,58 @@ fn contains_comprehension(root: &cel::IdedExpr) -> bool {
             Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
         }
     }
-    false
+    all
+}
+
+/// The patterns of every `matches()` call in the expression, compiled: each
+/// must be a string literal, as the subject's method (`s.matches("p")`) or
+/// as the second argument (`matches(s, "p")`).
+fn matches_patterns(root: &cel::IdedExpr) -> Result<Vec<(String, Regex)>, String> {
+    use cel::common::ast::{Expr, LiteralValue};
+    let mut patterns = Vec::new();
+    for node in nodes(root) {
+        let Expr::Call(call) = &node.expr else {
+            continue;
+        };
+        if call.func_name != "matches" {
+            continue;
+        }
+        let pattern = match (&call.target, call.args.as_slice()) {
+            (Some(_), [pattern]) | (None, [_, pattern]) => pattern,
+            _ => {
+                return Err(
+                    "`matches()` takes a subject and a pattern: `s.matches(\"p\")` or \
+                     `matches(s, \"p\")`"
+                        .into(),
+                );
+            }
+        };
+        let Expr::Literal(LiteralValue::String(pattern)) = &pattern.expr else {
+            return Err(
+                "the pattern of `matches()` must be a string literal, written in the \
+                        policy: it is compiled once, when the policy loads"
+                    .into(),
+            );
+        };
+        let pattern = pattern.inner().to_owned();
+        let regex = RegexBuilder::new(&pattern)
+            .size_limit(MAX_REGEX_BYTES)
+            .nest_limit(MAX_REGEX_NESTING)
+            .build()
+            .map_err(|error| match error {
+                regex::Error::CompiledTooBig(_) => format!(
+                    "the `matches()` pattern `{pattern}` is too large: it compiles to more than \
+                     1 MiB"
+                ),
+                regex::Error::Syntax(reason) => format!(
+                    "the `matches()` pattern `{pattern}` is not a valid regular expression \
+                     (nested at most {MAX_REGEX_NESTING} deep): {reason}"
+                ),
+                other => format!("the `matches()` pattern `{pattern}` cannot be compiled: {other}"),
+            })?;
+        patterns.push((pattern, regex));
+    }
+    Ok(patterns)
 }
 
 /// CEL's operators, as the parser names them.
@@ -497,7 +579,8 @@ fn is_operator(name: &str) -> bool {
     name.starts_with('_') || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
 }
 
-fn compile_condition(source: &str) -> Result<Program, String> {
+/// The program for `source`, and its `matches()` patterns, compiled.
+fn compile_condition(source: &str) -> Result<(Program, Vec<(String, Regex)>), String> {
     let program =
         Program::compile(source).map_err(|e| format!("invalid condition `{source}`: {e}"))?;
     if contains_comprehension(program.expression()) {
@@ -523,22 +606,34 @@ fn compile_condition(source: &str) -> Result<Program, String> {
         .iter()
         .find(|f| !is_operator(f) && !FUNCTIONS.contains(f))
     {
+        if *unknown == "seen" {
+            return Err(format!(
+                "condition `{source}` calls `seen()`, which needs taint tracking: `run.seen` \
+                 and `conv.seen` arrive in Phase 2 (gate.md, \"Expression context\")"
+            ));
+        }
         return Err(format!(
             "condition `{source}` calls `{unknown}()`, which policies cannot use; they can call \
              {} (no clock, randomness or I/O)",
             FUNCTIONS.join(", ")
         ));
     }
-    Ok(program)
+    let patterns = matches_patterns(program.expression())
+        .map_err(|why| format!("condition `{source}`: {why}"))?;
+    Ok((program, patterns))
 }
 
 /// Deepest JSON nesting converted into a condition's `args`; deeper arguments
 /// make every condition fail closed.
 const MAX_ARGS_DEPTH: usize = 128;
 
-/// The variables a condition sees for `call`, or `None` when its arguments
-/// cannot be represented (too deep).
-fn call_context(call: &CallFacts) -> Option<Context<'static, 'static>> {
+/// The variables a condition sees for `call`, and `matches()` over the
+/// patterns compiled at load, or `None` when the call's arguments cannot be
+/// represented (too deep).
+fn call_context(
+    call: &CallFacts,
+    regexes: &Arc<HashMap<String, Regex>>,
+) -> Option<Context<'static, 'static>> {
     let args = to_cel(&call.args, 0)?;
     let (server, name) = call
         .tool
@@ -569,6 +664,24 @@ fn call_context(call: &CallFacts) -> Option<Context<'static, 'static>> {
     context.add_variable_from_value("caller", call.caller.as_str());
     context.add_variable_from_value("tool", tool);
     context.add_variable_from_value("run", run);
+    if !regexes.is_empty() {
+        let regexes = Arc::clone(regexes);
+        // The `cel` crate's own `matches` is compiled out (no `regex`
+        // feature), so the name is free; it cannot fail to register.
+        let _ = context.add_function(
+            "matches",
+            move |This(subject): This<Arc<String>>,
+                  pattern: Arc<String>|
+                  -> Result<bool, ExecutionError> {
+                regexes
+                    .get(pattern.as_str())
+                    .map(|regex| regex.is_match(&subject))
+                    .ok_or_else(|| {
+                        ExecutionError::function_error("matches", "the pattern was not compiled")
+                    })
+            },
+        );
+    }
     Some(context)
 }
 
