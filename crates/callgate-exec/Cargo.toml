@@ -11,6 +11,12 @@ publish = false
 
 [dependencies]
 callgate-gate.workspace = true
+callgate-proto.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
 
 [lints]
 workspace = true
