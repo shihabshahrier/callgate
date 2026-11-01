@@ -1,0 +1,8 @@
+# Invalid: unknown table `servers` (meant `server`).
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[servers.linear]
+url = "https://mcp.linear.app/mcp"

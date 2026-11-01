@@ -1,0 +1,383 @@
+//! DX-001 (part): `callgate check <file>` validates a `callgate.toml`.
+//!
+//! Contract (proposed on issue #10):
+//!
+//! - Exit codes: 0 valid, 1 the file is not a valid config (including unreadable,
+//!   too large, not UTF-8, empty), 2 usage error.
+//! - Valid: one line naming the file on stdout, nothing on stderr.
+//! - Invalid: nothing on stdout; stderr names the file as given on the command
+//!   line, the position as `<file>:<line>:<column>`, and the key, with a hint.
+//!   The exact text is pinned by insta snapshots in `snapshots/`.
+//! - Input is bounded: files over 1 MiB are refused without reading them whole.
+//! - `check` never resolves secrets, starts servers or opens connections.
+//!
+//! Fixtures live in `tests/fixtures/check/{valid,invalid}`. Each invalid fixture
+//! has exactly one error, described in its first line.
+
+use std::net::TcpListener;
+use std::path::Path;
+
+use crate::support::{
+    assert_invalid, assert_mentions, assert_valid, callgate, check_fixture, fixture_dir, run,
+};
+
+const MIB: usize = 1024 * 1024;
+
+const MINIMAL: &str = "version = 1\n\n[server.echo]\ncommand = \"echo-mcp-server\"\n";
+
+fn write(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
+    std::fs::write(dir.join(name), contents).expect("write fixture");
+}
+
+/// The minimal config padded with a comment to exactly `size` bytes.
+fn config_of_size(size: usize) -> String {
+    let padding = size - MINIMAL.len() - "#\n".len();
+    format!("{MINIMAL}#{}\n", "x".repeat(padding))
+}
+
+// --- valid configs ---------------------------------------------------------------
+
+#[test]
+fn dx_001_check_accepts_full_example() {
+    // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
+    assert_valid(&check_fixture("valid", "full.toml"), "full.toml");
+}
+
+#[test]
+fn dx_001_check_accepts_minimal_config() {
+    assert_valid(&check_fixture("valid", "minimal.toml"), "minimal.toml");
+}
+
+#[test]
+fn dx_001_check_accepts_policy_example() {
+    // The policy example from docs/architecture/gate.md, verbatim, plus its servers.
+    assert_valid(&check_fixture("valid", "policy.toml"), "policy.toml");
+}
+
+#[test]
+fn dx_001_check_accepts_file_of_exactly_1_mib() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(dir.path(), "callgate.toml", config_of_size(MIB));
+
+    assert_valid(
+        &callgate(dir.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn dx_001_check_does_not_resolve_secrets() {
+    // None of these secrets exists: the environment is empty and the home
+    // directory is new. `check` validates references, it does not resolve them.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        r#"version = 1
+
+[server.github]
+command = "github-mcp-server"
+env     = { GITHUB_TOKEN = "secret:github-readonly", OTHER = "secret:not-set-anywhere" }
+
+[server.admax]
+url  = "https://admax.example/mcp"
+auth = "secret:admax-ops"
+"#,
+    );
+
+    assert_valid(
+        &callgate(dir.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_001_check_does_not_start_servers() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let marker = dir.path().join("server-started");
+    write(
+        dir.path(),
+        "callgate.toml",
+        format!(
+            "version = 1\n\n[server.probe]\ncommand = \"/bin/sh\"\nargs    = [\"-c\", \"touch '{}'\"]\n",
+            marker.display()
+        ),
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_valid(&result, "callgate.toml");
+    assert!(
+        !marker.exists(),
+        "`callgate check` started the server command"
+    );
+}
+
+#[test]
+fn dx_001_check_does_not_connect_to_servers() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+    let port = listener.local_addr().expect("local address").port();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        format!("version = 1\n\n[server.probe]\nurl = \"http://127.0.0.1:{port}/mcp\"\n"),
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    assert_valid(&result, "callgate.toml");
+    // A completed connect() is in the accept queue by the time the process exits.
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking listener");
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((_, peer)) => panic!("`callgate check` connected to the server url (from {peer})"),
+        Err(e) => panic!("accept failed: {e}"),
+    }
+}
+
+// --- invalid configs -----------------------------------------------------------------
+
+#[test]
+fn dx_001_check_unknown_key_is_error() {
+    let result = check_fixture("invalid", "unknown-key.toml");
+
+    assert_invalid(&result, "unknown-key.toml", Some(6));
+    assert_mentions(&result.stderr, &["arg", "args"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_unknown_table_is_error() {
+    let result = check_fixture("invalid", "unknown-table.toml");
+
+    assert_invalid(&result, "unknown-table.toml", Some(7));
+    assert_mentions(&result.stderr, &["servers", "server"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_wrong_type_is_error() {
+    let result = check_fixture("invalid", "wrong-type.toml");
+
+    assert_invalid(&result, "wrong-type.toml", Some(6));
+    assert_mentions(&result.stderr, &["args", "array"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_server_without_command_or_url_is_error() {
+    let result = check_fixture("invalid", "server-without-command-or-url.toml");
+
+    assert_invalid(&result, "server-without-command-or-url.toml", Some(4));
+    assert_mentions(&result.stderr, &["github", "command", "url"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_rule_without_verdict_is_error() {
+    let result = check_fixture("invalid", "rule-without-verdict.toml");
+
+    assert_invalid(&result, "rule-without-verdict.toml", Some(7));
+    assert_mentions(&result.stderr, &["verdict"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_duplicate_server_is_error() {
+    let result = check_fixture("invalid", "duplicate-server.toml");
+
+    assert_invalid(&result, "duplicate-server.toml", Some(7));
+    assert_mentions(&result.stderr, &["github"]);
+    assert!(
+        result.stderr.to_lowercase().contains("duplicate"),
+        "{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_unknown_verdict_is_error() {
+    let result = check_fixture("invalid", "unknown-verdict.toml");
+
+    assert_invalid(&result, "unknown-verdict.toml", Some(10));
+    // Names the key and the bad value, and lists the verdicts that exist.
+    assert_mentions(
+        &result.stderr,
+        &["verdict", "maybe", "allow", "ask", "deny"],
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_invalid_tool_glob_is_error() {
+    let result = check_fixture("invalid", "invalid-tool-glob.toml");
+
+    assert_invalid(&result, "invalid-tool-glob.toml", Some(9));
+    assert_mentions(&result.stderr, &["tools", "github.[issues"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_empty_tool_glob_is_error() {
+    let result = check_fixture("invalid", "empty-tool-glob.toml");
+
+    assert_invalid(&result, "empty-tool-glob.toml", Some(9));
+    assert_mentions(&result.stderr, &["tools"]);
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_toml_syntax_error_is_error() {
+    let result = check_fixture("invalid", "toml-syntax-error.toml");
+
+    assert_invalid(&result, "toml-syntax-error.toml", Some(4));
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_file_over_1_mib_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(dir.path(), "too-big.toml", config_of_size(MIB + 1));
+
+    let result = callgate(dir.path(), &["check", "too-big.toml"]);
+
+    assert_invalid(&result, "too-big.toml", None);
+    assert!(
+        result.stderr.contains("1 MiB") || result.stderr.contains("1048576"),
+        "the message states the limit:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn dx_001_check_reads_at_most_the_size_limit() {
+    // /dev/zero never ends. A bounded reader stops after 1 MiB + 1 byte (or
+    // refuses a file that is not a regular file); an unbounded one runs out of
+    // memory. The address-space limit keeps a failing implementation from
+    // eating the machine's memory before the timeout kills it.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let mut command = assert_cmd::Command::new("/bin/sh");
+    command.args([
+        "-c",
+        r#"ulimit -v 4194304 && exec "$0" check /dev/zero"#,
+        env!("CARGO_BIN_EXE_callgate"),
+    ]);
+
+    let result = run(&mut command, dir.path());
+
+    assert_invalid(&result, "/dev/zero", None);
+}
+
+#[test]
+fn dx_001_check_invalid_utf8_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    // The byte 0xFF is never valid UTF-8; it is at line 2, column 6.
+    write(dir.path(), "invalid-utf8.toml", b"version = 1\n# caf\xff\n");
+
+    let result = callgate(dir.path(), &["check", "invalid-utf8.toml"]);
+
+    assert_invalid(&result, "invalid-utf8.toml", Some(2));
+    let lower = result.stderr.to_lowercase();
+    assert!(
+        lower.contains("utf-8") || lower.contains("utf8"),
+        "{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_empty_file_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(dir.path(), "empty.toml", "");
+
+    let result = callgate(dir.path(), &["check", "empty.toml"]);
+
+    assert_invalid(&result, "empty.toml", None);
+    assert!(
+        result.stderr.to_lowercase().contains("empty"),
+        "{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_missing_file_is_error() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    let result = callgate(dir.path(), &["check", "missing.toml"]);
+
+    // No snapshot: the operating system's error text differs by platform.
+    assert_invalid(&result, "missing.toml", None);
+}
+
+// --- usage and help ---------------------------------------------------------------------
+
+#[test]
+fn dx_001_check_unknown_flag_is_usage_error() {
+    let result = callgate(
+        &fixture_dir("valid"),
+        &["check", "--no-such-flag", "minimal.toml"],
+    );
+
+    assert_eq!(result.code, Some(2), "stderr:\n{}", result.stderr);
+    assert_mentions(&result.stderr, &["--no-such-flag"]);
+}
+
+#[test]
+fn dx_001_check_help_documents_exit_codes() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+
+    let result = callgate(dir.path(), &["check", "--help"]);
+
+    assert_eq!(result.code, Some(0), "stderr:\n{}", result.stderr);
+    let help = result.stdout.to_lowercase();
+    assert!(
+        help.contains("exit status") || help.contains("exit code"),
+        "`callgate check --help` documents its exit codes:\n{}",
+        result.stdout
+    );
+    insta::assert_snapshot!(result.stdout);
+}
+
+// --- fixtures stay in step with the docs --------------------------------------------------
+
+/// The first ```toml block after `heading` in a file under docs/.
+fn doc_example(doc: &str, heading: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs")
+        .join(doc);
+    let text = std::fs::read_to_string(&path).expect("read the doc");
+    let section = &text[text.find(heading).expect("heading in the doc")..];
+    let start = section.find("```toml\n").expect("a toml block") + "```toml\n".len();
+    let end = section[start..].find("```").expect("end of the toml block");
+    section[start..start + end].to_string()
+}
+
+/// Passes by design: it fails when the docs change and the fixtures do not.
+#[test]
+fn dx_001_check_fixtures_match_the_docs() {
+    let read = |file: &str| {
+        std::fs::read_to_string(fixture_dir("valid").join(file)).expect("read fixture")
+    };
+    assert_eq!(
+        read("full.toml"),
+        doc_example(
+            "architecture/interface.md",
+            "## Configuration: `callgate.toml`"
+        ),
+        "valid/full.toml must equal the example in docs/architecture/interface.md"
+    );
+    assert!(
+        read("policy.toml").contains(&doc_example("architecture/gate.md", "## Policy file")),
+        "valid/policy.toml must contain the example in docs/architecture/gate.md"
+    );
+}

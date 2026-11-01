@@ -1,0 +1,46 @@
+version = 1
+
+[server.github]
+command  = "github-mcp-server"
+args     = ["stdio"]
+env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+
+[server.linear]
+url      = "https://mcp.linear.app/mcp"
+auth     = "oauth"                                       # per-user tokens (CRD-004)
+
+[server.admax]
+url               = "https://admax.example/mcp"
+auth              = "secret:admax-ops"
+trust_annotations = false
+
+[expose]
+mode   = "code"            # code | passthrough | hybrid
+direct = ["linear.get_issue"]
+
+[execute]
+language = "python"
+tier     = "auto"          # auto | 0 | 1 | 2
+limits   = { wall_ms = 30000, memory_mb = 256, calls = 100, output_kb = 64 }
+
+[label]                    # tool pattern → labels
+"github.get_issue"           = ["untrusted"]
+"github.create_pull_request" = ["write", "public"]
+"admax.ops_inbox"            = ["untrusted", "private"]
+"admax.ops_email_send"       = ["egress"]
+"admax.ops_close_account"    = ["write", "destructive"]
+
+[policy]
+presets = ["no-trifecta"]
+# [[rule]] entries: see gate.md
+
+[approvals]
+channels = ["mcp", "terminal"]
+timeout  = "10m"
+
+[journal]
+store  = "sqlite:~/.local/share/callgate/journal.db"
+redact = ["args.password", "args.token"]
+
+[telemetry]
+otlp_endpoint = ""          # off unless set

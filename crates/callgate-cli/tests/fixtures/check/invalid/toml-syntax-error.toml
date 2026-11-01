@@ -1,0 +1,5 @@
+# Invalid TOML: the table header is not closed.
+version = 1
+
+[server.github
+command = "github-mcp-server"

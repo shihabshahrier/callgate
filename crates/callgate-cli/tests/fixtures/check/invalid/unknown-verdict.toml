@@ -1,0 +1,10 @@
+# Invalid: a verdict is allow, ask or deny.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+
+[[rule]]
+id      = "read-anything"
+tools   = ["*"]
+verdict = "maybe"

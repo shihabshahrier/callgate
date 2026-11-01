@@ -1,0 +1,41 @@
+# The policy example from docs/architecture/gate.md#policy-file, with the servers it names.
+version = 1
+
+[server.github]
+command = "github-mcp-server"
+args    = ["stdio"]
+
+[server.postgres]
+command = "postgres-mcp-server"
+
+[policy]
+version = 1
+presets = ["no-trifecta"]          # built-in rule sets, merged with the rules below
+
+[[rule]]
+id       = "read-anything"
+tools    = ["*"]
+when     = 'tool.sinks.size() == 0'
+verdict  = "allow"
+
+[[rule]]
+id       = "github-own-repos"
+tools    = ["github.*"]
+when     = 'args.owner == "acme"'
+verdict  = "allow"
+
+[[rule]]
+id       = "no-public-after-untrusted"
+when     = 'run.seen("untrusted") && "public" in tool.sinks'
+verdict  = "ask"
+reason   = "This run read untrusted content and is about to publish something."
+
+[[rule]]
+id       = "never-delete-prod"
+tools    = ["postgres.*"]
+when     = '"destructive" in tool.sinks && args.database == "prod"'
+verdict  = "deny"
+
+[limits]
+calls_per_run    = 100
+denials_per_run  = 3               # APP-008

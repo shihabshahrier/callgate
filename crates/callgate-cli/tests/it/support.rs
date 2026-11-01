@@ -1,0 +1,154 @@
+//! Running the `callgate` binary in a clean environment and checking its output.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Upper bound for one `callgate` run. A run that hits it is killed and fails
+/// the test instead of hanging the suite.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What one run of the binary produced.
+#[derive(Debug)]
+pub struct Run {
+    /// Exit code; `None` when the process was killed by a signal (or timed out).
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// `tests/fixtures/check/<kind>`.
+pub fn fixture_dir(kind: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/check")
+        .join(kind)
+}
+
+/// Runs `callgate <args>` in `cwd` with an empty environment: only `PATH`,
+/// `NO_COLOR` and a fresh, empty home directory. No secrets, no user config.
+///
+/// Occurrences of `cwd` in the output are replaced with `[DIR]`, so snapshots
+/// do not depend on where the test runs.
+pub fn callgate(cwd: &Path, args: &[&str]) -> Run {
+    run(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+    )
+}
+
+/// Runs an arbitrary program the same way as [`callgate`].
+pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
+    let home = tempfile::tempdir().expect("create a temporary home directory");
+    let output = command
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("NO_COLOR", "1")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .timeout(TIMEOUT)
+        .output()
+        .expect("start the process");
+    let redact = |bytes: &[u8]| {
+        let mut text = String::from_utf8_lossy(bytes).into_owned();
+        for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
+            let dir = dir.display().to_string();
+            if !dir.is_empty() {
+                text = text.replace(&dir, "[DIR]");
+            }
+        }
+        text
+    };
+    Run {
+        code: output.status.code(),
+        stdout: redact(&output.stdout),
+        stderr: redact(&output.stderr),
+    }
+}
+
+/// `callgate check <file>` run from the directory that holds `file`.
+pub fn check_fixture(kind: &str, file: &str) -> Run {
+    callgate(&fixture_dir(kind), &["check", file])
+}
+
+/// A valid config: exit code 0, a line naming the file on stdout, nothing on stderr.
+#[track_caller]
+pub fn assert_valid(run: &Run, file: &str) {
+    assert_no_panic(run);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected exit code 0 (valid config); stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains(file),
+        "a valid config prints a line naming {file} on stdout; stdout:\n{}",
+        run.stdout
+    );
+    assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
+}
+
+/// An invalid config: exit code 1, nothing on stdout, and stderr names the file
+/// and, when `line` is given, the position as `<file>:<line>:<column>`.
+#[track_caller]
+pub fn assert_invalid(run: &Run, file: &str, line: Option<u32>) {
+    assert_no_panic(run);
+    assert_eq!(
+        run.code,
+        Some(1),
+        "expected exit code 1 (invalid config); stderr:\n{}",
+        run.stderr
+    );
+    assert_eq!(run.stdout, "", "an invalid config prints nothing on stdout");
+    match line {
+        Some(line) => assert!(
+            names_position(&run.stderr, file, line),
+            "stderr does not name the position as {file}:{line}:<column>; stderr:\n{}",
+            run.stderr
+        ),
+        None => assert!(
+            run.stderr.contains(file),
+            "stderr does not name {file}; stderr:\n{}",
+            run.stderr
+        ),
+    }
+}
+
+/// Each word appears in `text` as a whole word (not inside a longer name).
+#[track_caller]
+pub fn assert_mentions(text: &str, words: &[&str]) {
+    for word in words {
+        assert!(
+            mentions(text, word),
+            "expected {word:?} in the message:\n{text}"
+        );
+    }
+}
+
+#[track_caller]
+fn assert_no_panic(run: &Run) {
+    assert!(
+        !run.stderr.contains("panicked"),
+        "callgate panicked:\n{}",
+        run.stderr
+    );
+}
+
+/// `text` contains `<file>:<line>:<digits>`.
+pub fn names_position(text: &str, file: &str, line: u32) -> bool {
+    let needle = format!("{file}:{line}:");
+    text.match_indices(&needle)
+        .any(|(at, found)| text[at + found.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// `word` appears in `text` with no name character directly before or after it.
+pub fn mentions(text: &str, word: &str) -> bool {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_name) && !after.is_some_and(is_name)
+    })
+}
