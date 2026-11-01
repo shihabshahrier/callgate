@@ -1,0 +1,219 @@
+//! Developer automation for the callgate workspace: `cargo xtask <command>`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Heavy jobs stop below this much free space (8 GiB, what `df -h` shows as `8.0G`).
+const MIN_FREE_BYTES: u64 = 8 * GIB;
+
+/// Directories never searched for `target/` directories.
+const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
+
+const USAGE: &str = "usage: cargo xtask <command>
+
+commands:
+  disk    print the size of each target/ directory and the free space;
+          fails when free space is under 8 GiB";
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (Some("disk"), None) => disk(&workspace_root()),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives one level below the workspace root")
+        .to_path_buf()
+}
+
+fn disk(root: &Path) -> ExitCode {
+    println!("target directories in {}", root.display());
+    let targets = find_target_dirs(root);
+    if targets.is_empty() {
+        println!("  (none)");
+    }
+    for dir in &targets {
+        let shown = dir.strip_prefix(root).unwrap_or(dir);
+        println!("  {:<40} {:>10}", shown.display(), human(dir_size(dir)));
+    }
+
+    let free = match fs4::available_space(root) {
+        Ok(free) => free,
+        Err(err) => {
+            eprintln!(
+                "error: cannot read free space for {}: {err}",
+                root.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "free space: {} (minimum {})",
+        human(free),
+        human(MIN_FREE_BYTES)
+    );
+    verdict(free)
+}
+
+/// The exit code for `free` bytes of free space: failure under [`MIN_FREE_BYTES`].
+fn verdict(free: u64) -> ExitCode {
+    if enough_free_space(free, MIN_FREE_BYTES) {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("error: free space is under the minimum; free disk before heavy builds");
+        ExitCode::FAILURE
+    }
+}
+
+/// True when `free` bytes meet the `min` threshold.
+fn enough_free_space(free: u64, min: u64) -> bool {
+    free >= min
+}
+
+/// Cargo target directories under `root`, recognised by the `CACHEDIR.TAG` Cargo writes.
+fn find_target_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let name = entry.file_name();
+            if SKIP_DIRS.iter().any(|skip| name == *skip) {
+                continue;
+            }
+            if name == "target" && path.join("CACHEDIR.TAG").is_file() {
+                found.push(path);
+            } else {
+                stack.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Apparent size in bytes of every file under `dir`, like `du --apparent-size`.
+/// Symbolic links are not followed, and a file with several hard links (Cargo
+/// hard-links build outputs) counts once.
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut seen = HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else if meta.is_file() && first_link(&meta, &mut seen) {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+/// False when `meta` is another hard link to a file already counted.
+#[cfg(unix)]
+fn first_link(meta: &fs::Metadata, seen: &mut HashSet<(u64, u64)>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() <= 1 || seen.insert((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn first_link(_meta: &fs::Metadata, _seen: &mut HashSet<(u64, u64)>) -> bool {
+    true
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_under_minimum_fails() {
+        assert!(!enough_free_space(MIN_FREE_BYTES - 1, MIN_FREE_BYTES));
+        assert!(!enough_free_space(0, MIN_FREE_BYTES));
+    }
+
+    #[test]
+    fn free_space_at_or_over_minimum_passes() {
+        assert!(enough_free_space(MIN_FREE_BYTES, MIN_FREE_BYTES));
+        assert!(enough_free_space(MIN_FREE_BYTES + 1, MIN_FREE_BYTES));
+        assert!(enough_free_space(u64::MAX, MIN_FREE_BYTES));
+    }
+
+    #[test]
+    fn verdict_fails_only_under_eight_gib() {
+        assert_eq!(verdict(MIN_FREE_BYTES), ExitCode::SUCCESS);
+        assert_eq!(verdict(MIN_FREE_BYTES - 1), ExitCode::FAILURE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_counts_hard_links_once() {
+        let dir = std::env::temp_dir().join(format!("xtask-dir-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).expect("create directories");
+        fs::write(dir.join("a"), [0u8; 1000]).expect("write a file");
+        fs::hard_link(dir.join("a"), dir.join("sub/a-link")).expect("hard link");
+        fs::write(dir.join("b"), [0u8; 24]).expect("write a file");
+        std::os::unix::fs::symlink(dir.join("b"), dir.join("b-symlink")).expect("symlink");
+
+        let size = dir_size(&dir);
+        fs::remove_dir_all(&dir).expect("clean up");
+
+        assert_eq!(size, 1024);
+    }
+
+    #[test]
+    fn minimum_is_eight_gib() {
+        assert_eq!(MIN_FREE_BYTES, 8_589_934_592);
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(1023), "1023 B");
+        assert_eq!(human(1024), "1.0 KiB");
+        assert_eq!(human(1536 * 1024), "1.5 MiB");
+        assert_eq!(human(MIN_FREE_BYTES), "8.0 GiB");
+    }
+}

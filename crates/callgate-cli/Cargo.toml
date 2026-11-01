@@ -1,0 +1,20 @@
+[package]
+name = "callgate-cli"
+description = "The callgate command-line tool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "callgate"
+path = "src/main.rs"
+# The library crate `callgate` documents to the same path.
+doc = false
+
+[dependencies]
+callgate.workspace = true
+
+[lints]
+workspace = true
