@@ -14,6 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
@@ -44,7 +45,11 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "approvals",
     "journal",
     "telemetry",
+    "secrets",
 ];
+const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
+pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_annotations"];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
@@ -150,6 +155,129 @@ pub struct Diagnostic {
     pub message: String,
     /// How to fix it, when there is a likely fix.
     pub hint: Option<String>,
+}
+
+/// Where a config was found, by [`discover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// `--config <path>` on the command line.
+    Flag,
+    /// The `CALLGATE_CONFIG` environment variable.
+    Environment,
+    /// `./callgate.toml` in the current directory.
+    CurrentDirectory,
+    /// `callgate/callgate.toml` in the user's config directory.
+    UserDirectory,
+}
+
+/// Finds the config file in DX-001's order, first found wins:
+/// `--config <path>` (`flag`), `CALLGATE_CONFIG`, `./callgate.toml`, then
+/// `callgate.toml` in the user's config directory: `$XDG_CONFIG_HOME/callgate`
+/// or `~/.config/callgate` on Linux and other Unix systems,
+/// `~/Library/Application Support/callgate` on macOS, `%APPDATA%\callgate`
+/// on Windows.
+///
+/// A path given by the flag or the variable is used as given, whether or not
+/// it exists, so a typo is reported rather than skipped. `Err` lists the
+/// places looked at when no config was found.
+pub fn discover(flag: Option<&Path>) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
+    discover_with(
+        flag,
+        &|name| std::env::var_os(name),
+        Path::new("."),
+        &|path| path.is_file(),
+    )
+}
+
+/// [`discover`] with the environment, the current directory and the file
+/// test given, for tests.
+fn discover_with(
+    flag: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    current_dir: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<(PathBuf, ConfigSource), Vec<PathBuf>> {
+    if let Some(path) = flag {
+        return Ok((path.to_path_buf(), ConfigSource::Flag));
+    }
+    if let Some(path) = env("CALLGATE_CONFIG").filter(|value| !value.is_empty()) {
+        return Ok((PathBuf::from(path), ConfigSource::Environment));
+    }
+    let mut looked = Vec::new();
+    let local = current_dir.join("callgate.toml");
+    if exists(&local) {
+        return Ok((local, ConfigSource::CurrentDirectory));
+    }
+    looked.push(local);
+    if let Some(dir) = user_config_dir(env) {
+        let user = dir.join("callgate").join("callgate.toml");
+        if exists(&user) {
+            return Ok((user, ConfigSource::UserDirectory));
+        }
+        looked.push(user);
+    }
+    Err(looked)
+}
+
+/// The user's config directory, as the platform defines it.
+fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        set("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        set("HOME").map(|home| home.join("Library").join("Application Support"))
+    } else {
+        set("XDG_CONFIG_HOME").or_else(|| set("HOME").map(|home| home.join(".config")))
+    }
+}
+
+/// The `[secrets]` section (CRD-001, #32), with its defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretsSettings {
+    /// `keychain` (the default), `env` or `file` ([`SECRET_BACKENDS`]).
+    pub backend: String,
+    /// The `file` backend's file: `file`, with a leading `~/` meaning the
+    /// home directory, or `callgate/secrets.toml` in the user config
+    /// directory.
+    pub file: Option<PathBuf>,
+}
+
+/// The `[secrets]` settings of `bytes`, a config [`check`] accepted. Missing
+/// keys take their defaults.
+pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
+    let env = |name: &str| std::env::var_os(name);
+    let table = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| DeTable::parse(text).ok());
+    let section = table
+        .as_ref()
+        .and_then(|root| root.get_ref().get("secrets"))
+        .and_then(|value| value.get_ref().as_table());
+    let text = |key: &str| {
+        section
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.get_ref().as_str())
+            .map(str::to_owned)
+    };
+    let home = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let file = match text("file") {
+        Some(path) => match (path.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => Some(home.join(rest)),
+            _ => Some(PathBuf::from(path)),
+        },
+        None => user_config_dir(&env).map(|dir| dir.join("callgate").join("secrets.toml")),
+    };
+    SecretsSettings {
+        backend: text("backend").unwrap_or_else(|| "keychain".to_owned()),
+        file,
+    }
 }
 
 /// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of the regular file `path`.
@@ -589,6 +717,22 @@ impl Checker {
             self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
             self.optional_string(table, "otlp_endpoint", "[telemetry]");
         }
+        if let Some(value) = root.get("secrets")
+            && let Some(table) = self.table(value, "`secrets`")
+        {
+            self.unknown_keys(table, "in [secrets]", SECRETS_KEYS);
+            if let Some(backend) = table.get("backend")
+                && let Some(text) = self.string(backend, "`backend` in [secrets]")
+                && !SECRET_BACKENDS.contains(&text)
+            {
+                self.error(
+                    Some(backend.span()),
+                    format!("unknown secrets backend `{text}` in [secrets]"),
+                    Some(format!("`backend` is one of {}", list(SECRET_BACKENDS))),
+                );
+            }
+            self.optional_string(table, "file", "[secrets]");
+        }
         summary
     }
 
@@ -713,14 +857,16 @@ impl Checker {
     }
 
     /// A `secret:<name>` reference is checked for form only, never resolved.
+    /// A `secret:<name>` reference, checked with the secret store's own
+    /// name rule (`SecretName::parse`).
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
         if let Some(name) = text.strip_prefix("secret:")
-            && !is_secret_name(name)
+            && let Err(error) = SecretName::parse(name)
         {
             self.error(
                 Some(span),
-                format!("{what}: invalid secret reference `{text}`"),
-                Some("write `secret:<name>`; names use letters, digits, `_`, `-` and `.`".into()),
+                format!("{what}: invalid secret reference `{text}`: {error}"),
+                Some("write `secret:<name>`, for example `secret:github-readonly`".into()),
             );
         }
     }
@@ -1426,13 +1572,6 @@ fn is_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_secret_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
 /// `<digits><unit>` with unit `ms`, `s`, `m`, `h` or `d`.
 fn is_duration(text: &str) -> bool {
     let digits = text.chars().take_while(char::is_ascii_digit).count();
@@ -1524,6 +1663,86 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DX-001's discovery order, first found wins.
+    #[test]
+    fn dx_001_config_discovery_order() {
+        let home = Path::new("/home/u");
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let only = |existing: &'static [&'static str]| {
+            move |path: &Path| existing.iter().any(|e| Path::new(e) == path)
+        };
+        let user = if cfg!(windows) {
+            PathBuf::from("C:/Users/u/AppData/Roaming/callgate/callgate.toml")
+        } else if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/callgate/callgate.toml")
+        } else {
+            home.join(".config/callgate/callgate.toml")
+        };
+        let vars: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("CALLGATE_CONFIG", "/etc/callgate.toml"),
+        ];
+        let no_var: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+        ];
+        let cwd = Path::new("/work");
+        let everything = |path: &Path| path == cwd.join("callgate.toml") || path == user;
+
+        // The flag wins, even over a variable and files that exist.
+        let found = discover_with(Some(Path::new("x.toml")), &env(vars), cwd, &everything);
+        assert_eq!(found, Ok((PathBuf::from("x.toml"), ConfigSource::Flag)));
+        // Then the variable, used as given.
+        let found = discover_with(None, &env(vars), cwd, &everything);
+        assert_eq!(
+            found,
+            Ok((
+                PathBuf::from("/etc/callgate.toml"),
+                ConfigSource::Environment
+            ))
+        );
+        // Then ./callgate.toml.
+        let found = discover_with(None, &env(no_var), cwd, &everything);
+        assert_eq!(
+            found,
+            Ok((cwd.join("callgate.toml"), ConfigSource::CurrentDirectory))
+        );
+        // Then the user's config directory.
+        let user_only = |path: &Path| path == user;
+        let found = discover_with(None, &env(no_var), cwd, &user_only);
+        assert_eq!(found, Ok((user.clone(), ConfigSource::UserDirectory)));
+        // Nothing found: the places looked at, in order.
+        let found = discover_with(None, &env(no_var), cwd, &only(&[]));
+        assert_eq!(found, Err(vec![cwd.join("callgate.toml"), user.clone()]));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn dx_001_config_discovery_honours_xdg_config_home() {
+        let env = |name: &str| match name {
+            "HOME" => Some("/home/u".into()),
+            "XDG_CONFIG_HOME" => Some("/xdg".into()),
+            _ => None,
+        };
+        let found = discover_with(None, &env, Path::new("/w"), &|p: &Path| {
+            p == Path::new("/xdg/callgate/callgate.toml")
+        });
+        assert_eq!(
+            found,
+            Ok((
+                PathBuf::from("/xdg/callgate/callgate.toml"),
+                ConfigSource::UserDirectory
+            ))
+        );
+    }
 
     /// Whether the gate loads the `[[rule]]` entries of `text` as a policy:
     /// read naively (every field as written), then `Policy::new`.
