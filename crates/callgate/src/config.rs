@@ -2,13 +2,16 @@
 //! (docs/architecture/interface.md, "Configuration", and the policy keys in
 //! docs/architecture/gate.md, "Policy file").
 //!
-//! [`check`] reads nothing but the bytes it is given: it resolves no secrets,
-//! starts no servers and opens no connections. Unknown keys are errors, input
+//! [`check`] reads only the config and the files it includes: it resolves no
+//! secrets, starts no servers and opens no connections. Unknown keys are errors, input
 //! is limited to [`MAX_CONFIG_BYTES`], and every problem is reported with its
 //! position, the key it concerns and, where one exists, a hint.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -83,60 +86,66 @@ pub struct Position {
 /// One problem in a config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// The included file the problem is in; `None` for the main file.
+    pub file: Option<PathBuf>,
     /// Where the problem is; `None` when it concerns the whole file.
     pub position: Option<Position>,
     pub message: String,
     pub hint: Option<String>,
 }
 
-/// Validates a `callgate.toml` given as raw bytes.
+/// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of `path`, so an endless or
+/// huge input (for example `/dev/zero`) is refused without reading it whole.
+pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Validates the config file `main`, given its contents.
 ///
-/// Returns every problem found, ordered by position, or a summary of a valid config.
-pub fn check(bytes: &[u8]) -> Result<Summary, Vec<Diagnostic>> {
+/// Returns every problem found, ordered by file and position, or a summary of
+/// a valid config.
+pub fn check(main: &Path, bytes: &[u8]) -> Result<Summary, Vec<Diagnostic>> {
+    let _ = main;
+    let source = decode(bytes).map_err(|d| vec![d])?;
+    let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
+
+    let mut checker = Checker::new(source, None);
+    let summary = checker.root(root.get_ref());
+    checker.finish().map(|()| summary)
+}
+
+/// The file as text: within the size limit, not empty, valid UTF-8.
+fn decode(bytes: &[u8]) -> Result<&str, Diagnostic> {
+    let whole_file = |message: String, hint: String| Diagnostic {
+        file: None,
+        position: None,
+        message,
+        hint: Some(hint),
+    };
     if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(vec![Diagnostic {
-            position: None,
-            message: format!("the file is larger than the 1 MiB limit ({MAX_CONFIG_BYTES} bytes)"),
-            hint: Some(
-                "a callgate.toml is a few kilobytes; check that this is the right file".into(),
-            ),
-        }]);
+        return Err(whole_file(
+            format!("the file is larger than the 1 MiB limit ({MAX_CONFIG_BYTES} bytes)"),
+            "a callgate.toml is a few kilobytes; check that this is the right file".into(),
+        ));
     }
     if bytes.is_empty() {
-        return Err(vec![Diagnostic {
-            position: None,
-            message: "the file is empty".into(),
-            hint: Some(format!("a config starts with `version = {CONFIG_VERSION}`")),
-        }]);
+        return Err(whole_file(
+            "the file is empty".into(),
+            format!("a config starts with `version = {CONFIG_VERSION}`"),
+        ));
     }
-    let source = match std::str::from_utf8(bytes) {
-        Ok(source) => source,
-        Err(err) => {
-            let at = err.valid_up_to();
-            return Err(vec![Diagnostic {
-                position: Some(position(bytes, at)),
-                message: format!("the file is not valid UTF-8 (byte 0x{:02X})", bytes[at]),
-                hint: Some("save the file as UTF-8".into()),
-            }]);
+    std::str::from_utf8(bytes).map_err(|err| {
+        let at = err.valid_up_to();
+        Diagnostic {
+            file: None,
+            position: Some(position(bytes, at)),
+            message: format!("the file is not valid UTF-8 (byte 0x{:02X})", bytes[at]),
+            hint: Some("save the file as UTF-8".into()),
         }
-    };
-    let root = match DeTable::parse(source) {
-        Ok(root) => root,
-        Err(err) => return Err(vec![syntax_error(source, &err)]),
-    };
-
-    let mut checker = Checker {
-        source,
-        diagnostics: Vec::new(),
-    };
-    let summary = checker.root(root.get_ref());
-    if checker.diagnostics.is_empty() {
-        Ok(summary)
-    } else {
-        let mut diagnostics = checker.diagnostics;
-        diagnostics.sort_by_key(|d| d.position.map(|p| (p.line, p.column)));
-        Err(diagnostics)
-    }
+    })
 }
 
 /// The position of byte `offset`; `bytes[..offset]` must be valid UTF-8.
@@ -160,6 +169,7 @@ fn syntax_error(source: &str, err: &toml::de::Error) -> Diagnostic {
         hint = Some("each table and key may appear only once; rename or merge them".into());
     }
     Diagnostic {
+        file: None,
         position: span.map(|s| position(source.as_bytes(), s.start.min(source.len()))),
         message: format!("invalid TOML: {message}"),
         hint,
@@ -169,18 +179,43 @@ fn syntax_error(source: &str, err: &toml::de::Error) -> Diagnostic {
 type Value<'i> = Spanned<DeValue<'i>>;
 
 struct Checker<'s> {
+    /// The file being checked: its text, and `None` for the main file.
     source: &'s str,
-    diagnostics: Vec<Diagnostic>,
+    file: Option<PathBuf>,
+    /// How many files came before this one, to order diagnostics by file.
+    order: usize,
+    diagnostics: Vec<(usize, Diagnostic)>,
 }
 
-impl Checker<'_> {
+impl<'s> Checker<'s> {
+    fn new(source: &'s str, file: Option<PathBuf>) -> Self {
+        Self {
+            source,
+            file,
+            order: 0,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// The diagnostics in file order, then by position.
+    fn finish(self) -> Result<(), Vec<Diagnostic>> {
+        if self.diagnostics.is_empty() {
+            return Ok(());
+        }
+        let mut diagnostics = self.diagnostics;
+        diagnostics.sort_by_key(|(order, d)| (*order, d.position.map(|p| (p.line, p.column))));
+        Err(diagnostics.into_iter().map(|(_, d)| d).collect())
+    }
+
     fn error(&mut self, span: Option<Range<usize>>, message: String, hint: Option<String>) {
         let position = span.map(|s| position(self.source.as_bytes(), s.start));
-        self.diagnostics.push(Diagnostic {
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
             position,
             message,
             hint,
-        });
+        };
+        self.diagnostics.push((self.order, diagnostic));
     }
 
     fn root(&mut self, root: &DeTable<'_>) -> Summary {

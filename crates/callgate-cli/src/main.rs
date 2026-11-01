@@ -1,12 +1,11 @@
 //! The callgate command-line tool.
 
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use callgate::config::{self, Diagnostic, MAX_CONFIG_BYTES};
+use callgate::config::{self, Diagnostic};
 use clap::{Arg, Command, value_parser};
 
 /// The file `callgate check` reads when no FILE is given.
@@ -54,7 +53,7 @@ fn main() -> ExitCode {
 /// `callgate check [FILE]`: exit 0 when valid, 1 when not (or unreadable).
 fn check(path: &Path, default: bool) -> ExitCode {
     let name = path.display().to_string();
-    let bytes = match read_bounded(path) {
+    let bytes = match config::read_config(path) {
         Ok(bytes) => bytes,
         Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
             eprintln!("{name}: error: there is no {DEFAULT_CONFIG} in the current directory");
@@ -66,7 +65,7 @@ fn check(path: &Path, default: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match config::check(&bytes) {
+    match config::check(path, &bytes) {
         Ok(summary) => {
             println!(
                 "{name}: ok ({}, {})",
@@ -80,15 +79,6 @@ fn check(path: &Path, default: bool) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Reads at most one byte more than the size limit, so an endless or huge
-/// input (for example `/dev/zero`) is refused without reading it whole.
-fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
-    let mut bytes = Vec::new();
-    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// The first [`MAX_SHOWN`] problems, then how many more there are.
@@ -107,7 +97,10 @@ fn render_all(name: &str, diagnostics: &[Diagnostic]) -> String {
 }
 
 /// `<file>:<line>:<column>: error: <message>`, then the hint on its own line.
+/// `<file>` is the included file the problem is in, or else `name`.
 fn render(name: &str, diagnostic: &Diagnostic) -> String {
+    let included = diagnostic.file.as_ref().map(|f| f.display().to_string());
+    let name = included.as_deref().unwrap_or(name);
     let mut out = match diagnostic.position {
         Some(at) => format!(
             "{name}:{}:{}: error: {}\n",
@@ -137,6 +130,7 @@ mod tests {
     fn diagnostics(count: usize) -> Vec<Diagnostic> {
         (1..=count)
             .map(|line| Diagnostic {
+                file: None,
                 position: Some(Position { line, column: 1 }),
                 message: format!("problem {line}"),
                 hint: None,
