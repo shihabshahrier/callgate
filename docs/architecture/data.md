@@ -140,6 +140,8 @@ pub trait Store: Send + Sync {
 | Postgres | `sqlx` 0.9 | Team mode |
 | Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
 
+Per call, records arrive in a fixed order: the call record (enqueued before `Gate::check`), the decision (written synchronously, invariant I1), then after dispatch the result record. A decision with no preceding call record in the same run is rejected with `journal_error`. The hot path may block its thread when the queue is full, so the journal requires a multi-thread Tokio runtime; constructing it on a current-thread runtime is an error.
+
 Writes from the hot path go through a bounded queue to a batching writer, so journaling adds no more than 1 ms p99 to a call. Records are never dropped: when the queue is full (`[journal] queue_capacity`, default 10,000, range 100 to 1,000,000) the hot path waits, and each wait emits a metric and a rate-limited warning. A write that does not complete within `[journal] write_timeout` (default `30s`, range `1s` to `10m`) counts as a store error. If the store returns an error, the run is marked `journal_error`, its pending calls fail with that code, and no further call in the run is dispatched: no audit, no action. The only synchronous write is the decision record, which must exist before a permit is returned (invariant I1); it is batched with other decisions arriving in the same millisecond.
 
 Retention and export (JRN-007): configurable retention by age, export to JSON Lines, and redaction rules applied at write time.

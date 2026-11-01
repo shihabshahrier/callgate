@@ -164,4 +164,4 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Python bindings | pyo3 (abi3-py310), maturin | 0.30, 1.16 | MIT OR Apache-2.0 |
 | Node bindings | napi, @napi-rs/cli | 3.16, 3.10 | MIT |
 
-Every new dependency needs a line in the pull request saying why, and passes `cargo deny` (licenses, advisories, duplicate versions, allowed sources). Allowed licences: the ones above plus `Unicode-3.0` (used by `unicode-ident`; permissive). Duplicate versions are denied; each unavoidable duplicate is listed under `skip` in `deny.toml` with its reason.
+Every new dependency needs a line in the pull request saying why, and passes `cargo deny` (licenses, advisories, duplicate versions, allowed sources). Allowed licences: the ones above plus `Unicode-3.0` (used by `unicode-ident`) and `Zlib` (used by `foldhash` through `sqlx-core`), both permissive. Duplicate versions are denied; each unavoidable duplicate is listed under `skip` in `deny.toml` with its reason.
