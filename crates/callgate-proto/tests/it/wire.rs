@@ -242,3 +242,67 @@ fn exe_001_wire_languages_and_streams() {
     };
     assert_eq!(worker(&stdout)["stream"], json!("stdout"));
 }
+
+/// A frame around a payload given as text, so numbers stay as written.
+fn raw(payload: &str) -> Vec<u8> {
+    let mut frame = u32::try_from(payload.len())
+        .expect("fits")
+        .to_be_bytes()
+        .to_vec();
+    frame.extend_from_slice(payload.as_bytes());
+    frame
+}
+
+/// The payload of a frame as text.
+fn text(frame: &[u8]) -> &str {
+    std::str::from_utf8(&frame[4..]).expect("UTF-8")
+}
+
+/// Integers of any size travel exactly (data.md, "Canonical arguments": an
+/// integer is written as its exact digits, so two ids beyond 64 bits never
+/// collide). A script's id must reach the gate, the journal and the tool
+/// unchanged, and a tool's id must reach the script unchanged: no rounding
+/// through a double on the way.
+#[test]
+fn exe_001_wire_integers_of_any_size_are_exact() {
+    let integers = [
+        "18446744073709551616",           // u64::MAX + 1
+        "-9223372036854775809",           // i64::MIN - 1
+        "123456789012345678901234567890", // 30 digits
+    ];
+    for n in integers {
+        let call = format!(
+            r#"{{"type":"call","seq":1,"tool":"crm.get","arguments":{{"id":{n}}},"position":{{"line":1,"column":1}}}}"#
+        );
+        let (message, _) = callgate_proto::decode_worker_message(&raw(&call))
+            .expect("a valid call")
+            .expect("a complete frame");
+        let WorkerMessage::Call { arguments, .. } = &message else {
+            panic!("decoded as {message:?}");
+        };
+        assert_eq!(arguments["id"].to_string(), n, "call arguments");
+        assert_eq!(
+            text(&message.encode().expect("encode")),
+            call,
+            "call re-encoded"
+        );
+
+        let done = format!(
+            r#"{{"type":"done","output":"","value":[{n}],"stats":{{"duration_ms":1,"calls":0,"peak_memory_bytes":1}}}}"#
+        );
+        let (message, _) = callgate_proto::decode_worker_message(&raw(&done))
+            .expect("a valid done")
+            .expect("a complete frame");
+        assert_eq!(text(&message.encode().expect("encode")), done, "done value");
+
+        let result = format!(r#"{{"type":"result","seq":1,"outcome":{{"value":{{"id":{n}}}}}}}"#);
+        let (message, _) = callgate_proto::decode_host_message(&raw(&result))
+            .expect("a valid result")
+            .expect("a complete frame");
+        assert_eq!(
+            text(&message.encode().expect("encode")),
+            result,
+            "result value"
+        );
+    }
+}
