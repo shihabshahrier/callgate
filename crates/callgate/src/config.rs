@@ -55,9 +55,36 @@ const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
 const INCLUDED_KEYS: &[&str] = &["label", "label_kinds", "rule"];
 const TAINT_KEYS: &[&str] = &["conversation_ttl"];
 
-/// Bounds of `[taint] conversation_ttl`, in seconds (1 minute to 30 days).
-const TTL_MIN_SECONDS: u64 = 60;
-const TTL_MAX_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// A duration setting: `<n><unit>` with no leading zero, within a range.
+struct DurationRule {
+    /// Whether `ms` is a unit (not for long settings such as a TTL).
+    millis: bool,
+    /// Inclusive bounds, in milliseconds.
+    min_ms: u64,
+    max_ms: u64,
+    /// The bounds as messages write them.
+    range: &'static str,
+    /// A valid setting, for hints.
+    example: &'static str,
+}
+
+/// `[taint] conversation_ttl`: 1 minute to 30 days.
+const CONVERSATION_TTL: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 60 * 1000,
+    max_ms: 30 * 24 * 60 * 60 * 1000,
+    range: "1m to 30d",
+    example: "conversation_ttl = \"24h\"",
+};
+
+/// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
+const WRITE_TIMEOUT: DurationRule = DurationRule {
+    millis: true,
+    min_ms: 1000,
+    max_ms: 10 * 60 * 1000,
+    range: "1s to 10m",
+    example: "write_timeout = \"30s\"",
+};
 
 /// The labels callgate knows (gate.md, "Concepts"). Any other label must be
 /// declared in `[label_kinds]` as a source or a sink.
@@ -78,7 +105,9 @@ const LIMITS_KEYS: &[&str] = &[
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
-const JOURNAL_KEYS: &[&str] = &["store", "redact"];
+const JOURNAL_KEYS: &[&str] = &["store", "redact", "queue_capacity", "write_timeout"];
+/// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
+const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
 
 /// What a valid config contains.
@@ -480,7 +509,7 @@ impl Checker {
         {
             self.unknown_keys(table, "in [taint]", TAINT_KEYS);
             if let Some(ttl) = table.get("conversation_ttl") {
-                self.conversation_ttl(ttl);
+                self.bounded_duration(ttl, "`conversation_ttl` in [taint]", &CONVERSATION_TTL);
             }
         }
         if let Some(value) = root.get("limits")
@@ -515,6 +544,13 @@ impl Checker {
             self.optional_string(table, "store", "[journal]");
             if let Some(redact) = table.get("redact") {
                 self.strings(redact, "`redact` in [journal]");
+            }
+            if let Some(v) = table.get("queue_capacity") {
+                let (min, max) = QUEUE_CAPACITY_RANGE;
+                self.bounded(v, "`queue_capacity` in [journal]", min, max);
+            }
+            if let Some(v) = table.get("write_timeout") {
+                self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
             }
         }
         if let Some(value) = root.get("telemetry")
@@ -1051,27 +1087,36 @@ impl Checker {
         }
     }
 
-    /// How long conversation taint lasts: `<n><s|m|h|d>`, from 1m to 30d.
-    fn conversation_ttl(&mut self, value: &Value<'_>) {
-        let what = "`conversation_ttl` in [taint]";
+    /// A duration string such as `30s` within `rule`'s range.
+    fn bounded_duration(&mut self, value: &Value<'_>, what: &str, rule: &DurationRule) {
         let Some(text) = value.get_ref().as_str() else {
             let found = value.get_ref().type_str();
             self.error(
                 Some(value.span()),
                 format!("{what} must be a string, found {} {found}", article(found)),
-                Some("quote it, with a unit: `conversation_ttl = \"24h\"`".into()),
+                Some(format!("quote it, with a unit: `{}`", rule.example)),
             );
             return;
         };
-        match ttl_seconds(text) {
+        let units = if rule.millis {
+            "`ms`, `s`, `m`, `h` or `d`"
+        } else {
+            "`s`, `m`, `h` or `d`"
+        };
+        match duration_ms(text, rule.millis) {
             None => self.error(
                 Some(value.span()),
-                format!("{what} must be a positive whole number with a unit (`s`, `m`, `h` or `d`), found `{text}`"),
-                Some("for example `conversation_ttl = \"24h\"`".into()),
+                format!(
+                    "{what} must be a positive whole number with a unit ({units}), found `{text}`"
+                ),
+                Some(format!("for example `{}`", rule.example)),
             ),
-            Some(seconds) if !(TTL_MIN_SECONDS..=TTL_MAX_SECONDS).contains(&seconds) => self.error(
+            Some(ms) if !(rule.min_ms..=rule.max_ms).contains(&ms) => self.error(
                 Some(value.span()),
-                format!("{what} is `{text}`, outside the allowed range of 1m to 30d"),
+                format!(
+                    "{what} is `{text}`, outside the allowed range of {}",
+                    rule.range
+                ),
                 None,
             ),
             Some(_) => {}
@@ -1303,18 +1348,25 @@ fn is_duration(text: &str) -> bool {
     digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
 }
 
-/// Seconds in `^[1-9][0-9]*(s|m|h|d)$`; `None` when the text does not match
-/// (or is too large to count).
-fn ttl_seconds(text: &str) -> Option<u64> {
-    let unit = text.chars().last()?;
-    let scale = match unit {
-        's' => 1,
-        'm' => 60,
-        'h' => 60 * 60,
-        'd' => 24 * 60 * 60,
-        _ => return None,
+/// Milliseconds in `^[1-9][0-9]*(ms|s|m|h|d)$`, where `ms` counts only when
+/// `millis` is set; `None` when the text does not match (or is too large to
+/// count).
+fn duration_ms(text: &str, millis: bool) -> Option<u64> {
+    let (digits, scale) = if let Some(digits) = text.strip_suffix("ms") {
+        if !millis {
+            return None;
+        }
+        (digits, 1)
+    } else {
+        let scale = match text.chars().last()? {
+            's' => 1000,
+            'm' => 60 * 1000,
+            'h' => 60 * 60 * 1000,
+            'd' => 24 * 60 * 60 * 1000,
+            _ => return None,
+        };
+        (&text[..text.len() - 1], scale)
     };
-    let digits = &text[..text.len() - 1];
     if !digits.starts_with(|c: char| ('1'..='9').contains(&c))
         || !digits.chars().all(|c| c.is_ascii_digit())
     {
@@ -1424,18 +1476,24 @@ mod tests {
     }
 
     #[test]
-    fn dx_001_taint_ttl_seconds() {
-        assert_eq!(ttl_seconds("60s"), Some(60));
-        assert_eq!(ttl_seconds("24h"), Some(86_400));
-        assert_eq!(ttl_seconds("30d"), Some(TTL_MAX_SECONDS));
+    fn dx_001_duration_ms() {
+        assert_eq!(duration_ms("60s", false), Some(60_000));
+        assert_eq!(duration_ms("24h", false), Some(86_400_000));
+        assert_eq!(duration_ms("30d", false), Some(CONVERSATION_TTL.max_ms));
+        assert_eq!(duration_ms("1500ms", true), Some(1_500));
+        assert_eq!(duration_ms("10m", true), Some(WRITE_TIMEOUT.max_ms));
+        // `ms` is a unit only where the setting allows it.
+        assert_eq!(duration_ms("1500ms", false), None);
         for bad in [
-            "", "h", "0h", "01h", "24", "1w", "24H", "-1h", "1.5h", "24 h", "é",
+            "", "h", "ms", "0h", "0ms", "01h", "24", "1w", "24H", "-1h", "1.5h", "24 h", "é",
         ] {
-            assert_eq!(ttl_seconds(bad), None, "{bad}");
+            for millis in [false, true] {
+                assert_eq!(duration_ms(bad, millis), None, "{bad}");
+            }
         }
         // Too large to count is not a match, never a wrap-around.
-        assert_eq!(ttl_seconds("99999999999999999999d"), None);
-        assert_eq!(ttl_seconds("999999999999999999d"), None);
+        assert_eq!(duration_ms("99999999999999999999d", true), None);
+        assert_eq!(duration_ms("999999999999999d", true), None);
     }
 
     #[test]
