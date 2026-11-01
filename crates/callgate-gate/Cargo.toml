@@ -8,10 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 callgate-policy.workspace = true
+# Integers of any size keep their exact digits, so `args_hash` never makes two
+# different ids collide (data.md, "Canonical arguments").
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
