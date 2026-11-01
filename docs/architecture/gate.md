@@ -109,7 +109,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 | `conv.seen(label)` | bool | Conversation taint contains the label |
 | `user.id`, `user.groups` | string, list | Caller identity (team mode) |
 
-No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `matches(pattern)` is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS) with a size limit; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
+No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
 
 ## How a decision is made
 
