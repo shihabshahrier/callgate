@@ -1,0 +1,221 @@
+# Builds every 0.0.1 artifact (#6) on its own runner, smoke-tests each one there,
+# and uploads them as workflow artifacts. It never publishes: the owner publishes
+# by hand (docs/engineering/release.md). No secrets, read-only token.
+name: prerelease-build
+
+on:
+  workflow_dispatch:
+  # Also on pull requests that change the packaging, so every target is built
+  # and smoke-tested before such a change merges. (macOS runner minutes cost
+  # money while the repository is private, hence the path filter.)
+  pull_request:
+    paths:
+      - ".github/workflows/prerelease-build.yml"
+      - "packaging/**"
+      - "crates/callgate-cli/pyproject.toml"
+      - "xtask/src/package.rs"
+
+permissions: {}
+
+# One build per ref at a time; a second dispatch waits instead of cancelling.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: package checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.0"
+          enable-cache: false
+      - name: cargo xtask package --check
+        run: cargo xtask package --check
+      - name: Package the crates
+        run: cargo package -p callgate -p callgate-cli --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: target/package/*.crate
+          if-no-files-found: error
+
+  binary:
+    name: binary and npm (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, exe: callgate }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, exe: callgate }
+          - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, exe: callgate }
+          # Built on Apple silicon; the smoke steps run it under Rosetta 2.
+          - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, exe: callgate }
+          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, exe: callgate.exe }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      EXE: ${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain and target
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - name: Install Rosetta 2 (x86_64 binaries on Apple silicon)
+        if: matrix.platform == 'darwin-x64'
+        run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Build
+        run: cargo build --release --locked -p callgate-cli --target "$TARGET"
+      - name: Smoke test the binary
+        run: |
+          bin="target/$TARGET/release/$EXE"
+          test "$("$bin" --version)" = "callgate $(cargo xtask version)"
+          printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
+          "$bin" check smoke.toml
+          printf 'version = 2\n' > bad.toml
+          status=0; "$bin" check bad.toml || status=$?
+          test "$status" = 1
+      # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
+      - name: Test the npm launcher
+        if: matrix.platform != 'win32-x64'
+        run: node --test packaging/npm/callgate/test/launcher.test.js
+      - name: Build and pack the npm packages
+        run: |
+          mkdir -p dist
+          cargo xtask npm-platform "$PLATFORM" "target/$TARGET/release/$EXE" "npm-$PLATFORM"
+          (cd "npm-$PLATFORM" && npm pack --pack-destination ../dist)
+          (cd packaging/npm/callgate && npm pack --pack-destination ../../../dist)
+      # Node on this runner is arm64, so it would look for the arm64 package.
+      - name: Smoke test the npm launcher (offline, from the tarballs)
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          mkdir smoke-npm && cd smoke-npm
+          # Depend on the two tarballs this job just built; --offline fetches nothing.
+          node -e '
+            const fs = require("node:fs");
+            const tgz = (prefix) => "file:../dist/" + fs.readdirSync("../dist").find((f) => f.startsWith(prefix));
+            fs.writeFileSync("package.json", JSON.stringify({
+              name: "smoke", version: "0.0.0", private: true,
+              dependencies: {
+                "callgate": tgz("callgate-"),
+                ["@shahriar-labs/callgate-" + process.env.PLATFORM]: tgz("shahriar-labs-callgate-"),
+              },
+            }));
+          '
+          npm install --no-audit --no-fund --offline
+          npx --offline callgate --version
+          npx --offline callgate check ../smoke.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.platform }}
+          path: |
+            target/${{ matrix.target }}/release/${{ matrix.exe }}
+            dist/shahriar-labs-callgate-*.tgz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.platform == 'linux-x64'
+        with:
+          name: npm-callgate
+          path: dist/callgate-*.tgz
+          if-no-files-found: error
+
+  wheel:
+    name: wheel (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, runner: ubuntu-24.04, target: x86_64, python: python3, run: "" }
+          - { platform: linux-arm64, runner: ubuntu-24.04-arm, target: aarch64, python: python3, run: "" }
+          - { platform: darwin-arm64, runner: macos-15, target: aarch64-apple-darwin, python: python3, run: "" }
+          # An x86_64 wheel only installs into an x86_64 Python: every Python
+          # command runs under Rosetta 2 (the venv's python is a universal binary).
+          - { platform: darwin-x64, runner: macos-15, target: x86_64-apple-darwin, python: /usr/bin/python3, run: "arch -x86_64" }
+          - { platform: win32-x64, runner: windows-2025, target: x86_64-pc-windows-msvc, python: python, run: "" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rosetta 2 (x86_64 Python on Apple silicon)
+        if: matrix.platform == 'darwin-x64'
+        run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      # Linux wheels build in the manylinux container, so pip on older glibc accepts them.
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: "1.16.0"
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --locked --out dist -m crates/callgate-cli/Cargo.toml
+      - name: Smoke test the wheel in a clean venv
+        env:
+          PYTHON: ${{ matrix.python }}
+          RUN: ${{ matrix.run }}
+        run: |
+          $RUN "$PYTHON" -m venv venv
+          if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
+          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate
+          $RUN "$bin/callgate" --version
+          printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
+          $RUN "$bin/callgate" check smoke.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: "1.16.0"
+          command: sdist
+          args: --out dist -m crates/callgate-cli/Cargo.toml
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Smoke test a build from the sdist
+        run: |
+          python3 -m venv venv
+          venv/bin/python -m pip install dist/*.tar.gz
+          venv/bin/callgate --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "xtask"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/shihabshahrier/callgate"
@@ -13,19 +13,22 @@ rust-version = "1.99"
 # Workspace crates. Dependency direction (docs/architecture/overview.md):
 # proto <- policy <- gate <- (catalog, journal, secrets, exec, mcp) <- callgate <- cli.
 # The worker depends only on proto.
-callgate = { path = "crates/callgate", version = "0.0.0" }
-callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.0" }
-callgate-exec = { path = "crates/callgate-exec", version = "0.0.0" }
-callgate-gate = { path = "crates/callgate-gate", version = "0.0.0" }
-callgate-journal = { path = "crates/callgate-journal", version = "0.0.0" }
-callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.0" }
-callgate-policy = { path = "crates/callgate-policy", version = "0.0.0" }
-callgate-proto = { path = "crates/callgate-proto", version = "0.0.0" }
-callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.0" }
+callgate = { path = "crates/callgate", version = "0.0.1" }
+callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
+callgate-exec = { path = "crates/callgate-exec", version = "0.0.1" }
+callgate-gate = { path = "crates/callgate-gate", version = "0.0.1" }
+callgate-journal = { path = "crates/callgate-journal", version = "0.0.1" }
+callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.1" }
+callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
+callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
+callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
 async-trait = "0.1.92"
 fs4 = { version = "1.1.0", default-features = false }
+base64 = "0.23.1"
+schemars = "1.2.3"
+serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or regex.
 cel = { version = "0.15.0", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
