@@ -143,27 +143,67 @@ Presets are ordinary rules, merged with the operator's rules under most-restrict
 
 ```toml
 # read-only
-[[rule]]  id = "read-only/reads"        tools = ["*"]  when = 'tool.sinks.size() == 0'  verdict = "allow"
-[[rule]]  id = "read-only/sinks"        tools = ["*"]  when = 'tool.sinks.size() > 0'   verdict = "deny"
+[[rule]]
+id      = "read-only/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "read-only/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "deny"
 
 # ask-on-write
-[[rule]]  id = "ask-on-write/reads"     tools = ["*"]  when = 'tool.sinks.size() == 0'  verdict = "allow"
-[[rule]]  id = "ask-on-write/sinks"     tools = ["*"]  when = 'tool.sinks.size() > 0'   verdict = "ask"
+[[rule]]
+id      = "ask-on-write/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "ask-on-write/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "ask"
 
 # no-trifecta: everything is allowed except the lethal trifecta and destructive calls
-[[rule]]  id = "no-trifecta/base"       tools = ["*"]  verdict = "allow"
-[[rule]]  id = "no-trifecta/exfiltration"
-          tools   = ["*"]
-          when    = 'seen("untrusted") && (seen("private") || "private" in tool.sources) && ("egress" in tool.sinks || "public" in tool.sinks)'
-          verdict = "ask"
-          reason  = "This conversation has read untrusted content and private data, and this call sends data out."
-[[rule]]  id = "no-trifecta/destructive" tools = ["*"]  when = '"destructive" in tool.sinks'  verdict = "ask"
+[[rule]]
+id      = "no-trifecta/base"
+tools   = ["*"]
+verdict = "allow"
+[[rule]]
+id      = "no-trifecta/exfiltration"
+tools   = ["*"]
+when    = 'seen("untrusted") && (seen("private") || "private" in tool.sources) && ("egress" in tool.sinks || "public" in tool.sinks)'
+verdict = "ask"
+reason  = "This conversation has read untrusted content and private data, and this call sends data out."
+[[rule]]
+id      = "no-trifecta/destructive"
+tools   = ["*"]
+when    = '"destructive" in tool.sinks'
+verdict = "ask"
 
 # strict
-[[rule]]  id = "strict/reads"           tools = ["*"]  when = 'tool.sinks.size() == 0'  verdict = "allow"
-[[rule]]  id = "strict/sinks"           tools = ["*"]  when = 'tool.sinks.size() > 0'   verdict = "ask"
-[[rule]]  id = "strict/destructive"     tools = ["*"]  when = '"destructive" in tool.sinks'  verdict = "deny"
-[[rule]]  id = "strict/exfiltration"    tools = ["*"]  when = 'seen("untrusted") && ("egress" in tool.sinks || "public" in tool.sinks)'  verdict = "deny"
+[[rule]]
+id      = "strict/reads"
+tools   = ["*"]
+when    = 'tool.sinks.size() == 0'
+verdict = "allow"
+[[rule]]
+id      = "strict/sinks"
+tools   = ["*"]
+when    = 'tool.sinks.size() > 0'
+verdict = "ask"
+[[rule]]
+id      = "strict/destructive"
+tools   = ["*"]
+when    = '"destructive" in tool.sinks'
+verdict = "deny"
+[[rule]]
+id      = "strict/exfiltration"
+tools   = ["*"]
+when    = 'seen("untrusted") && ("egress" in tool.sinks || "public" in tool.sinks)'
+verdict = "deny"
 ```
 
 `no-trifecta` therefore allows plain writes and egress outside the trifecta: replying to the customer whose message the agent just read is allowed until the conversation has also read private data. Operators narrow it with their own `ask` and `deny` rules (for example "ask for messages to anyone other than the conversation's own customer").
