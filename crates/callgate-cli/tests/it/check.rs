@@ -1117,6 +1117,33 @@ fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
 }
 
 #[test]
+fn dx_001_check_execute_limits_calls_is_error() {
+    // The per-run call limit has one home, [limits] calls_per_run (#57); a
+    // second setting under [execute] limits would invite conflicts.
+    let result = check_text(&config_with(
+        "[execute]\nlimits = { wall_ms = 30000, calls = 100 }\n",
+    ));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["calls", "calls_per_run"]);
+    assert!(
+        result.stderr.contains("[limits]"),
+        "the hint names the right table:\n{}",
+        result.stderr
+    );
+    insta::assert_snapshot!(result.stderr);
+}
+
+#[test]
+fn dx_001_check_execute_limits_without_calls_are_valid() {
+    let result = check_text(&config_with(
+        "[execute]\nlimits = { wall_ms = 30000, memory_mb = 256, output_kb = 64 }\n\n[limits]\ncalls_per_run = 100\n",
+    ));
+
+    assert_valid(&result, "callgate.toml");
+}
+
+#[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
 
