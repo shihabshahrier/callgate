@@ -41,7 +41,7 @@ Red-team tests are the tests in any module named `redteam`. The `redteam` profil
 | Tool | Version |
 |---|---|
 | Rust stable | 1.99.1 (pinned in `rust-toolchain.toml`) |
-| cargo-nextest | 0.9.150 |
+| cargo-nextest | 0.9.150 on the box; 0.9.149 in CI until the first `install-action` release with 0.9.150 (v2.87.33, 2026-10-28) is 7 days old on 2026-11-04 |
 | insta / cargo-insta | 1.49.0 |
 | proptest | 1.12.0 |
 | rstest | 0.28.0 |
