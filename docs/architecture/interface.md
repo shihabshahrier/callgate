@@ -116,10 +116,6 @@ url               = "https://bikroybuddy.example/mcp"
 auth              = "secret:bikroybuddy-agent"
 trust_annotations = false
 
-[server.search]
-url     = "https://search.example/mcp"
-headers = { "X-Api-Key" = "secret:search-x-api-key" }   # each value a secret reference
-
 [expose]
 mode   = "code"            # code | passthrough | hybrid
 direct = ["linear.get_issue"]
@@ -180,6 +176,12 @@ An HTTP server takes its credentials from the secret store, resolved when callga
   - `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `MCP-Protocol-Version` and `Origin` are refused, because callgate or the MCP transport sets them, and `Authorization` is refused when `auth` is set;
   - stdio servers take secrets through `env` instead.
 - **Cleartext:** with `auth` or `headers`, the `url` must be `https://`, or `http://` only to a loopback address (`localhost`, 127.0.0.0/8 or `::1`).
+
+```toml
+[server.search]
+url     = "https://search.example/mcp"
+headers = { "X-Api-Key" = "secret:search-x-api-key" }
+```
 
 `callgate check` applies all of these rules, and the dispatcher applies them again when it is configured.
 
