@@ -80,34 +80,50 @@ A non-published crate that every test layer uses.
 
 ## Box nightly
 
-While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). `callgate-nightly.timer` starts `callgate-nightly.service` at 02:41 UTC every night, and a night the box was off runs once when it is back. The service runs `scripts/box-nightly.sh` as `ghrunner`, the Actions runner's user, behind the runner's firewall (`ghrunner-firewall.service`) and with the runner's limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`). It can write only `/home/ghrunner/nightly` and the toolchain directories.
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the Actions runner's user, which also runs CI jobs from unmerged pull requests. So the run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
 
-Each run:
+`callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
 
-1. Stops if less than 8 GB is free.
-2. Fetches `main` into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
-3. Installs the nightly toolchain and the cargo-fuzz version that `.github/workflows/nightly.yml` names, so the box fuzzes with what CI would use.
-4. Runs `cargo nextest run --profile redteam`.
-5. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
-6. Posts a `[box-nightly]` summary on the pinned tracking issue, #85: the commit, each check's result, and for each target its runs and corpus size, or its crash.
-7. Opens an issue (labels `bug` and `area/tru`) for each new crash. The issue has the input (in base64, up to 4 KiB), the command that reproduces it, and the log. A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it.
+1. `callgate-nightly-mirror.service` (as `ubuntu`, with ubuntu's git login) fetches `main` into the box's mirror, `/srv/git/callgate.git`. `ghrunner` can read the mirror but not write it. If the fetch fails, the run still tests the mirror's last `main`, and the summary names that commit.
+2. `callgate-nightly.service` (as `ghrunner`) runs `scripts/box-nightly.sh`. It runs behind the runner's firewall (`ghrunner-firewall.service`), with the runner's limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`), and can write only its own directories and the toolchains. The run:
+   1. Stops if a GitHub credential is reachable: a token variable, a logged-in `gh`, or a readable `hosts.yml` or `.git-credentials`.
+   2. Stops if less than 8 GB is free.
+   3. Fetches `main` from the mirror into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
+   4. Installs the nightly toolchain and the cargo-fuzz version that `.github/workflows/nightly.yml` names, so the box fuzzes with what CI would use.
+   5. Runs `cargo nextest run --profile redteam`.
+   6. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+   7. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
+3. `callgate-nightly-report.service` (as `ubuntu`, started when the run unit ends, whether it passed or failed) runs `scripts/box-nightly-report.py`. It treats the run directory as untrusted data:
+   - it executes nothing from it;
+   - it opens every path component without following symlinks;
+   - it checks `summary.json` against schema 1: exact fields, sizes and character sets;
+   - it puts every text from the run in a code span or a code block.
 
-Logs, summaries and crash inputs stay in `/home/ghrunner/nightly/runs/<time>/` for 30 days. The service exits non-zero when a check fails, so `systemctl --failed` shows a bad night.
+   It then posts, with ubuntu's `gh` login:
+   - a `[box-nightly]` summary on the pinned tracking issue, #85, with the commit, each check's result, and for each target its runs and corpus size, or its crash;
+   - an issue (labels `bug` and `area/tru`) for each new crash, with the input (in base64, up to 4 KiB), the command that reproduces it, and the log.
 
-The service runs a root-owned copy of the script, so a run cannot change what runs the next night. Installing it needs root, so it is an owner action. Install it, or update it after these files change on `main`, from a checkout of `main`:
+   A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
+
+Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
+
+Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
 
 ```sh
-sudo scripts/box-nightly-install.sh 85                              # installs; enables the timer once the token is there
-sudo sh -c 'umask 077; cat > /etc/callgate-nightly/github-token'    # paste the token, then Ctrl-D
-sudo systemctl start --no-block callgate-nightly.service            # a run now
-journalctl -u callgate-nightly.service                              # its output
-systemctl list-timers callgate-nightly.timer                        # the next run
-sudo systemctl disable --now callgate-nightly.timer                 # stop the nightly runs
+sudo scripts/box-nightly-install.sh 85                      # installs, checks isolation as ghrunner, enables the timer
+sudo systemctl start --no-block callgate-nightly.service    # a run now
+journalctl -u callgate-nightly.service -u callgate-nightly-report.service
+systemctl list-timers callgate-nightly.timer                # the next run
+sudo systemctl disable --now callgate-nightly.timer         # stop the nightly runs
 ```
 
-The token is a fine-grained personal access token for this repository only, with Contents read and Issues read and write; the owner creates it. It is stored root-only and handed to the run with systemd's `LoadCredential`. Only `git` and `gh` get it, never the build, the tests or the fuzz targets, and CI jobs running as `ghrunner` cannot read it.
+The installer refuses to enable the timer unless, as `ghrunner`, `gh auth status` fails, ubuntu's gh login is unreadable, and the mirror is readable but not writable.
 
-To run it by hand without posting anything, using your own git and gh login: `BOX_NIGHTLY_DRY_RUN=1 BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`. The script's header lists its other settings. `scripts/box-nightly.test.sh` tests whole runs against a fixture repository with fake cargo, rustup and gh, and the `dco` job runs it with shellcheck.
+To run by hand without posting anything:
+- the run side: `BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_REPO=<a clone> BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`, from a shell where `gh` is not logged in;
+- the report side: `BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_STATE=/tmp/nightly-state python3 -I scripts/box-nightly-report.py --dry-run`.
+
+Each script's header lists its settings. `scripts/box-nightly.test.sh` tests whole runs against a fixture repository with fake cargo, rustup and gh, and hands one run's output to the reporter. `scripts/box-nightly-report.test.py` tests the reporter against hostile run directories with a fake gh. The `dco` job runs both, with shellcheck.
 
 ## Build hygiene on the box
 

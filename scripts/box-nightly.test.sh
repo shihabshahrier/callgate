@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Tests for box-nightly.sh: whole runs against a fixture repository, with fake
-# cargo, rustup and gh commands that record what they are asked to do.
+# Tests for box-nightly.sh, the run side: whole runs against a fixture
+# repository, with fake cargo, rustup and gh commands that record what they
+# are asked to do. The run writes summary.json; one case also hands a run's
+# output to box-nightly-report.py, so the two sides agree on schema 1.
 # Usage: box-nightly.test.sh
 set -euo pipefail
 
-nightly=$(cd "$(dirname "$0")" && pwd)/box-nightly.sh
+scripts=$(cd "$(dirname "$0")" && pwd)
+nightly=$scripts/box-nightly.sh
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 
@@ -29,15 +32,13 @@ jobs:
       - run: cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2'
 fixture_repo "$t/origin-without-nightly" 'jobs: {}'
 
-mkdir -p "$t/creds" "$t/bin"
-printf 'fixture-token\n' > "$t/creds/github-token"
-
+mkdir -p "$t/bin"
 cat > "$t/bin/cargo" << 'EOF'
 #!/usr/bin/env bash
-# Fake cargo: records its arguments, and any token it can see.
+# Fake cargo: records its arguments, and any credential it can see.
 set -euo pipefail
 echo "$*" >> "$FAKE/cargo.log"
-env | grep -E '^(GH_TOKEN|GITHUB_TOKEN|CREDENTIALS_DIRECTORY|BOX_NIGHTLY_TOKEN_FILE)=' >> "$FAKE/leak.log" || true
+env | grep -E '^(GH_TOKEN|GITHUB_TOKEN|CREDENTIALS_DIRECTORY)=' >> "$FAKE/leak.log" || true
 case $1 in +*) shift ;; esac
 case "$1 ${2:-}" in
     "fuzz --version") echo "cargo-fuzz ${FAKE_FUZZ_VERSION:-0.13.2}" ;;
@@ -52,8 +53,8 @@ case "$1 ${2:-}" in
             mkdir -p "fuzz/artifacts/$target"
             printf 'boom' > "fuzz/artifacts/$target/crash-0123abcd"
             echo "INFO: Seed: 1234"
-            echo "thread '<unnamed>' panicked at $PWD/crates/callgate-proto/src/sandbox.rs:42:9:"
-            echo "frame length 7 is over the limit 4"
+            echo "thread '<unnamed>' panicked at $PWD/${FAKE_CRASH_FILE:-crates/callgate-proto/src/sandbox.rs}:42:9:"
+            printf '%b\n' "${FAKE_CRASH_MESSAGE:-frame length 7 is over the limit 4}"
             echo "==1== ERROR: libFuzzer: deadly signal"
             exit 77
         fi
@@ -82,65 +83,36 @@ EOF
 
 cat > "$t/bin/gh" << 'EOF'
 #!/usr/bin/env bash
-# Fake gh: records each call and the token it got, and answers from files in $FAKE.
-set -euo pipefail
+# Fake gh: records each call; logged in only when the case says so.
 echo "$*" >> "$FAKE/gh.log"
-echo "${GH_TOKEN-<none>}" >> "$FAKE/gh-token.log"
-value() { # value <flag> <arguments...>
-    local flag=$1
-    shift
-    while [ $# -gt 1 ]; do
-        if [ "$1" = "$flag" ]; then
-            echo "$2"
-            return
-        fi
-        shift
-    done
-}
-case "$1 $2" in
-    "issue comment")
-        if [ "${FAKE_GH_FAIL:-}" = comment ]; then
-            echo "HTTP 502: Bad Gateway" >&2
-            exit 1
-        fi
-        n=$(find "$FAKE/posted" -name 'comment-*' | wc -l)
-        cp "$(value --body-file "$@")" "$FAKE/posted/comment-$((n + 1)).md"
-        echo "https://github.com/o/r/issues/$3#issuecomment-1"
-        ;;
-    "issue create")
-        n=$(cat "$FAKE/next-issue")
-        echo $((n + 1)) > "$FAKE/next-issue"
-        cp "$(value --body-file "$@")" "$FAKE/posted/issue-$n.md"
-        value --title "$@" > "$FAKE/posted/issue-$n.title"
-        echo "https://github.com/o/r/issues/$n"
-        ;;
-    "issue list") cat "$FAKE/search" 2> /dev/null || true ;;
-    "issue view") cat "$FAKE/state-$3" 2> /dev/null || echo OPEN ;;
-    *)
-        echo "fake gh: unexpected arguments: $*" >&2
-        exit 3
-        ;;
-esac
+[ "$*" = "auth status" ] && [ "${FAKE_GH_LOGGED_IN:-}" = 1 ]
 EOF
 chmod +x "$t/bin/"*
 
-new_case() { # prints a new case directory: the fakes' records, and the run's home
-    local dir
-    dir=$(mktemp -d "$t/case.XXXXXX")
-    mkdir -p "$dir/posted"
-    echo 91 > "$dir/next-issue"
-    echo "$dir"
+new_case() { # prints a new case directory: the fakes' records, the run's home and out
+    mktemp -d "$t/case.XXXXXX"
 }
 
 status=0
 run() { # run <case> [NAME=value...]: one box-nightly.sh run; sets $status
     local dir=$1
     shift
+    mkdir -p "$dir/user"
     status=0
-    env FAKE="$dir" BOX_NIGHTLY_HOME="$dir/home" BOX_NIGHTLY_REPO="$origin" BOX_NIGHTLY_ISSUE=7 \
-        BOX_NIGHTLY_GH_REPO=o/r BOX_NIGHTLY_FUZZ_SECONDS=5 BOX_NIGHTLY_MIN_FREE_GB=1 \
+    env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR -u XDG_CONFIG_HOME -u CREDENTIALS_DIRECTORY \
+        HOME="$dir/user" FAKE="$dir" BOX_NIGHTLY_HOME="$dir/home" BOX_NIGHTLY_OUT="$dir/out" \
+        BOX_NIGHTLY_REPO="$origin" BOX_NIGHTLY_FUZZ_SECONDS=5 BOX_NIGHTLY_MIN_FREE_GB=1 \
         BOX_NIGHTLY_CARGO="$t/bin/cargo" BOX_NIGHTLY_RUSTUP="$t/bin/rustup" BOX_NIGHTLY_GH="$t/bin/gh" \
-        CREDENTIALS_DIRECTORY="$t/creds" "$@" "$nightly" > "$dir/out.log" 2>&1 || status=$?
+        "$@" "$nightly" > "$dir/out.log" 2>&1 || status=$?
+}
+
+# The newest run's summary.json.
+summary() { # summary <case>
+    find "$1/out" -mindepth 2 -maxdepth 2 -name summary.json | sort | tail -n 1
+}
+# A jq query on the newest summary, as raw text.
+q() { # q <case> <query>
+    jq -r "$2" "$(summary "$1")"
 }
 
 failures=0
@@ -152,22 +124,34 @@ check() { # check <description> <command...>
         failures=$((failures + 1))
     fi
 }
+is() { [ "$1" = "$2" ]; }
+matches() { [[ $1 =~ $2 ]]; }
 has() { grep -qF -- "$2" "$1" 2> /dev/null; }
 lacks() { ! grep -qF -- "$2" "$1" 2> /dev/null; }
 lines() { # lines <file> <fixed text>: how many lines of the file contain the text
     grep -cF -- "$2" "$1" 2> /dev/null || true
 }
 
+head_sha=$(git -C "$origin" rev-parse HEAD)
+
 # A clean night.
 c=$(new_case)
 run "$c"
-summary=$c/posted/comment-1.md
-check "a clean run exits 0" [ "$status" = 0 ]
-check "it posts one summary on the tracking issue" [ "$(lines "$c/gh.log" "issue comment 7 --repo o/r")" = 1 ]
-check "the summary names the commit and the verdict" \
-    has "$summary" "on \`main\` at $(git -C "$origin" rev-parse HEAD): all 4 checks passed."
-check "the summary has the red-team result" has "$summary" "| red team | ok | 3 tests run: 3 passed, 0 skipped |"
-check "the summary has each target's runs and corpus" has "$summary" "| fuzz gamma | ok | 1234 runs in 5 s; corpus of 1 inputs |"
+check "a clean run exits 0" is "$status" 0
+check "the run directory is named by time and commit" \
+    matches "$(basename "$(dirname "$(summary "$c")")")" "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-${head_sha:0:7}$"
+check "no partial run directory is left" [ -z "$(find "$c/out" -maxdepth 1 -name '*.partial')" ]
+check "the summary is schema 1" is "$(q "$c" .schema)" 1
+check "the summary names the commit" is "$(q "$c" .commit)" "$head_sha"
+check "the summary names the workflow's nightly" is "$(q "$c" .nightly)" nightly-2026-10-31
+check "the summary lists the checks in order" \
+    is "$(q "$c" '[.checks[].name] | join(",")')" "red team,fuzz alpha,fuzz beta,fuzz gamma"
+check "every check passed" is "$(q "$c" '[.checks[].result] | unique | join(",")')" ok
+check "the red-team details are nextest's summary" \
+    is "$(q "$c" '.checks[0].details')" "3 tests run: 3 passed, 0 skipped"
+check "each target has its runs and corpus" \
+    is "$(q "$c" '.checks[3].details')" "1234 runs in 5 s; corpus of 1 inputs"
+check "there are no crashes" is "$(q "$c" '.crashes | length')" 0
 check "every target is fuzzed, with CI's flags" [ "$(lines "$c/fuzz-run.log" " -- -max_total_time=5 -rss_limit_mb=2048")" = 3 ]
 check "the corpus lives outside the clone" has "$c/fuzz-run.log" "fuzz run beta $c/home/corpus/beta --"
 check "the corpus persists" [ -f "$c/home/corpus/beta/input-beta" ]
@@ -175,76 +159,90 @@ check "fuzzing uses the workflow's nightly" has "$c/cargo.log" "+nightly-2026-10
 check "the nightly toolchain is installed" has "$c/rustup.log" "toolchain install nightly-2026-10-31 --profile minimal"
 check "cargo-fuzz is not reinstalled at the right version" lacks "$c/cargo.log" "install"
 check "the red-team suite runs with its profile" has "$c/cargo.log" "nextest run --profile redteam"
-check "gh gets the token" [ "$(sort -u "$c/gh-token.log")" = fixture-token ]
-check "cargo never sees the token" [ ! -s "$c/leak.log" ]
-check "no issue is opened" lacks "$c/gh.log" "issue create"
+check "gh is only asked whether it is logged in" is "$(sort -u "$c/gh.log")" "auth status"
+check "cargo never sees a credential" [ ! -s "$c/leak.log" ]
 
-# A crash, the same crash the next night, and again after its issue is closed.
+# A crash.
 c=$(new_case)
 run "$c" FAKE_CRASH=beta
-summary=$c/posted/comment-1.md
-check "a crash exits 1" [ "$status" = 1 ]
-check "a new crash opens one issue" [ "$(lines "$c/gh.log" "issue create")" = 1 ]
-check "the issue has the labels" has "$c/gh.log" "--label bug --label area/tru"
-check "the issue title names the target, kind and place" \
-    has "$c/posted/issue-91.title" "fuzz: beta crash at crates/callgate-proto/src/sandbox.rs:42:9"
-check "the issue has the panic message" has "$c/posted/issue-91.md" "| Message | \`frame length 7 is over the limit 4\` |"
-check "the issue has the input in base64" has "$c/posted/issue-91.md" "$(printf boom | base64)"
-check "the issue says how to reproduce it" has "$c/posted/issue-91.md" "cargo +nightly-2026-10-31 fuzz run beta crash.bin"
-check "the issue's log has no clone paths" lacks "$c/posted/issue-91.md" "$c/home/callgate/"
-check "the crash input is saved in the run" [ -n "$(find "$c/home/runs" -path '*/crashes/beta/crash-0123abcd')" ]
-check "the summary links the new issue" \
-    has "$summary" "| fuzz beta | FAIL | crash at \`crates/callgate-proto/src/sandbox.rs:42:9\`: #91 (new) |"
-check "the other targets still pass" has "$summary" "| fuzz alpha | ok |"
-check "the summary counts the failure" has "$summary" "1 of 4 checks failed."
+check "a crash exits 1" is "$status" 1
+check "the crash is described" \
+    is "$(q "$c" '.crashes[0] | [.target, .kind, .location, .message, .input] | join("|")')" \
+    "beta|crash|crates/callgate-proto/src/sandbox.rs:42:9|frame length 7 is over the limit 4|crashes/beta/crash-0123abcd"
+check "the crash has a signature" matches "$(q "$c" '.crashes[0].signature')" '^box-nightly-crash-[0-9a-f]{16}$'
+check "the crash input is saved in the run" is "$(cat "$(dirname "$(summary "$c")")/crashes/beta/crash-0123abcd")" boom
+check "the crash log is from the panic, without clone paths" \
+    is "$(q "$c" '.crashes[0].log | split("\n")[0]')" "thread '<unnamed>' panicked at crates/callgate-proto/src/sandbox.rs:42:9:"
+check "the target's check names the crash" \
+    is "$(q "$c" '.checks[2] | .result + ": " + .details')" "fail: crash at crates/callgate-proto/src/sandbox.rs:42:9"
+check "the other targets still pass" is "$(q "$c" '.checks[1].result')" ok
 
-git -C "$origin" commit -q --allow-empty -m "next night"
-run "$c" FAKE_CRASH=beta
-check "the same crash the next night opens no issue" [ "$(lines "$c/gh.log" "issue create")" = 1 ]
-check "it links the known issue" has "$c/posted/comment-2.md" ": #91 (known) |"
-check "the next run checks out the new main" has "$c/posted/comment-2.md" "at $(git -C "$origin" rev-parse HEAD):"
-check "the known crash is recorded once" [ "$(wc -l < "$c/home/known-crashes.tsv")" = 1 ]
+check "the reporter accepts what the run wrote" \
+    env BOX_NIGHTLY_OUT="$c/out" BOX_NIGHTLY_STATE="$c/report-state" \
+    python3 -I "$scripts/box-nightly-report.py" --dry-run > "$c/report.log" 2>&1
+check "the reporter would open an issue for the crash" has "$c/report.log" "would post an issue: fuzz: beta crash at"
+check "the reporter found nothing to refuse" lacks "$c/report.log" "did not leave a summary.json"
 
-echo CLOSED > "$c/state-91"
-run "$c" FAKE_CRASH=beta
-check "a crash whose issue is closed opens a new one" [ "$(lines "$c/gh.log" "issue create")" = 2 ]
-check "the new issue points at the closed one" has "$c/posted/issue-92.md" "reported in #91, which is closed"
-check "the summary links the new issue" has "$c/posted/comment-3.md" ": #92 (new) |"
-
-# A crash that an open issue found by search already reports.
+# A panic message and place with characters the summary must not carry.
 c=$(new_case)
-echo 55 > "$c/search"
-run "$c" FAKE_CRASH=alpha
-check "a crash found by search opens no issue" lacks "$c/gh.log" "issue create"
-check "it links the found issue" has "$c/posted/comment-1.md" "| fuzz alpha | FAIL | crash at \`crates/callgate-proto/src/sandbox.rs:42:9\`: #55 (known) |"
-check "the search looks for the signature" \
-    grep -qE '^issue list --repo o/r --state all --search "box-nightly-crash-[0-9a-f]{16}" in:body' "$c/gh.log"
-check "the found issue is remembered" grep -qE $'^box-nightly-crash-[0-9a-f]{16}\t55$' "$c/home/known-crashes.tsv"
+# shellcheck disable=SC2016 # literal backticks, as a panic message may hold them
+run "$c" FAKE_CRASH=gamma FAKE_CRASH_MESSAGE='bad `code`\033[31m red\ttab' FAKE_CRASH_FILE='src/we@ird`dir/x.rs'
+check "the message loses backticks and control characters" \
+    is "$(q "$c" '.crashes[0].message')" "bad 'code'[31m red tab"
+check "the place keeps only title characters" \
+    is "$(q "$c" '.crashes[0].location')" "src/we?ird?dir/x.rs:42:9"
+check "the reporter accepts the cleaned summary" \
+    env BOX_NIGHTLY_OUT="$c/out" BOX_NIGHTLY_STATE="$c/report-state" \
+    python3 -I "$scripts/box-nightly-report.py" --dry-run > "$c/report.log" 2>&1
 
 # A failing red-team test.
 c=$(new_case)
 run "$c" FAKE_REDTEAM=fail
-check "a red-team failure exits 1" [ "$status" = 1 ]
-check "the summary names the failing test" has "$c/posted/comment-1.md" \
-    "| red team | FAIL | exit 100; 3 tests run: 2 passed, 1 failed, 0 skipped; failed: callgate-exec::it redteam::escape_by_symlink |"
+check "a red-team failure exits 1" is "$status" 1
+check "the summary names the failing test" is "$(q "$c" '.checks[0].details')" \
+    "exit 100; 3 tests run: 2 passed, 1 failed, 0 skipped; failed: callgate-exec::it redteam::escape_by_symlink"
 check "the fuzz targets still run" [ "$(wc -l < "$c/fuzz-run.log")" = 3 ]
+
+# No credential may be reachable.
+c=$(new_case)
+run "$c" FAKE_GH_LOGGED_IN=1
+check "a logged-in gh stops the run" is "$(q "$c" '.checks[0] | .name + ": " + .result')" "isolation: fail"
+check "it says why" has "$(summary "$c")" "gh is logged in"
+check "a stopped run builds nothing" [ ! -e "$c/cargo.log" ]
+
+c=$(new_case)
+run "$c" GH_TOKEN=gho_CANARYtoken
+# shellcheck disable=SC2016 # the summary names the variable, with its $
+check "a token in the environment stops the run" has "$(summary "$c")" '$GH_TOKEN is set'
+check "the token's value is not written" lacks "$(summary "$c")" "CANARY"
+
+c=$(new_case)
+mkdir -p "$c/user/.config/gh"
+printf 'oauth_token: gho_CANARYhosts\n' > "$c/user/.config/gh/hosts.yml"
+run "$c"
+check "a readable gh login stops the run" has "$(summary "$c")" "hosts.yml is readable"
+check "the login's contents are not written" lacks "$(summary "$c")" "CANARY"
 
 # Runs that cannot get far.
 c=$(new_case)
 run "$c" BOX_NIGHTLY_MIN_FREE_GB=999999999
-check "too little disk exits 1" [ "$status" = 1 ]
-check "too little disk is reported" has "$c/posted/comment-1.md" "| disk | FAIL | only "
+check "too little disk exits 1" is "$status" 1
+check "too little disk is reported" is "$(q "$c" '.checks[0] | .name + ": " + .result')" "disk: fail"
+check "an unfetched run has no commit" is "$(q "$c" .commit)" null
+check "its directory says so" matches "$(basename "$(dirname "$(summary "$c")")")" '-unfetched$'
 check "too little disk builds nothing" [ ! -e "$c/cargo.log" ]
 
 c=$(new_case)
 run "$c" BOX_NIGHTLY_REPO="$t/no-such-repository"
-check "a failed fetch exits 1" [ "$status" = 1 ]
-check "a failed fetch is reported" has "$c/posted/comment-1.md" "on \`main\` (not fetched): 1 of 1 checks failed."
+check "a failed fetch is reported" is "$(q "$c" '.checks[0] | .name + ": " + .result')" "fetch main: fail"
+
+c=$(new_case)
+run "$c" BOX_NIGHTLY_REPO="file://$origin"
+check "main can be fetched from a file:// mirror" is "$(q "$c" .commit)" "$head_sha"
 
 c=$(new_case)
 run "$c" BOX_NIGHTLY_REPO="$t/origin-without-nightly"
-check "a workflow without the versions is reported" \
-    has "$c/posted/comment-1.md" "| toolchain | FAIL | cannot read one NIGHTLY toolchain"
+check "a workflow without the versions is reported" has "$(summary "$c")" "cannot read one NIGHTLY toolchain"
 check "a workflow without the versions builds nothing" [ ! -e "$c/cargo.log" ]
 
 c=$(new_case)
@@ -253,38 +251,25 @@ check "another cargo-fuzz version is replaced" has "$c/cargo.log" "+nightly-2026
 
 c=$(new_case)
 run "$c" FAKE_BUILD_STATUS=101
-check "a failed fuzz build is reported" has "$c/posted/comment-1.md" "| fuzz build | FAIL |"
-check "a failed fuzz build still reports the red team" has "$c/posted/comment-1.md" "| red team | ok |"
+check "a failed fuzz build is reported" is "$(q "$c" '.checks[1] | .name + ": " + .result')" "fuzz build: fail"
+check "a failed fuzz build still reports the red team" is "$(q "$c" '.checks[0].result')" ok
 check "a failed fuzz build runs no target" [ ! -e "$c/fuzz-run.log" ]
 
 c=$(new_case)
 run "$c" FAKE_TARGETS=
-check "no fuzz targets is a failure" has "$c/posted/comment-1.md" "| fuzz targets | FAIL | cargo fuzz list found no targets |"
+check "no fuzz targets is a failure" is "$(q "$c" '.checks[1].details')" "cargo fuzz list found no targets"
 
 c=$(new_case)
 run "$c" BOX_NIGHTLY_JOBS=1
 check "one job at a time still fuzzes every target" [ "$(wc -l < "$c/fuzz-run.log")" = 3 ]
 
-# Posting.
-c=$(new_case)
-run "$c" FAKE_GH_FAIL=comment
-check "a summary that cannot be posted exits 1" [ "$status" = 1 ]
-check "the summary is kept in the run" [ -n "$(find "$c/home/runs" -name summary.md)" ]
-
-c=$(new_case)
-run "$c" BOX_NIGHTLY_DRY_RUN=1 BOX_NIGHTLY_ISSUE= FAKE_CRASH=gamma
-check "a dry run calls no gh" [ ! -e "$c/gh.log" ]
-check "a dry run prints the summary" has "$c/out.log" "| fuzz gamma | FAIL | crash at"
-check "a dry run writes the issue body" [ -n "$(find "$c/home/runs" -name 'crash-0123abcd.issue.md')" ]
-check "a dry run exits by the checks" [ "$status" = 1 ]
-
 # Housekeeping.
 c=$(new_case)
-mkdir -p "$c/home/runs/old" "$c/home/runs/recent"
-touch -d '40 days ago' "$c/home/runs/old"
+mkdir -p "$c/out/old" "$c/out/recent"
+touch -d '40 days ago' "$c/out/old"
 run "$c"
-check "runs older than 30 days are removed" [ ! -e "$c/home/runs/old" ]
-check "recent runs are kept" [ -d "$c/home/runs/recent" ]
+check "runs older than 30 days are removed" [ ! -e "$c/out/old" ]
+check "recent runs are kept" [ -d "$c/out/recent" ]
 
 c=$(new_case)
 mkdir -p "$c/home"
@@ -292,16 +277,16 @@ exec 8> "$c/home/lock"
 flock 8
 run "$c"
 exec 8>&-
-check "a run while another holds the lock exits 1" [ "$status" = 1 ]
+check "a run while another holds the lock exits 1" is "$status" 1
 check "it says why" has "$c/out.log" "another run holds"
 check "it builds nothing" [ ! -e "$c/cargo.log" ]
 
 # Settings.
-for setting in BOX_NIGHTLY_FUZZ_SECONDS=abc BOX_NIGHTLY_JOBS=0 BOX_NIGHTLY_ISSUE=7x \
-    BOX_NIGHTLY_ISSUE= BOX_NIGHTLY_DRY_RUN=yes BOX_NIGHTLY_GH_REPO=o BOX_NIGHTLY_HOME=relative; do
+for setting in BOX_NIGHTLY_FUZZ_SECONDS=abc BOX_NIGHTLY_JOBS=0 BOX_NIGHTLY_MIN_FREE_GB=-1 \
+    BOX_NIGHTLY_HOME=relative BOX_NIGHTLY_OUT=relative; do
     c=$(new_case)
     run "$c" "$setting"
-    check "$setting is refused with exit 2" [ "$status" = 2 ]
+    check "$setting is refused with exit 2" is "$status" 2
 done
 
 if [ "$failures" -gt 0 ]; then
