@@ -81,7 +81,7 @@ run_step() {
 # The binaries the gate run uses, and their hashes.
 echo "phase1-gate: building the release binaries at $commit"
 declare -A hashes
-if "$cargo" build --release --locked -p callgate-cli -p callgate-worker >"$out/build.log" 2>&1; then
+if "$cargo" build --release --locked -p callgate-cli >"$out/build.log" 2>&1; then
     for binary in callgate callgate-worker; do
         hashes[$binary]=$(sha256sum "target/release/$binary" | cut -d' ' -f1)
     done

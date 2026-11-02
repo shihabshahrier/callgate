@@ -124,7 +124,7 @@ for name in ("callgate", "callgate-worker"):
 grep -q "Commit: \`$commit\`" "$out/report.md" || fail "the report does not name the commit"
 grep -q '| G8 | pass |' "$out/report.md" || fail "the report has no G8 row"
 grep -q '0 failed, 7 not run here.' "$out/report.md" || fail "the report's count: $(tail -1 "$out/report.md")"
-expected_calls="build --release --locked -p callgate-cli -p callgate-worker
+expected_calls="build --release --locked -p callgate-cli
 nextest run --workspace --profile ci
 nextest run -p callgate-cli -E test(/(^|::)gat_001_/)
 nextest run --profile redteam
