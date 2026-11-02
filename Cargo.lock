@@ -443,9 +443,12 @@ dependencies = [
 name = "callgate-secrets"
 version = "0.0.1"
 dependencies = [
+ "aho-corasick",
  "async-trait",
+ "base64 0.23.1",
  "rstest",
  "secrecy",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
