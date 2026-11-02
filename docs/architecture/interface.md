@@ -70,6 +70,14 @@ In Phase 1, code mode (EXP-002) works like this:
   - **Failed:** a DX-002 error: `script_error` (it does not parse, uses a feature Monty lacks, or raised an uncaught exception), `limit_exceeded`, or `internal_error` (the worker itself failed; a worker that broke the sandbox protocol is killed, the attempt journaled as a `protocol_violation`, and the answer names the run whose journal entry has the cause). `details` holds `run_id`, `line` and `calls`, and a second text block gives what the script printed before it failed.
   - The pool starts with the first script and keeps one worker per CPU warm. If it cannot start, `execute_code` answers `executor_unavailable`, and callgate's log says why.
 
+### Arguments
+
+Every call's arguments are checked against the tool's `inputSchema` from its server's last listing before the gate, on every path: passthrough, `call_tool` and scripts (#113, GAT-002; threat model B1/B2).
+- The schema is compiled as `jsonschema` reads it: draft 2020-12 unless its `$schema` names another, with no reference fetched (a remote `$ref` does not compile), linear-time patterns and format assertions off. Compiled schemas are cached by the SHA-256 of their JSON.
+- Arguments the schema refuses get `invalid_arguments`. The message names the JSON pointer of the first problem and what was expected, with the value masked, and quotes at most 100 characters of the value, escaped. The call is journaled as a rejected call with `reason: schema` (data.md, "Journal"): no decision, no downstream request, and a direct call's run ends `rejected`. A script sees the error as an exception and goes on.
+- A schema that does not compile makes every call to its tool fail with `tool_schema_invalid`, journaled the same way. The check fails closed and is never skipped.
+- Arguments the schema accepts go to the server exactly as sent, never coerced.
+
 Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
 
 ```

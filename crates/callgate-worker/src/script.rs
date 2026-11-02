@@ -2,7 +2,9 @@
 //!
 //! - Each server in the run's stubs is a module the script can name, or
 //!   import (also as `tools.<server>`). Its functions take keyword arguments
-//!   and become `call` messages; the worker waits for each `result`.
+//!   and become `call` messages; the worker waits for each `result`. An
+//!   argument with no JSON form (NaN, bytes, a set) is a `TypeError`, and no
+//!   call is made.
 //! - The script has no file system, network, environment or process: every
 //!   such operation Monty hands to the host fails with `PermissionError`, and
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
@@ -25,15 +27,15 @@ use callgate_proto::{
 };
 use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
 use monty_types::{
-    CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter,
-    PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits, ResourceTracker,
-    SleepMode, memory_limit_with_headroom,
+    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
+    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
+    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
+    ResourceTracker, SleepMode, memory_limit_with_headroom,
 };
-use serde_json::Map;
+use serde_json::{Map, Value};
 
 use crate::serve::{Fatal, recv, send};
-use crate::value::{to_json, to_monty};
+use crate::value::{json_form, to_json, to_monty};
 
 /// Most printed bytes kept for `done` and `failed` (stdout). A script that
 /// prints more fails with a limit error; the host shows the model far less
@@ -267,25 +269,15 @@ impl Script<'_> {
                 PrintWriter::Callback(&mut self.printer),
             ));
         }
-        let mut arguments = Map::new();
-        let mut keys_are_strings = true;
-        for (key, value) in call.args.kwargs() {
-            match key.as_str().filter(|_| key.type_name() == "str") {
-                Some(key) => {
-                    arguments.insert(key.to_owned(), to_json(value));
-                }
-                None => keys_are_strings = false,
+        let arguments = match keyword_arguments(&name, &call.args) {
+            Ok(arguments) => arguments,
+            Err(exception) => {
+                return Ok(call.resume(
+                    ExtFunctionResult::Error(exception),
+                    PrintWriter::Callback(&mut self.printer),
+                ));
             }
-        }
-        if !keys_are_strings {
-            return Ok(call.resume(
-                ExtFunctionResult::Error(MontyException::new(
-                    ExcType::TypeError,
-                    Some(format!("{name}() keywords must be strings")),
-                )),
-                PrintWriter::Callback(&mut self.printer),
-            ));
-        }
+        };
         self.calls += 1;
         let seq = u64::from(self.calls);
         send(&WorkerMessage::Call {
@@ -359,6 +351,33 @@ fn position(code: &str, offset: u32) -> Position {
         line: u32::try_from(line).unwrap_or(u32::MAX),
         column: u32::try_from(column).unwrap_or(u32::MAX),
     }
+}
+
+/// A server function's arguments, by name: keyword arguments only, each a
+/// value with a JSON form (#113). Anything else is a `TypeError` that names
+/// the parameter, and no call is made: a value is never turned into a
+/// string to fit.
+fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+    let mut arguments = Map::new();
+    for (key, value) in args.kwargs() {
+        let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+            return Err(MontyException::new(
+                ExcType::TypeError,
+                Some(format!("{name}() keywords must be strings")),
+            ));
+        };
+        let value = json_form(value).map_err(|what| {
+            MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() argument '{key}' is {what}, which a tool cannot take: pass None, a \
+                     bool, an int, a finite float, a str, or a list or dict of those"
+                )),
+            )
+        })?;
+        arguments.insert(key.to_owned(), value);
+    }
+    Ok(arguments)
 }
 
 // --- server modules -------------------------------------------------------------------

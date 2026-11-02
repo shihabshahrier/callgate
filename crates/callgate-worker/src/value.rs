@@ -2,8 +2,9 @@
 //!
 //! Only JSON crosses the boundary (runtime.md, "Sandbox protocol"): tool
 //! arguments and the script's final value leave the interpreter as JSON, and
-//! tool results enter it as JSON. Python values JSON has no form for (a set,
-//! a function, a non-finite float) leave as their `repr()`.
+//! tool results enter it as JSON. A tool argument JSON has no form for (a
+//! set, bytes, a function, a non-finite float) is refused ([`json_form`],
+//! #113); in the final value, such a value leaves as its `repr()`.
 
 use monty_types::{MontyObject, ObjectRef};
 use serde_json::{Map, Number, Value};
@@ -41,6 +42,54 @@ fn number(n: &Number) -> MontyObject {
         return MontyObject::bigint(big);
     }
     MontyObject::float(n.as_f64().unwrap_or(f64::NAN))
+}
+
+/// `object` as JSON, if it has a JSON form: `None`, a `bool`, an `int`, a
+/// finite `float`, a `str`, and lists, tuples and dicts with `str` keys of
+/// those, at most [`MAX_DEPTH`] deep. Otherwise what it is, for a message:
+/// its type, or why it has no form.
+pub(crate) fn json_form(object: ObjectRef<'_>) -> Result<Value, String> {
+    json_form_at(object, 0)
+}
+
+fn json_form_at(object: ObjectRef<'_>, depth: usize) -> Result<Value, String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("nested deeper than {MAX_DEPTH} levels"));
+    }
+    let type_name = object.type_name();
+    let no_form = || Err(format!("a {type_name}"));
+    match type_name {
+        "NoneType" | "bool" | "int" | "str" => Ok(to_json_at(object, depth)),
+        "float" => match object.as_float() {
+            Some(n) if n.is_finite() => Number::from_f64(n)
+                .map(Value::Number)
+                .ok_or_else(|| "a float JSON cannot hold".to_owned()),
+            Some(_) => Err(format!("{} (not a finite number)", object.py_repr())),
+            None => no_form(),
+        },
+        "list" | "tuple" => match object.items() {
+            Some(items) => items
+                .into_iter()
+                .map(|item| json_form_at(item, depth + 1))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            None => no_form(),
+        },
+        "dict" => match object.pairs() {
+            Some(pairs) => {
+                let mut map = Map::new();
+                for (key, value) in pairs {
+                    let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+                        return Err(format!("a dict with a {} key", key.type_name()));
+                    };
+                    map.insert(key.to_owned(), json_form_at(value, depth + 1)?);
+                }
+                Ok(Value::Object(map))
+            }
+            None => no_form(),
+        },
+        _ => no_form(),
+    }
 }
 
 /// `object` as JSON.
@@ -119,6 +168,39 @@ mod tests {
         ] {
             assert_eq!(to_json(to_monty(&value).as_ref()), value, "{value}");
         }
+    }
+
+    #[test]
+    fn gat_002_only_values_with_a_json_form_are_arguments() {
+        for value in [
+            json!(null),
+            json!(true),
+            json!(-3),
+            json!(1.5),
+            json!("text"),
+            json!([1, "a", null]),
+            json!({"a": [1, 2], "b": {"c": false}}),
+        ] {
+            assert_eq!(
+                json_form(to_monty(&value).as_ref()),
+                Ok(value.clone()),
+                "{value}"
+            );
+        }
+        let refused = |object: MontyObject, says: &str| {
+            let error = json_form(object.as_ref()).expect_err("accepted");
+            assert!(error.contains(says), "{error}");
+        };
+        refused(MontyObject::float(f64::NAN), "nan");
+        refused(MontyObject::float(f64::INFINITY), "inf");
+        refused(MontyObject::set([MontyObject::int(1)]), "a set");
+        refused(MontyObject::list(vec![MontyObject::set([])]), "a set");
+        refused(MontyObject::bytes(b"x".to_vec()), "a bytes");
+        let mut deep = MontyObject::list(vec![]);
+        for _ in 0..70 {
+            deep = MontyObject::list(vec![deep]);
+        }
+        refused(deep, "nested deeper");
     }
 
     #[test]
