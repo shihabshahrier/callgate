@@ -12,7 +12,8 @@
 
 ### Security
 
-- `init` moves each literal `env` value and each bearer token into the secret store chosen
-  with `--secrets keychain|env|file`, and references them as `secret:<server>-<key>`;
-  values are never printed. Each client file is first copied to a backup only its owner
+- `init` moves each literal `env` value and every header value into the secret store
+  chosen with `--secrets keychain|env|file`, and references them as
+  `secret:<server>-<key>`; values are never printed. `env` values shorter than 4
+  characters stay literal and are listed by name. Each client file is first copied to a backup only its owner
   can read, because it still holds the original tokens, and `--undo` deletes it.
