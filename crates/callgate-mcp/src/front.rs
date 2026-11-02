@@ -465,6 +465,96 @@ mod tests {
         server.shutdown().await.expect("shutdown");
     }
 
+    /// The status code of one raw POST of `INITIALIZE` to `server`, naming
+    /// `host` in its `Host` header and `origin` in its `Origin` header.
+    async fn status_from(server: &HttpFrontEnd, host: &str, origin: &str) -> u16 {
+        let authority = server
+            .url()
+            .strip_prefix("http://")
+            .and_then(|rest| rest.strip_suffix(HTTP_PATH))
+            .expect("an http URL ending in the endpoint path");
+        let mut stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .expect("connect");
+        let request = format!(
+            "POST {HTTP_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{INITIALIZE}",
+            INITIALIZE.len()
+        );
+        stream.write_all(request.as_bytes()).await.expect("send");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("read");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("an HTTP status line")
+    }
+
+    /// Decision on #19 (the conformance suite's `dns-rebinding-protection`):
+    /// a page served from callgate's own loopback origin, on the port
+    /// `serve` bound, may reach it, in each of its three forms. Every other
+    /// `Origin` is refused: look-alike hosts, another port, another scheme,
+    /// another loopback address. The `Host` must still be loopback.
+    #[tokio::test]
+    async fn exp_001_http_accepts_only_its_own_loopback_origins() {
+        let server = FrontEnd::default()
+            .serve_http("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("serve");
+        let port: u16 = server
+            .url()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix(HTTP_PATH))
+            .and_then(|port| port.parse().ok())
+            .expect("a loopback URL with a port");
+        let other = if port == u16::MAX { port - 1 } else { port + 1 };
+        let host = format!("127.0.0.1:{port}");
+
+        let mut wrong = Vec::new();
+        for origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ] {
+            let status = status_from(&server, &host, &origin).await;
+            if status != 200 {
+                wrong.push(format!("{origin}: {status}, not accepted"));
+            }
+            // Its own origin from a page whose Host is not loopback: a
+            // rebinding page.
+            let status = status_from(&server, &format!("attacker.example:{port}"), &origin).await;
+            if status != 403 {
+                wrong.push(format!(
+                    "{origin} with a foreign Host: {status}, not refused"
+                ));
+            }
+        }
+        for origin in [
+            format!("http://127.0.0.1.evil.example:{port}"),
+            format!("http://localhost.evil.example:{port}"),
+            format!("http://evil.example:{port}"),
+            format!("http://127.0.0.1:{other}"),
+            format!("http://localhost:{other}"),
+            format!("http://[::1]:{other}"),
+            "http://127.0.0.1".to_owned(),
+            "http://localhost".to_owned(),
+            format!("https://127.0.0.1:{port}"),
+            format!("https://localhost:{port}"),
+            format!("http://127.0.0.2:{port}"),
+            format!("http://0.0.0.0:{port}"),
+            "null".to_owned(),
+        ] {
+            let status = status_from(&server, &host, &origin).await;
+            if status != 403 {
+                wrong.push(format!("{origin}: {status}, not refused"));
+            }
+        }
+        server.shutdown().await.expect("shutdown");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     #[test]
     fn exp_001_the_front_end_is_callgate_and_exposes_only_its_tools() {
         let front = FrontEnd::default();
