@@ -22,6 +22,7 @@ pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::{ScriptLimits, Scripts};
@@ -95,6 +96,7 @@ impl Service {
             ));
         }
         let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
+        let outputs = Outputs::from_config(loaded.output_store_mb);
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
@@ -102,7 +104,7 @@ impl Service {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let scripts = Arc::new(Scripts::new(worker_path(), size, limits));
+                let scripts = Arc::new(Scripts::new(worker_path(), size, limits, outputs));
                 scripts.warm();
                 Arc::new(CodeMode::new(calls, scripts))
             }

@@ -4,7 +4,9 @@
 //! UTF-8 boundary and carries a handle, which a later script in the same
 //! session pages through with `callgate.read_output`. Stored outputs are
 //! redacted, bounded per session (64 MiB, least recently used evicted) and
-//! scoped to the session.
+//! scoped to the session. Across every session the process keeps at most
+//! `[execute] output_store_mb` (256 MiB by default), least recently used
+//! evicted first (decision on #109).
 //!
 //! The server `svc` (a testkit stdio process) offers `fetch` (a text with a
 //! marker), `huge` (5,000,000 bytes ending in `HUGE-END-5000000`) and
@@ -16,12 +18,13 @@ use std::time::Duration;
 
 use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{Scenario, StdioMock};
-use callgate_testkit::{Client, Revision};
+use callgate_testkit::{Client, Revision, connect_http};
 use rmcp::RoleClient;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, Command};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -37,6 +40,12 @@ struct Setup {
 
 impl Setup {
     fn new() -> Setup {
+        Setup::with_execute("")
+    }
+
+    /// [`Setup::new`] with `execute` as the body of the config's
+    /// `[execute]` table.
+    fn with_execute(execute: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
         let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
@@ -51,6 +60,9 @@ store = {journal:?}
 
 [secrets]
 backend = "env"
+
+[execute]
+{execute}
 
 [server.svc]
 command = {command:?}
@@ -70,10 +82,14 @@ verdict = "allow"
         Setup { dir, svc }
     }
 
-    async fn serve(&self) -> Session {
+    /// `callgate serve <transport...>` in the setup's directory, with the
+    /// secrets in its environment.
+    fn command(&self, transport: &[&str]) -> Command {
         let dir = self.dir.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
-            .args(["serve", "--stdio"])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .arg("serve")
+            .args(transport)
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -85,10 +101,16 @@ verdict = "allow"
                 "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
                 "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
             )
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn serve(&self) -> Session {
+        let mut child = self
+            .command(&["--stdio"])
+            .stdin(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
         let transport =
@@ -103,8 +125,74 @@ verdict = "allow"
         .await
         .expect("handshake in time")
         .expect("handshake with callgate serve --stdio");
-        Session { child, client }
+        Session {
+            child: Some(child),
+            client,
+        }
     }
+
+    /// `callgate serve --http` on a free loopback port: the process and its
+    /// URL. Stop it with [`stop_http`].
+    async fn serve_http(&self) -> (Child, String) {
+        let mut child = self
+            .command(&["--http", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start callgate serve --http");
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("the listening line in time")
+            .expect("read stdout")
+            .expect(
+                "serve --http printed no listening line: it did not start (its stderr is above)",
+            );
+        let url = line
+            .strip_prefix("listening ")
+            .unwrap_or_else(|| panic!("not a listening line: {line:?}"))
+            .to_owned();
+        (child, url)
+    }
+}
+
+/// A client of `serve --http` at `url`. A 2025-11-25 client is a session of
+/// its own (its `Mcp-Session-Id`); a stateless 2026-07-28 client has none,
+/// so its outputs are the principal's.
+async fn http_session(url: &str, revision: Revision) -> Session {
+    let client = tokio::time::timeout(LIMIT, connect_http(url, revision))
+        .await
+        .expect("connect in time")
+        .expect("connect over HTTP");
+    Session {
+        child: None,
+        client,
+    }
+}
+
+/// Stops `serve --http`, which keeps listening after its clients leave:
+/// SIGTERM, then a kill if it does not exit in time.
+async fn stop_http(mut child: Child) {
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// The largest resident set `pid` has had, in bytes (Linux: `VmHWM`).
+#[cfg(target_os = "linux")]
+fn peak_resident_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("serve's status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmHWM");
+    kib * 1024
 }
 
 fn scenario() -> Scenario {
@@ -133,7 +221,8 @@ fn scenario() -> Scenario {
 }
 
 struct Session {
-    child: Child,
+    /// `serve --stdio`'s process; `None` for a client of `serve --http`.
+    child: Option<Child>,
     client: Client,
 }
 
@@ -165,14 +254,14 @@ impl Session {
             .unwrap_or_else(|| panic!("{code:?}: no structured answer: {}", answer.text()))
     }
 
-    async fn stop(mut self) {
+    async fn stop(self) {
         drop(self.client);
-        if tokio::time::timeout(LIMIT, self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.start_kill();
-            let _ = self.child.wait().await;
+        let Some(mut child) = self.child else {
+            return;
+        };
+        if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
         }
     }
 }
@@ -467,6 +556,32 @@ async fn exe_004_read_output_pages_through() {
 
 // --- bounds and scope ---------------------------------------------------------------------
 
+/// Reading `handle` in `session` fails with `unknown_handle`.
+async fn unknown(session: &Session, handle: &str) {
+    let answer = session
+        .execute(&format!(
+            "print(callgate.read_output({handle:?}, offset=0, limit=10))\n"
+        ))
+        .await;
+    assert!(answer.failed(), "{handle} was read: {}", answer.text());
+    assert!(
+        answer.error_code().as_deref() == Some("unknown_handle")
+            || answer.texts().iter().any(|t| t.contains("unknown_handle")),
+        "{handle}: not unknown_handle: {}",
+        answer.text()
+    );
+}
+
+/// Reading `handle` in `session` gives its first bytes.
+async fn readable(session: &Session, handle: &str) {
+    let value = session
+        .ok(&format!(
+            "print(len(callgate.read_output({handle:?}, offset=0, limit=10)))\n"
+        ))
+        .await;
+    assert_eq!(output(&value), "10\n", "{handle}: {value}");
+}
+
 /// A script that prints `mib` MiB, ending with `tag`.
 fn print_mib(mib: usize, tag: &str) -> String {
     format!(
@@ -479,20 +594,6 @@ fn print_mib(mib: usize, tag: &str) -> String {
 async fn exe_004_handles_are_bounded_and_scoped() {
     let setup = Setup::new();
     let session = setup.serve().await;
-    let unknown = async |session: &Session, handle: &str| {
-        let answer = session
-            .execute(&format!(
-                "print(callgate.read_output({handle:?}, offset=0, limit=10))\n"
-            ))
-            .await;
-        assert!(answer.failed(), "{handle} was read: {}", answer.text());
-        assert!(
-            answer.error_code().as_deref() == Some("unknown_handle")
-                || answer.texts().iter().any(|t| t.contains("unknown_handle")),
-            "{handle}: not unknown_handle: {}",
-            answer.text()
-        );
-    };
 
     // Stored outputs are redacted: the credential printed past the limit
     // never comes back through read_output.
@@ -544,4 +645,86 @@ async fn exe_004_handles_are_bounded_and_scoped() {
     unknown(&other, &handles[4]).await;
     unknown(&other, &secret_handle).await;
     other.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_004_the_output_store_is_capped_across_sessions() {
+    // `[execute] output_store_mb = 32`: the process keeps at most 32 MiB of
+    // outputs over all its sessions, each session still at most 64 MiB, and
+    // the least recently used output anywhere goes first. An evicted handle
+    // answers `unknown_handle`, as an expired one does (decision on #109).
+    let setup = Setup::with_execute("output_store_mb = 32");
+    let (serve, url) = setup.serve_http().await;
+    #[cfg(target_os = "linux")]
+    let pid = serve.id().expect("serve's pid");
+    let a = http_session(&url, Revision::V2025_11_25).await;
+    // A stateless client's outputs are the principal's; the cap counts them
+    // too.
+    let p = http_session(&url, Revision::V2026_07_28).await;
+    let c = http_session(&url, Revision::V2025_11_25).await;
+
+    // 12 MiB each: A's and P's fit (24 MiB). A reads its own, so P's is the
+    // least recently used, and C's third output (36 MiB) evicts P's alone.
+    let ha = truncated(&a.ok(&print_mib(12, "end a")).await).0;
+    let hp = truncated(&p.ok(&print_mib(12, "end p")).await).0;
+    readable(&a, &ha).await;
+    let hc = truncated(&c.ok(&print_mib(12, "end c")).await).0;
+    unknown(&p, &hp).await;
+    readable(&a, &ha).await;
+    readable(&c, &hc).await;
+
+    // Many sessions' outputs, 16 of 12 MiB, are 192 MiB without the cap.
+    // With it, serve's memory stays near the 32 MiB it may keep (the bound
+    // leaves room for one run's own copies of its output).
+    #[cfg(target_os = "linux")]
+    let before = peak_resident_bytes(pid);
+    for n in 0..16 {
+        let session = http_session(&url, Revision::V2025_11_25).await;
+        session.ok(&print_mib(12, &format!("end {n}"))).await;
+        session.stop().await;
+    }
+    unknown(&a, &ha).await;
+    unknown(&c, &hc).await;
+    #[cfg(target_os = "linux")]
+    {
+        let grew = peak_resident_bytes(pid).saturating_sub(before);
+        assert!(
+            grew < 128 * 1024 * 1024,
+            "serve's peak memory grew by {} MiB for 192 MiB of outputs with output_store_mb = 32",
+            grew / (1024 * 1024)
+        );
+    }
+
+    a.stop().await;
+    p.stop().await;
+    c.stop().await;
+    stop_http(serve).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_004_the_output_store_holds_256_mib_by_default() {
+    // With no `output_store_mb`, the cap is 256 MiB. Eighteen 15 MiB
+    // outputs over five sessions (each under its own 64 MiB): seventeen fit
+    // (255 MiB), and the eighteenth evicts only the first.
+    let setup = Setup::new();
+    let (serve, url) = setup.serve_http().await;
+    let mut sessions = Vec::new();
+    let mut handles = Vec::new();
+    for n in 0..18 {
+        if n % 4 == 0 {
+            sessions.push(http_session(&url, Revision::V2025_11_25).await);
+        }
+        let session = sessions.last().expect("a session");
+        let value = session.ok(&print_mib(15, &format!("end {n}"))).await;
+        handles.push((sessions.len() - 1, truncated(&value).0));
+    }
+    let (first_session, first) = &handles[0];
+    unknown(&sessions[*first_session], first).await;
+    for (session, handle) in &handles[1..] {
+        readable(&sessions[*session], handle).await;
+    }
+    for session in sessions {
+        session.stop().await;
+    }
+    stop_http(serve).await;
 }

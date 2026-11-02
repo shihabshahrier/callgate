@@ -14,3 +14,6 @@
   it as a `read_output` entry that names the run that printed the output.
 - A session keeps at most 64 MiB of outputs, least recently read evicted first, each for
   30 minutes after its last read. Any other handle gets the new error code `unknown_handle`.
+- Across all its sessions, `callgate serve` keeps at most `[execute] output_store_mb` of
+  outputs (256 MiB by default, at most 4,096), least recently used evicted first. An evicted
+  handle gets `unknown_handle`, as an expired one does.
