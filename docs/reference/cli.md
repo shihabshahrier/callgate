@@ -70,6 +70,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
   - At `info`: the start (config, servers, surface), each server's start and stop, and one line per call with `run_id`, `tool`, `verdict`, `rule_ids`, `duration_ms` and `outcome`. At `debug`: each call's `argument_bytes` and `result_bytes`, and each line a stdio server writes on its stderr, redacted, cut at 4 KiB, with `server` set. At most 100 such lines a second per server are logged; the count of the rest (`dropped_lines`) is logged once a second.
   - No level logs argument values, results or tool descriptions (data.md, "Telemetry").
   - A line that cannot be written (stderr closed) is dropped, and `serve` keeps serving.
+- **Secrets.** Before it answers anything, `serve` resolves every `secret:` reference of every server from the secret store, so each is redacted from the first answer on. If one cannot be resolved, `serve` exits `1` and the message names the server and the secret.
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with the first script, one per CPU. If they cannot start, `execute_code` answers `executor_unavailable` and the reason goes to stderr.
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 

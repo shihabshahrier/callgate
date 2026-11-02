@@ -150,6 +150,12 @@ async fn open(loaded: Loaded, seen: Redaction) -> Result<(Arc<Calls>, Parts), Se
     } else {
         None
     };
+    // CRD-003: every secret the config refers to is loaded, so redacted,
+    // before any request is answered, including those of servers that start
+    // later. One that cannot be resolved stops `serve` (fail closed).
+    if let Some(store) = &secrets {
+        load_secrets(&loaded.servers, store.as_ref()).await?;
+    }
 
     let mut config = JournalConfig::default().redact(loaded.journal.redact.iter().cloned());
     if let Some(capacity) = loaded.journal.queue_capacity {
@@ -246,6 +252,35 @@ async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
 
 /// The journal MAC key from `store`. A missing key is generated and stored
 /// when the backend can write; otherwise the error says how to create it.
+/// Resolves every secret `servers` refer to from `store`, once each. The
+/// error names the server and the secret, never a value.
+async fn load_secrets(
+    servers: &[callgate_mcp::ServerConfig],
+    store: &dyn SecretStore,
+) -> Result<(), ServeError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for server in servers {
+        for reference in server.secret_references() {
+            if !seen.insert(reference) {
+                continue;
+            }
+            let name = SecretName::parse(reference).map_err(|error| {
+                ServeError(format!(
+                    "server `{}`: `secret:{reference}` is not a secret name: {error}",
+                    server.name()
+                ))
+            })?;
+            store.get(&name, None).await.map_err(|error| {
+                ServeError(format!(
+                    "server `{}` needs secret `{reference}`, which cannot be resolved: {error}",
+                    server.name()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError> {
     let name = SecretName::parse(JOURNAL_MAC_SECRET)
         .map_err(|error| ServeError(format!("secret `{JOURNAL_MAC_SECRET}`: {error}")))?;
@@ -385,6 +420,38 @@ mod tests {
             error
                 .to_string()
                 .contains("export CALLGATE_SECRET_CALLGATE_JOURNAL_MAC="),
+            "{error}"
+        );
+    }
+
+    /// Every referenced secret is loaded, and so redacted, before `serve`
+    /// answers anything; one that cannot be resolved names itself.
+    #[tokio::test]
+    async fn crd_003_every_referenced_secret_loads_before_serving() {
+        let loaded = Arc::new(LoadedSecrets::default());
+        let store = Recording::new(
+            Arc::new(EnvStore::from_vars([(
+                "CALLGATE_SECRET_ECHO_TOKEN".to_owned(),
+                "tok-CANARY-load-7".to_owned(),
+            )])),
+            loaded.clone(),
+        );
+        let servers = [
+            callgate_mcp::ServerConfig::stdio("echo", "echo").env("TOKEN", "secret:echo-token"),
+            callgate_mcp::ServerConfig::stdio("again", "again").env("T", "secret:echo-token"),
+        ];
+        load_secrets(&servers, &store).await.expect("loaded");
+        assert_eq!(
+            loaded.text("used tok-CANARY-load-7"),
+            "used [REDACTED:echo-token]"
+        );
+
+        let missing =
+            [callgate_mcp::ServerConfig::stdio("api", "api").env("KEY", "secret:api-key")];
+        let error = load_secrets(&missing, &store).await.expect_err("missing");
+        let error = error.to_string();
+        assert!(
+            error.contains("`api`") && error.contains("`api-key`"),
             "{error}"
         );
     }
