@@ -1,0 +1,107 @@
+//! What both G7 benches share (#119): a downstream server in this process
+//! (`svc`, whose `ping` answers `pong` at once, over Streamable HTTP on
+//! loopback), callgate's calls opened on it as `serve` opens them, with the
+//! journal in a temporary directory, and the per-call samples that
+//! `cargo xtask bench-check` reads for p99.
+
+// Each bench uses part of this module.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use callgate::bench::Bench;
+use callgate_testkit::{HttpServer, MockServer, MockTool, Response};
+use serde_json::json;
+
+/// Calls timed one by one after criterion's run, for p99 (criterion
+/// reports no percentiles).
+pub const SAMPLES: usize = 2000;
+
+/// The bench's world. Fields drop in order: callgate, then its server.
+pub struct Fixture {
+    pub bench: Bench,
+    pub url: String,
+    _http: HttpServer,
+    _dir: tempfile::TempDir,
+}
+
+/// The runtime the benches drive callgate on.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+}
+
+/// `svc` and callgate in front of it, on `runtime`, the journal as durable
+/// as `durability` (`process` or `fsync`).
+pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
+    let mock = MockServer::builder("svc")
+        .tool(
+            MockTool::new("ping")
+                .input_schema(json!({"type": "object", "properties": {}}))
+                .respond(Response::text("pong")),
+        )
+        .build();
+    let http = runtime
+        .block_on(mock.serve_http())
+        .expect("svc on loopback");
+    let dir = tempfile::tempdir().expect("a directory");
+    let journal = dir.path().join("journal.db");
+    let config = format!(
+        "version = 1\n\n[journal]\nstore = {store:?}\ndurability = {durability:?}\n\n\
+         [server.svc]\nurl = {url:?}\n\n\
+         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n",
+        store = format!("sqlite:{}", journal.display()),
+        url = http.url(),
+    );
+    let path = dir.path().join("callgate.toml");
+    std::fs::write(&path, &config).expect("write the config");
+    let loaded = callgate::config::load(&path, config.as_bytes())
+        .unwrap_or_else(|problems| panic!("the bench config: {problems:?}"));
+    let bench = runtime
+        .block_on(Bench::open(loaded, worker()))
+        .expect("callgate's calls");
+    Fixture {
+        bench,
+        url: http.url().to_owned(),
+        _http: http,
+        _dir: dir,
+    }
+}
+
+/// `callgate-worker`: `CALLGATE_WORKER`, or the one built next to the bench
+/// (`cargo build --release -p callgate-cli --bin callgate-worker`;
+/// `bench-check` builds it).
+pub fn worker() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+        return PathBuf::from(path);
+    }
+    let exe = std::env::current_exe().expect("the bench executable");
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .map(|dir| dir.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())
+        .expect(
+            "callgate-worker is built: cargo build --release -p callgate-cli --bin callgate-worker",
+        )
+}
+
+/// Where `bench-check` wants per-call samples (`CALLGATE_BENCH_OUT`), if it
+/// does.
+pub fn samples_dir() -> Option<PathBuf> {
+    std::env::var_os("CALLGATE_BENCH_OUT").map(PathBuf::from)
+}
+
+/// Writes `samples` as `<dir>/<name>.samples`, one duration in nanoseconds
+/// per line.
+pub fn write_samples(dir: &Path, name: &str, samples: &[Duration]) {
+    std::fs::create_dir_all(dir).expect("the samples directory");
+    let text: String = samples
+        .iter()
+        .map(|sample| format!("{}\n", sample.as_nanos()))
+        .collect();
+    std::fs::write(dir.join(format!("{name}.samples")), text).expect("write the samples");
+}

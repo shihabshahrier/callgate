@@ -29,11 +29,11 @@ path = "junit.xml"
 # (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
 default-filter = 'test(/(^|::)redteam::/)'
 
-# Builds the testkit's `mock-mcp-server` before the tests of any crate that
+# Builds the testkit's `mock-mcp-server` and `fake-worker` before the tests of any crate that
 # uses the testkit, so no test runs cargo itself and none starts a stale
 # binary (`callgate_testkit::stdio::mock_server_path`).
 [scripts.setup.mock-server]
-command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server"
+command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server --bin fake-worker"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-testkit)"
@@ -41,9 +41,10 @@ setup = "mock-server"
 
 # Builds `callgate-worker` before the tests of any crate that starts workers
 # (EXE-002), for the same reasons: no test runs cargo, none starts a stale
-# worker (`worker_path` in crates/callgate-exec/tests/it/support.rs).
+# worker (`worker_path` in crates/callgate-exec/tests/it/support.rs). The
+# binary is `callgate-cli`'s, beside `callgate` (#112).
 [scripts.setup.worker]
-command = "cargo build --quiet --locked -p callgate-worker"
+command = "cargo build --quiet --locked -p callgate-cli --bin callgate-worker"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-exec)"

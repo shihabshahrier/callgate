@@ -2,12 +2,24 @@
 //!
 //! - Each server in the run's stubs is a module the script can name, or
 //!   import (also as `tools.<server>`). Its functions take keyword arguments
-//!   and become `call` messages; the worker waits for each `result`.
+//!   and become `call` messages; the worker waits for each `result`. An
+//!   argument with no JSON form (NaN, bytes, a set) is a `TypeError`, and no
+//!   call is made.
+//! - `callgate` is callgate's own module, in every run: its one function,
+//!   `read_output(handle, offset=0, limit=65536)`, takes positional or
+//!   keyword arguments and becomes a `call` named `callgate.read_output`,
+//!   which the host answers itself (EXE-004). A server cannot take the name.
 //! - The script has no file system, network, environment or process: every
 //!   such operation Monty hands to the host fails with `PermissionError`, and
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
-//! - Printed text goes to the host as `log` chunks, and is kept for `done` or
-//!   `failed`, up to [`MAX_OUTPUT_BYTES`].
+//! - Printed text goes to the host as `log` chunks of at most
+//!   [`LOG_CHUNK_BYTES`], and nothing of it stays here. A chunk is sent as
+//!   soon as a line is complete, so a worker the kernel kills (`SIGXCPU`
+//!   past its CPU budget) loses at most an unfinished line. A script that prints
+//!   more than [`MAX_OUTPUT_BYTES`] fails with the `output` limit; catching
+//!   the error does not save it.
+//! - A tool call, or a final value, too large for one protocol message ends
+//!   the run with the `message_size` limit; nothing is sent for it.
 //! - The clock is frozen at the run's start (`clock_ms`): `time.time()` and
 //!   `datetime.now()` return it throughout, and `sleep` returns at once.
 //! - Nothing survives the run: every `start` compiles and runs in a fresh
@@ -18,29 +30,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::identifier;
+use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, Limits, Position, Stats, Stream,
-    WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, Position,
+    ProtocolError, Stats, Stream, WorkerMessage,
 };
 use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
 use monty_types::{
-    CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter,
-    PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits, ResourceTracker,
-    SleepMode, memory_limit_with_headroom,
+    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
+    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
+    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
+    ResourceTracker, SleepMode, memory_limit_with_headroom,
 };
-use serde_json::Map;
+use serde_json::{Map, Value};
 
-use crate::serve::{Fatal, recv, send};
-use crate::value::{to_json, to_monty};
+use crate::serve::{Fatal, recv, send, write_frame};
+use crate::value::{json_form, to_json, to_monty};
 
-/// Most printed bytes kept for `done` and `failed` (stdout). A script that
-/// prints more fails with a limit error; the host shows the model far less
-/// (EXE-004), so this only bounds the protocol message.
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Most bytes a run may print, stdout and stderr together: the hard output
+/// cap (runtime.md, "Limits"; EXE-003). The host counts the `log` bytes
+/// against the same cap, and shows the model far less (EXE-004).
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// A `log` is sent when this much is pending, and before every suspension.
+/// A `log` is sent when a line is complete, when this much is pending, and
+/// before every suspension.
 const LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Longest failure message kept, in characters (a message can quote values).
@@ -51,6 +64,9 @@ const SCRIPT_NAME: &str = "main.py";
 
 /// The module that holds every server module (`import tools`).
 const TOOLS_MODULE: &str = "tools";
+
+/// `callgate.read_output`'s parameters, in order.
+const READ_OUTPUT_PARAMETERS: [&str; 3] = ["handle", "offset", "limit"];
 
 /// Runs one script before the worker confines itself, so whatever Monty
 /// sets up on first use is in place while it still may.
@@ -114,6 +130,10 @@ pub(crate) fn run(
     );
     loop {
         script.sample_memory();
+        // The output limit is final, even if the script caught its error.
+        if script.printer.limit_hit && progress.is_ok() {
+            return Ok(script.limit(LimitKind::Output, output_limit_message()));
+        }
         let step = match progress {
             Err(exception) => return Ok(script.failed(&exception, false)),
             Ok(RunProgress::Complete(value)) => return script.done(&value, started),
@@ -122,13 +142,20 @@ pub(crate) fn run(
         script.printer.flush()?;
         script.suspensions += 1;
         if script.suspensions > script.max_suspensions {
-            return Ok(script.limit(format!(
-                "the script suspended more than {} times (tool calls and lookups)",
-                script.max_suspensions
-            )));
+            return Ok(script.limit(
+                LimitKind::Suspensions,
+                format!(
+                    "the script suspended more than {} times (tool calls, reads of outputs and \
+                     lookups)",
+                    script.max_suspensions
+                ),
+            ));
         }
         progress = match step {
-            RunProgress::FunctionCall(call) => script.call(call)?,
+            RunProgress::FunctionCall(call) => match script.call(call)? {
+                Step::Progress(progress) => *progress,
+                Step::End(message) => return Ok(message),
+            },
             RunProgress::OsCall(call) => {
                 let result = script.modules.os_call(&call.function_call);
                 call.resume(result, PrintWriter::Callback(&mut script.printer))
@@ -201,27 +228,43 @@ impl Script<'_> {
 
     fn done(&mut self, value: &MontyObject, started: Instant) -> Result<WorkerMessage, Fatal> {
         self.printer.flush()?;
-        Ok(WorkerMessage::Done {
-            output: std::mem::take(&mut self.printer.output),
+        let done = WorkerMessage::Done {
+            output: String::new(),
             value: to_json(value.as_ref()),
             stats: self.stats(started),
-        })
+        };
+        if let Err(ProtocolError::TooLarge { max, .. }) = done.encode() {
+            return Ok(self.limit(
+                LimitKind::MessageSize,
+                format!(
+                    "the script's final value is larger than the protocol's {} MiB message limit",
+                    max / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok(done)
     }
 
     /// `failed` for an exception the script raised, or that compiling it
     /// raised (`compiling`).
     fn failed(&mut self, exception: &MontyException, compiling: bool) -> WorkerMessage {
         let message = exception.message().unwrap_or_default();
+        let limit = match exception.exc_type() {
+            _ if self.printer.limit_hit => Some(LimitKind::Output),
+            // The interpreter's own limits (monty's `ResourceError`).
+            ExcType::RecursionError => Some(LimitKind::Recursion),
+            ExcType::MemoryError if message.starts_with("memory limit exceeded") => {
+                Some(LimitKind::Memory)
+            }
+            ExcType::TimeoutError if message.contains("time limit exceeded") => {
+                Some(LimitKind::WallTime)
+            }
+            _ => None,
+        };
         let kind = match exception.exc_type() {
+            _ if limit.is_some() => FailureKind::Limit,
             ExcType::SyntaxError => FailureKind::Syntax,
             ExcType::NotImplementedError if compiling => FailureKind::UnsupportedFeature,
-            _ if self.printer.limit_hit => FailureKind::Limit,
-            // The interpreter's own limits (monty's `ResourceError`).
-            ExcType::RecursionError => FailureKind::Limit,
-            ExcType::MemoryError if message.starts_with("memory limit exceeded") => {
-                FailureKind::Limit
-            }
-            ExcType::TimeoutError if message.contains("time limit exceeded") => FailureKind::Limit,
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
@@ -229,29 +272,33 @@ impl Script<'_> {
             kind,
             message: bounded(&exception.summary()),
             line: exception.traceback().last().map(|frame| frame.start.line),
-            partial_output: std::mem::take(&mut self.printer.output),
+            partial_output: String::new(),
+            limit,
         }
     }
 
-    fn limit(&mut self, message: String) -> WorkerMessage {
+    fn limit(&mut self, limit: LimitKind, message: String) -> WorkerMessage {
         let _ = self.printer.flush();
         WorkerMessage::Failed {
             kind: FailureKind::Limit,
             message,
             line: None,
-            partial_output: std::mem::take(&mut self.printer.output),
+            partial_output: String::new(),
+            limit: Some(limit),
         }
     }
 
-    /// A call to a server function: one `call`, then the host's `result`.
-    fn call(&mut self, call: FunctionCall) -> Result<Result<RunProgress, MontyException>, Fatal> {
+    /// A call to a server function, or to `callgate.read_output`: one
+    /// `call`, then the host's `result`.
+    fn call(&mut self, call: FunctionCall) -> Result<Step, Fatal> {
         let name = call.function_name.clone();
-        let refusal = if !self.modules.is_function(&name) {
+        let host = name == READ_OUTPUT;
+        let refusal = if !host && !self.modules.is_function(&name) {
             Some(MontyException::new(
                 ExcType::NameError,
                 Some(format!("`{name}` is not a tool this script may call")),
             ))
-        } else if call.args.args().len() > 0 {
+        } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
                 ExcType::TypeError,
                 Some(format!(
@@ -262,38 +309,48 @@ impl Script<'_> {
             None
         };
         if let Some(exception) = refusal {
-            return Ok(call.resume(
+            return Ok(Step::Progress(Box::new(call.resume(
                 ExtFunctionResult::Error(exception),
                 PrintWriter::Callback(&mut self.printer),
-            ));
+            ))));
         }
-        let mut arguments = Map::new();
-        let mut keys_are_strings = true;
-        for (key, value) in call.args.kwargs() {
-            match key.as_str().filter(|_| key.type_name() == "str") {
-                Some(key) => {
-                    arguments.insert(key.to_owned(), to_json(value));
-                }
-                None => keys_are_strings = false,
+        let arguments = if host {
+            read_output_arguments(&call.args)
+        } else {
+            keyword_arguments(&name, &call.args)
+        };
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(exception) => {
+                return Ok(Step::Progress(Box::new(call.resume(
+                    ExtFunctionResult::Error(exception),
+                    PrintWriter::Callback(&mut self.printer),
+                ))));
             }
-        }
-        if !keys_are_strings {
-            return Ok(call.resume(
-                ExtFunctionResult::Error(MontyException::new(
-                    ExcType::TypeError,
-                    Some(format!("{name}() keywords must be strings")),
-                )),
-                PrintWriter::Callback(&mut self.printer),
-            ));
-        }
+        };
         self.calls += 1;
         let seq = u64::from(self.calls);
-        send(&WorkerMessage::Call {
+        let message = WorkerMessage::Call {
             seq,
             tool: name,
             arguments,
             position: position(self.code, call.position.start),
-        })?;
+        };
+        match message.encode() {
+            Ok(frame) => write_frame(&frame)?,
+            // Too large for the protocol: the call is never sent (EXE-003).
+            Err(ProtocolError::TooLarge { max, .. }) => {
+                return Ok(Step::End(self.limit(
+                    LimitKind::MessageSize,
+                    format!(
+                        "a tool call's arguments are larger than the protocol's {} MiB message \
+                         limit",
+                        max / (1024 * 1024)
+                    ),
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
         let outcome = match recv()? {
             Some(HostMessage::Result {
                 seq: answered,
@@ -328,8 +385,24 @@ impl Script<'_> {
                 ExtFunctionResult::Error(MontyException::new(exc_type, Some(message)))
             }
         };
-        Ok(call.resume(result, PrintWriter::Callback(&mut self.printer)))
+        Ok(Step::Progress(Box::new(
+            call.resume(result, PrintWriter::Callback(&mut self.printer)),
+        )))
     }
+}
+
+/// What a tool call leads to: the run going on, or its end.
+enum Step {
+    Progress(Box<Result<RunProgress, MontyException>>),
+    End(WorkerMessage),
+}
+
+/// The output limit's message.
+fn output_limit_message() -> String {
+    format!(
+        "the script printed more than {} MiB",
+        MAX_OUTPUT_BYTES / (1024 * 1024)
+    )
 }
 
 /// `message`, cut to [`MAX_MESSAGE_CHARS`].
@@ -359,6 +432,99 @@ fn position(code: &str, offset: u32) -> Position {
         line: u32::try_from(line).unwrap_or(u32::MAX),
         column: u32::try_from(column).unwrap_or(u32::MAX),
     }
+}
+
+/// A server function's arguments, by name: keyword arguments only, each a
+/// value with a JSON form (#113). Anything else is a `TypeError` that names
+/// the parameter, and no call is made: a value is never turned into a
+/// string to fit.
+fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+    let mut arguments = Map::new();
+    for (key, value) in args.kwargs() {
+        let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+            return Err(MontyException::new(
+                ExcType::TypeError,
+                Some(format!("{name}() keywords must be strings")),
+            ));
+        };
+        let value = json_form(value).map_err(|what| {
+            MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() argument '{key}' is {what}, which a tool cannot take: pass None, a \
+                     bool, an int, a finite float, a str, or a list or dict of those"
+                )),
+            )
+        })?;
+        arguments.insert(key.to_owned(), value);
+    }
+    Ok(arguments)
+}
+
+/// The arguments of `callgate.read_output(handle, offset=0, limit=65536)`,
+/// positional or keyword as in Python: `handle` a `str`, `offset` and
+/// `limit` whole numbers of bytes, 0 or more.
+fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+    let type_error = |message: String| MontyException::new(ExcType::TypeError, Some(message));
+    if args.args().len() > READ_OUTPUT_PARAMETERS.len() {
+        return Err(type_error(format!(
+            "read_output() takes at most {} arguments ({} given)",
+            READ_OUTPUT_PARAMETERS.len(),
+            args.args().len()
+        )));
+    }
+    let mut given = [None, None, None];
+    for (slot, value) in given.iter_mut().zip(args.args()) {
+        *slot = Some(value);
+    }
+    for (key, value) in args.kwargs() {
+        let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+            return Err(type_error("read_output() keywords must be strings".into()));
+        };
+        let Some(index) = READ_OUTPUT_PARAMETERS.iter().position(|p| *p == key) else {
+            return Err(type_error(format!(
+                "read_output() got an unexpected keyword argument '{key}'"
+            )));
+        };
+        if given[index].replace(value).is_some() {
+            return Err(type_error(format!(
+                "read_output() got multiple values for argument '{key}'"
+            )));
+        }
+    }
+    let [handle, offset, limit] = given;
+    let handle = match handle {
+        Some(handle) if handle.type_name() == "str" => handle.as_str().unwrap_or("").to_owned(),
+        Some(_) => return Err(type_error("read_output() handle must be a str".into())),
+        None => {
+            return Err(type_error(
+                "read_output() missing required argument: 'handle'".into(),
+            ));
+        }
+    };
+    let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
+        None => Ok(default),
+        Some(value) if value.type_name() == "int" => value
+            .as_int()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| {
+                MontyException::new(
+                    ExcType::ValueError,
+                    Some(format!(
+                        "read_output() {name} must be from 0 to {}",
+                        i64::MAX
+                    )),
+                )
+            }),
+        Some(_) => Err(type_error(format!("read_output() {name} must be an int"))),
+    };
+    let offset = bytes("offset", offset, 0)?;
+    let limit = bytes("limit", limit, READ_OUTPUT_LIMIT)?;
+    let mut arguments = Map::new();
+    arguments.insert("handle".into(), Value::String(handle));
+    arguments.insert("offset".into(), Value::from(offset));
+    arguments.insert("limit".into(), Value::from(limit));
+    Ok(arguments)
 }
 
 // --- server modules -------------------------------------------------------------------
@@ -395,6 +561,9 @@ impl Modules {
                 }
             }
         }
+        // The name is callgate's own module (`callgate check` refuses such a
+        // server); no stub takes it.
+        modules.remove(HOST_MODULE);
         Modules { modules }
     }
 
@@ -407,8 +576,19 @@ impl Modules {
         })
     }
 
-    /// The module `name` as an interpreter object.
+    /// The module `name` as an interpreter object: a server module, or
+    /// `callgate`.
     fn module(&self, name: &str) -> Option<MontyObject> {
+        if name == HOST_MODULE {
+            return Some(MontyObject::module(
+                HOST_MODULE,
+                module_id(HOST_MODULE_INDEX),
+                [(
+                    MontyObject::string("read_output".to_owned()),
+                    MontyObject::function(READ_OUTPUT.to_owned(), None),
+                )],
+            ));
+        }
         let (index, (_, functions)) = self
             .modules
             .iter()
@@ -474,6 +654,9 @@ impl Modules {
     }
 }
 
+/// The `callgate` module's index for [`module_id`], past any server's.
+const HOST_MODULE_INDEX: usize = 0xffff_ffff;
+
 /// A module's interpreter identity: fixed per run, so runs replay.
 fn module_id(index: usize) -> MontyUuid {
     MontyUuid::from_u128(0xca11_9a7e_0000_0000_0000_0000_0000_0000 | index as u128)
@@ -481,15 +664,15 @@ fn module_id(index: usize) -> MontyUuid {
 
 // --- printed output -------------------------------------------------------------------
 
-/// Collects what the script prints, and sends it to the host as `log`
-/// chunks.
+/// Sends what the script prints to the host as `log` chunks, keeping
+/// nothing but the chunk being filled.
 #[derive(Debug, Default)]
 struct Printer {
-    /// Everything printed on stdout, for `done` and `failed`.
-    output: String,
     /// Printed and not sent yet, and its stream.
     pending: String,
     stream: Option<Stream>,
+    /// Bytes printed so far, stdout and stderr.
+    printed: usize,
     /// The script printed more than [`MAX_OUTPUT_BYTES`].
     limit_hit: bool,
     /// A send failed; reported at the next suspension or the end.
@@ -498,25 +681,42 @@ struct Printer {
 
 impl Printer {
     fn write(&mut self, stream: Stream, text: &str) -> Result<(), MontyException> {
-        if stream == Stream::Stdout {
-            if self.output.len() + text.len() > MAX_OUTPUT_BYTES {
-                self.limit_hit = true;
-                return Err(MontyException::new(
-                    ExcType::MemoryError,
-                    Some(format!(
-                        "the script printed more than {} KiB",
-                        MAX_OUTPUT_BYTES / 1024
-                    )),
-                ));
-            }
-            self.output.push_str(text);
+        if self.limit_hit || self.printed + text.len() > MAX_OUTPUT_BYTES {
+            self.limit_hit = true;
+            return Err(MontyException::new(
+                ExcType::MemoryError,
+                Some(output_limit_message()),
+            ));
         }
-        if self.stream != Some(stream) || self.pending.len() >= LOG_CHUNK_BYTES {
+        self.printed += text.len();
+        if self.stream != Some(stream) {
             self.send_pending();
             self.stream = Some(stream);
         }
         self.pending.push_str(text);
+        while self.pending.len() >= LOG_CHUNK_BYTES {
+            let mut end = LOG_CHUNK_BYTES;
+            while !self.pending.is_char_boundary(end) {
+                end -= 1;
+            }
+            let rest = self.pending.split_off(end);
+            let chunk = std::mem::replace(&mut self.pending, rest);
+            self.send(stream, chunk);
+        }
+        // A complete line goes now: the kernel can end the worker at any
+        // moment (`SIGXCPU`), and what was printed must not die with it.
+        if self.pending.ends_with('\n') {
+            self.send_pending();
+        }
         Ok(())
+    }
+
+    fn send(&mut self, stream: Stream, chunk: String) {
+        if self.failed.is_none()
+            && let Err(fatal) = send(&WorkerMessage::Log { stream, chunk })
+        {
+            self.failed = Some(fatal);
+        }
     }
 
     fn send_pending(&mut self) {
@@ -524,11 +724,7 @@ impl Printer {
             return;
         };
         let chunk = std::mem::take(&mut self.pending);
-        if self.failed.is_none()
-            && let Err(fatal) = send(&WorkerMessage::Log { stream, chunk })
-        {
-            self.failed = Some(fatal);
-        }
+        self.send(stream, chunk);
     }
 
     /// Sends whatever is pending; reports a send that failed.
@@ -609,6 +805,129 @@ def get_customer(*, id: str) -> Any: ...
         assert!(!modules.is_function("repo.get_customer"));
         assert!(!modules.is_function("os.system"));
         assert_eq!(Modules::parse(""), Modules::default());
+    }
+
+    #[test]
+    fn exe_004_callgate_is_the_host_module_and_no_server() {
+        let stubs =
+            format!("{STUBS}# server: callgate · 1 tool\n\ndef fake(*, x: str) -> Any: ...\n");
+        let modules = Modules::parse(&stubs);
+        assert!(
+            !modules.modules.contains_key(HOST_MODULE),
+            "a stub took `callgate`"
+        );
+        assert!(!modules.is_function("callgate.fake"));
+        let host = modules.module(HOST_MODULE).expect("the host module");
+        assert_eq!(host.type_name(), "module");
+        let tools = to_json(modules.tools().as_ref()).to_string();
+        assert!(
+            !tools.contains("read_output"),
+            "`tools` holds the host module: {tools}"
+        );
+    }
+
+    fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
+        let mut args = CallArgs::new();
+        for value in positional {
+            args.push_arg(value);
+        }
+        for (name, value) in keywords {
+            args.push_kwarg(name, value);
+        }
+        args
+    }
+
+    #[test]
+    fn exe_004_read_output_takes_positional_or_keyword_arguments() {
+        let handle = || MontyObject::string("out_x".to_owned());
+        let read = |positional, keywords| read_output_arguments(&args(positional, keywords));
+        let expect = |offset: u64, limit: u64| {
+            Value::Object(
+                [
+                    ("handle".to_owned(), Value::from("out_x")),
+                    ("offset".to_owned(), Value::from(offset)),
+                    ("limit".to_owned(), Value::from(limit)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+        let ok = |result: Result<Map<String, Value>, MontyException>| {
+            Value::Object(result.unwrap_or_else(|e| panic!("refused: {}", e.summary())))
+        };
+        assert_eq!(ok(read(vec![handle()], vec![])), expect(0, 65536));
+        assert_eq!(
+            ok(read(
+                vec![handle(), MontyObject::int(7)],
+                vec![("limit", MontyObject::int(9))]
+            )),
+            expect(7, 9)
+        );
+        assert_eq!(
+            ok(read(
+                vec![],
+                vec![("limit", MontyObject::int(0)), ("handle", handle())]
+            )),
+            expect(0, 0)
+        );
+        let refused = |positional, keywords, exc: ExcType, says: &str| {
+            let error = read(positional, keywords).expect_err("accepted");
+            assert_eq!(error.exc_type(), exc, "{}", error.summary());
+            assert!(error.summary().contains(says), "{}", error.summary());
+        };
+        refused(
+            vec![],
+            vec![],
+            ExcType::TypeError,
+            "missing required argument: 'handle'",
+        );
+        refused(
+            vec![MontyObject::int(1)],
+            vec![],
+            ExcType::TypeError,
+            "handle must be a str",
+        );
+        refused(
+            vec![handle()],
+            vec![("handle", handle())],
+            ExcType::TypeError,
+            "multiple values for argument 'handle'",
+        );
+        refused(
+            vec![handle()],
+            vec![("size", MontyObject::int(1))],
+            ExcType::TypeError,
+            "'size'",
+        );
+        refused(
+            vec![
+                handle(),
+                MontyObject::int(1),
+                MontyObject::int(2),
+                MontyObject::int(3),
+            ],
+            vec![],
+            ExcType::TypeError,
+            "at most 3 arguments (4 given)",
+        );
+        refused(
+            vec![handle(), MontyObject::int(-1)],
+            vec![],
+            ExcType::ValueError,
+            "offset",
+        );
+        refused(
+            vec![handle()],
+            vec![("limit", MontyObject::float(1.5))],
+            ExcType::TypeError,
+            "limit must be an int",
+        );
+        refused(
+            vec![handle()],
+            vec![("offset", MontyObject::bool(true))],
+            ExcType::TypeError,
+            "offset must be an int",
+        );
     }
 
     #[test]

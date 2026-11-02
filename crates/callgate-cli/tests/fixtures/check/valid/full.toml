@@ -4,6 +4,7 @@ version = 1
 command  = "github-mcp-server"
 args     = ["stdio"]
 env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+env_inherit = ["HTTPS_PROXY"]                            # names of more of serve's variables to pass on (cli.md)
 
 [server.linear]
 url      = "https://mcp.linear.app/mcp"
@@ -58,6 +59,7 @@ store          = "sqlite:~/.local/share/callgate/journal.db"
 redact         = ["args.password", "args.token"]
 queue_capacity = 10000     # records; 100 to 1,000,000; the hot path waits when full, never drops
 write_timeout  = "30s"     # 1s to 10m; a slower write fails the run closed (journal_error)
+durability     = "process" # or "fsync": also survive a power loss, a disk sync per decision (data.md, "Journal")
 
 [telemetry]
 otlp_endpoint = ""          # off unless set

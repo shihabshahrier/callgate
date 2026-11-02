@@ -20,6 +20,10 @@ const MAX_SHOWN: usize = 50;
 
 mod init;
 mod logs;
+// Called on macOS only; the rest of unix builds and tests it.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod reexec;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -459,6 +463,13 @@ fn serve(
     logging: &logs::Settings,
 ) -> ExitCode {
     let error = output.label("error");
+    // Before anything starts: no env-backend secret stays in serve's
+    // exec-time environment, where another process could read it (#111).
+    #[cfg(target_os = "macos")]
+    if let Err(message) = reexec::without_env_secrets() {
+        eprintln!("callgate serve: {error}: {message}");
+        return ExitCode::FAILURE;
+    }
     let redaction = Redaction::default();
     if let Some(warning) = logs::install(logging, redaction.clone()) {
         eprintln!("callgate serve: {}: {warning}", output.label("warning"));

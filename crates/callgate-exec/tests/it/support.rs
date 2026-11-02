@@ -25,7 +25,8 @@ pub(crate) fn worker_path() -> PathBuf {
             .unwrap_or_else(|| {
                 panic!(
                     "{name} is not next to {}: run the tests with `cargo nextest run`, build it \
-                     with `cargo build -p callgate-worker`, or set CALLGATE_WORKER",
+                     with `cargo build -p callgate-cli --bin callgate-worker`, or set \
+                     CALLGATE_WORKER",
                     exe.display()
                 )
             })

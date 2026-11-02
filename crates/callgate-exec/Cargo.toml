@@ -25,6 +25,15 @@ tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "tim
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# A run's CPU budget: prlimit(RLIMIT_CPU) on the worker, safely (EXE-003).
+rustix = { workspace = true, features = ["process", "param"] }
+
+[features]
+# `CALLGATE_TEST_PROTOCOL_LOG`: every protocol message, logged for tests
+# (CRD-002). Only test builds turn it on.
+test-hooks = []
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

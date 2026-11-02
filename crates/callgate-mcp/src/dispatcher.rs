@@ -335,6 +335,18 @@ async fn request<T>(
     }
 }
 
+/// Whether `name` may be passed through by `env_inherit`: an environment
+/// variable name, `[A-Z_][A-Z0-9_]*`, that is not one of callgate's own
+/// (`CALLGATE_*`, which hold its secrets and settings).
+pub fn inheritable(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase() || first == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with("CALLGATE_")
+}
+
 fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
     let name = config.name.as_str();
     if !is_server_name(name) {
@@ -355,10 +367,20 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         ));
     }
     let references = match &config.transport {
-        Transport::Stdio { env, .. } => env
-            .iter()
-            .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
-            .collect::<Vec<_>>(),
+        Transport::Stdio { env, inherit, .. } => {
+            if let Some(bad) = inherit.iter().find(|n| !inheritable(n)) {
+                return Err(invalid_config(
+                    name,
+                    format!(
+                        "`env_inherit` names `{bad}`: only environment variable names \
+                         (`[A-Z_][A-Z0-9_]*`) that are not `CALLGATE_*`"
+                    ),
+                ));
+            }
+            env.iter()
+                .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
+                .collect::<Vec<_>>()
+        }
         Transport::Http { url, auth, headers } => {
             check_headers(name, headers, auth.is_some())?;
             if let Some(auth) = auth
@@ -602,6 +624,68 @@ mod tests {
         assert_eq!(env["GITHUB_TOKEN"], json!(env_digest(TOKEN)));
         assert_eq!(env["PLAIN"], json!(env_digest("not-a-secret")));
         assert!(!format!("{dispatcher:?}").contains("CANARY"));
+    }
+
+    /// #114: `env_inherit` passes the variables it names, when set, and
+    /// nothing it does not name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crd_002_env_inherit_passes_only_the_names_it_lists() {
+        let named = "CARGO_MANIFEST_DIR";
+        let unnamed = "CARGO_PKG_NAME";
+        let value = std::env::var(named).expect("the test runner sets it");
+        assert!(
+            std::env::var_os(unnamed).is_some(),
+            "the test runner sets it"
+        );
+        let mock = recording(&[named, unnamed, "NOT_SET_ANYWHERE_114"]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env_inherit([named, "NOT_SET_ANYWHERE_114"]);
+        let dispatcher = Dispatcher::new(vec![config]).expect("valid");
+        dispatcher.list_tools("github").await.expect("started");
+        dispatcher.shutdown().await;
+
+        let start = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == START_METHOD)
+            .expect("the start record");
+        let env = &start.params.expect("params")["env"];
+        assert_eq!(env[named], json!(env_digest(&value)));
+        assert!(env[unnamed].is_null(), "an unnamed variable passed: {env}");
+        assert!(
+            env["NOT_SET_ANYWHERE_114"].is_null(),
+            "an unset name was set: {env}"
+        );
+    }
+
+    #[test]
+    fn crd_002_env_inherit_takes_variable_names_but_not_callgate_s() {
+        for good in ["HTTPS_PROXY", "_X", "A1"] {
+            assert!(inheritable(good), "{good}");
+        }
+        for bad in [
+            "",
+            "1A",
+            "https_proxy",
+            "A-B",
+            "A B",
+            "CALLGATE_SECRET_X",
+            "CALLGATE_CONFIG",
+        ] {
+            assert!(!inheritable(bad), "{bad:?}");
+            let config = ServerConfig::stdio("svc", "svc").env_inherit([bad]);
+            let error = Dispatcher::new(vec![config]).expect_err("refused");
+            assert!(error.to_string().contains("env_inherit"), "{error}");
+        }
+        let http = ServerConfig::http("web", "https://web.example").env_inherit(["HTTPS_PROXY"]);
+        let error = Dispatcher::new(vec![http]).expect_err("refused");
+        assert!(
+            error
+                .to_string()
+                .contains("`env_inherit` applies to stdio servers"),
+            "{error}"
+        );
     }
 
     /// #16: a missing secret fails the connection, naming the secret and the

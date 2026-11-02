@@ -43,8 +43,11 @@ pub enum ErrorCode {
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
-    /// A meta-tool's arguments do not match its input schema.
+    /// A call's arguments do not match its tool's input schema (or a
+    /// meta-tool's).
     InvalidArguments,
+    /// The tool's input schema does not compile, so no call to it is made.
+    ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
     /// The tool ran and reported an error (`isError: true`).
@@ -57,6 +60,9 @@ pub enum ErrorCode {
     /// The script hit one of its run's limits (time, memory, calls, output,
     /// recursion, message size) and was stopped.
     LimitExceeded,
+    /// A script asked `callgate.read_output` for an output this session no
+    /// longer holds: evicted, expired, from another session, or never made.
+    UnknownHandle,
     /// The tool's server could not be started or reached, or its connection
     /// closed during the call.
     ServerUnavailable,
@@ -83,11 +89,13 @@ impl ErrorCode {
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::InvalidArguments,
+        ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
         ErrorCode::LimitExceeded,
+        ErrorCode::UnknownHandle,
         ErrorCode::ServerUnavailable,
         ErrorCode::Timeout,
         ErrorCode::ProtocolError,
@@ -104,11 +112,13 @@ impl ErrorCode {
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::InvalidArguments => "invalid_arguments",
+            ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",
             ErrorCode::LimitExceeded => "limit_exceeded",
+            ErrorCode::UnknownHandle => "unknown_handle",
             ErrorCode::ServerUnavailable => "server_unavailable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",

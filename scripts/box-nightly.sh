@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# The dev box's nightly checks (#83): the red-team suite and every cargo-fuzz
-# target, on the latest main. This is the run side. It runs as ghrunner, the
+# The dev box's nightly checks (#83): the red-team suite, the G7 benchmarks
+# against their budgets (#119), and every cargo-fuzz target, on the latest
+# main. This is the run side. It runs as ghrunner, the
 # nightly's own user, and executes code from main, so it holds no GitHub
 # credential and makes no GitHub call (#86). It writes
 # summary.json (schema 1, below) and the crash inputs into a run directory.
@@ -246,6 +247,21 @@ else
     redteam_failed=$(sed -n 's/^ *\(FAIL\|SIGSEGV\|SIGABRT\|SIGKILL\|TIMEOUT\) \[[^]]*\] *//p' "$logs/redteam.log" |
         sort -u | head -n 5 | paste -sd ',' - | sed 's/,/, /g' || true)
     record "red team" fail "exit $redteam_status; ${redteam_summary:-$(last_lines 2 "$logs/redteam.log")}${redteam_failed:+; failed: $redteam_failed}"
+fi
+
+# The G7 benchmarks (#119) against overview.md's budgets, in release mode.
+# Their phase1.json goes with the run.
+bench_status=0
+(cd "$clone" && timeout --kill-after=60 3600 "$cargo" xtask bench-check) \
+    > "$logs/bench.log" 2>&1 || bench_status=$?
+bench_lines=$(sed -n 's/^  \(ok  \|FAIL\|info\) //p' "$logs/bench.log" | paste -sd ';' - | sed 's/;/; /g' || true)
+if [ -f "$clone/target/bench/phase1.json" ]; then
+    cp "$clone/target/bench/phase1.json" "$run/phase1.json"
+fi
+if [ "$bench_status" = 0 ]; then
+    record "benchmarks" ok "${bench_lines:-within budget}"
+else
+    record "benchmarks" fail "exit $bench_status; ${bench_lines:-$(last_lines 2 "$logs/bench.log")}"
 fi
 
 if ! target_list=$(cd "$clone" && "$cargo" +"$nightly" fuzz list 2> "$logs/fuzz-list.log"); then

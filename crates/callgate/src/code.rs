@@ -52,7 +52,7 @@ const EXECUTE_CODE: &str = "execute_code";
 /// The code-mode surface.
 pub(crate) struct CodeMode {
     calls: Arc<Calls>,
-    scripts: Scripts,
+    scripts: Arc<Scripts>,
     tools: Vec<Tool>,
 }
 
@@ -65,7 +65,7 @@ impl fmt::Debug for CodeMode {
 }
 
 impl CodeMode {
-    pub(crate) fn new(calls: Arc<Calls>, scripts: Scripts) -> Self {
+    pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>) -> Self {
         Self {
             calls,
             scripts,
@@ -352,7 +352,7 @@ impl<'a> Args<'a> {
 
 /// The four meta-tools, with their closed input schemas and the descriptions
 /// that tell the model when to use each (EXP-008).
-fn meta_tools() -> Vec<Tool> {
+pub(crate) fn meta_tools() -> Vec<Tool> {
     [
         json!({
             "name": SEARCH_TOOLS,
@@ -491,8 +491,23 @@ fn meta_tools() -> Vec<Tool> {
                         }
                     },
                     "truncated": {
-                        "type": "boolean",
-                        "description": "Whether the output was cut at its limit."
+                        "description": "`false`, or, when the output was cut at its limit, the \
+                                        handle `callgate.read_output` reads the whole output \
+                                        with (`null` if it could not be kept), its size and the \
+                                        size shown, in bytes.",
+                        "oneOf": [
+                            {"const": false},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "handle": {"type": ["string", "null"]},
+                                    "total_bytes": {"type": "integer"},
+                                    "returned_bytes": {"type": "integer"}
+                                },
+                                "required": ["handle", "total_bytes", "returned_bytes"],
+                                "additionalProperties": false
+                            }
+                        ]
                     }
                 },
                 "required": ["output", "run_id", "calls", "truncated"],

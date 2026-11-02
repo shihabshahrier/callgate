@@ -5,11 +5,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod bench;
 mod changelog;
 mod ci;
 mod conformance;
 mod package;
 mod reconcile;
+mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -22,6 +24,9 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  bench-check                            run the G7 benches (gate overhead, Tier 0 latency)
+                                         in release mode against overview.md's budgets,
+                                         write target/bench/phase1.json; fails on any miss
   ci [--base <rev>]                      run every check .github/workflows/ci.yml runs on a
                                          pull request (base: origin/main) and print a report
                                          headed by the commit, to post on the pull request
@@ -42,13 +47,19 @@ commands:
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
-                                         (for example linux-x64) with <binary> in it
-  version                                print the workspace version";
+                                         (for example linux-x64) with <binary> and the
+                                         callgate-worker beside it in it
+  version                                print the workspace version
+  worker-deps                            check that callgate-worker depends only on the
+                                         allowlist in xtask/data/worker-dependencies.txt
+  install-check                          cargo install callgate-cli into a temporary root,
+                                         check both binaries are there and execute_code runs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["bench-check"] => bench::check(&workspace_root()),
         ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
         ["ci", "--base", base] => ci::run(&workspace_root(), base),
         ["changelog", "--check"] => changelog::check(&workspace_root(), None),
@@ -61,6 +72,8 @@ fn main() -> ExitCode {
         ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
         ["reconcile", rest @ ..] => reconcile::run(rest),
+        ["worker-deps"] => worker::deps(&workspace_root()),
+        ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);
             ExitCode::SUCCESS

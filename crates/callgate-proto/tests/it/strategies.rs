@@ -1,8 +1,8 @@
 //! proptest strategies for every protocol message.
 
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, Language, Limits, Position, Stats,
-    Stream, WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, Language, LimitKind, Limits, Position,
+    Stats, Stream, WorkerMessage,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Number, Value};
@@ -49,6 +49,11 @@ fn failure_kind() -> impl Strategy<Value = FailureKind> {
         Just(FailureKind::Limit),
         Just(FailureKind::Internal),
     ]
+}
+
+/// Every limit, from `LimitKind::ALL`, so a new one is covered as it lands.
+fn limit_kind() -> impl Strategy<Value = LimitKind> {
+    proptest::sample::select(LimitKind::ALL.to_vec())
 }
 
 fn call_error_kind() -> impl Strategy<Value = CallErrorKind> {
@@ -103,16 +108,20 @@ pub fn worker_message() -> impl Strategy<Value = WorkerMessage> {
             failure_kind(),
             any::<String>(),
             any::<Option<u32>>(),
-            any::<String>()
+            any::<String>(),
+            limit_kind()
         )
-            .prop_map(
-                |(kind, message, line, partial_output)| WorkerMessage::Failed {
+            .prop_map(|(kind, message, line, partial_output, limit)| {
+                // `limit` goes with `kind: limit` only (the wire rule).
+                let limit = (kind == FailureKind::Limit).then_some(limit);
+                WorkerMessage::Failed {
                     kind,
                     message,
                     line,
                     partial_output,
+                    limit,
                 }
-            ),
+            }),
     ]
 }
 

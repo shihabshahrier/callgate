@@ -53,6 +53,7 @@ Out of scope: an attacker who already controls the host operating system or the 
 | Script exploits the host-side bridge (the most common escape path: Pyodide integrations, vm2, smolagents) | The bridge is a byte protocol, not shared objects. The host parses every message with a strict, fuzzed parser and validates arguments against the tool's schema before policy. Host objects are never passed into the sandbox | EXE-001, TRU-003 |
 | Resource exhaustion (infinite loops, memory bombs, output floods, call floods) | Wall time, CPU time, memory, call count and output size limits; workers are killed and replaced | EXE-003, GAT-007 |
 | Script calls a tool the operator never allowed | Default deny at the gate | GAT-001, GAT-002 |
+| A script reads another run's output to move its data past that run's taint, or another client's | `callgate.read_output` finds an output only by its 128-bit random handle, and only in the session that made it; outputs are kept redacted, 64 MiB a session and 30 minutes after their last read. Each read is journaled with the run that printed the output, so GAT-004 can carry that run's taint into the reading run | EXE-004, GAT-004 |
 | Script writes or changes policy or configuration | Policy is loaded only from operator-controlled files; no tool, script or model output can write it; config files are outside the worker's view | Invariant I4 |
 | Model describes an action misleadingly to get it approved | Approval text is rendered from the actual call by callgate; model-written descriptions are never the approval request | APP-003 |
 
@@ -61,7 +62,7 @@ Out of scope: an attacker who already controls the host operating system or the 
 - What it reads leaves only through the gated protocol: printed output, which reaches the model, and tool calls, each decided by the gate. A policy that allows a public sink lets data out (a script could put what it read into an allowed `post_message`); GAT-004's taint labels (Phase 2) are what limit that.
 - The redactor knows only callgate's own loaded secrets. Another process's tokens would reach the model unredacted.
 
-Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment (#111). Keep secrets in the keychain, not in environment variables.
+Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment: it re-execs itself once without them and takes their values over a pipe (#111; cli.md, `serve`). Keep secrets in the keychain, not in environment variables.
 
 ### B3: downstream servers
 
@@ -97,6 +98,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 |---|---|---|
 | Tampered suspended run or resume token | Snapshots and resume tokens are authenticated (HMAC or AEAD) and bound to run and user; each is resumed at most once | APP-006, invariant I7 |
 | Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
+| Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |
 
 ### B6: team mode

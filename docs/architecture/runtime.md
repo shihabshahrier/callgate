@@ -23,7 +23,7 @@ The tier is chosen per run: `tier = "auto"` starts at Tier 0 and escalates when 
 
 ## The worker
 
-`callgate-worker` is a small, separate binary. It links the interpreters and `callgate-proto`, and nothing that can talk to a network or a secret store.
+`callgate-worker` is a small, separate binary. It links the interpreters and `callgate-proto`, and nothing that can talk to a network or a secret store: its dependencies are a fixed allowlist (`cargo xtask worker-deps`, ADR-006). Its code is the `callgate-worker` crate; the binary ships with `callgate-cli`, beside `callgate`, in every package (decision on #112).
 
 ### Start-up sequence
 
@@ -35,7 +35,7 @@ The tier is chosen per run: `tier = "auto"` starts at Tier 0 and escalates when 
    - `callgate doctor` reports which mechanisms are active on the machine; if confinement fails, the worker exits and the run fails closed.
 3. The worker signals `ready` and waits for a `start` message.
 
-Monty's own resource limits (memory with its allocator, recursion depth, durations, suspension count) apply inside the interpreter; the OS limits apply to the process. The host enforces wall time by killing the process.
+Monty's own resource limits (memory with its allocator, recursion depth, durations, suspension count) apply inside the interpreter; the OS limits apply to the process. The host enforces wall time by killing the process, and sets each run's CPU budget on the worker at checkout (Linux; "Limits" below).
 
 ### Why our own worker instead of `monty-pool`
 
@@ -56,9 +56,9 @@ Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout
 | worker → host | `snapshot` | opaque bytes (sealed by the host before storage) |
 | host → worker | `restore` | snapshot bytes (after the host verified the seal) |
 | worker → host | `done` | printed output, final value, interpreter stats |
-| worker → host | `failed` | error kind, message, line, partial stdout |
+| worker → host | `failed` | error kind, message, line, partial stdout, and the limit hit: set exactly when the kind is `limit` (a `failed` with any other pairing is a protocol violation, `malformed`) |
 
-The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them.
+The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them (#113; interface.md, "Arguments"). An argument with no JSON form never becomes a string to fit: the worker refuses it before any `call` ("What the Tier 0 worker binds").
 
 ## How tools appear in a script (Python)
 
@@ -70,10 +70,11 @@ The worker never receives host objects; only JSON values cross the boundary. Too
 
 What the Tier 0 worker binds (EXE-002):
 - **Modules.** The run's `stubs` are the servers' `python_stub` modules, joined. A module starts at its `# server: <name> · …` line and is bound under the server name's identifier (`callgate_proto::python::identifier`, the rule the stubs are written with); its functions are its top-level `def` lines. These names, `import <server>` and `import tools` (`tools.<server>`) are the only names the worker supplies: any other unknown name is a `NameError`, so nothing of an earlier run can be found.
-- **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
+- **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. So does an argument with no JSON form: a non-finite float, bytes, a set, a dict with a key that is not a `str`, any other object, or nesting deeper than 64 levels; the message names the parameter (#113). The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
+- **`callgate`** (EXE-004). Every run also has callgate's own module, by name and as `import callgate`, never from the stubs and not in `tools`. Its one function, `read_output(handle, offset=0, limit=65536)`, takes positional or keyword arguments; the worker checks them (a `str`; whole numbers, 0 or more) and sends a `call` named `callgate.read_output` with exactly `handle`, `offset` and `limit`. The executor answers it through `ToolHost::read_output`, not `call`: it is no tool, so it does not count against `calls_per_run`, though it shares the run's `seq` numbering. A `callgate.read_output` call with any other arguments is a protocol violation (`malformed`). A host that keeps no outputs answers `unknown_handle`.
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
 - **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
-- **Output.** Printed text goes to the host as `log` chunks of at most 16 KiB, sent before every suspension. `done` and `failed` carry what was printed on stdout, up to 1 MiB; printing more fails the run with a limit error.
+- **Output.** Printed text, stdout and stderr, goes to the host as `log` chunks of at most 16 KiB, sent as soon as a line is complete, before every suspension and at the end; the worker keeps none of it. So a worker the kernel ends for its CPU time (`SIGXCPU`), which can say nothing more, loses at most an unfinished last line, and every limit's answer carries what was printed before it (EXE-003). `done.output` and `failed.partial_output` carry only what was printed after the last chunk, which for this worker is nothing, and the host joins the chunks and that text into the run's output. A run that prints more than 16 MiB fails with the `output` limit ("Limits").
 - **Awaiting several calls at once** (`asyncio.gather`, EXE-006) is not supported yet and fails with `NotImplementedError`.
 
 Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
@@ -99,9 +100,9 @@ pub trait ToolHost: Send + Sync {
         -> impl Future<Output = ToolOutcome> + Send;
     fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
 }
-#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed, pub clock_ms }
+#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed, pub clock_ms, pub max_calls, pub cpu_ms }
 #[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
-#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, stats } } // Phase 2 adds Suspended
+#[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, limit, stats } } // Phase 2 adds Suspended
 pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<u64> } // peak memory only from `done`
 ```
 
@@ -109,7 +110,7 @@ pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
-The executor enforces wall time, memory, CPU and output size; the gate enforces the number of calls (`[limits] calls_per_run`), and the host returns a `ModelError` past it. Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008).
+The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008).
 
 ## Worker pool
 
@@ -117,7 +118,7 @@ The executor enforces wall time, memory, CPU and output size; the gate enforces 
 - Checkout target: p50 under 5 ms.
 - A worker is recycled after a configurable number of runs (default 50) and killed and replaced after any limit violation, crash or protocol error.
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
-- Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails as `limit`, with the stdout the worker had sent.
+- Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails with the `wall_time` limit, with the output the worker had logged.
 
 ## Run lifecycle
 
@@ -152,15 +153,29 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Limit | Default | Enforced by |
 |---|---|---|
 | Wall time per run | 30 s (excluding time waiting for approval) | Host kills the worker |
-| CPU time | 30 s | `RLIMIT_CPU` (Linux); wall time elsewhere |
+| CPU time | 30 s | `RLIMIT_CPU`, set by the host at checkout (Linux); wall time elsewhere |
 | Memory | 256 MiB | Monty allocator limit and `RLIMIT_AS` |
-| Tool calls per run | 100 | Host (the gate's `[limits] calls_per_run`) |
+| Tool calls per run | 100 | Host (`[limits] calls_per_run`) |
+| Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
-| Message size on the protocol | 8 MB | Host parser |
-| Recursion depth | 1,000 | Monty |
-| Suspensions per run | 1,000 | Monty and host |
+| Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
+| Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
+| Suspensions per run | `calls_per_run` + 1,000 | Worker |
 
-All limits are configurable in `[execute.limits]` and can be tightened per tool or user by policy.
+All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`) and can be tightened per tool or user by policy. Each is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `callgate check` refuses anything else. The 16 MiB output cap and the 8 MiB message size are fixed.
+
+How each limit ends a run:
+
+- **Wall time.** The host's deadline (the worker pool, above); the run fails with `wall_time`.
+- **CPU time.** At checkout the host reads the worker's used CPU time (`/proc/<pid>/stat`) and its hard `RLIMIT_CPU` (`/proc/<pid>/limits`), and sets the soft limit to the time used plus `cpu_ms`, rounded up to whole seconds and never above the hard limit (`prlimit`). Past it the kernel sends `SIGXCPU`, the worker dies, and the run fails with `cpu_time`. A worker whose CPU limit cannot be set is killed and the run does not start (fail closed). On macOS and Windows wall time bounds CPU time.
+- **Memory.** Monty's allocator raises `MemoryError` at `memory_mb` (`memory`). Past the allocator's hard ceiling the worker exits with code 65 (`OOM_EXIT_CODE`), which the host reads as `memory` too.
+- **Tool calls.** The executor counts the worker's tool calls (`callgate.read_output` is none); the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
+- **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
+- **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
+- **Suspensions.** Every tool call, `callgate.read_output` and name lookup suspends the interpreter, and the worker counts them all. Past `calls_per_run` + 1,000 the run fails with `suspensions`, its own limit (decision on #109), not `tool_calls`: a script that stays within its tool calls can still loop on reads or lookups, and this bounds it. The worker is killed and replaced, as for every limit.
+- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty 1.4 makes it catchable on purpose, and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
+
+The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`, and a handle to the rest (EXE-004, interface.md). The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 
 ## Testing the runtime
 
