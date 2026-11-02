@@ -27,6 +27,13 @@ pub enum ExecError {
     },
     /// Reading from or writing to the worker failed.
     Io(io::Error),
+    /// A worker could not be started, or exited before it was confined and
+    /// ready (the reason includes the end of its stderr).
+    WorkerStart(String),
+    /// A probe did not report as probes do.
+    ProbeOutput(String),
+    /// The pool was asked for no workers.
+    EmptyPool,
 }
 
 impl fmt::Display for ExecError {
@@ -39,6 +46,9 @@ impl fmt::Display for ExecError {
                 "the worker closed the channel in the middle of a frame ({received} bytes received)"
             ),
             Self::Io(error) => write!(f, "worker I/O: {error}"),
+            Self::WorkerStart(reason) => write!(f, "the worker did not start: {reason}"),
+            Self::ProbeOutput(reason) => write!(f, "sandbox probe {reason}"),
+            Self::EmptyPool => f.write_str("a worker pool needs at least one worker"),
         }
     }
 }
@@ -48,7 +58,11 @@ impl std::error::Error for ExecError {
         match self {
             Self::Protocol(error) => Some(error),
             Self::Io(error) => Some(error),
-            Self::Closed | Self::Truncated { .. } => None,
+            Self::Closed
+            | Self::Truncated { .. }
+            | Self::WorkerStart(_)
+            | Self::ProbeOutput(_)
+            | Self::EmptyPool => None,
         }
     }
 }

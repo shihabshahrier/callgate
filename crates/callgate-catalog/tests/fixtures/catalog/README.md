@@ -4,6 +4,6 @@
 
 The descriptions are deliberately varied, the way different server authors write them: terse and verbose, technical and sloppy, snake_case and camelCase names, with overlapping vocabulary and synonyms across servers, so that search is not tuned to one voice. No real company or brand names, and no text copied from real products.
 
-`queries.json`: 50 short agent-style queries, each with the one `server.tool` it should find. Before they were committed, each was checked against the reference BM25 the tests pin (`tests/it/search.rs`, "the reference"): every expected tool is in the reference's top 5, so a miss is the implementation's, not the fixture's.
+`queries.json`: 50 short agent-style queries, each with the one `server.tool` it should find. Before they were committed, each was checked against the reference BM25 the tests pin (`tests/it/search.rs`, "the reference"): every expected tool is in the reference's top 5, so a miss is the implementation's, not the fixture's. They were checked again when plural acronyms (`APIs`) became one token, with the same result.
 
 Format: `[{"server": "<name>", "tools": [<MCP tool definition>, ...]}, ...]` and `[{"query": "...", "expected": "server.tool"}, ...]`.

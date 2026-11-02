@@ -4,8 +4,11 @@
 //!
 //! - Tokens are the runs of ASCII letters and digits, split at case changes
 //!   (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`,
-//!   `server`) and between letters and digits, lowercased. No stemming and
-//!   no stop words.
+//!   `server`) and between letters and digits, lowercased. An acronym keeps
+//!   a plural `s` that ends its letters or comes before an upper-case
+//!   letter or a digit (`APIs` → `apis`, `getURLsByIDs` → `get`, `urls`,
+//!   `by`, `ids`), but not one that starts a word (`APIsearch` → `ap`,
+//!   `isearch`). No stemming and no stop words.
 //! - A tool's document is its tool-name tokens three times, its
 //!   parameter-name tokens twice, and its server-name and description
 //!   tokens once each.
@@ -24,6 +27,8 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
+use crate::stubs::{python_signature, python_tool_stub};
+
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
 
@@ -35,6 +40,31 @@ const B: f64 = 0.75;
 /// How often each field's tokens count in a tool's document.
 const NAME_WEIGHT: usize = 3;
 const PARAMETER_WEIGHT: usize = 2;
+
+/// How much `search_tools` and [`Catalog::describe`] say about each tool
+/// (DIS-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// `server.tool`, one per line.
+    Name,
+    /// One line of Python per tool: its stub's signature and a comment with
+    /// `server.tool` and the first sentence of its description.
+    Signature,
+    /// Each tool's whole stub, as [`Catalog::get_tool`] gives it.
+    Full,
+}
+
+impl Detail {
+    /// `name`, `signature` or `full`, as the meta-tool's `detail` argument.
+    pub fn parse(text: &str) -> Option<Detail> {
+        match text {
+            "name" => Some(Detail::Name),
+            "signature" => Some(Detail::Signature),
+            "full" => Some(Detail::Full),
+            _ => None,
+        }
+    }
+}
 
 /// One search result.
 #[derive(Debug, Clone, PartialEq)]
@@ -172,12 +202,39 @@ impl Catalog {
             .collect()
     }
 
-    /// The indexed tool `server.tool`, when there is one.
+    /// The indexed tool `server.tool`, when there is one. The name splits
+    /// at its first dot: server names have none, tool names may.
     pub fn tool(&self, full: &str) -> Option<(&str, &Tool)> {
+        let (server, tool) = full.split_once('.')?;
         self.entries
             .iter()
-            .find(|entry| entry.full == full)
+            .find(|entry| entry.server == server && entry.tool.name == tool)
             .map(|entry| (entry.server.as_str(), &entry.tool))
+    }
+
+    /// `tools` (as `server.tool`), in the order given, at `detail`. Names
+    /// that are no tool are left out.
+    pub fn describe(&self, tools: &[&str], detail: Detail) -> String {
+        let found = tools.iter().filter_map(|full| self.tool(full));
+        match detail {
+            Detail::Name => found
+                .map(|(server, tool)| format!("{server}.{}\n", tool.name))
+                .collect(),
+            Detail::Signature => found
+                .map(|(server, tool)| format!("{}\n", python_signature(server, tool)))
+                .collect(),
+            Detail::Full => found
+                .map(|(server, tool)| python_tool_stub(server, tool))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
+    }
+
+    /// The stub of the tool `server.tool` (DIS-003): its TYP-001 stub, or
+    /// `None` when there is no such tool.
+    pub fn get_tool(&self, full: &str) -> Option<String> {
+        self.tool(full)
+            .map(|(server, tool)| python_tool_stub(server, tool))
     }
 }
 
@@ -223,7 +280,14 @@ fn tokens(text: &str) -> Vec<String> {
                 while j < chars.len() && chars[j].is_ascii_uppercase() {
                     j += 1;
                 }
-                if j < chars.len() && chars[j].is_ascii_lowercase() {
+                // A plural acronym keeps its `s` (`APIs`, `URLsBy`, `IDs2`),
+                // unless the `s` starts a lower-case word (`APIsearch`).
+                let plural = j - i > 1
+                    && chars.get(j) == Some(&b's')
+                    && chars.get(j + 1).is_none_or(|c| !c.is_ascii_lowercase());
+                if plural {
+                    i = j + 1;
+                } else if j < chars.len() && chars[j].is_ascii_lowercase() {
                     if j - i > 1 {
                         i = j - 1;
                     } else {
@@ -255,7 +319,10 @@ mod tests {
         assert_eq!(tokens("getBaziDetail"), ["get", "bazi", "detail"]);
         assert_eq!(tokens("HTTPServer"), ["http", "server"]);
         assert_eq!(tokens("v2 s3-like"), ["v", "2", "s", "3", "like"]);
-        assert_eq!(tokens("APIs"), ["ap", "is"]);
+        assert_eq!(tokens("APIs"), ["apis"]);
+        assert_eq!(tokens("getURLsByIDs"), ["get", "urls", "by", "ids"]);
+        assert_eq!(tokens("IDs2"), ["ids", "2"]);
+        assert_eq!(tokens("APIsearch"), ["ap", "isearch"]);
         assert!(tokens("  !!! é ").is_empty());
     }
 }

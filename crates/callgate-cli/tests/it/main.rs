@@ -4,10 +4,12 @@
 mod check;
 mod conventions;
 mod headers;
+mod init;
 mod passthrough;
 mod redteam;
 mod secrets;
 mod serve;
+mod serve_secrets;
 mod smoke;
 mod support;
 mod version;

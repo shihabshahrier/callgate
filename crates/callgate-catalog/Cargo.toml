@@ -11,6 +11,8 @@ publish = false
 
 [dependencies]
 base64.workspace = true
+# Python identifiers, the rule the worker binds names by.
+callgate-proto.workspace = true
 jsonschema.workspace = true
 rmcp.workspace = true
 serde_json.workspace = true
@@ -24,6 +26,7 @@ rstest.workspace = true
 ruff_python_ast.workspace = true
 ruff_python_parser.workspace = true
 ruff_text_size.workspace = true
+tiktoken-rs.workspace = true
 serde_json.workspace = true
 
 [lints]

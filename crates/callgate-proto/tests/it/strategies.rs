@@ -138,19 +138,23 @@ pub fn host_message() -> impl Strategy<Value = HostMessage> {
             any::<String>(),
             any::<String>(),
             limits,
+            any::<u64>(),
             any::<u64>()
         )
-            .prop_map(|(protocol, run_id, language, code, stubs, limits, seed)| {
-                HostMessage::Start {
-                    protocol,
-                    run_id,
-                    language,
-                    code,
-                    stubs,
-                    limits,
-                    seed,
+            .prop_map(
+                |(protocol, run_id, language, code, stubs, limits, seed, clock_ms)| {
+                    HostMessage::Start {
+                        protocol,
+                        run_id,
+                        language,
+                        code,
+                        stubs,
+                        limits,
+                        seed,
+                        clock_ms,
+                    }
                 }
-            }),
+            ),
         (any::<u64>(), outcome).prop_map(|(seq, outcome)| HostMessage::Result { seq, outcome }),
         Just(HostMessage::SnapshotRequest),
         prop::collection::vec(any::<u8>(), 0..512).prop_map(|data| HostMessage::Restore { data }),
