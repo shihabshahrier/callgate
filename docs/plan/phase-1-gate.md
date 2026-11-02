@@ -97,5 +97,5 @@ Found while writing this plan; decided on #76 and the linked issues.
 1. Freeze a callgate commit with every Phase 1 PR merged and CI green (S1, S4 Linux, S6).
 2. Build the release binaries at that commit; record the commit and the binary hashes.
 3. Run S2 (both modes), S3 (automated part), S5 on the dev box, S7.
-4. Owner: S3 manual part, G3 real-model run. Owner or architect: S4 on macOS, `cargo nextest run --profile redteam` on the Mac at the gate commit, with the output posted with the SHA.
+4. Owner: S3 manual part, G3 real-model run. Owner or architect: S4 on macOS, `cargo nextest run --profile redteam` on the Mac at the gate commit, and the real-keychain test of CRD-001 (`cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'`, from #80), with the output posted with the SHA.
 5. Post the gate report on the Phase 1 tracking issue: one row per gate item with pass or fail, the evidence (CI run ids, report files, benchmark output) and the commit. Any failure is fixed and the whole run repeated on the new commit.
