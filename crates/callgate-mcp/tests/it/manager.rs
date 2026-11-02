@@ -18,7 +18,9 @@ use callgate_testkit::{MockServer, Response};
 use rstest::rstest;
 use serde_json::{Value, json};
 
-use crate::support::{call, github_mock, github_process, issue, permit, stdio_config, within};
+use crate::support::{
+    LIMIT, call, github_mock, github_process, issue, permit, stdio_config, within,
+};
 
 fn issue_number(n: u64) -> Value {
     json!({"owner": "acme", "repo": "api", "issue_number": n})
@@ -47,6 +49,40 @@ fn github_scenario(change: impl FnOnce(&mut Scenario)) -> StdioMock {
     .expect("a valid scenario");
     change(&mut scenario);
     StdioMock::new(&scenario)
+}
+
+/// How long a frozen server is given to answer before it counts as hung.
+/// Starting a server and calling it must also fit, so it is generous: on a
+/// loaded machine a start takes far longer than an idle one (#96).
+const HUNG_AFTER: Duration = Duration::from_secs(3);
+
+/// Whether process `pid` still exists.
+fn running(pid: u32) -> bool {
+    #[cfg(unix)]
+    let found = std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    #[cfg(windows)]
+    let found = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()));
+    found
+}
+
+/// Waits until process `pid` has exited, failing the test after [`LIMIT`].
+/// An event to wait for, not a time: how long it takes depends on the load.
+async fn exited(pid: u32) {
+    let deadline = Instant::now() + LIMIT;
+    while running(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} still runs after {LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The issue numbers of the calls each process received, process by process.
@@ -503,10 +539,8 @@ async fn con_003_health_finds_a_hung_server_and_it_is_replaced(#[case] legacy: b
         s.legacy_only = legacy;
         s.freeze_after_calls = Some(1);
     });
-    let dispatcher = Dispatcher::new(vec![
-        stdio_config("github", &mock).timeout(Duration::from_millis(500)),
-    ])
-    .expect("a valid config");
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock).timeout(HUNG_AFTER)])
+        .expect("a valid config");
     assert_eq!(
         within(dispatcher.health("github")).await.expect("known"),
         Health::NotStarted
@@ -523,15 +557,13 @@ async fn con_003_health_finds_a_hung_server_and_it_is_replaced(#[case] legacy: b
         .expect_err("the server froze");
     let health = within(dispatcher.health("github")).await.expect("known");
     assert!(matches!(health, Health::Unhealthy { .. }), "{health:?}");
+    exited(mock.pids()[0]).await;
 
-    let started = Instant::now();
+    // Had the call gone to the hung process, it would have failed: no call
+    // is sent twice. Its success on a second process is the proof.
     get_issue(&dispatcher, 3)
         .await
         .expect("a new process answers");
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the call waited on the hung process"
-    );
     assert_eq!(mock.pids().len(), 2);
     assert_eq!(calls_per_process(&mock), [vec![1, 2], vec![3]]);
     within(dispatcher.shutdown()).await;
@@ -540,27 +572,21 @@ async fn con_003_health_finds_a_hung_server_and_it_is_replaced(#[case] legacy: b
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_health_checks_run_on_their_own() {
     let mock = github_scenario(|s| s.freeze_after_calls = Some(1));
-    let dispatcher = Dispatcher::new(vec![
-        stdio_config("github", &mock).timeout(Duration::from_millis(300)),
-    ])
-    .expect("a valid config")
-    .with_health_interval(Duration::from_millis(200));
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock).timeout(HUNG_AFTER)])
+        .expect("a valid config")
+        .with_health_interval(Duration::from_millis(200));
 
     get_issue(&dispatcher, 1).await.expect("first call");
     get_issue(&dispatcher, 2)
         .await
         .expect_err("the server froze");
-    // Nobody asks: the periodic check has to find the hung process.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let started = Instant::now();
+    // Nobody asks: only the periodic check can stop the hung process, and
+    // nothing else ends it (it reads nothing more, so it never sees EOF).
+    exited(mock.pids()[0]).await;
     get_issue(&dispatcher, 3)
         .await
         .expect("a new process answers");
 
-    assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "the call went to the hung process"
-    );
     assert_eq!(calls_per_process(&mock), [vec![1, 2], vec![3]]);
     within(dispatcher.shutdown()).await;
 }
