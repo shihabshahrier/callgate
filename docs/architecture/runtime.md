@@ -48,7 +48,7 @@ Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout
 | Direction | Message | Fields |
 |---|---|---|
 | worker → host | `ready` | protocol version, engines available |
-| host → worker | `start` | run id, language, code, stubs, limits, deterministic seed |
+| host → worker | `start` | run id, language, code, stubs, limits, deterministic seed, the run's clock (`clock_ms`) |
 | worker → host | `call` | sequence number, tool name, arguments, source position |
 | host → worker | `result` | sequence number, value or error (`denied`, `tool_error`, `timeout`, `approval_expired`) |
 | worker → host | `log` | stdout or stderr chunk (bounded) |
@@ -72,7 +72,7 @@ What the Tier 0 worker binds (EXE-002):
 - **Modules.** The run's `stubs` are the servers' `python_stub` modules, joined. A module starts at its `# server: <name> · …` line and is bound under the server name's identifier (`callgate_proto::python::identifier`, the rule the stubs are written with); its functions are its top-level `def` lines. These names, `import <server>` and `import tools` (`tools.<server>`) are the only names the worker supplies: any other unknown name is a `NameError`, so nothing of an earlier run can be found.
 - **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
-- **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. `sleep` returns at once, and `random` is seeded from the run's `seed`. Until `start` carries the run's clock (#104), reading the clock fails with `PermissionError`.
+- **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
 - **Output.** Printed text goes to the host as `log` chunks of at most 16 KiB, sent before every suspension. `done` and `failed` carry what was printed on stdout, up to 1 MiB; printing more fails the run with a limit error.
 - **Awaiting several calls at once** (`asyncio.gather`, EXE-006) is not supported yet and fails with `NotImplementedError`.
 
@@ -99,7 +99,7 @@ pub trait ToolHost: Send + Sync {
         -> impl Future<Output = ToolOutcome> + Send;
     fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
 }
-#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed } // clock: #104
+#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed, pub clock_ms }
 #[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
 #[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, stats } } // Phase 2 adds Suspended
 pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<u64> } // peak memory only from `done`
@@ -109,7 +109,7 @@ pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
-The executor enforces wall time, memory, CPU and output size; the gate enforces the number of calls (`[limits] calls_per_run`), and the host returns a `ModelError` past it. Time and randomness come from the host (`clock_start`, `seed`) so a script replays identically (ADR-008).
+The executor enforces wall time, memory, CPU and output size; the gate enforces the number of calls (`[limits] calls_per_run`), and the host returns a `ModelError` past it. Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008).
 
 ## Worker pool
 

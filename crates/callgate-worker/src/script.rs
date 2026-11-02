@@ -8,6 +8,8 @@
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
 //! - Printed text goes to the host as `log` chunks, and is kept for `done` or
 //!   `failed`, up to [`MAX_OUTPUT_BYTES`].
+//! - The clock is frozen at the run's start (`clock_ms`): `time.time()` and
+//!   `datetime.now()` return it throughout, and `sleep` returns at once.
 //! - Nothing survives the run: every `start` compiles and runs in a fresh
 //!   interpreter.
 
@@ -69,6 +71,7 @@ pub(crate) fn run(
     stubs: &str,
     limits: Limits,
     seed: u64,
+    clock_ms: u64,
 ) -> Result<WorkerMessage, Fatal> {
     let started = Instant::now();
     let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
@@ -94,7 +97,7 @@ pub(crate) fn run(
         Vec::new(),
         CompileOptions::default(),
     ) {
-        Ok(runner) => runner.with_os_policy(os_policy(seed)),
+        Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
         Err(exception) => return Ok(script.failed(&exception, true)),
     };
     let tracker = ResourceTracker::new(ResourceLimits {
@@ -150,12 +153,17 @@ pub(crate) fn run(
     }
 }
 
-/// The interpreter's clock, sleep and randomness for a run: no wall clock, no
-/// waiting, and `random` seeded by the host, so a replayed run takes the same
-/// path (ADR-008).
-fn os_policy(seed: u64) -> OsPolicy {
+/// The interpreter's clock, sleep and randomness for a run: the clock frozen
+/// at the run's start, no waiting, and `random` seeded by the host, so a
+/// replayed run takes the same path (ADR-008).
+fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
+    let unix_seconds = i64::try_from(clock_ms / 1000).unwrap_or(i64::MAX);
+    let microsecond = u32::try_from(clock_ms % 1000).unwrap_or(0) * 1000;
     OsPolicy {
-        datetime: DateTimeSource::CallHost,
+        datetime: DateTimeSource::Fixed {
+            unix_seconds,
+            microsecond,
+        },
         sleep: SleepMode::Zero,
         process_time: ProcessTime::Zero,
         random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
@@ -452,12 +460,6 @@ impl Modules {
             OsFunctionCall::ImportStubs(names) => {
                 ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
             }
-            OsFunctionCall::DateToday
-            | OsFunctionCall::DateTimeNow(_)
-            | OsFunctionCall::Time(_) => ExtFunctionResult::Error(MontyException::new(
-                ExcType::PermissionError,
-                Some("scripts cannot read the clock yet".into()),
-            )),
             other => {
                 let operation: &'static str = other.into();
                 ExtFunctionResult::Error(MontyException::new(

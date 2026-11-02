@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use callgate_proto::errors::ModelError;
 use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
@@ -67,6 +68,9 @@ pub struct RunRequest {
     /// Seed for the interpreter's randomness, so a replayed run takes the
     /// same path.
     pub seed: u64,
+    /// The run's start, Unix milliseconds (ADR-008). The script's clock is
+    /// frozen at it; a replay passes the original run's.
+    pub clock_ms: u64,
 }
 
 /// The default limits (runtime.md, "Limits"): 256 MiB of interpreter
@@ -79,8 +83,14 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 };
 
 impl RunRequest {
-    /// A run of `code`, with no tools, the default limits and seed 0.
+    /// A run of `code`, with no tools, the default limits, seed 0 and the
+    /// clock at now.
     pub fn new(run_id: impl Into<String>, language: Language, code: impl Into<String>) -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
         Self {
             run_id: run_id.into(),
             language,
@@ -89,6 +99,7 @@ impl RunRequest {
             names: BTreeMap::new(),
             limits: DEFAULT_LIMITS,
             seed: 0,
+            clock_ms: now,
         }
     }
 
@@ -116,6 +127,13 @@ impl RunRequest {
     #[must_use]
     pub fn seed(mut self, seed: u64) -> Self {
         self.seed = seed;
+        self
+    }
+
+    /// The run's start, Unix milliseconds: the script's frozen clock.
+    #[must_use]
+    pub fn clock_ms(mut self, clock_ms: u64) -> Self {
+        self.clock_ms = clock_ms;
         self
     }
 }

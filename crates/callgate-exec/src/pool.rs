@@ -421,6 +421,7 @@ impl Run<'_> {
             stubs: request.stubs.clone(),
             limits: request.limits,
             seed: request.seed,
+            clock_ms: request.clock_ms,
         };
         // Wall time counts everything, the tool calls included (EXE-003);
         // only waiting for an approval will not (Phase 2 suspends the run).
@@ -691,6 +692,30 @@ mod tests {
                     Position { line: 4, column: 5 }
                 ),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exe_002_the_clock_is_frozen_at_the_runs_start() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let code = "import time\nfrom datetime import datetime, timezone\n\
+                    t = time.time()\ntime.sleep(3)\n\
+                    [t, time.time(), datetime.now(timezone.utc).isoformat()]";
+        let request = RunRequest::new("run-1", Language::Python, code).clock_ms(1_793_606_400_250);
+        let started = Instant::now();
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(started.elapsed() < Duration::from_secs(2), "sleep waited");
+        let RunOutcome::Done { value, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            value,
+            json!([
+                1_793_606_400.25,
+                1_793_606_400.25,
+                "2026-11-02T08:00:00.250000+00:00"
+            ])
         );
     }
 

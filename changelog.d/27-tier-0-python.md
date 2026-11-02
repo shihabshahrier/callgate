@@ -4,7 +4,8 @@
   pool of pre-warmed `callgate-worker` processes behind the `Executor` trait. Each server
   in a run's stubs is a module the script calls with keyword arguments (also as
   `tools.<server>`); every call goes to the host, and a worker is replaced after 50 runs,
-  a limit, a crash or a protocol error.
+  a limit, a crash or a protocol error. The script's clock is frozen at the run's start,
+  `sleep` returns at once and `random` is seeded by the host, so a run replays exactly.
 - `callgate-worker probe <name> [port]` confines itself as a worker does, attempts one
   forbidden operation (`connect`, `read_ssh`, `parent_env`, `write_outside`, `fork`,
   `ptrace`, `exec`, `inherited_fd`) and prints only `blocked` or `allowed` and the errno.

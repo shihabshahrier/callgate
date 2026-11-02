@@ -92,13 +92,14 @@ fn serve() -> Result<(), Fatal> {
             stubs,
             limits,
             seed,
+            clock_ms,
             ..
         } = message
         else {
             unreachable!("check_start accepts only `start`");
         };
         let outcome = match language {
-            Language::Python => script::run(&code, &stubs, limits, seed)?,
+            Language::Python => script::run(&code, &stubs, limits, seed, clock_ms)?,
             Language::Javascript => {
                 return Err(Fatal::Protocol(
                     "this worker runs only Python (it did not offer javascript)".into(),

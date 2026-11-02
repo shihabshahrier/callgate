@@ -127,6 +127,9 @@ pub enum HostMessage {
         limits: Limits,
         /// Seed for any randomness the interpreter needs, so runs replay.
         seed: u64,
+        /// The run's clock, frozen for the whole run: Unix milliseconds of
+        /// the run's start (ADR-008), so runs replay.
+        clock_ms: u64,
     },
     /// The outcome of the tool call with this sequence number.
     Result {
@@ -541,6 +544,7 @@ mod wire {
             stubs: String,
             limits: Limits,
             seed: u64,
+            clock_ms: u64,
         },
         Result {
             seq: u64,
@@ -570,6 +574,7 @@ mod wire {
                     stubs,
                     limits,
                     seed,
+                    clock_ms,
                 } => Self::Start {
                     protocol,
                     run_id,
@@ -578,6 +583,7 @@ mod wire {
                     stubs,
                     limits,
                     seed,
+                    clock_ms,
                 },
                 HostMessage::Result { seq, outcome } => Self::Result { seq, outcome },
                 HostMessage::SnapshotRequest {} => Self::SnapshotRequest,
