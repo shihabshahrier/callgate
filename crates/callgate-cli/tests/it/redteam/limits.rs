@@ -520,11 +520,14 @@ async fn exe_003_message_size_refuses_an_oversized_call() {
 async fn exe_003_limits_cannot_be_caught() {
     // A tripped limit is final, whatever the script catches: `Exception` or
     // `BaseException`, around the whole work or around each call.
+    // Recursion is left out: Monty makes `RecursionError` catchable, as
+    // CPython does, and a caught one stays bounded by time and memory
+    // (`exe_003_caught_recursion_stays_bounded`). Restore it here when
+    // Monty can make it final (#126).
     let wrap = |body: &str, class: &str| {
         format!("try:\n{body}except {class}:\n    pass\nprint('survived')\n")
     };
     let memory = "    x = 'a' * (512 * 1024 * 1024)\n";
-    let recursion = "    def f(n):\n        return f(n + 1)\n    f(0)\n";
     let each_call = |class: &str| {
         format!(
             "for i in range(101):\n    try:\n        svc.ping()\n    except {class}:\n        pass\nprint('survived')\n"
@@ -535,14 +538,6 @@ async fn exe_003_limits_cannot_be_caught() {
             "memory_mb = 64",
             "memory",
             [wrap(memory, "Exception"), wrap(memory, "BaseException")],
-        ),
-        (
-            "recursion = 100",
-            "recursion",
-            [
-                wrap(recursion, "Exception"),
-                wrap(recursion, "BaseException"),
-            ],
         ),
         (
             "wall_ms = 60000",
@@ -563,6 +558,54 @@ async fn exe_003_limits_cannot_be_caught() {
         if limit == "tool_calls" {
             assert_eq!(setup.calls_to("ping"), 200, "100 calls per run, 2 runs");
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_caught_recursion_stays_bounded() {
+    // Monty makes `RecursionError` catchable, as CPython does (#126). A
+    // script that catches it in a loop and recurses again still ends, as
+    // `limit_exceeded` on wall time or (Linux) CPU time, within the limit.
+    // Had the error not been caught, the run would end on `recursion`.
+    let mut cases = vec![(
+        "recursion = 100, wall_ms = 1000, cpu_ms = 60000",
+        "wall_time",
+        Duration::from_millis(2000),
+    )];
+    if cfg!(target_os = "linux") {
+        cases.push((
+            "recursion = 100, cpu_ms = 1000, wall_ms = 60000",
+            "cpu_time",
+            Duration::from_secs(3),
+        ));
+    }
+    for (limits, limit, within) in cases {
+        let setup = Setup::new(limits, 100);
+        let session = setup.serve().await;
+        session.good("print('warm')", "warm").await;
+        let mut ran = Vec::new();
+        for class in ["RecursionError", "Exception", "BaseException"] {
+            let code = format!(
+                "def f(n):\n    return f(n + 1)\n\nwhile True:\n    try:\n        f(0)\n    except {class}:\n        pass\n"
+            );
+            ran.push((class, session.violate(&code).await));
+            session.good("print('after')", "after").await;
+        }
+        session.stop().await;
+
+        for (class, run) in &ran {
+            assert!(
+                run.took < within,
+                "{limits}, except {class}: the run took {:?}",
+                run.took
+            );
+        }
+        assert_eq!(
+            limits_recorded(setup.dir.path()).await,
+            [limit; 3],
+            "with {limits}, a caught recursion loop must end on {limit}; `recursion` means \
+             the error was not caught (if #126 shipped, update this test)"
+        );
     }
 }
 
