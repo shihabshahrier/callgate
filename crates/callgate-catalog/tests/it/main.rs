@@ -2,3 +2,4 @@
 
 mod normalize;
 mod search;
+mod stubs;

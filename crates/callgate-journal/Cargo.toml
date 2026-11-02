@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 callgate-gate.workspace = true
+# Who made a call, for calls refused before the gate.
+callgate-policy.workspace = true
 hmac.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -20,7 +22,6 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-callgate-policy.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

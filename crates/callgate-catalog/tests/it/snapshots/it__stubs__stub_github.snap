@@ -1,0 +1,1144 @@
+---
+source: crates/callgate-catalog/tests/it/stubs.rs
+expression: stub
+---
+# server: github · 17 tools
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class RunOperation(TypedDict):
+    message: str
+    run_id: int
+    status: str
+    status_code: int
+
+
+class ActionsRunTriggerResultDispatch(TypedDict):
+    inputs: dict[str, Any] | None
+    message: str
+    ref: str
+    status: str
+    status_code: int
+    workflow_id: str
+    workflow_type: Literal["workflow_file", "workflow_id"]
+
+
+class ActionsRunTriggerResult(TypedDict):
+    cancel: NotRequired[RunOperation]
+    delete_logs: NotRequired[RunOperation]
+    dispatch: NotRequired[ActionsRunTriggerResultDispatch | None]
+    method: Literal["run_workflow", "rerun_workflow_run", "rerun_failed_jobs", "cancel_workflow_run", "delete_workflow_run_logs"]
+    rerun: NotRequired[RunOperation]
+    rerun_failed: NotRequired[RunOperation]
+
+
+class AddIssueCommentResult(TypedDict):
+    html_url: str
+    id: str
+
+
+class AddIssueCommentResult2(TypedDict):
+    id: str
+
+
+class AddIssueCommentResult3Comment(TypedDict):
+    html_url: str
+    id: str
+
+
+class AddIssueCommentResult3Reaction(TypedDict):
+    id: str
+
+
+class AddIssueCommentResult3(TypedDict):
+    comment: AddIssueCommentResult3Comment
+    reaction: AddIssueCommentResult3Reaction
+
+
+class CreateIssueResult(TypedDict):
+    id: str
+    url: str
+
+
+class CreateOrUpdateFileResultCommitAuthor(TypedDict):
+    date: NotRequired[str]
+    email: NotRequired[str]
+    name: NotRequired[str]
+
+
+class CreateOrUpdateFileResultCommit(TypedDict):
+    author: NotRequired[CreateOrUpdateFileResultCommitAuthor | None]
+    html_url: NotRequired[str]
+    message: NotRequired[str]
+    sha: str
+
+
+class CreateOrUpdateFileResultContent(TypedDict):
+    html_url: str
+    name: str
+    path: str
+    sha: str
+    size: NotRequired[int]
+
+
+class CreateOrUpdateFileResult(TypedDict):
+    commit: NotRequired[CreateOrUpdateFileResultCommit | None]
+    content: NotRequired[CreateOrUpdateFileResultContent | None]
+
+
+class CreatePullRequestResult(TypedDict):
+    html_url: NotRequired[str]
+    id: str
+
+
+class CreatePullRequestResult2(TypedDict):
+    reason: str
+    status: Literal["awaiting_user_submission"]
+
+
+class CreatePullRequestReviewResult(TypedDict):
+    message: str
+
+
+class CreateRepositoryRulesetRulesItem(TypedDict):
+    parameters: NotRequired[dict[str, Any]]
+    type: str
+
+
+class CreateRepositoryRulesetBypassActorsItem(TypedDict):
+    actor_id: NotRequired[float]
+    actor_type: Literal["Integration", "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey", "User", "EnterpriseOwner", "EnterpriseRole"]
+    bypass_mode: Literal["always", "pull_request", "exempt"]
+
+
+class CreateRepositoryRulesetResultBypassActorsItem(TypedDict):
+    actor_id: NotRequired[int]
+    actor_type: str
+    bypass_mode: str
+
+
+class IdCondition(TypedDict):
+    organization_ids: NotRequired[list[int]]
+    repository_ids: NotRequired[list[int]]
+
+
+class NameCondition(TypedDict):
+    exclude: list[str] | None
+    include: list[str] | None
+    protected: NotRequired[bool]
+
+
+class PropertyConditionExcludeItem(TypedDict):
+    name: str
+    property_values: list[str] | None
+    source: NotRequired[str]
+
+
+class PropertyConditionIncludeItem(TypedDict):
+    name: str
+    property_values: list[str] | None
+    source: NotRequired[str]
+
+
+class PropertyCondition(TypedDict):
+    exclude: list[PropertyConditionExcludeItem] | None
+    include: list[PropertyConditionIncludeItem] | None
+
+
+class CreateRepositoryRulesetResultConditions(TypedDict):
+    organization_id: NotRequired[IdCondition]
+    organization_name: NotRequired[NameCondition]
+    organization_property: NotRequired[PropertyCondition]
+    ref_name: NotRequired[NameCondition]
+    repository_id: NotRequired[IdCondition]
+    repository_name: NotRequired[NameCondition]
+    repository_property: NotRequired[PropertyCondition]
+
+
+class Rule(TypedDict):
+    parameters: NotRequired[dict[str, Any]]
+    ruleset_id: NotRequired[int]
+    ruleset_source: NotRequired[str]
+    ruleset_source_type: NotRequired[str]
+    type: str
+
+
+class CreateRepositoryRulesetResult(TypedDict):
+    bypass_actors: NotRequired[list[CreateRepositoryRulesetResultBypassActorsItem]]
+    conditions: NotRequired[CreateRepositoryRulesetResultConditions]
+    created_at: NotRequired[str]
+    current_user_can_bypass: NotRequired[str]
+    enforcement: Literal["", "disabled", "active", "evaluate"]
+    id: NotRequired[int]
+    name: str
+    rules: NotRequired[list[Rule]]
+    source: str
+    source_type: NotRequired[Literal["Repository", "Organization", "Enterprise"]]
+    target: NotRequired[Literal["branch", "tag", "push", "repository"]]
+    updated_at: NotRequired[str]
+
+
+class GetFileContentsResultItem(TypedDict):
+    download_url: NotRequired[str | None]
+    git_url: NotRequired[str | None]
+    html_url: NotRequired[str | None]
+    name: NotRequired[str | None]
+    path: NotRequired[str | None]
+    sha: NotRequired[str | None]
+    size: NotRequired[int | None]
+    submodule_git_url: NotRequired[str | None]
+    target: NotRequired[str | None]
+    type: NotRequired[str | None]
+    url: NotRequired[str | None]
+
+
+class GetFileContentsResultContentItem(TypedDict):
+    text: str
+    type: Literal["text"]
+
+
+class GetFileContentsResultContentItem2Resource(TypedDict):
+    blob: NotRequired[str | None]
+    mimeType: NotRequired[str]
+    text: NotRequired[str | None]
+    uri: str
+
+
+class GetFileContentsResultContentItem2(TypedDict):
+    resource: GetFileContentsResultContentItem2Resource
+    type: Literal["resource"]
+
+
+class GetFileContentsResultContentItem3(TypedDict):
+    name: str
+    size: NotRequired[int | None]
+    title: NotRequired[str]
+    type: Literal["resource_link"]
+    uri: str
+
+
+class GetFileContentsResult(TypedDict):
+    content: list[GetFileContentsResultContentItem | GetFileContentsResultContentItem2 | GetFileContentsResultContentItem3]
+
+
+class GetMeResultDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class GetMeResult(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[GetMeResultDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class GetRepositoryTreeResultTreeItem(TypedDict):
+    mode: Literal["100644", "100755", "040000", "160000", "120000", ""]
+    path: str
+    sha: str
+    size: NotRequired[int]
+    type: Literal["blob", "tree", "commit", ""]
+
+
+class GetRepositoryTreeResult(TypedDict):
+    count: int
+    owner: str
+    recursive: bool
+    repo: str
+    sha: str
+    tree: list[GetRepositoryTreeResultTreeItem] | None
+    tree_sha: str
+    truncated: bool
+
+
+IssueReadResultCommentsItemReactions = TypedDict("IssueReadResultCommentsItemReactions", {"+1": int, "-1": int, "confused": int, "eyes": int, "heart": int, "hooray": int, "laugh": int, "rocket": int, "total_count": int})
+
+
+class IssueReadResultCommentsItemUser(TypedDict):
+    id: NotRequired[int]
+    login: str
+
+
+class IssueReadResultCommentsItem(TypedDict):
+    author_association: NotRequired[str]
+    body: NotRequired[str]
+    created_at: NotRequired[str]
+    html_url: str
+    id: int
+    reactions: NotRequired[IssueReadResultCommentsItemReactions | None]
+    updated_at: NotRequired[str]
+    user: NotRequired[IssueReadResultCommentsItemUser | None]
+
+
+class IssueReadResultIssueClosedByPullRequestsReferencesItem(TypedDict):
+    number: int
+    repository: NotRequired[str]
+    state: str
+    title: str
+    url: str
+
+
+class IssueReadResultIssueClosedByPullRequests(TypedDict):
+    references: list[IssueReadResultIssueClosedByPullRequestsReferencesItem] | None
+    total_count: int
+
+
+class IssueReadResultIssueFieldValuesItem(TypedDict):
+    field: str
+    value: NotRequired[str]
+    values: NotRequired[list[str] | None]
+
+
+class IssueReadResultIssueParent(TypedDict):
+    number: int
+    repository: NotRequired[str]
+    state: str
+    title: str
+    url: str
+
+
+IssueReadResultIssueReactions = TypedDict("IssueReadResultIssueReactions", {"+1": int, "-1": int, "confused": int, "eyes": int, "heart": int, "hooray": int, "laugh": int, "rocket": int, "total_count": int})
+
+
+class IssueReadResultIssueSubIssuesSummary(TypedDict):
+    completed: int
+    percent_completed: int
+    total: int
+
+
+class IssueReadResultIssueUser(TypedDict):
+    id: NotRequired[int]
+    login: str
+
+
+class IssueReadResultIssue(TypedDict):
+    assignees: list[str] | None
+    author_association: NotRequired[str]
+    body: NotRequired[str]
+    closed_at: NotRequired[str]
+    closed_by: NotRequired[str]
+    closed_by_pull_requests: NotRequired[IssueReadResultIssueClosedByPullRequests | None]
+    comments: NotRequired[int]
+    created_at: NotRequired[str]
+    draft: NotRequired[bool]
+    field_values: NotRequired[list[IssueReadResultIssueFieldValuesItem] | None]
+    has_children: NotRequired[bool | None]
+    has_parent: NotRequired[bool | None]
+    html_url: NotRequired[str]
+    issue_type: NotRequired[str]
+    labels: NotRequired[list[str] | None]
+    locked: NotRequired[bool]
+    milestone: NotRequired[str]
+    number: int
+    parent: NotRequired[IssueReadResultIssueParent | None]
+    reactions: NotRequired[IssueReadResultIssueReactions | None]
+    state: Literal["", "open", "closed"]
+    state_reason: NotRequired[Literal["completed", "not_planned", "reopened", "duplicate"]]
+    sub_issues_summary: NotRequired[IssueReadResultIssueSubIssuesSummary | None]
+    title: str
+    updated_at: NotRequired[str]
+    user: NotRequired[IssueReadResultIssueUser | None]
+
+
+class IssueReadResultLabelsItem(TypedDict):
+    color: str
+    description: str
+    id: str
+    name: str
+
+
+class IssueReadResultParent(TypedDict):
+    number: int
+    repository: str
+    state: Literal["", "OPEN", "CLOSED"]
+    title: str
+    url: str
+
+
+class IssueReadResultSubIssuesItemFieldValuesItem(TypedDict):
+    data_type: Literal["text", "number", "date", "single_select"]
+    issue_field_id: int
+    value: str | float | bool | None
+
+
+class IssueReadResultSubIssuesItemSubIssuesSummary(TypedDict):
+    completed: int
+    percent_completed: int
+    total: int
+
+
+class IssueReadResultSubIssuesItemUser(TypedDict):
+    id: NotRequired[int]
+    login: str
+
+
+class IssueReadResultSubIssuesItem(TypedDict):
+    assignees: list[str] | None
+    body: NotRequired[str | None]
+    closed_at: NotRequired[str]
+    comments: NotRequired[int | None]
+    created_at: NotRequired[str]
+    field_values: NotRequired[list[IssueReadResultSubIssuesItemFieldValuesItem | None] | None]
+    html_url: NotRequired[str | None]
+    id: NotRequired[int | None]
+    issue_type: NotRequired[str]
+    labels: NotRequired[list[str] | None]
+    milestone: NotRequired[str]
+    number: NotRequired[int | None]
+    state: NotRequired[Literal["open", "closed"]]
+    state_reason: NotRequired[Literal["completed", "not_planned", "reopened", "duplicate"]]
+    sub_issues_summary: NotRequired[IssueReadResultSubIssuesItemSubIssuesSummary | None]
+    title: NotRequired[str | None]
+    updated_at: NotRequired[str]
+    user: NotRequired[IssueReadResultSubIssuesItemUser | None]
+
+
+class IssueReadResult(TypedDict):
+    comments: NotRequired[list[IssueReadResultCommentsItem] | None]
+    issue: NotRequired[IssueReadResultIssue | None]
+    labels: NotRequired[list[IssueReadResultLabelsItem] | None]
+    method: Literal["get", "get_comments", "get_sub_issues", "get_parent", "get_labels"]
+    parent: NotRequired[IssueReadResultParent | None]
+    sub_issues: NotRequired[list[IssueReadResultSubIssuesItem | None] | None]
+    totalCount: NotRequired[int | None]
+
+
+class IssueWriteIssueFieldsItem(TypedDict):
+    delete: NotRequired[bool]
+    field_name: str
+    field_option_name: NotRequired[str]
+    value: NotRequired[str | float | bool]
+
+
+class IssueWriteResultIssue(TypedDict):
+    id: str
+    url: str
+
+
+class IssueWriteResult(TypedDict):
+    issue: NotRequired[IssueWriteResultIssue | None]
+    method: NotRequired[Literal["create", "update"]]
+    reason: NotRequired[str]
+    status: NotRequired[Literal["awaiting_user_submission"]]
+
+
+class LabelWriteResult(TypedDict):
+    message: str
+    method: Literal["create", "update", "delete"]
+
+
+class ListBranchesResultItem(TypedDict):
+    name: str
+    protected: bool
+    sha: str
+
+
+class ListCommitsResultItemAuthorDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class ListCommitsResultItemAuthor(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[ListCommitsResultItemAuthorDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class ListCommitsResultItemCommitAuthor(TypedDict):
+    date: NotRequired[str]
+    email: NotRequired[str]
+    name: NotRequired[str]
+
+
+class ListCommitsResultItemCommitCommitter(TypedDict):
+    date: NotRequired[str]
+    email: NotRequired[str]
+    name: NotRequired[str]
+
+
+class ListCommitsResultItemCommit(TypedDict):
+    author: NotRequired[ListCommitsResultItemCommitAuthor | None]
+    committer: NotRequired[ListCommitsResultItemCommitCommitter | None]
+    message: str
+
+
+class ListCommitsResultItemCommitterDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class ListCommitsResultItemCommitter(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[ListCommitsResultItemCommitterDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class ListCommitsResultItem(TypedDict):
+    author: NotRequired[ListCommitsResultItemAuthor | None]
+    commit: NotRequired[ListCommitsResultItemCommit | None]
+    committer: NotRequired[ListCommitsResultItemCommitter | None]
+    html_url: NotRequired[str | None]
+    sha: NotRequired[str | None]
+
+
+class ListIssuesFieldFiltersItem(TypedDict):
+    field_name: str
+    value: str
+
+
+class ListIssuesResultIssuesItemFieldValuesItem(TypedDict):
+    field: str
+    value: NotRequired[str]
+    values: NotRequired[list[str] | None]
+
+
+class ListIssuesResultIssuesItemUserDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class ListIssuesResultIssuesItemUser(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[ListIssuesResultIssuesItemUserDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class ListIssuesResultIssuesItem(TypedDict):
+    assignees: NotRequired[list[str] | None]
+    body: NotRequired[str | None]
+    comments: NotRequired[int | None]
+    created_at: NotRequired[str | None]
+    field_values: NotRequired[list[ListIssuesResultIssuesItemFieldValuesItem] | None]
+    labels: NotRequired[list[str] | None]
+    number: NotRequired[int | None]
+    state: NotRequired[str | None]
+    title: NotRequired[str | None]
+    updated_at: NotRequired[str | None]
+    user: NotRequired[ListIssuesResultIssuesItemUser | None]
+
+
+class ListIssuesResultPageInfo(TypedDict):
+    endCursor: NotRequired[str]
+    hasNextPage: bool
+    hasPreviousPage: bool
+    startCursor: NotRequired[str]
+
+
+class ListIssuesResult(TypedDict):
+    issues: list[ListIssuesResultIssuesItem] | None
+    pageInfo: ListIssuesResultPageInfo
+    totalCount: int
+
+
+class ListPullRequestsResultItemBaseRepo(TypedDict):
+    description: NotRequired[str]
+    full_name: str
+
+
+class ListPullRequestsResultItemBase(TypedDict):
+    ref: str
+    repo: NotRequired[ListPullRequestsResultItemBaseRepo | None]
+    sha: str
+
+
+class ListPullRequestsResultItemHeadRepo(TypedDict):
+    description: NotRequired[str]
+    full_name: str
+
+
+class ListPullRequestsResultItemHead(TypedDict):
+    ref: str
+    repo: NotRequired[ListPullRequestsResultItemHeadRepo | None]
+    sha: str
+
+
+class ListPullRequestsResultItemUserDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class ListPullRequestsResultItemUser(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[ListPullRequestsResultItemUserDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class ListPullRequestsResultItem(TypedDict):
+    additions: NotRequired[int | None]
+    assignees: NotRequired[list[str] | None]
+    base: NotRequired[ListPullRequestsResultItemBase | None]
+    body: NotRequired[str | None]
+    changed_files: NotRequired[int | None]
+    closed_at: NotRequired[str | None]
+    comments: NotRequired[int | None]
+    commits: NotRequired[int | None]
+    created_at: NotRequired[str | None]
+    deletions: NotRequired[int | None]
+    draft: NotRequired[bool | None]
+    head: NotRequired[ListPullRequestsResultItemHead | None]
+    html_url: NotRequired[str | None]
+    labels: NotRequired[list[str] | None]
+    mergeable_state: NotRequired[str | None]
+    merged: NotRequired[bool | None]
+    merged_at: NotRequired[str | None]
+    merged_by: NotRequired[str | None]
+    milestone: NotRequired[str | None]
+    number: NotRequired[int | None]
+    requested_reviewers: NotRequired[list[str] | None]
+    state: NotRequired[str | None]
+    title: NotRequired[str | None]
+    updated_at: NotRequired[str | None]
+    user: NotRequired[ListPullRequestsResultItemUser | None]
+
+
+def actions_run_trigger(
+    *,
+    method: Literal["run_workflow", "rerun_workflow_run", "rerun_failed_jobs", "cancel_workflow_run", "delete_workflow_run_logs"],
+    owner: str,
+    repo: str,
+    inputs: dict[str, Any] | None = None,
+    ref: str | None = None,
+    run_id: float | None = None,
+    workflow_id: str | None = None,
+) -> ActionsRunTriggerResult:
+    """Trigger GitHub Actions workflow operations, including running, re-running, cancelling workflow runs, and deleting workflow run logs.
+
+    Calls `github.actions_run_trigger`.
+
+    Parameters:
+        method: The method to execute
+        owner: Repository owner
+        repo: Repository name
+        inputs: Inputs the workflow accepts. Only used for 'run_workflow' method.
+        ref: The git reference for the workflow. The reference can be a branch or tag name. Required for 'run_workflow' method.
+        run_id: The ID of the workflow run. Required for all methods except 'run_workflow'.
+        workflow_id: The workflow ID (numeric) or workflow file name (e.g., main.yml, ci.yaml). Required for 'run_workflow' method.
+    """
+    ...
+
+
+def add_issue_comment(
+    *,
+    owner: str,
+    repo: str,
+    issue_number: float,
+    body: str | None = None,
+    comment_id: int | None = None,
+    reaction: Literal["+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes"] | None = None,
+) -> AddIssueCommentResult | AddIssueCommentResult2 | AddIssueCommentResult3 | None:
+    """Add a comment and/or reaction to a specific issue or issue comment in a GitHub repository. Use this tool with pull requests as well (in this case pass pull request number as issue_number), but only if user is not asking specifically to add or react to review comments. At least one of body or reaction is required.
+
+    Calls `github.add_issue_comment`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        issue_number: Issue or pull request number to comment on or react to.
+        body: Comment content. Required unless reaction is provided.
+        comment_id: The numeric ID of the issue or pull request comment to react to. Use this for reactions to comments; omit it to react to the issue or pull request itself. Cannot be combined with body.
+        reaction: Emoji reaction to add. Required unless body is provided.
+    """
+    ...
+
+
+def create_issue(
+    *,
+    owner: str,
+    repo: str,
+    title: str,
+    body: str | None = None,
+    parent_issue_number: float | None = None,
+    parent_owner: str | None = None,
+    parent_repo: str | None = None,
+) -> CreateIssueResult | None:
+    """Create a new issue in a GitHub repository with a title and optional body.
+
+    Calls `github.create_issue`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        title: Issue title
+        body: Issue body content (optional)
+        parent_issue_number: Issue number of the parent issue. The new issue is created and attached to this parent in the same operation.
+        parent_owner: Repository owner of the parent issue. Must be provided with parent_repo. Omit both to use owner and repo. Only used when parent_issue_number is provided.
+        parent_repo: Repository name of the parent issue. Must be provided with parent_owner. Omit both to use owner and repo. Only used when parent_issue_number is provided.
+    """
+    ...
+
+
+def create_or_update_file(
+    *,
+    owner: str,
+    repo: str,
+    path: str,
+    content: str,
+    message: str,
+    branch: str,
+    allow_symlink_write: bool = False,
+    sha: str | None = None,
+) -> CreateOrUpdateFileResult | None:
+    """Create or update a single file in a GitHub repository.
+    If updating, you should provide the SHA of the file you want to update. Use this tool to create or update a file in a GitHub repository remotely; do not use it for local file operations.
+
+    Calls `github.create_or_update_file`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        path: Path where to create/update the file
+        content: Content of the file, exactly as it should appear once written. Do not base64-encode it; this server does that before calling the REST API.
+        message: Commit message
+        branch: Branch to create/update the file in
+        allow_symlink_write: Set true to update a symbolic link itself; content must be its new target path.
+        sha: The blob SHA of the file being replaced. Required if the file already exists. Retrieve it with get_file_contents using the same owner, repo, and path, with ref set to this tool's branch value.
+    """
+    ...
+
+
+def create_pull_request(
+    *,
+    owner: str,
+    repo: str,
+    title: str,
+    head: str,
+    base: str,
+    body: str | None = None,
+    draft: bool | None = None,
+    maintainer_can_modify: bool | None = None,
+    reviewers: list[str] | None = None,
+) -> CreatePullRequestResult | CreatePullRequestResult2:
+    """Create a new pull request in a GitHub repository.
+
+    Calls `github.create_pull_request`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        title: PR title
+        head: Branch containing changes
+        base: Branch to merge into
+        body: PR description
+        draft: Create as draft PR
+        maintainer_can_modify: Allow maintainer edits
+        reviewers: GitHub usernames or ORG/team-slug team reviewers to request reviews from
+    """
+    ...
+
+
+def create_pull_request_review(
+    *,
+    owner: str,
+    repo: str,
+    pullNumber: float,
+    body: str | None = None,
+    commitID: str | None = None,
+    event: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] | None = None,
+) -> CreatePullRequestReviewResult | None:
+    """Create a review on a pull request. If event is provided, the review is submitted immediately; otherwise a pending review is created.
+
+    Calls `github.create_pull_request_review`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        pullNumber: The pull request number
+        body: The review body text (optional)
+        commitID: The SHA of the commit to review (optional, defaults to latest)
+        event: The review action to perform. If omitted, creates a pending review.
+    """
+    ...
+
+
+def create_repository_ruleset(
+    *,
+    level: Literal["repository", "organization", "enterprise"],
+    name: str,
+    enforcement: Literal["disabled", "active", "evaluate"],
+    rules: list[CreateRepositoryRulesetRulesItem],
+    bypass_actors: list[CreateRepositoryRulesetBypassActorsItem] | None = None,
+    conditions: dict[str, Any] | None = None,
+    enterprise: str | None = None,
+    org: str | None = None,
+    owner: str | None = None,
+    repo: str | None = None,
+    target: Literal["branch", "tag", "push", "repository"] | None = None,
+) -> CreateRepositoryRulesetResult:
+    """Create a new ruleset at the repository, organization, or enterprise level
+
+    Calls `github.create_repository_ruleset`.
+
+    Parameters:
+        level: The level at which the ruleset is configured:
+    - 'repository': A ruleset on a single repository (requires 'owner' and 'repo').
+    - 'organization': A ruleset covering repositories in an organization (req…
+        name: The name of the ruleset
+        enforcement: The enforcement level of the ruleset. 'evaluate' allows admins to test rules before enforcing them
+        rules: An array of rules within the ruleset. Each rule is an object with a 'type' (e.g. 'creation', 'deletion', 'non_fast_forward', 'required_signatures', 'pull_request', 'required_status_checks') and, for …
+        bypass_actors: The actors that can bypass the rules in this ruleset
+        conditions: Conditions for when this ruleset applies, e.g. {\"ref_name\": {\"include\": [\"refs/heads/main\"], \"exclude\": []}}
+        enterprise: Enterprise slug. Required when level is 'enterprise'.
+        org: Organization name. Required when level is 'organization'.
+        owner: Repository owner. Required when level is 'repository'.
+        repo: Repository name. Required when level is 'repository'.
+        target: The target of the ruleset. Defaults to 'branch'. 'repository' is only valid for 'organization' and 'enterprise' level rulesets.
+    """
+    ...
+
+
+def get_file_contents(
+    *,
+    owner: str,
+    repo: str,
+    fields: list[Literal["type", "name", "path", "size", "sha", "url", "git_url", "html_url", "download_url"]] | None = None,
+    path: str = "/",
+    ref: str | None = None,
+    sha: str | None = None,
+) -> list[GetFileContentsResultItem | None] | GetFileContentsResult | None:
+    """Get the contents of a file or directory from a GitHub repository
+
+    Calls `github.get_file_contents`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        fields: Subset of fields to return for each entry when the path is a directory. If omitted, all fields are returned. Ignored when the path is a single file. Use this to reduce response size when listing dire…
+        path: Path to file/directory
+        ref: Accepts optional git refs such as `refs/tags/{tag}`, `refs/heads/{branch}` or `refs/pull/{pr_number}/head`
+        sha: Accepts optional commit SHA. If specified, it will be used instead of ref
+    """
+    ...
+
+
+def get_me() -> GetMeResult:
+    """Get details of the authenticated GitHub user. Use this when a request is about the user's own profile for GitHub. Or when information is missing to build other tool calls.
+
+    Calls `github.get_me`.
+    """
+    ...
+
+
+def get_repository_tree(
+    *,
+    owner: str,
+    repo: str,
+    path_filter: str | None = None,
+    recursive: bool = False,
+    tree_sha: str | None = None,
+) -> GetRepositoryTreeResult:
+    """Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA
+
+    Calls `github.get_repository_tree`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        path_filter: Optional path prefix to filter the tree results (e.g., 'src/' to only show files in the src directory)
+        recursive: Setting this parameter to true returns the objects or subtrees referenced by the tree. Default is false
+        tree_sha: The SHA1 value or ref (branch or tag) name of the tree. Defaults to the repository's default branch
+    """
+    ...
+
+
+def issue_read(
+    *,
+    method: Literal["get", "get_comments", "get_sub_issues", "get_parent", "get_labels"],
+    owner: str,
+    repo: str,
+    issue_number: float,
+    page: float | None = None,
+    perPage: float | None = None,
+) -> IssueReadResult:
+    """Get information about a specific issue in a GitHub repository.
+
+    Calls `github.issue_read`.
+
+    Parameters:
+        method: The read operation to perform on a single issue.
+    Options are:
+    1. get - Get issue details. Also returns best-effort hierarchy flags (`has_parent`, `has_children`); `parent` and `sub_issues_summary` ar…
+        owner: The owner of the repository
+        repo: The name of the repository
+        issue_number: The number of the issue
+        page: Page number for pagination (min 1)
+        perPage: Results per page for pagination (min 1, max 100)
+    """
+    ...
+
+
+def issue_write(
+    *,
+    method: Literal["create", "update"],
+    owner: str,
+    repo: str,
+    assignees: list[str] | None = None,
+    body: str | None = None,
+    duplicate_of: float | None = None,
+    issue_fields: list[IssueWriteIssueFieldsItem] | None = None,
+    issue_number: float | None = None,
+    labels: list[str] | None = None,
+    milestone: float | None = None,
+    parent_issue_number: float | None = None,
+    parent_owner: str | None = None,
+    parent_repo: str | None = None,
+    state: Literal["open", "closed"] | None = None,
+    state_reason: Literal["completed", "not_planned", "duplicate"] | None = None,
+    title: str | None = None,
+    type: str | None = None,
+) -> IssueWriteResult:
+    """Create a new or update an existing issue in a GitHub repository.
+
+    Calls `github.issue_write`.
+
+    Parameters:
+        method: Write operation to perform on a single issue.
+    Options are:
+    - 'create' - creates a new issue.
+    - 'update' - updates an existing issue.
+        owner: Repository owner
+        repo: Repository name
+        assignees: Usernames to assign to this issue
+        body: Issue body content
+        duplicate_of: Issue number that this issue is a duplicate of. Required when state_reason is 'duplicate'.
+        issue_fields: Issue field values to set or clear. Each item requires 'field_name' and exactly one of 'value', 'field_option_name', or 'delete: true'.
+        issue_number: Issue number to update
+        labels: Labels to apply to this issue
+        milestone: Milestone number
+        parent_issue_number: Issue number of the parent issue. Only used when method is 'create' and cannot be combined with issue_fields. The new issue is created and attached to this parent in the same operation.
+        parent_owner: Repository owner of the parent issue. Must be provided with parent_repo. Omit both to use owner and repo. Only used when method is 'create' and parent_issue_number is provided.
+        parent_repo: Repository name of the parent issue. Must be provided with parent_owner. Omit both to use owner and repo. Only used when method is 'create' and parent_issue_number is provided.
+        state: New state
+        state_reason: Reason for the state change. Ignored unless state is changed.
+        title: Issue title
+        type: Type of this issue. For updates, pass null to remove the current type. Only use if issue types are enabled for this repository. Use list_issue_types to get valid type values for this repository or it…
+    """
+    ...
+
+
+def label_write(
+    *,
+    method: Literal["create", "update", "delete"],
+    owner: str,
+    repo: str,
+    name: str,
+    color: str | None = None,
+    description: str | None = None,
+    new_name: str | None = None,
+) -> LabelWriteResult:
+    """Perform write operations on repository labels. To set labels on issues, use the 'update_issue' tool.
+
+    Calls `github.label_write`.
+
+    Parameters:
+        method: Operation to perform: 'create', 'update', or 'delete'
+        owner: Repository owner (username or organization name)
+        repo: Repository name
+        name: Label name - required for all operations
+        color: Label color as 6-character hex code without '#' prefix (e.g., 'f29513'). Required for 'create', optional for 'update'.
+        description: Label description text. Optional for 'create' and 'update'.
+        new_name: New name for the label (used only with 'update' method to rename)
+    """
+    ...
+
+
+def list_branches(
+    *,
+    owner: str,
+    repo: str,
+    page: float | None = None,
+    perPage: float | None = None,
+) -> list[ListBranchesResultItem] | None:
+    """List branches in a GitHub repository
+
+    Calls `github.list_branches`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        page: Page number for pagination (min 1)
+        perPage: Results per page for pagination (min 1, max 100)
+    """
+    ...
+
+
+def list_commits(
+    *,
+    owner: str,
+    repo: str,
+    author: str | None = None,
+    fields: list[Literal["sha", "html_url", "commit", "author", "committer"]] | None = None,
+    page: float | None = None,
+    path: str | None = None,
+    perPage: float | None = None,
+    sha: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> list[ListCommitsResultItem] | None:
+    """Get list of commits of a branch in a GitHub repository. Returns at least 30 results per page by default, but can return more if specified using the perPage parameter (up to 100).
+
+    Calls `github.list_commits`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        author: Author username or email address to filter commits by
+        fields: Subset of fields to return for each commit. If omitted, all fields are returned. Use this to reduce response size when you only need specific fields, e.g. just 'sha' and 'html_url'.
+        page: Page number for pagination (min 1)
+        path: Only commits containing this file path will be returned
+        perPage: Results per page for pagination (min 1, max 100)
+        sha: Commit SHA, branch or tag name to list commits of. If not provided, uses the default branch of the repository. If a commit SHA is provided, will list commits up to that SHA.
+        since: Only commits after this date will be returned (ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DD)
+        until: Only commits before this date will be returned (ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ or YYYY-MM-DD)
+    """
+    ...
+
+
+def list_issues(
+    *,
+    owner: str,
+    repo: str,
+    after: str | None = None,
+    direction: Literal["ASC", "DESC"] | None = None,
+    field_filters: list[ListIssuesFieldFiltersItem] | None = None,
+    fields: list[Literal["number", "title", "body", "state", "user", "labels", "assignees", "comments", "created_at", "updated_at", "field_values"]] | None = None,
+    labels: list[str] | None = None,
+    orderBy: Literal["CREATED_AT", "UPDATED_AT", "COMMENTS"] | None = None,
+    perPage: float | None = None,
+    since: str | None = None,
+    state: Literal["OPEN", "CLOSED"] | None = None,
+) -> ListIssuesResult:
+    """List issues in a GitHub repository. For pagination, use the 'endCursor' from the previous response's 'pageInfo' in the 'after' parameter.
+
+    Calls `github.list_issues`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        after: Cursor for pagination. Use the cursor from the previous response.
+        direction: Order direction. If provided, the 'orderBy' also needs to be provided.
+        field_filters: Filter by custom issue field values. Each entry takes a field_name and a value; the server looks up the field and coerces the value to its type (single-select option name, text, number, or YYYY-MM-DD…
+        fields: Subset of fields to return for each issue. If omitted, all fields are returned. Use this to reduce response size when you only need specific fields; omitting 'body' and 'field_values' in particular d…
+        labels: Filter by labels
+        orderBy: Order issues by field. If provided, the 'direction' also needs to be provided.
+        perPage: Results per page for pagination (min 1, max 100)
+        since: Filter by date (ISO 8601 timestamp)
+        state: Filter by state, by default both open and closed issues are returned when not provided
+    """
+    ...
+
+
+def list_pull_requests(
+    *,
+    owner: str,
+    repo: str,
+    base: str | None = None,
+    direction: Literal["asc", "desc"] | None = None,
+    fields: list[Literal["number", "title", "body", "state", "draft", "merged", "mergeable_state", "html_url", "user", "labels", "assignees", "requested_reviewers", "merged_by", "head", "base", "additions", "deletions", "changed_files", "commits", "comments", "created_at", "updated_at", "closed_at", "merged_at", "milestone"]] | None = None,
+    head: str | None = None,
+    page: float | None = None,
+    perPage: float | None = None,
+    sort: Literal["created", "updated", "popularity", "long-running"] | None = None,
+    state: Literal["open", "closed", "all"] | None = None,
+) -> list[ListPullRequestsResultItem] | None:
+    """List pull requests in a GitHub repository. If the user specifies an author, then DO NOT use this tool and use the search_pull_requests tool instead.
+
+    Calls `github.list_pull_requests`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        base: Filter by base branch
+        direction: Sort direction
+        fields: Subset of fields to return for each pull request. If omitted, all fields are returned. Use this to reduce response size when you only need specific fields; omitting 'body' in particular drops the lar…
+        head: Filter by head user/org and branch
+        page: Page number for pagination (min 1)
+        perPage: Results per page for pagination (min 1, max 100)
+        sort: Sort by
+        state: Filter by state
+    """
+    ...

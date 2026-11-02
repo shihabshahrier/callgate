@@ -1,0 +1,19 @@
+{
+  "name": "huge",
+  "tools": [
+    {
+      "name": "export_orders",
+      "description": "Export every order as text.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "responses": {
+    "export_orders": {
+      "huge": 5000000
+    }
+  }
+}

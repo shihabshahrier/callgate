@@ -110,11 +110,13 @@ The journal MAC key is the secret `callgate.journal-mac` (32 random bytes, base6
 
 | Record | Fields |
 |---|---|
-| Run | id, user, conversation, language, tier, script hash, script (redacted, optional), state, timings, output size, escalations |
+| Run | id, mode (`code`, `direct` or `passthrough`), client, user, conversation, language (none for a direct or passthrough call), tier, script hash, script (redacted, optional), state, timings, output size, escalations |
 | Call | run id, sequence, idempotency key, tool, caller kind, arguments (redacted) and their hash, source position |
 | Decision | id, call, verdict, rule ids, labels used, policy hash, time |
 | Approval | id, request, items, approver, response, latency, channel |
 | Result | call, status, result hash, size, labels added, duration |
+
+A call refused before the gate (a name that is no offered tool, or a tool that could not be looked up) is a call record with `status: rejected` and its code: the name as requested (control characters dropped, at most 256 characters), the caller, and only the hash of its arguments (their MAC when redaction applies), never the arguments. It admits no decision, and its run ends `rejected`.
 
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 
@@ -170,6 +172,8 @@ pub trait Store: Send + Sync {
 | SQLite (WAL) | `sqlx` 0.9 | Laptops and single-node servers (default) |
 | Postgres | `sqlx` 0.9 | Team mode |
 | Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
+
+The SQLite database is `[journal] store = "sqlite:<path>"`. A leading `~/` is the home directory, and a relative path is relative to the directory of the main config file. By default it is `callgate/journal.db` in the user data directory (`$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). `callgate serve` creates missing directories readable only by the user, because the journal holds call arguments. Other values of `store` are refused by `callgate check`.
 
 Per call, records arrive in a fixed order: the call record (enqueued before `Gate::check`), the decision (written synchronously, invariant I1), then after dispatch the result record. A decision with no preceding call record in the same run is rejected with `journal_error`. Hot-path writes are `async`: when the queue is full, a write waits asynchronously for a free slot (a semaphore permit sized to `queue_capacity`), so no runtime thread is ever blocked and the writer cannot be starved.
 
