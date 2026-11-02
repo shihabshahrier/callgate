@@ -647,6 +647,7 @@ dependencies = [
  "callgate-testkit",
  "clap",
  "insta",
+ "proptest",
  "rmcp",
  "rpassword",
  "rstest",
