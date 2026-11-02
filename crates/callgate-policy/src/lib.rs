@@ -194,6 +194,11 @@ pub struct Evaluation {
     /// For a deny or an ask: the reason of the rule with the smallest id among
     /// those giving the verdict that have one.
     pub reason: Option<String>,
+    /// For a deny or an ask that a rule gave: the rule that decided, the one
+    /// [`reason`](Self::reason) comes from, or, when none of the rules giving
+    /// the verdict has a reason, the one with the smallest id. A denial
+    /// names this rule to the model, and no other (DX-002).
+    pub rule: Option<String>,
 }
 
 /// A policy that cannot be loaded. Names the rule.
@@ -362,20 +367,24 @@ impl Policy {
                 matched: Vec::new(),
                 code: Some(DenyCode::NoMatchingRule),
                 reason: None,
+                rule: None,
             };
         };
-        let reason = match verdict {
+        // Rules are sorted by id, so the first one found has the smallest.
+        let deciding = match verdict {
             Verdict::Allow => None,
-            Verdict::Ask | Verdict::Deny => matching
-                .iter()
-                .filter(|rule| rule.verdict == verdict)
-                .find_map(|rule| rule.reason.clone()),
+            Verdict::Ask | Verdict::Deny => {
+                let mut giving = matching.iter().filter(|rule| rule.verdict == verdict);
+                let first = giving.clone().next();
+                giving.find(|rule| rule.reason.is_some()).or(first)
+            }
         };
         Evaluation {
             verdict,
             matched: matching.iter().map(|rule| rule.id.clone()).collect(),
             code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
-            reason,
+            reason: deciding.and_then(|rule| rule.reason.clone()),
+            rule: deciding.map(|rule| rule.id.clone()),
         }
     }
 }
@@ -1042,5 +1051,38 @@ mod tests {
 
         assert_eq!(evaluation.verdict, Verdict::Deny);
         assert_eq!(evaluation.matched, ["guard"]);
+    }
+
+    /// The deciding rule is the one whose reason is given; without reasons,
+    /// the smallest id among the rules giving the verdict. Allow rules that
+    /// also matched are never it.
+    #[test]
+    fn gat_001_evaluation_names_the_deciding_rule() {
+        let policy = Policy::new(vec![
+            Rule::new("a-allow", Verdict::Allow),
+            Rule::new("b-deny", Verdict::Deny),
+            Rule::new("c-deny", Verdict::Deny).reason("Not here."),
+        ])
+        .expect("valid");
+        let evaluation = policy.evaluate(&CallFacts::new("a.b", serde_json::json!({})));
+        assert_eq!(evaluation.rule.as_deref(), Some("c-deny"));
+        assert_eq!(evaluation.reason.as_deref(), Some("Not here."));
+
+        let policy = Policy::new(vec![
+            Rule::new("a-allow", Verdict::Allow),
+            Rule::new("c-deny", Verdict::Deny),
+            Rule::new("b-deny", Verdict::Deny),
+        ])
+        .expect("valid");
+        let evaluation = policy.evaluate(&CallFacts::new("a.b", serde_json::json!({})));
+        assert_eq!(evaluation.rule.as_deref(), Some("b-deny"));
+        assert_eq!(evaluation.reason, None);
+
+        let allowed = Policy::new(vec![Rule::new("a-allow", Verdict::Allow)])
+            .expect("valid")
+            .evaluate(&CallFacts::new("a.b", serde_json::json!({})));
+        assert_eq!(allowed.rule, None);
+        let unmatched = Policy::empty().evaluate(&CallFacts::new("a.b", serde_json::json!({})));
+        assert_eq!(unmatched.rule, None);
     }
 }
