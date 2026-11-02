@@ -69,6 +69,7 @@ fn cli() -> Command {
                     Command::new("set")
                         .about("Store a secret; the value is read from stdin, never from the command line")
                         .arg(Arg::new("name").value_name("NAME").required(true))
+                        .arg(json_flag())
                         // Caught here so the value is refused without being echoed.
                         .arg(
                             Arg::new("value")
@@ -81,19 +82,23 @@ fn cli() -> Command {
                 .subcommand(
                     Command::new("list")
                         .about("List the secrets in the store (names only)")
-                        .arg(
-                            Arg::new("json")
-                                .long("json")
-                                .action(ArgAction::SetTrue)
-                                .help("Print one JSON document on stdout"),
-                        ),
+                        .arg(json_flag()),
                 )
                 .subcommand(
                     Command::new("rm")
                         .about("Remove a secret")
-                        .arg(Arg::new("name").value_name("NAME").required(true)),
+                        .arg(Arg::new("name").value_name("NAME").required(true))
+                        .arg(json_flag()),
                 ),
         )
+}
+
+/// `--json` (DX-001): one JSON document on stdout, also on failure.
+fn json_flag() -> Arg {
+    Arg::new("json")
+        .long("json")
+        .action(ArgAction::SetTrue)
+        .help("Print one JSON document on stdout, also on failure (docs/reference/cli.md)")
 }
 
 fn main() -> ExitCode {
@@ -142,56 +147,121 @@ fn check(path: &Path, default: bool) -> ExitCode {
     }
 }
 
-/// `callgate secrets set|list|rm`.
+/// Why `callgate secrets` failed: a code (the store's, or one of the
+/// command's own), the message, and the exit status.
+struct SecretsFailure {
+    code: &'static str,
+    message: String,
+    hint: Option<&'static str>,
+    exit: u8,
+}
+
+impl SecretsFailure {
+    fn new(code: &'static str, message: impl Into<String>, exit: u8) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+            exit,
+        }
+    }
+}
+
+impl From<callgate::secrets::SecretError> for SecretsFailure {
+    fn from(error: callgate::secrets::SecretError) -> Self {
+        Self::new(error.code(), error.to_string(), 1)
+    }
+}
+
+/// `callgate secrets set|list|rm`. With `--json`, stdout gets one JSON
+/// document whatever happens: on failure,
+/// `{"backend", "name", "error": {"code", "message"}}`, and the message for
+/// people still goes to stderr.
 fn secrets(args: &ArgMatches) -> ExitCode {
     let Some((command, sub)) = args.subcommand() else {
         unreachable!("clap requires a secrets subcommand");
     };
+    let json = sub.get_flag("json");
+    let name = sub.try_get_one::<String>("name").ok().flatten().cloned();
+    let mut backend_name = None;
+    match run_secrets(command, sub, args, &mut backend_name) {
+        Ok(action) => {
+            if let (Some(action), true) = (action, json) {
+                println!(
+                    "{}",
+                    serde_json::json!({ "backend": backend_name, "name": name, "action": action })
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            eprintln!("callgate secrets {command}: error: {}", failure.message);
+            if let Some(hint) = failure.hint {
+                eprintln!("  hint: {hint}");
+            }
+            if json {
+                let mut document = serde_json::json!({
+                    "backend": backend_name,
+                    "error": { "code": failure.code, "message": failure.message },
+                });
+                if command != "list" {
+                    document["name"] = serde_json::json!(name);
+                }
+                println!("{document}");
+            }
+            ExitCode::from(failure.exit)
+        }
+    }
+}
+
+/// The work of [`secrets`]: what `set` or `rm` did (`stored`, `removed`),
+/// or `None` for `list`, which prints its own result. `backend_name` is
+/// filled in once the store is known.
+fn run_secrets(
+    command: &str,
+    sub: &ArgMatches,
+    args: &ArgMatches,
+    backend_name: &mut Option<&'static str>,
+) -> Result<Option<&'static str>, SecretsFailure> {
     if command == "set" && sub.get_many::<String>("value").is_some() {
-        eprintln!(
-            "callgate secrets set: error: a secret's value is read from stdin, never from the \
-             command line, where shell history and other users can see it"
-        );
-        eprintln!("  hint: pipe it in: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`");
-        return ExitCode::from(2);
+        return Err(SecretsFailure {
+            hint: Some("pipe it in: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`"),
+            ..SecretsFailure::new(
+                "value_on_command_line",
+                "a secret's value is read from stdin, never from the command line, where \
+                 shell history and other users can see it",
+                2,
+            )
+        });
     }
     let name = match sub.try_get_one::<String>("name").ok().flatten() {
-        Some(text) => match SecretName::parse(text) {
-            Ok(name) => Some(name),
-            Err(error) => {
-                eprintln!("callgate secrets {command}: error: {error}");
-                return ExitCode::from(2);
-            }
-        },
+        Some(text) => Some(SecretName::parse(text).map_err(|error| SecretsFailure {
+            exit: 2,
+            ..error.into()
+        })?),
         None => None,
     };
-    let Some(settings) = secrets_settings(args.get_one::<PathBuf>("config").map(PathBuf::as_path))
-    else {
-        return ExitCode::FAILURE;
-    };
-    let backend = match callgate::secrets::open(&settings) {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("callgate secrets {command}: error: {error}");
-            return ExitCode::FAILURE;
+    let settings = secrets_settings(args.get_one::<PathBuf>("config").map(PathBuf::as_path))
+        .ok_or_else(|| {
+            SecretsFailure::new("invalid_config", "the config is not valid (see above)", 1)
+        })?;
+    let backend = callgate::secrets::open(&settings)?;
+    *backend_name = Some(backend.store().backend());
+    match (command, name) {
+        ("list", _) => {
+            print_secrets(&backend, sub.get_flag("json"))?;
+            Ok(None)
         }
-    };
-    let result = match (command, name) {
-        ("list", _) => print_secrets(&backend, sub.get_flag("json")),
-        ("set", Some(name)) => read_secret_value(&name).and_then(|value| {
-            block_on(backend.store().put(&name, None, value)).map_err(|e| e.to_string())
-        }),
+        ("set", Some(name)) => {
+            let value = read_secret_value(&name)?;
+            block_on(backend.store().put(&name, None, value))?;
+            Ok(Some("stored"))
+        }
         ("rm", Some(name)) => {
-            block_on(backend.store().delete(&name, None)).map_err(|e| e.to_string())
+            block_on(backend.store().delete(&name, None))?;
+            Ok(Some("removed"))
         }
         _ => unreachable!("clap requires NAME for set and rm"),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("callgate secrets {command}: error: {error}");
-            ExitCode::FAILURE
-        }
     }
 }
 
@@ -219,16 +289,11 @@ fn secrets_settings(flag: Option<&Path>) -> Option<SecretsSettings> {
 }
 
 /// The secrets of `backend`, by name (or variable, for `env`), never values.
-fn print_secrets(backend: &Backend, json: bool) -> Result<(), String> {
+fn print_secrets(backend: &Backend, json: bool) -> Result<(), SecretsFailure> {
     let (kind, entries): (&str, Vec<String>) = match backend {
         Backend::Keychain(keychain) => (
             "name",
-            keychain
-                .names()
-                .map_err(|e| e.to_string())?
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            keychain.names()?.iter().map(ToString::to_string).collect(),
         ),
         Backend::Env(env) => ("variable", env.variables().map(str::to_owned).collect()),
         Backend::File(file) => ("name", file.names().map(ToString::to_string).collect()),
@@ -254,37 +319,52 @@ fn print_secrets(backend: &Backend, json: bool) -> Result<(), String> {
 /// The value for `name`: asked for without echo when stdin is a terminal,
 /// otherwise read from stdin without its final newline. An empty value is
 /// refused.
-fn read_secret_value(name: &SecretName) -> Result<SecretString, String> {
+fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> {
+    let unreadable = |message: String| SecretsFailure::new("unreadable_value", message, 1);
     let stdin = io::stdin();
     if stdin.is_terminal() {
         let value = rpassword::prompt_password(format!("value for secret `{name}` (not shown): "))
             .map(SecretString::from)
-            .map_err(|error| format!("cannot read the value from the terminal: {error}"))?;
-        return refuse_empty(value);
+            .map_err(|error| {
+                unreadable(format!(
+                    "cannot read the value for `{name}` from the terminal: {error}"
+                ))
+            })?;
+        return refuse_empty(name, value);
     }
     let mut bytes = Vec::new();
     stdin
         .lock()
         .take(MAX_SECRET_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read the value from stdin: {error}"))?;
+        .map_err(|error| {
+            unreadable(format!(
+                "cannot read the value for `{name}` from stdin: {error}"
+            ))
+        })?;
     if bytes.len() as u64 > MAX_SECRET_BYTES {
-        return Err("the value on stdin is larger than 64 KiB".into());
+        return Err(unreadable(format!(
+            "the value for `{name}` on stdin is larger than 64 KiB"
+        )));
     }
-    let mut value =
-        String::from_utf8(bytes).map_err(|_| "the value on stdin is not UTF-8".to_owned())?;
+    let mut value = String::from_utf8(bytes)
+        .map_err(|_| unreadable(format!("the value for `{name}` on stdin is not UTF-8")))?;
     if value.ends_with('\n') {
         value.pop();
         if value.ends_with('\r') {
             value.pop();
         }
     }
-    refuse_empty(SecretString::from(value))
+    refuse_empty(name, SecretString::from(value))
 }
 
-fn refuse_empty(value: SecretString) -> Result<SecretString, String> {
+fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, SecretsFailure> {
     if value.expose_secret().is_empty() {
-        return Err("the value is empty".into());
+        return Err(SecretsFailure::new(
+            "empty_value",
+            format!("the value for `{name}` is empty"),
+            1,
+        ));
     }
     Ok(value)
 }

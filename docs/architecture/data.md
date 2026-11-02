@@ -61,7 +61,7 @@ How the store is chosen and what the backends accept (CRD-001):
 - **`env`** reads `CALLGATE_SECRET_<NAME>`: the name in upper case, with `-` and `.` as `_`, so `callgate.journal-mac` is `CALLGATE_SECRET_CALLGATE_JOURNAL_MAC`. Variables without the prefix are ignored. It is read-only.
 - **`file`** is a TOML file of `name = "value"` pairs. It is refused unless only its owner can access it (no group or other bits; the fix is `chmod 600`). A malformed file is refused with the file and the line, never quoting a value. It is read-only.
 - **Short values.** A value shorter than 4 characters is refused when it is loaded, with an error that names the secret and never the value.
-- **`callgate secrets set <name>`** reads the value from stdin, never from the command line; when stdin is a terminal it asks for the value without echoing it. An empty value is refused, and so is a short one (above). **`list`** shows names (for `env`, the variable names), never values.
+- **`callgate secrets set <name>`** (the flags, `--json` output and error codes are in [cli.md](../reference/cli.md#callgate-secrets)) reads the value from stdin, never from the command line; when stdin is a terminal it asks for the value without echoing it. An empty value is refused, and so is a short one (above). **`list`** shows names (for `env`, the variable names), never values.
 
 ### OAuth to downstream servers (CRD-004)
 
