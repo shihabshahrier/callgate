@@ -423,6 +423,11 @@ fn valid_anything() -> impl Strategy<Value = Value> {
     let leaf = prop_oneof![
         any::<String>().prop_map(|s| ("s", json!(s))),
         any::<i64>().prop_map(|i| ("i", json!(i))),
+        // Integers beyond 64 bits travel exactly (data.md, "Canonical arguments").
+        any::<u128>().prop_map(|n| {
+            let big = format!("{n}{n}");
+            ("i", serde_json::from_str(&big).expect("an integer"))
+        }),
         any::<f64>()
             .prop_filter("finite", |n| n.is_finite())
             .prop_map(|n| ("n", json!(n))),

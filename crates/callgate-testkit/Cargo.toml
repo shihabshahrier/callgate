@@ -21,9 +21,10 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-server",
 ] }
 serde.workspace = true
-# Exact float parsing, so a recorded number is the number that was sent
-# (the mock is built on its own, without the workspace's features).
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Exact numbers, so a recorded number is the number that was sent: floats
+# parsed exactly, and integers of any size kept as written (the mock is
+# built on its own, without the workspace's features).
+serde_json = { workspace = true, features = ["float_roundtrip", "arbitrary_precision"] }
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
