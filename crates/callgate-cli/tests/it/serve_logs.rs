@@ -822,3 +822,53 @@ async fn dx_001_serve_keeps_serving_when_stderr_is_closed() {
     session.list_tools().await;
     session.stop().await;
 }
+
+#[tokio::test]
+async fn dx_001_serve_logs_escape_control_characters_from_servers() {
+    // A server's stderr line is untrusted text. Written raw to a terminal, a
+    // carriage return, backspace or vertical tab lets it overwrite the start
+    // of the line (the timestamp, level and target, so a forged `ERROR` or
+    // another server's name), and escape sequences (7-bit ESC, or the 8-bit
+    // C1 CSI) let it move the cursor, recolor or clear the screen. So none of
+    // its control characters reaches callgate's stderr unescaped, in text or
+    // JSON lines (docs/security/redteam.md, planned "Terminal injection").
+    let hostile = "CTRL-PROBE \r\u{8}\u{1b}[2J\u{7}\u{b}\u{c}\u{0}\u{7f}\u{9b}31m\u{85} end";
+    let setup = setup(vec![StderrLine::Text(hostile.into())]);
+    let mut wrong = Vec::new();
+    for args in [
+        &["--log-level", "debug", "--color", "never"][..],
+        &["--log-level", "debug", "--color", "always"][..],
+        &["--json", "--log-level", "debug"][..],
+    ] {
+        let session = setup.serve(args, &[]).await;
+        session
+            .call("echo__noisy", json!({}))
+            .await
+            .expect("noisy answers");
+        let (_, stderr) = session.stop().await;
+
+        let Some(line) = stderr.lines().find(|l| l.contains("CTRL-PROBE")) else {
+            wrong.push(format!("{args:?}: the server's line is not logged"));
+            continue;
+        };
+        if !line.contains("end") {
+            wrong.push(format!("{args:?}: the line was cut: {line:?}"));
+        }
+        // `--color always` adds callgate's own color sequences, so there ESC
+        // itself is allowed, but not the server's `ESC[2J`.
+        let colored = args.contains(&"always");
+        let raw: Vec<String> = line
+            .chars()
+            .filter(|c| c.is_control() && *c != '\t' && !(colored && *c == '\u{1b}'))
+            .map(|c| format!("U+{:04X}", u32::from(c)))
+            .collect();
+        if !raw.is_empty() || line.contains("\u{1b}[2J") {
+            wrong.push(format!("{args:?}: raw {raw:?} in {line:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "control characters from a server reached stderr unescaped:\n{}",
+        wrong.join("\n")
+    );
+}
