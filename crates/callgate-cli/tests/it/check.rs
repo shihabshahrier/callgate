@@ -1290,6 +1290,52 @@ fn dx_001_check_execute_limits_without_calls_are_valid() {
 }
 
 #[test]
+fn exe_003_check_refuses_out_of_range_limits() {
+    // Zero, negative and non-integer values, and values over the hard
+    // maxima (wall and CPU 600,000 ms, memory 4,096 MiB, output 1,024 KB,
+    // recursion 10,000), each reported on its own line (#28).
+    let low = check_text(&config_with(
+        "[execute.limits]\nwall_ms = 0\ncpu_ms = -1\nmemory_mb = 1.5\noutput_kb = \"64\"\nrecursion = 0\n",
+    ));
+    let high = check_text(&config_with(
+        "[execute.limits]\nwall_ms = 600001\ncpu_ms = 600001\nmemory_mb = 4097\noutput_kb = 1025\nrecursion = 10001\n",
+    ));
+
+    for result in [&low, &high] {
+        assert_invalid(result, "callgate.toml", None);
+        for (line, key) in [
+            (7, "wall_ms"),
+            (8, "cpu_ms"),
+            (9, "memory_mb"),
+            (10, "output_kb"),
+            (11, "recursion"),
+        ] {
+            assert!(
+                names_position(&result.stderr, "callgate.toml", line),
+                "{key} on line {line} is not reported:\n{}",
+                result.stderr
+            );
+            assert_mentions(&result.stderr, &[key]);
+        }
+    }
+    insta::assert_snapshot!("exe_003_check_refuses_out_of_range_limits_low", low.stderr);
+    insta::assert_snapshot!(
+        "exe_003_check_refuses_out_of_range_limits_high",
+        high.stderr
+    );
+}
+
+#[test]
+fn exe_003_check_accepts_limits_from_1_to_the_hard_maxima() {
+    for body in [
+        "[execute.limits]\nwall_ms = 600000\ncpu_ms = 600000\nmemory_mb = 4096\noutput_kb = 1024\nrecursion = 10000\n",
+        "[execute.limits]\nwall_ms = 1\ncpu_ms = 1\nmemory_mb = 1\noutput_kb = 1\nrecursion = 1\n",
+    ] {
+        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+    }
+}
+
+#[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
 

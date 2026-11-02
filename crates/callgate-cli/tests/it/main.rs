@@ -5,6 +5,7 @@ mod check;
 mod conventions;
 mod headers;
 mod passthrough;
+mod redteam;
 mod secrets;
 mod serve;
 mod smoke;

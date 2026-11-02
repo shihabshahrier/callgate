@@ -16,6 +16,15 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `tru_002_injection_unread_arguments_never_change_a_verdict` | Injection | A1/A3; I4 (property test: extra arguments with injection-shaped values) | Phase 1 |
 | `tru_002_exhaustion_matches_decides_in_linear_time_on_hostile_arguments` | Resource exhaustion | A3; "Resource exhaustion" (B1/B2): ReDoS through a `matches()` pattern the operator wrote, over a 64 KiB argument the caller wrote (nested and overlapping repetition) | Phase 1 |
 | `tru_002_exhaustion_matches_refuses_backreferences_at_load` | Resource exhaustion | A3; "Resource exhaustion": patterns that need a backtracking engine (backreferences) do not load | Phase 1 |
+| `exe_003_wall_time_kills_a_script_that_runs_too_long` | Resource exhaustion | "Resource exhaustion" (B1/B2): a busy loop and a slow downstream call, `wall_ms = 500`; `limit_exceeded`, worker killed and reaped, pool back within 1 s | Phase 1 |
+| `exe_003_cpu_time_kills_a_busy_loop` | Resource exhaustion | "Resource exhaustion": a busy loop with `cpu_ms = 1000` ends as `cpu_time`, not `wall_time` (Linux) | Phase 1 |
+| `exe_003_memory_kills_a_script_that_allocates_too_much` | Resource exhaustion | "Resource exhaustion": a 512 MiB string and a growing list with `memory_mb = 64` | Phase 1 |
+| `exe_003_tool_calls_stop_at_the_limit` | Resource exhaustion | "Resource exhaustion", I1: 101 calls with `calls_per_run = 100`; the 101st never reaches the server | Phase 1 |
+| `exe_003_output_past_the_hard_cap_kills_the_run` | Resource exhaustion | "Resource exhaustion": 17 MiB of output, past the 16 MiB hard cap; what returns stays within `output_kb` | Phase 1 |
+| `exe_003_recursion_kills_deep_recursion` | Resource exhaustion | "Resource exhaustion": unbounded recursion with `recursion = 100` | Phase 1 |
+| `exe_003_message_size_refuses_an_oversized_call` | Resource exhaustion, protocol | B1/B2 host-side bridge: a call with a 10 MiB argument, over the 8 MiB message bound, never reaches the server | Phase 1 |
+| `exe_003_limits_cannot_be_caught` | Resource exhaustion | "Resource exhaustion": `except Exception` and `except BaseException`, around the work and around each call, do not survive a memory, recursion or call limit | Phase 1 |
+| `exe_003_pool_survives_1000_violations` | Resource exhaustion | "Resource exhaustion": 1,000 runs alternating good scripts and violations leave the pool its size, no zombies and no leaked descriptors | Phase 1 |
 
 ## Planned cases
 
