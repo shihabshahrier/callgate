@@ -5,6 +5,7 @@ mod check;
 mod passthrough;
 mod secrets;
 mod serve;
+mod serve_secrets;
 mod smoke;
 mod support;
 mod version;
