@@ -105,6 +105,8 @@ While the repository is private, the dev box runs the scheduled checks instead o
 
    A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
 
+**Before the repository goes public**, crash issues must move to private security advisories (or a private tracker): they carry reproducers for parsers of untrusted input, so a public issue would disclose a possible vulnerability before its fix.
+
 Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
 
 Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
