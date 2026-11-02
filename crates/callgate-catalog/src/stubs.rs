@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use callgate_proto::python::{KEYWORDS, MAX_IDENTIFIER_CHARS, identifier};
 use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
@@ -39,23 +40,11 @@ const MAX_LITERALS: usize = 50;
 /// Longest string written as a literal value or default, in characters.
 const MAX_LITERAL_CHARS: usize = 100;
 
-/// Longest generated identifier, in characters.
-const MAX_IDENTIFIER_CHARS: usize = 64;
-
 /// A signature longer than this goes one parameter per line.
 const MAX_LINE: usize = 88;
 
 /// What every stub imports, so no class or function may take these names.
 const IMPORTS: &[&str] = &["Any", "Literal", "NotRequired", "TypedDict"];
-
-/// Python's keywords (soft keywords such as `type` and `match` are valid
-/// names).
-const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
 
 /// The stub of `server`'s module: every tool in `tools`, in order.
 pub fn python_stub(server: &str, tools: &[Tool]) -> String {
@@ -895,30 +884,6 @@ fn python_string(text: &str) -> String {
 }
 
 // --- names -----------------------------------------------------------------------------
-
-/// A Python identifier for `name`: ASCII letters, digits and `_` (anything
-/// else becomes `_`), not starting with a digit, at most 64 characters, and
-/// not a keyword (`from` → `from_`).
-fn identifier(name: &str) -> String {
-    let mut out: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(MAX_IDENTIFIER_CHARS)
-        .collect();
-    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
-        out.insert(0, '_');
-    }
-    if KEYWORDS.contains(&out.as_str()) {
-        out.push('_');
-    }
-    out
-}
 
 /// Whether `name` can be written as it is: an identifier that is no
 /// keyword.

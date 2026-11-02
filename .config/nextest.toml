@@ -38,3 +38,13 @@ command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-serve
 [[profile.default.scripts]]
 filter = "rdeps(callgate-testkit)"
 setup = "mock-server"
+
+# Builds `callgate-worker` before the tests of any crate that starts workers
+# (EXE-002), for the same reasons: no test runs cargo, none starts a stale
+# worker (`worker_path` in crates/callgate-exec/tests/it/support.rs).
+[scripts.setup.worker]
+command = "cargo build --quiet --locked -p callgate-worker"
+
+[[profile.default.scripts]]
+filter = "rdeps(callgate-exec)"
+setup = "worker"

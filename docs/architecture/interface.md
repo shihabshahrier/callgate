@@ -144,7 +144,7 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 
 BM25 over tool name, server name, description and parameter names, with exact name matches first. Built in memory when the catalog changes; `search_tools` over 5,000 tools stays under 5 ms p99. `callgate_catalog::Catalog::new(tools)` builds the index, and `Catalog::search(query, servers, limit)` returns `server.tool` names with their scores. The ranking is pinned (#23):
 
-- **Tokens:** each run of ASCII letters and digits, split at case changes (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`, `server`) and between letters and digits (`v2` → `v`, `2`), lowercased. No stemming and no stop words, so `account` does not find `accounts`.
+- **Tokens:** each run of ASCII letters and digits, split at case changes (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`, `server`) and between letters and digits (`v2` → `v`, `2`), lowercased. An upper-case run of two or more letters keeps a plural `s` that ends the run of letters or comes before an upper-case letter or a digit (`APIs` → `apis`; `getURLsByIDs` → `get`, `urls`, `by`, `ids`), so a plural acronym gives the same token as its lower-case spelling. No stemming and no stop words, so `account` does not find `accounts`.
 - **Document:** a tool's name tokens count three times, its parameter-name tokens twice, and its server-name and description tokens once.
 - **Score:** BM25 with k1 = 1.2, b = 0.75 and idf = ln((N − df + 0.5) / (df + 0.5) + 1).
 - **Exact match:** a query that is a tool's `server.tool` or tool name (trimmed, without regard to case) puts that tool first.
