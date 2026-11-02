@@ -491,8 +491,14 @@ mod tests {
         let loaded = Arc::new(LoadedSecrets::default());
         let store = Recording::new(
             Arc::new(EnvStore::from_vars([
-                ("CALLGATE_SECRET_ONE".to_owned(), "tok-CANARY-1111".to_owned()),
-                ("CALLGATE_SECRET_TWO".to_owned(), "tok-CANARY-2222".to_owned()),
+                (
+                    "CALLGATE_SECRET_ONE".to_owned(),
+                    "tok-CANARY-1111".to_owned(),
+                ),
+                (
+                    "CALLGATE_SECRET_TWO".to_owned(),
+                    "tok-CANARY-2222".to_owned(),
+                ),
             ])),
             loaded.clone(),
         );

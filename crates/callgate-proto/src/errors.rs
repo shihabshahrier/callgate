@@ -51,6 +51,12 @@ pub enum ErrorCode {
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
     ExecutorUnavailable,
+    /// The script did not run to its end: it does not parse, uses a feature
+    /// the interpreter does not have, or raised an exception.
+    ScriptError,
+    /// The script hit one of its run's limits (time, memory, calls, output,
+    /// recursion, message size) and was stopped.
+    LimitExceeded,
     /// The tool's server could not be started or reached, or its connection
     /// closed during the call.
     ServerUnavailable,
@@ -80,6 +86,8 @@ impl ErrorCode {
         ErrorCode::UnknownTool,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
+        ErrorCode::ScriptError,
+        ErrorCode::LimitExceeded,
         ErrorCode::ServerUnavailable,
         ErrorCode::Timeout,
         ErrorCode::ProtocolError,
@@ -99,6 +107,8 @@ impl ErrorCode {
             ErrorCode::UnknownTool => "unknown_tool",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
+            ErrorCode::ScriptError => "script_error",
+            ErrorCode::LimitExceeded => "limit_exceeded",
             ErrorCode::ServerUnavailable => "server_unavailable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",

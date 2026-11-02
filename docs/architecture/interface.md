@@ -65,7 +65,10 @@ In Phase 1, code mode (EXP-002) works like this:
 - `search_tools` lists every server the first time it is used.
 - `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.
 - A `call_tool` call is a run of its own with mode `direct` (#36), gated and journaled like a passthrough call. The model gets the tool's result normalized (TYP-003): text as it is, anything else as JSON, and a tool's error as `tool_error`. An unknown tool is refused before the gate and journaled as a rejected call.
-- `execute_code` answers `executor_unavailable` until the script executor (EXE-002) is in the build.
+- `execute_code` runs the script in the Tier 0 worker pool (EXE-002) as a run of its own with mode `code`. Each tool call the script makes is a call of that run, refused before the gate if the script's stubs do not name it, otherwise decided by the gate and journaled like any other. The worker never holds a loaded secret: the stubs are written from the redacted listings, and each result and error message is redacted before the script sees it.
+  - **Done:** `output` is what the script printed, then its final value on a line of its own (a string as it is, anything else as JSON; `None` adds nothing). `calls` has `seq`, `tool`, `status` (`ok`, `tool_error`, `denied`, `failed` or `rejected`) and, for any other than `ok`, `error_code`. The text block is the output, then `run <run_id>: <n> tool calls` and a `#<seq> <tool> <status>` line per call.
+  - **Failed:** a DX-002 error: `script_error` (it does not parse, uses a feature Monty lacks, or raised an uncaught exception), `limit_exceeded`, or `internal_error` (the worker itself failed). `details` holds `run_id`, `line` and `calls`, and a second text block gives what the script printed before it failed.
+  - The pool starts with the first script and keeps one worker per CPU warm. If it cannot start, `execute_code` answers `executor_unavailable`, and callgate's log says why.
 
 Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
 

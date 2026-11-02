@@ -1,6 +1,6 @@
 # Error catalog
 
-Every error that reaches a model is a tool result with `isError: true` (DX-002). Its only text block is the rendering below, and its `structuredContent` is:
+Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed), and its `structuredContent` is:
 
 ```json
 {"code": "denied", "message": "What failed.", "reason": "Why.", "next": "What to try instead.", "details": {}}
@@ -81,10 +81,26 @@ tool_error: `repo.list_issues` reported an error. Repository acme/site not found
 
 ### executor_unavailable
 
-callgate cannot run scripts here: this build has no script executor, or the machine has no sandbox for it.
+callgate cannot run scripts here: the script sandbox could not start on this machine (no `callgate-worker`, or no sandbox the worker can confine itself with). callgate's log, and `callgate doctor`, say why.
 
 ```text
-executor_unavailable: callgate cannot run scripts here. This build has no script executor (EXE-002), so there is no sandbox to run the code in. Make each call with `call_tool` instead.
+executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine; `callgate doctor` and callgate's log say why. Make each call with `call_tool` instead.
+```
+
+### script_error
+
+The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`) and `calls`, and the answer has a second text block with what the script printed before it failed.
+
+```text
+script_error: The script failed at line 2: ZeroDivisionError: division by zero. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
+```
+
+### limit_exceeded
+
+The script hit one of its run's limits (EXE-003) and callgate stopped it. `details` and the second text block are as for `script_error`.
+
+```text
+limit_exceeded: The script was stopped at line 1: MemoryError: memory limit exceeded: 104899741 bytes > 67108864 bytes. It hit one of its run's limits, so callgate stopped it. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
 ## Downstream servers

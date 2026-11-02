@@ -118,6 +118,14 @@ pub(crate) fn python_signature(server: &str, tool: &Tool) -> String {
     line
 }
 
+/// The function names [`python_stub`] gives `tools`, in their order: what a
+/// script calls each tool by, as `<server's identifier>.<name>` (the
+/// executor maps them back to the tools, runtime.md).
+pub fn python_functions(tools: &[Tool]) -> Vec<String> {
+    let mut taken: HashSet<String> = IMPORTS.iter().map(|name| (*name).to_owned()).collect();
+    claim_all(tools.iter().map(|tool| tool.name.as_ref()), &mut taken)
+}
+
 /// The stub of one tool, for `get_tool`: the module of `server` with only
 /// `tool` in it.
 pub fn python_tool_stub(server: &str, tool: &Tool) -> String {
@@ -1082,6 +1090,31 @@ fn comment_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typ_001_python_functions_are_the_stubs_def_names() {
+        let tools: Vec<Tool> = ["list-issues", "list_issues", "from", "Any", "get"]
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "name": name,
+                    "inputSchema": {"type": "object"}
+                }))
+                .expect("tool")
+            })
+            .collect();
+        let stub = python_stub("repo", &tools);
+        let defs: Vec<&str> = stub
+            .lines()
+            .filter_map(|line| line.strip_prefix("def "))
+            .map(|rest| rest.split('(').next().unwrap_or_default())
+            .collect();
+        assert_eq!(python_functions(&tools), defs);
+        assert_eq!(
+            defs,
+            ["list_issues_2", "list_issues", "from_", "Any_2", "get"]
+        );
+    }
 
     #[test]
     fn typ_001_identifiers_are_python_names() {

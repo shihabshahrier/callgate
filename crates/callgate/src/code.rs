@@ -8,8 +8,8 @@
 //! - `call_tool` makes one call, as a run of its own with mode `direct`
 //!   (#36), through the gate and the journal ([`Calls`]), and returns the
 //!   tool's normalized result (TYP-003).
-//! - `execute_code` runs a script in the sandbox (EXE-002). Until this
-//!   build has an executor, it answers `executor_unavailable`.
+//! - `execute_code` runs a script in the Tier 0 sandbox (EXE-002) as a run
+//!   of its own, each of its calls through the gate ([`Scripts`]).
 //!
 //! Each meta-tool's input schema is closed, and the arguments are checked
 //! here, so a mistake comes back as a DX-002 `invalid_arguments` result the
@@ -27,6 +27,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObjec
 use serde_json::{Value, json};
 
 use crate::calls::{Calls, dispatch_error, unknown_tool};
+use crate::script::Scripts;
 
 /// The run mode of a `call_tool` call (#36).
 const MODE: &str = "direct";
@@ -51,6 +52,7 @@ const EXECUTE_CODE: &str = "execute_code";
 /// The code-mode surface.
 pub(crate) struct CodeMode {
     calls: Arc<Calls>,
+    scripts: Scripts,
     tools: Vec<Tool>,
 }
 
@@ -63,9 +65,10 @@ impl fmt::Debug for CodeMode {
 }
 
 impl CodeMode {
-    pub(crate) fn new(calls: Arc<Calls>) -> Self {
+    pub(crate) fn new(calls: Arc<Calls>, scripts: Scripts) -> Self {
         Self {
             calls,
+            scripts,
             tools: meta_tools(),
         }
     }
@@ -194,22 +197,23 @@ impl CodeMode {
             .await
     }
 
-    fn execute_code(&self, arguments: &JsonObject) -> Result<CallToolResult, ModelError> {
+    async fn execute_code(
+        &self,
+        arguments: &JsonObject,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ModelError> {
         let args = Args::of(
             EXECUTE_CODE,
             arguments,
             &["code", "language", "conversation_id"],
         )?;
-        args.string("code")?.ok_or_else(|| args.missing("code"))?;
+        let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
         args.language()?;
-        args.string("conversation_id")?;
-        Err(ModelError::new(
-            ErrorCode::ExecutorUnavailable,
-            "callgate cannot run scripts here.",
-            "This build has no script executor (EXE-002), so there is no sandbox to run the \
-             code in.",
-            "Make each call with `call_tool` instead.",
-        ))
+        let conversation = args.string("conversation_id")?;
+        Ok(self
+            .scripts
+            .run(&self.calls, code, conversation, from)
+            .await)
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -236,7 +240,7 @@ impl Surface for CodeMode {
             SEARCH_TOOLS => self.search_tools(&arguments).await,
             GET_TOOL => self.get_tool(&arguments).await,
             CALL_TOOL => Ok(self.call_tool(&arguments, from).await),
-            EXECUTE_CODE => self.execute_code(&arguments),
+            EXECUTE_CODE => self.execute_code(&arguments, from).await,
             other => Err(unknown_tool(
                 other,
                 "In code mode, callgate offers only `search_tools`, `get_tool`, `call_tool` \

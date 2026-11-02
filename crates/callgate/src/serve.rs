@@ -7,7 +7,7 @@
 //! every call is journaled, decided and only then dispatched.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -24,6 +24,7 @@ use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
+use crate::script::Scripts;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -76,7 +77,10 @@ impl Service {
         let (calls, parts) = open(loaded).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
-            _ => Arc::new(CodeMode::new(calls)),
+            _ => {
+                let size = std::thread::available_parallelism().map_or(1, usize::from);
+                Arc::new(CodeMode::new(calls, Scripts::new(worker_path(), size)))
+            }
         };
         Ok(Service {
             front: FrontEnd::with_surface(surface),
@@ -181,6 +185,19 @@ async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
             journal,
         },
     ))
+}
+
+/// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
+/// is set, otherwise the one next to this executable.
+fn worker_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+        return PathBuf::from(path);
+    }
+    let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Opens the journal database at `path`. Missing directories are created,

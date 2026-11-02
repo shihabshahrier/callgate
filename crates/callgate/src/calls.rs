@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use callgate_catalog::Catalog;
+use callgate_catalog::{Catalog, python_functions, python_stub};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, RejectedCall, ResultRecord, RunEnd, RunFinished, RunRecord,
@@ -216,12 +216,82 @@ impl Calls {
         catalog
     }
 
+    /// What a script may call: the stubs of every server's tools (written
+    /// from their redacted listings, so no secret enters the worker), and
+    /// for each function in them, as the script calls it
+    /// (`module.function`), the tool it is (`server.tool`). Servers not
+    /// listed yet are listed first. A server whose identifier is taken by an
+    /// earlier one (`a-b` and `a_b`) is left out, with a warning.
+    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
+        let missing = {
+            let tools = lock(&self.tools);
+            self.servers
+                .iter()
+                .any(|server| !tools.contains_key(server))
+        };
+        if missing {
+            self.list_all().await;
+        }
+        let listed = lock(&self.tools).clone();
+        let mut modules = HashSet::new();
+        let mut stubs = String::new();
+        let mut names = Vec::new();
+        for server in &self.servers {
+            let Some(tools) = listed.get(server) else {
+                continue;
+            };
+            let module = callgate_proto::python::identifier(server);
+            if !modules.insert(module.clone()) {
+                tracing::warn!(
+                    server = %server,
+                    module = %module,
+                    "the server's script name is taken by another server; scripts cannot call it",
+                );
+                continue;
+            }
+            let (raw, shown): (Vec<&Tool>, Vec<Tool>) = tools
+                .iter()
+                .filter_map(|tool| {
+                    let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
+                    Some((tool, shown))
+                })
+                .unzip();
+            stubs.push_str(&python_stub(server, &shown));
+            stubs.push('\n');
+            for (tool, function) in raw.into_iter().zip(python_functions(&shown)) {
+                names.push((
+                    format!("{module}.{function}"),
+                    format!("{server}.{}", tool.name),
+                ));
+            }
+        }
+        (stubs, names)
+    }
+
     /// Starts the run of one call; `mode` is `direct` or `passthrough`.
     async fn start(&self, mode: &str, from: &CallContext) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::without_script(&run_id).mode(mode);
         if let Some(client) = from.client() {
             run = run.client(client);
+        }
+        self.journal.run_started(run).await;
+        run_id
+    }
+
+    /// Starts the run of a Python script (`execute_code`, mode `code`).
+    pub(crate) async fn start_script(
+        &self,
+        conversation: Option<&str>,
+        from: &CallContext,
+    ) -> String {
+        let run_id = self.run_ids.next();
+        let mut run = RunRecord::new(&run_id, "python").mode("code");
+        if let Some(client) = from.client() {
+            run = run.client(client);
+        }
+        if let Some(conversation) = conversation {
+            run = run.conversation(conversation);
         }
         self.journal.run_started(run).await;
         run_id
@@ -240,12 +310,27 @@ impl Calls {
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = self.start(mode, from).await;
-        let call = RejectedCall::new(&run_id, SEQUENCE, name, arguments, error.code().as_str())
-            .caller(Caller::Direct);
-        self.journal.rejected(call).await;
+        self.reject_in(&run_id, SEQUENCE, name, arguments, error, Caller::Direct)
+            .await;
         let answer = error_result(error);
         self.finish(&run_id, RunEnd::Rejected, &answer).await;
         answer
+    }
+
+    /// Call `seq` of run `run_id` refused before the gate (see
+    /// [`reject`](Self::reject)).
+    pub(crate) async fn reject_in(
+        &self,
+        run_id: &str,
+        seq: u64,
+        name: &str,
+        arguments: Value,
+        error: &ModelError,
+        caller: Caller,
+    ) {
+        let call =
+            RejectedCall::new(run_id, seq, name, arguments, error.code().as_str()).caller(caller);
+        self.journal.rejected(call).await;
     }
 
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
@@ -263,46 +348,63 @@ impl Calls {
         answer: impl FnOnce(CallToolResult) -> CallToolResult,
     ) -> CallToolResult {
         let run_id = self.start(mode, from).await;
+        let call = Dispatch {
+            run_id: &run_id,
+            seq: SEQUENCE,
+            name,
+            server,
+            tool,
+            caller: Caller::Direct,
+        };
+        let (shown, end) = match self.call(call, arguments).await {
+            CallEnd::Answered(result) => (answer(result), RunEnd::Done),
+            CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
+            CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
+        };
+        self.finish(&run_id, end, &shown).await;
+        shown
+    }
+
+    /// One call of a run: journaled, decided by the gate, made with the
+    /// gate's permit (the only way to the dispatcher), and its result
+    /// journaled.
+    pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
+        let Dispatch {
+            run_id,
+            seq,
+            name,
+            server,
+            tool,
+            caller,
+        } = call;
         let namespaced = format!("{server}.{}", tool.name);
         // The call record goes first: it admits the gate's decision.
         self.journal
-            .call(CallRecord::new(
-                &run_id,
-                SEQUENCE,
-                &namespaced,
-                arguments.clone(),
-            ))
+            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(Caller::Direct);
-        let permit = match self.gate.check(&call, &RunState::new(&run_id)).await {
+        let call = Call::new(&namespaced, arguments).caller(caller);
+        let state = RunState::new(run_id).calls(seq.saturating_sub(1));
+        let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
-            Outcome::Denied(decision) => {
-                let answer = error_result(&denial(name, &decision));
-                self.finish(&run_id, RunEnd::Denied, &answer).await;
-                return answer;
-            }
+            Outcome::Denied(decision) => return CallEnd::Denied(denial(name, &decision)),
             Outcome::NeedsApproval(ticket) => {
-                let answer = error_result(&denial(name, ticket.decision()));
-                self.finish(&run_id, RunEnd::Denied, &answer).await;
-                return answer;
+                return CallEnd::Denied(denial(name, ticket.decision()));
             }
         };
         // data.md, "Journal": no audit, no action.
-        if self.journal.ensure_writable(&run_id).is_err() {
-            let answer = error_result(&ModelError::new(
+        if self.journal.ensure_writable(run_id).is_err() {
+            return CallEnd::Failed(ModelError::new(
                 ErrorCode::JournalError,
                 format!("callgate could not record the call to `{name}`, so it did not make it."),
                 "No call is made without its record in the journal.",
                 "Try again later; if it keeps failing, tell the user the journal is unavailable.",
             ));
-            self.finish(&run_id, RunEnd::Failed, &answer).await;
-            return answer;
         }
 
         let started = Instant::now();
         let outcome = self.dispatcher.call(permit, call).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (status, recorded, shown, end) = match outcome {
+        let (status, recorded, end) = match outcome {
             Ok(result) => {
                 let status = if result.is_error == Some(true) {
                     CallStatus::ToolError
@@ -310,34 +412,55 @@ impl Calls {
                     CallStatus::Ok
                 };
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                (status, recorded, answer(result), RunEnd::Done)
+                (status, recorded, CallEnd::Answered(result))
             }
             Err(error) => {
                 tracing::warn!(tool = %namespaced, error = %error, "a call failed");
                 let error = dispatch_error(name, &error);
-                let recorded = error.structured();
                 (
                     CallStatus::Failed,
-                    recorded,
-                    error_result(&error),
-                    RunEnd::Failed,
+                    error.structured(),
+                    CallEnd::Failed(error),
                 )
             }
         };
         self.journal
-            .result(ResultRecord::new(&run_id, SEQUENCE, status, recorded).duration_ms(duration_ms))
+            .result(ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms))
             .await;
-        self.finish(&run_id, end, &shown).await;
-        shown
+        end
     }
 
     /// Ends the run; its output is `answer`, as the client receives it.
-    async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
+    pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
         let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
         let finished =
             RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX));
         self.journal.run_finished(finished).await;
     }
+}
+
+/// A call to make: which run it belongs to and where, and to what.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dispatch<'a> {
+    pub(crate) run_id: &'a str,
+    /// Its number in the run, from 1.
+    pub(crate) seq: u64,
+    /// How the model or script named it, for messages.
+    pub(crate) name: &'a str,
+    pub(crate) server: &'a str,
+    pub(crate) tool: &'a Tool,
+    pub(crate) caller: Caller,
+}
+
+/// How one call ended.
+#[derive(Debug)]
+pub(crate) enum CallEnd {
+    /// The tool answered (perhaps with `isError`).
+    Answered(CallToolResult),
+    /// The gate did not allow it.
+    Denied(ModelError),
+    /// It could not be made, or failed on the way.
+    Failed(ModelError),
 }
 
 /// The tools of `server` that can be used: each name 1 to 128
