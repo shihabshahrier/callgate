@@ -9,6 +9,7 @@ mod headers;
 mod init;
 mod meta_tools;
 mod passthrough;
+mod schema;
 mod secrets;
 mod serve;
 mod serve_logs;

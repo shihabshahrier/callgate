@@ -50,6 +50,7 @@ callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 # EXP-002: the meta-tools' schemas are valid JSON Schema.
 jsonschema.workspace = true
+proptest.workspace = true
 # EXP-003's decision records, read from the journal `callgate serve` wrote.
 callgate-journal.workspace = true
 sqlx.workspace = true
