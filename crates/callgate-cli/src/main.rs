@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use callgate::config::{self, Diagnostic, SecretsSettings};
 use callgate::secrets::{Backend, ExposeSecret, SecretName, SecretString};
-use callgate::serve::Service;
+use callgate::serve::{Redaction, Service};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use zeroize::Zeroizing;
 
@@ -19,6 +19,7 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 const MAX_SHOWN: usize = 50;
 
 mod init;
+mod logs;
 
 const INIT_HELP: &str = "\
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
@@ -54,8 +55,11 @@ Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
 callgate/callgate.toml in the user config directory. It refuses to start if
 the file is not a valid config.
 
-Stdout carries the protocol (--stdio) or the `listening <url>` line (--http),
-so --json and --quiet change nothing; --color applies to messages on stderr.
+Stdout carries the protocol (--stdio) or the `listening <url>` line (--http).
+Logs go to stderr, redacted: --log-level sets the level (--quiet means error),
+CALLGATE_LOG overrides it with EnvFilter directives, --json writes one JSON
+object per line, and --color applies to text lines. No level logs argument
+values, results or tool descriptions; other crates log at most warn.
 
 Exit status:
   0  the client closed stdin (--stdio), or the server was stopped (--http)
@@ -190,6 +194,13 @@ fn cli() -> Command {
                              line is `listening <url>`",
                         ),
                 )
+                .arg(
+                    Arg::new("log-level")
+                        .long("log-level")
+                        .value_name("LEVEL")
+                        .value_parser(logs::LEVELS)
+                        .help("How much to log on stderr [default: info; --quiet: error]"),
+                )
                 .after_help(SERVE_EXIT_STATUS),
         )
         .subcommand(
@@ -246,11 +257,24 @@ fn main() -> ExitCode {
                 );
                 ExitCode::from(2)
             }
-            http => serve(
-                args.get_one::<PathBuf>("config").map(PathBuf::as_path),
-                http,
-                output,
-            ),
+            http => {
+                let level = match args.get_one::<String>("log-level") {
+                    Some(level) => level.clone(),
+                    None if output.quiet => "error".to_owned(),
+                    None => "info".to_owned(),
+                };
+                let logging = logs::Settings {
+                    level,
+                    json: output.json,
+                    color: output.color && !output.json,
+                };
+                serve(
+                    args.get_one::<PathBuf>("config").map(PathBuf::as_path),
+                    http,
+                    output,
+                    &logging,
+                )
+            }
         },
         Some(("secrets", args)) => secrets(args, output),
         Some(("init", args)) => init::run(
@@ -428,8 +452,17 @@ fn read(path: &Path, default: bool, missing_hint: &str, output: Output) -> Optio
 /// carries only protocol messages (stdio) or the `listening <url>` line
 /// (HTTP); everything else goes to stderr. Stdout is the protocol's, so
 /// `--json` and `--quiet` leave it alone; `--color` applies to stderr.
-fn serve(config: Option<&Path>, http: Option<SocketAddr>, output: Output) -> ExitCode {
+fn serve(
+    config: Option<&Path>,
+    http: Option<SocketAddr>,
+    output: Output,
+    logging: &logs::Settings,
+) -> ExitCode {
     let error = output.label("error");
+    let redaction = Redaction::default();
+    if let Some(warning) = logs::install(logging, redaction.clone()) {
+        eprintln!("callgate serve: {}: {warning}", output.label("warning"));
+    }
     let path = match config::discover(config) {
         Ok((path, _)) => path,
         Err(looked) => {
@@ -469,10 +502,22 @@ fn serve(config: Option<&Path>, http: Option<SocketAddr>, output: Output) -> Exi
             return ExitCode::FAILURE;
         }
     };
+    let servers: Vec<String> = loaded
+        .servers
+        .iter()
+        .map(|server| server.name().to_owned())
+        .collect();
+    let surface = loaded.expose.as_str();
     let served = runtime.block_on(async move {
-        let service = Service::start(loaded)
+        let service = Service::start_with(loaded, redaction)
             .await
             .map_err(|err| err.to_string())?;
+        tracing::info!(
+            config = %name,
+            servers = ?servers,
+            surface,
+            "callgate serve started",
+        );
         let front = service.front_end();
         let served = match http {
             None => front.serve_stdio().await,

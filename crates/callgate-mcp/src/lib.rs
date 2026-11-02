@@ -14,6 +14,7 @@ mod dispatcher;
 mod error;
 mod front;
 mod server;
+mod stderr;
 
 pub use connection::{Health, INHERITED_ENV};
 pub use dispatcher::Dispatcher;
@@ -22,3 +23,4 @@ pub use front::{
     CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, Surface, error_result,
 };
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
+pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

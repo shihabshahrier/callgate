@@ -22,6 +22,7 @@ mod recorder;
 pub mod stdio;
 
 pub use mock::{
-    Client, HttpServer, MockServer, MockServerBuilder, MockTool, Response, Revision, connect_http,
+    Client, HttpServer, MockServer, MockServerBuilder, MockTool, Response, Revision, StderrLine,
+    connect_http,
 };
 pub use recorder::{Call, Channel, Outcome, Recorder, Request};
