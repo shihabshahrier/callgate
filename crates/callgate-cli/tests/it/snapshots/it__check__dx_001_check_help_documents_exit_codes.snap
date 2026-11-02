@@ -4,13 +4,16 @@ expression: result.stdout
 ---
 Validate a callgate.toml; starts no servers and resolves no secrets
 
-Usage: callgate check [FILE]
+Usage: callgate check [OPTIONS] [FILE]
 
 Arguments:
   [FILE]  The config file to check [default: ./callgate.toml]
 
 Options:
-  -h, --help  Print help
+      --json          Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet         Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>  Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help          Print help
 
 Exit status:
   0  the file is a valid config
