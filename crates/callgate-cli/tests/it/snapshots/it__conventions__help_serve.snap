@@ -7,20 +7,24 @@ Run the MCP front end, on stdio (the default) or Streamable HTTP
 Usage: callgate serve [OPTIONS]
 
 Options:
-      --config <FILE>  The config file [default: see below]
-      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
-  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
-      --stdio          Serve one MCP client on stdin and stdout (the default)
-      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
-      --http <ADDR>    Serve Streamable HTTP on ADDR, a loopback address such as 127.0.0.1:8080 (port 0 picks a free one); the first stdout line is `listening <url>`
-  -h, --help           Print help
+      --config <FILE>      The config file [default: see below]
+      --json               Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet              Print nothing on stdout on success; problems still go to stderr
+      --stdio              Serve one MCP client on stdin and stdout (the default)
+      --color <WHEN>       Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+      --http <ADDR>        Serve Streamable HTTP on ADDR, a loopback address such as 127.0.0.1:8080 (port 0 picks a free one); the first stdout line is `listening <url>`
+      --log-level <LEVEL>  How much to log on stderr [default: info; --quiet: error] [possible values: error, warn, info, debug, trace]
+  -h, --help               Print help
 
 Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
 callgate/callgate.toml in the user config directory. It refuses to start if
 the file is not a valid config.
 
-Stdout carries the protocol (--stdio) or the `listening <url>` line (--http),
-so --json and --quiet change nothing; --color applies to messages on stderr.
+Stdout carries the protocol (--stdio) or the `listening <url>` line (--http).
+Logs go to stderr, redacted: --log-level sets the level (--quiet means error),
+CALLGATE_LOG overrides it with EnvFilter directives, --json writes one JSON
+object per line, and --color applies to text lines. No level logs argument
+values, results or tool descriptions; other crates log at most warn.
 
 Exit status:
   0  the client closed stdin (--stdio), or the server was stopped (--http)

@@ -62,7 +62,14 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 
 - `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin.
 - `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address (`127.0.0.1` or `::1`; port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
-- **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`), so `--json` and `--quiet` change nothing. `--color` applies to the messages on stderr.
+- **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`). Everything else goes to stderr.
+- **Logs** (#103) go to stderr and are redacted with every secret value `serve` has loaded, the same set as the answers and the journal.
+  - `--log-level <error|warn|info|debug|trace>` sets the level; the default is `info`, and `--quiet` means `error`. `CALLGATE_LOG` overrides both with `EnvFilter` directives, for example `CALLGATE_LOG=error,callgate=debug`.
+  - Other crates log at most `warn`, whatever the level, because their more verbose lines can carry message bodies.
+  - `--json` writes one JSON object per line: `ts` (RFC 3339, UTC), `level`, `target`, `message`, and the event's fields. Otherwise lines are text, colored per `--color`; JSON lines never are.
+  - At `info`: the start (config, servers, surface), each server's start and stop, and one line per call with `run_id`, `tool`, `verdict`, `rule_ids`, `duration_ms` and `outcome`. At `debug`: each call's `argument_bytes` and `result_bytes`, and each line a stdio server writes on its stderr, redacted, cut at 4 KiB, with `server` set. At most 100 such lines a second per server are logged; the count of the rest (`dropped_lines`) is logged once a second.
+  - No level logs argument values, results or tool descriptions (data.md, "Telemetry").
+  - A line that cannot be written (stderr closed) is dropped, and `serve` keeps serving.
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 

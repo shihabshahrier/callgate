@@ -10,6 +10,7 @@ mod passthrough;
 mod redteam;
 mod secrets;
 mod serve;
+mod serve_logs;
 mod serve_secrets;
 mod smoke;
 mod support;

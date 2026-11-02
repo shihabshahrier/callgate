@@ -319,9 +319,11 @@ impl Calls {
         error: &ModelError,
         caller: Caller,
     ) {
+        let begun = Instant::now();
         let call =
             RejectedCall::new(run_id, seq, name, arguments, error.code().as_str()).caller(caller);
         self.journal.rejected(call).await;
+        log_call(run_id, name, "rejected", &[], begun, error.code().as_str());
     }
 
     /// Call `seq` of run `run_id` refused because the script's worker broke
@@ -386,6 +388,8 @@ impl Calls {
             caller,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
+        let begun = Instant::now();
+        let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision.
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()))
@@ -394,13 +398,36 @@ impl Calls {
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
-            Outcome::Denied(decision) => return CallEnd::Denied(denial(name, &decision)),
+            Outcome::Denied(decision) => {
+                let verdict = decision.verdict.as_str();
+                log_call(
+                    run_id,
+                    &namespaced,
+                    verdict,
+                    &decision.rules,
+                    begun,
+                    "denied",
+                );
+                return CallEnd::Denied(denial(name, &decision));
+            }
             Outcome::NeedsApproval(ticket) => {
-                return CallEnd::Denied(denial(name, ticket.decision()));
+                let decision = ticket.decision();
+                let verdict = decision.verdict.as_str();
+                log_call(
+                    run_id,
+                    &namespaced,
+                    verdict,
+                    &decision.rules,
+                    begun,
+                    "denied",
+                );
+                return CallEnd::Denied(denial(name, decision));
             }
         };
+        let rules = permit.rules().to_vec();
         // data.md, "Journal": no audit, no action.
         if self.journal.ensure_writable(run_id).is_err() {
+            log_call(run_id, &namespaced, "allow", &rules, begun, "journal_error");
             return CallEnd::Failed(ModelError::new(
                 ErrorCode::JournalError,
                 format!("callgate could not record the call to `{name}`, so it did not make it."),
@@ -432,9 +459,19 @@ impl Calls {
                 )
             }
         };
+        let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
         self.journal
             .result(ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms))
             .await;
+        log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
+        // Sizes only, never values (data.md, "Telemetry").
+        tracing::debug!(
+            run_id = %run_id,
+            tool = %namespaced,
+            argument_bytes,
+            result_bytes,
+            "call sizes",
+        );
         end
     }
 
@@ -464,6 +501,29 @@ impl Calls {
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
+}
+
+/// The one `info` line of a call (#103): its run, tool, verdict, the rules
+/// that matched, how long it took and how it ended. Never its arguments or
+/// result (data.md, "Telemetry").
+fn log_call(
+    run_id: &str,
+    tool: &str,
+    verdict: &str,
+    rules: &[String],
+    begun: Instant,
+    outcome: &str,
+) {
+    let duration_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        run_id = %run_id,
+        tool = %tool,
+        verdict = %verdict,
+        rule_ids = ?rules,
+        duration_ms,
+        outcome = %outcome,
+        "call",
+    );
 }
 
 /// A call to make: which run it belongs to and where, and to what.

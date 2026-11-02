@@ -224,7 +224,8 @@ pub enum CallStatus {
 }
 
 impl CallStatus {
-    fn as_str(self) -> &'static str {
+    /// `ok`, `tool_error` or `failed`, as the journal records it.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::ToolError => "tool_error",

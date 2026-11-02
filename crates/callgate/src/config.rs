@@ -459,6 +459,17 @@ pub enum ExposeMode {
     Hybrid,
 }
 
+impl ExposeMode {
+    /// `code`, `passthrough` or `hybrid`, as `[expose] mode` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Passthrough => "passthrough",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
 /// `[execute.limits]` (runtime.md, "Limits"; EXE-003). Each is from 1 to
 /// its hard maximum when set; `None` keeps the executor's default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
