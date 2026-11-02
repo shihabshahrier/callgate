@@ -8,22 +8,59 @@ use std::path::Path;
 
 use crate::support::{Run, callgate, callgate_with_env};
 
-/// The Phase 1 commands (DX-001's list: `init`, `serve`, `doctor`, `tools`,
-/// `runs`, `secrets`, plus `check` from 0.0.1).
-const COMMANDS: &[&[&str]] = &[
-    &["check"],
-    &["init"],
-    &["serve"],
-    &["doctor"],
-    &["tools", "list"],
-    &["tools", "search"],
-    &["tools", "show"],
-    &["runs", "list"],
-    &["runs", "show"],
-    &["secrets", "set"],
-    &["secrets", "list"],
-    &["secrets", "rm"],
-];
+/// Every command the binary offers, found from `callgate --help` and each
+/// command's own help, recursively: the conventions apply to a command as
+/// soon as it exists. DX-001's Phase 1 list is `init`, `serve`, `doctor`,
+/// `tools list|search|show`, `runs list|show`, `secrets set|list|rm` and
+/// `check`; each feature's own tests check that its command exists. Each
+/// entry is the command's words and whether it has subcommands.
+fn commands() -> Vec<(Vec<String>, bool)> {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut found = Vec::new();
+    let mut queue: Vec<Vec<String>> = vec![Vec::new()];
+    while let Some(command) = queue.pop() {
+        let mut words: Vec<&str> = command.iter().map(String::as_str).collect();
+        words.push("--help");
+        let result = callgate(dir.path(), &words);
+        assert_eq!(
+            result.code,
+            Some(0),
+            "callgate {}:\n{}",
+            words.join(" "),
+            result.stderr
+        );
+        let subcommands = listed_subcommands(&result.stdout);
+        if !command.is_empty() {
+            found.push((command.clone(), !subcommands.is_empty()));
+        }
+        for sub in subcommands {
+            let mut next = command.clone();
+            next.push(sub);
+            queue.push(next);
+        }
+    }
+    found.sort();
+    let names: Vec<String> = found.iter().map(|(c, _)| c.join(" ")).collect();
+    for expected in ["check", "secrets set", "secrets list", "secrets rm"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "callgate --help does not offer `{expected}`: {names:?}"
+        );
+    }
+    found
+}
+
+/// The commands a help text lists under `Commands:`, without `help`.
+fn listed_subcommands(help: &str) -> Vec<String> {
+    help.lines()
+        .skip_while(|line| line.trim() != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| *name != "help")
+        .map(str::to_owned)
+        .collect()
+}
 
 const VALID: &str = "version = 1\n";
 const INVALID: &str = "version = 1\nnot valid toml = \n";
@@ -39,17 +76,15 @@ fn args<'a>(command: &[&'a str], extra: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
-fn dx_001_every_phase_1_command_has_help_with_the_shared_flags() {
+fn dx_001_every_command_has_help_with_the_shared_flags() {
     let dir = tempfile::tempdir().expect("dir");
-    for command in COMMANDS {
-        let result = callgate(dir.path(), &args(command, &["--help"]));
+    for (command, group) in commands() {
+        if group {
+            continue;
+        }
+        let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        let result = callgate(dir.path(), &args(&words, &["--help"]));
         let name = command.join(" ");
-        assert_eq!(
-            result.code,
-            Some(0),
-            "callgate {name} --help:\n{}",
-            result.stderr
-        );
         for flag in ["--json", "--quiet", "--color"] {
             assert!(
                 result.stdout.contains(flag),
@@ -64,8 +99,9 @@ fn dx_001_every_phase_1_command_has_help_with_the_shared_flags() {
 #[test]
 fn dx_001_an_unknown_flag_is_a_usage_error_on_every_command() {
     let dir = tempfile::tempdir().expect("dir");
-    for command in COMMANDS {
-        let result = callgate(dir.path(), &args(command, &["--no-such-flag"]));
+    for (command, _) in commands() {
+        let words: Vec<&str> = command.iter().map(String::as_str).collect();
+        let result = callgate(dir.path(), &args(&words, &["--no-such-flag"]));
         assert_eq!(
             result.code,
             Some(2),
@@ -78,10 +114,12 @@ fn dx_001_an_unknown_flag_is_a_usage_error_on_every_command() {
 
 // --- config discovery: --config, CALLGATE_CONFIG, ./callgate.toml, the user file
 
-/// `callgate tools list` in `project` with `home`: every candidate config is
-/// invalid, so the error names the one that was read.
+/// `callgate secrets list` in `project` with `home`: every candidate config is
+/// invalid, so the error names the one that was read. (Any command that
+/// reads the config discovers it the same way; `secrets list` is the first
+/// that does.)
 fn discovery(project: &Path, home: &Path, env: &[(&str, &str)], extra: &[&str]) -> Run {
-    callgate_with_env(project, home, env, &args(&["tools", "list"], extra))
+    callgate_with_env(project, home, env, &args(&["secrets", "list"], extra))
 }
 
 #[cfg(target_os = "linux")]
@@ -115,7 +153,8 @@ fn dx_001_config_discovery_order() {
             discovery(project.path(), home.path(), &with_env, &[]),
         ),
         (
-            "[DIR]/callgate.toml",
+            // `./callgate.toml` or the absolute path: either names this file.
+            "callgate.toml",
             discovery(project.path(), home.path(), &[], &[]),
         ),
     ];
@@ -126,6 +165,13 @@ fn dx_001_config_discovery_order() {
             "expected {expected} to be read:\n{}",
             result.stderr
         );
+        for other in ["from-flag.toml", "from-env.toml", ".config/callgate"] {
+            assert!(
+                *expected == other || !result.stderr.contains(other),
+                "expected {expected} to be read, not {other}:\n{}",
+                result.stderr
+            );
+        }
     }
 
     std::fs::remove_file(project.path().join("callgate.toml")).expect("remove");
@@ -137,15 +183,8 @@ fn dx_001_config_discovery_order() {
         user.stderr
     );
 
-    std::fs::remove_file(home.path().join(".config/callgate/callgate.toml")).expect("remove");
-    let none = discovery(project.path(), home.path(), &[], &[]);
-    assert_eq!(
-        none.code,
-        Some(1),
-        "no config anywhere is an error:\n{}",
-        none.stderr
-    );
-    assert!(none.stderr.contains("callgate.toml"), "{}", none.stderr);
+    // With no config anywhere, `secrets` uses its defaults (CRD-001); the
+    // commands that need a config (`serve`, `tools`) test that case.
 }
 
 #[test]
@@ -287,14 +326,16 @@ impl Tripwires {
 #[test]
 fn dx_001_commands_that_need_no_network_or_secrets_touch_neither() {
     let wires = Tripwires::new();
-    for command in [
-        &["check"][..],
-        &["runs", "list"],
-        &["runs", "list", "--json"],
-        &["--version"],
-        &["tools", "--help"],
-        &["secrets", "--help"],
-    ] {
+    // `check`, `--version`, and the help of every command. JRN-002's tests add
+    // `runs list`, which needs neither either.
+    let mut runs: Vec<Vec<String>> = vec![vec!["check".into()], vec!["--version".into()]];
+    for (mut command, _) in commands() {
+        command.push("--help".into());
+        runs.push(command);
+    }
+    for command in &runs {
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        let command = command.as_slice();
         let result = callgate_with_env(wires.dir.path(), wires.home.path(), &[], command);
         assert!(
             result.code == Some(0),
