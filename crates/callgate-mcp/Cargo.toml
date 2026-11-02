@@ -29,6 +29,7 @@ tokio = { workspace = true, features = ["process", "sync"] }
 # and the test kit is never published.
 callgate-testkit = { path = "../callgate-testkit" }
 callgate-policy.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
 rmcp = { workspace = true, features = ["client", "server"] }
 rstest.workspace = true
 serde_json.workspace = true

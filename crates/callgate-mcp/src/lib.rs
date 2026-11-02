@@ -5,10 +5,12 @@
 //! the [`Permit`](callgate_gate::Permit) the gate issued for it, and only if
 //! the call is the one the permit allows.
 
+mod connection;
 mod dispatcher;
 mod error;
 mod server;
 
-pub use dispatcher::{Dispatcher, INHERITED_ENV};
+pub use connection::{Health, INHERITED_ENV};
+pub use dispatcher::Dispatcher;
 pub use error::DispatchError;
-pub use server::ServerConfig;
+pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};

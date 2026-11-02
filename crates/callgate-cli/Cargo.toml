@@ -21,6 +21,8 @@ doc = false
 [dependencies]
 callgate.workspace = true
 clap.workspace = true
+# `secrets set`'s no-echo prompt on a terminal.
+rpassword.workspace = true
 # `secrets list --json`.
 serde_json.workspace = true
 # The runtime the secret stores' async operations run on.
@@ -28,6 +30,9 @@ tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# The binary the tests run has the mock keychain (`CALLGATE_TEST_KEYCHAIN=mock`,
+# #32). Only test builds get it: a release build has no dev-dependencies.
+callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

@@ -3,6 +3,7 @@
 
 mod check;
 mod conventions;
+mod secrets;
 mod smoke;
 mod support;
 mod version;

@@ -153,7 +153,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Windows sandbox | rappct, win32job | 0.13, 2.0 | MIT; MIT OR Apache-2.0 |
 | Tier 1 | eryx, wasmtime | 0.12, 50 | MIT OR Apache-2.0; Apache-2.0 WITH LLVM-exception |
 | JSON Schema validation | jsonschema (default features off) | 0.60 | MIT |
-| Secrets | keyring-core and platform stores, secrecy, zeroize | 1.0, 0.10, 1.9 | MIT OR Apache-2.0 |
+| Secrets | keyring-core with apple-native, windows-native and zbus-secret-service stores; secrecy, zeroize; rpassword (no-echo prompt) | 1.0, 0.10, 1.9, 7.5 | MIT OR Apache-2.0; rpassword Apache-2.0 |
 | OAuth | rmcp `auth` (oauth2 5.0), openidconnect 4.1 | — | MIT OR Apache-2.0 |
 | Vault, AWS | vaultrs, aws-sdk-secretsmanager | 0.8, 1.x | MIT; Apache-2.0 |
 | Storage | sqlx (sqlite, postgres) | 0.9 | MIT OR Apache-2.0 |

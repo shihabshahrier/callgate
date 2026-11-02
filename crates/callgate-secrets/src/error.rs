@@ -31,7 +31,9 @@ impl SecretError {
     /// - `read_only`: the backend cannot store or remove secrets;
     /// - `insecure_file`: the secrets file can be read or changed by others;
     /// - `invalid_file`: the secrets file is not `name = "value"` pairs;
-    /// - `unreadable_file`: the secrets file cannot be read;
+    /// - `unreadable_file`: the secrets file (or the keychain's names index) cannot be read;
+    /// - `invalid_entry`: the keychain refused the entry, or its stored value is not a
+    ///   UTF-8 string;
     /// - `backend_unavailable`: the configured backend cannot be used.
     pub fn code(&self) -> &'static str {
         self.code
