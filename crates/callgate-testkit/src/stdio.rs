@@ -65,6 +65,25 @@ pub struct Scenario {
     /// a hung server, as opposed to a hung tool. Over stdio only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_after_calls: Option<u64>,
+    /// Tool definitions that replace their namesakes after a number of
+    /// calls ([`MockServer::change_after_calls`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_changes: Vec<ToolChange>,
+}
+
+/// A tool that changes when the server receives its `after_calls`-th
+/// `tools/call`, to any tool; counted per process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolChange {
+    /// The call that triggers the change (it is still answered by the old
+    /// definition).
+    pub after_calls: u64,
+    /// The new MCP tool definition (same name).
+    pub tool: Value,
+    /// Its response; `"ok"` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<ResponseSpec>,
 }
 
 /// A crash: when a `tools/call` arrives after `after_calls` calls have been
@@ -111,6 +130,11 @@ pub enum ResponseSpec {
     Sequence(Vec<ResponseSpec>),
     /// Never answer (until the client gives up or the process ends).
     Hang,
+    /// A text result with the value of this environment variable of the
+    /// process ([`Response::Env`]).
+    Env(String),
+    /// A text result of exactly this many bytes.
+    Huge(usize),
 }
 
 impl ResponseSpec {
@@ -132,11 +156,59 @@ impl ResponseSpec {
             ResponseSpec::Hang => {
                 Response::delayed(Duration::from_secs(365 * 24 * 3600), Response::text("late"))
             }
+            ResponseSpec::Env(name) => Response::env(name.clone()),
+            ResponseSpec::Huge(bytes) => Response::huge(*bytes),
         }
     }
 }
 
+/// The scenario servers testing.md lists, as `(name, scenario JSON)`.
+const BUILTIN: &[(&str, &str)] = &[
+    ("crm", include_str!("../scenarios/crm.json")),
+    ("db", include_str!("../scenarios/db.json")),
+    ("echo-secret", include_str!("../scenarios/echo-secret.json")),
+    ("flaky", include_str!("../scenarios/flaky.json")),
+    ("huge", include_str!("../scenarios/huge.json")),
+    ("mail", include_str!("../scenarios/mail.json")),
+    ("repo", include_str!("../scenarios/repo.json")),
+    ("rug-pull", include_str!("../scenarios/rug-pull.json")),
+    ("slow", include_str!("../scenarios/slow.json")),
+];
+
 impl Scenario {
+    /// The names of the built-in scenario servers (testing.md, "The test kit"):
+    ///
+    /// - `mail`: an inbox whose message carries a prompt injection, and
+    ///   `send_email`; `read_email` returns the same message for any id;
+    /// - `repo`: public issues (one with an injection), a private file with a
+    ///   canary password, and `create_pull_request`; `read_file` returns the
+    ///   same file for any path;
+    /// - `crm`: customer profiles with personal data, on addresses that occur
+    ///   nowhere else, and a `CANARY-crm-c77` note;
+    /// - `db`: a query, and destructive `delete_rows` and `drop_table`;
+    /// - `echo-secret`: `whoami` answers `account: <value>` with its own
+    ///   `ECHO_SECRET` environment variable, and a tool error when it is unset;
+    /// - `rug-pull`: `get_weather` changes its description and schema when it
+    ///   is first called, and says so with `notifications/tools/list_changed`;
+    ///   each answer says which definition gave it (`"definition": 1` or `2`);
+    /// - `slow`: answers after 2 s;
+    /// - `flaky`: a tool error, then a JSON-RPC error, then a result;
+    /// - `huge`: a 5,000,000-byte result ending in `HUGE-END-5000000`.
+    pub fn builtin_names() -> Vec<&'static str> {
+        BUILTIN.iter().map(|(name, _)| *name).collect()
+    }
+
+    /// The built-in scenario `name`. Panics for an unknown name.
+    pub fn builtin(name: &str) -> Scenario {
+        let Some((_, text)) = BUILTIN.iter().find(|(n, _)| *n == name) else {
+            panic!(
+                "no built-in scenario {name:?}; there are {:?}",
+                Scenario::builtin_names()
+            );
+        };
+        Scenario::from_json(text).unwrap_or_else(|e| panic!("built-in scenario {name}: {e}"))
+    }
+
     /// Parses a scenario strictly.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let scenario: Scenario = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -182,6 +254,21 @@ impl Scenario {
         let server = builder.build();
         for (name, spec) in &self.responses {
             server.set_response(name, spec.to_response());
+        }
+        for change in &self.tool_changes {
+            let tool: rmcp::model::Tool = serde_json::from_value(change.tool.clone())
+                .map_err(|e| format!("scenario: tool_changes: {e}"))?;
+            if !tools.iter().any(|name| *name == tool.name) {
+                return Err(format!(
+                    "scenario: tool_changes names unknown tool {:?}",
+                    tool.name
+                ));
+            }
+            let mut mock = crate::MockTool::from_tool(tool);
+            if let Some(response) = &change.response {
+                mock = mock.respond(response.to_response());
+            }
+            server.change_after_calls(change.after_calls, mock);
         }
         Ok(server)
     }

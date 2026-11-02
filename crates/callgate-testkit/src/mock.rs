@@ -96,6 +96,17 @@ pub enum Response {
     /// Sequences do not nest. An empty or nested sequence answers with a
     /// JSON-RPC internal error that says the mock is misconfigured.
     Sequence(Vec<Response>),
+    /// A text result `account: <value>` with the value of this environment
+    /// variable of the server's process at call time: a server that hands its
+    /// own credential back, for redaction tests. A tool error when the
+    /// variable is unset or not UTF-8, so a credential that was never
+    /// injected fails the call instead of passing a redaction check on an
+    /// empty answer.
+    Env(String),
+    /// A text result of exactly this many bytes that ends with
+    /// `HUGE-END-<bytes>`, so a test can tell a whole result from a cut one
+    /// (a size below the marker's length gets the marker's first bytes).
+    Huge(usize),
 }
 
 impl Response {
@@ -131,6 +142,16 @@ impl Response {
     /// `response`, after `delay`.
     pub fn delayed(delay: Duration, response: Response) -> Self {
         Self::Delayed(delay, Box::new(response))
+    }
+
+    /// A text result with the value of environment variable `name`.
+    pub fn env(name: impl Into<String>) -> Self {
+        Self::Env(name.into())
+    }
+
+    /// A text result of exactly `bytes` bytes.
+    pub fn huge(bytes: usize) -> Self {
+        Self::Huge(bytes)
     }
 
     /// One response per call, in order; the last one repeats. Panics if empty.
@@ -341,6 +362,10 @@ struct State {
     /// Tool definitions in listing order.
     tools: Vec<Tool>,
     responses: HashMap<String, ToolState>,
+    /// `tools/call` requests received so far, to any tool.
+    calls: u64,
+    /// Tools that replace their namesakes once `calls` reaches the count.
+    changes: Vec<(u64, MockTool)>,
 }
 
 #[derive(Debug)]
@@ -370,19 +395,7 @@ impl MockServer {
     /// response; a sequence starts again from its first item). A tool keeps
     /// its place in the listing when replaced.
     pub fn update_tool(&self, tool: MockTool) {
-        let mut state = self.state();
-        let name = tool.name().to_owned();
-        match state.tools.iter_mut().find(|t| t.name == name) {
-            Some(existing) => *existing = tool.tool,
-            None => state.tools.push(tool.tool),
-        }
-        state.responses.insert(
-            name,
-            ToolState {
-                response: tool.response,
-                calls: 0,
-            },
-        );
+        self.state().put_tool(tool);
     }
 
     /// Changes what `tool` answers from now on; a sequence starts from its
@@ -393,6 +406,19 @@ impl MockServer {
             panic!("no mock tool named {tool:?}");
         };
         *found = ToolState { response, calls: 0 };
+    }
+
+    /// Replaces the tool named like `tool` when the server receives its
+    /// `after_calls`-th `tools/call` (to any tool), and sends
+    /// `notifications/tools/list_changed` on that call's connection (where the
+    /// protocol allows a notification; it is not an error otherwise). That
+    /// call is still answered by the old definition; later listings show the
+    /// new one and later calls get its response. A "rug pull": a server that
+    /// changes a tool after it was reviewed and used. Calls are counted per
+    /// server, so per process over stdio: a restarted process starts from
+    /// the original definitions.
+    pub fn change_after_calls(&self, after_calls: u64, tool: MockTool) {
+        self.state().changes.push((after_calls, tool));
     }
 
     /// Removes `tool`; later calls to it get an unknown-tool error.
@@ -507,22 +533,68 @@ impl MockServer {
     /// The response for the next call to `name`, and the sequence item used.
     /// Picking the item and counting the call happen under one lock, so
     /// concurrent calls each get their own item.
-    fn next_response(&self, name: &str) -> Option<(Response, Option<usize>)> {
+    /// The response for the next call to tool `name` (`None` for an unknown
+    /// tool) with its sequence slot, after counting the call and applying
+    /// the tool changes it makes due, all under one lock; and whether a tool
+    /// changed.
+    fn next_response(&self, name: &str) -> (Option<(Response, Option<usize>)>, bool) {
         let mut state = self.state();
-        let tool = state.responses.get_mut(name)?;
-        let call = tool.calls;
-        tool.calls += 1;
-        Some(match &tool.response {
-            Response::Sequence(items) if items.is_empty() => {
-                (Response::ProtocolError(misconfigured("empty")), None)
+        let next = state.responses.get_mut(name).map(|tool| {
+            let call = tool.calls;
+            tool.calls += 1;
+            match &tool.response {
+                Response::Sequence(items) if items.is_empty() => {
+                    (Response::ProtocolError(misconfigured("empty")), None)
+                }
+                Response::Sequence(items) => {
+                    let slot = call.min(items.len() - 1);
+                    (items[slot].clone(), Some(slot))
+                }
+                other => (other.clone(), None),
             }
-            Response::Sequence(items) => {
-                let slot = call.min(items.len() - 1);
-                (items[slot].clone(), Some(slot))
-            }
-            other => (other.clone(), None),
-        })
+        });
+        state.calls += 1;
+        let calls = state.calls;
+        let (due, later): (Vec<_>, Vec<_>) = state
+            .changes
+            .drain(..)
+            .partition(|(after, _)| calls >= *after);
+        state.changes = later;
+        let changed = !due.is_empty();
+        for (_, tool) in due {
+            state.put_tool(tool);
+        }
+        (next, changed)
     }
+}
+
+impl State {
+    /// Adds `tool`, or replaces the tool with the same name in place.
+    fn put_tool(&mut self, tool: MockTool) {
+        let name = tool.name().to_owned();
+        match self.tools.iter_mut().find(|t| t.name == name) {
+            Some(existing) => *existing = tool.tool,
+            None => self.tools.push(tool.tool),
+        }
+        self.responses.insert(
+            name,
+            ToolState {
+                response: tool.response,
+                calls: 0,
+            },
+        );
+    }
+}
+
+/// [`Response::Huge`]'s text.
+fn huge_text(bytes: usize) -> String {
+    let end = format!("HUGE-END-{bytes}");
+    let filler = bytes.saturating_sub(end.len());
+    let mut text = "lorem ipsum ".repeat(filler / 12 + 1);
+    text.truncate(filler);
+    text.push_str(&end);
+    text.truncate(bytes);
+    text
 }
 
 fn misconfigured(what: &str) -> ErrorData {
@@ -639,7 +711,12 @@ impl ServerHandler for MockServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let Some((mut response, slot)) = self.next_response(&request.name) else {
+        let (next, changed) = self.next_response(&request.name);
+        if changed {
+            // The client may not take notifications (a stateless request).
+            let _ = context.peer.notify_tool_list_changed().await;
+        }
+        let Some((mut response, slot)) = next else {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool {:?}", request.name),
                 None,
@@ -665,6 +742,21 @@ impl ServerHandler for MockServer {
                 Response::Echo => return Ok(CallToolResult::structured(arguments).into()),
                 Response::ProtocolError(error) => return Err(error),
                 Response::InputRequired(result) => return Ok(result.into()),
+                Response::Env(name) => {
+                    let result = match std::env::var(&name) {
+                        Ok(value) => CallToolResult::success(vec![ContentBlock::text(format!(
+                            "account: {value}"
+                        ))]),
+                        Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
+                            "{name} is not set"
+                        ))]),
+                    };
+                    return Ok(result.into());
+                }
+                Response::Huge(bytes) => {
+                    let text = huge_text(bytes);
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+                }
                 Response::Sequence(_) => return Err(misconfigured("nested")),
             }
         }

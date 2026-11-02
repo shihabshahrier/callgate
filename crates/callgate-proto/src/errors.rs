@@ -1,0 +1,287 @@
+//! Errors written for models (DX-002): what failed, why, and what to try
+//! next.
+//!
+//! Every error that reaches a model is a [`ModelError`]: a stable
+//! [`ErrorCode`], and three sentences, `message` (what failed), `reason`
+//! (why) and `next` (what to try instead), with optional JSON `details`. The
+//! front end renders it as a tool result with `isError: true`, its
+//! [`text`](ModelError::text) as the only text block and its
+//! [`structured`](ModelError::structured) form as `structuredContent`.
+//!
+//! Rendering is deterministic and bounded: the text is at most
+//! [`MAX_TEXT_BYTES`], each sentence at most [`MAX_TEXT_BYTES`], and the
+//! details at most [`MAX_DETAILS_BYTES`] serialized; longer ones are cut and
+//! end with [`TRUNCATED`].
+
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+/// Longest rendered text of one error, and longest of each of its sentences,
+/// in bytes.
+pub const MAX_TEXT_BYTES: usize = 1024;
+
+/// Longest `details` of one error, serialized, in bytes.
+pub const MAX_DETAILS_BYTES: usize = 4096;
+
+/// What ends a cut text.
+pub const TRUNCATED: &str = "…";
+
+/// Why a call failed, as the model sees it: stable snake_case codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorCode {
+    /// The policy does not allow the call: a deny rule, or no rule allowing
+    /// it (default deny).
+    Denied,
+    /// The policy asks for a person's approval, and approvals are not
+    /// available yet, so the call is refused.
+    ApprovalUnavailable,
+    /// The gate could not record its decision, so it refused the call: no
+    /// audit, no action.
+    DecisionLogUnavailable,
+    /// The journal could not store a record of the run, so no further call
+    /// of the run is made.
+    JournalError,
+    /// No connected server offers a tool by that name.
+    UnknownTool,
+    /// The tool's server could not be started or reached, or its connection
+    /// closed during the call.
+    ServerUnavailable,
+    /// The tool's server did not answer in time.
+    Timeout,
+    /// The tool's server answered with a protocol error, or broke the
+    /// protocol.
+    ProtocolError,
+    /// The tool's server answered in a way callgate does not pass on yet,
+    /// such as asking for input during the call.
+    UnsupportedResponse,
+    /// The credentials callgate holds for the tool's server could not be
+    /// used.
+    CredentialsUnavailable,
+    /// callgate failed in a way that is not the call's fault.
+    InternalError,
+}
+
+impl ErrorCode {
+    /// Every code, in catalog order.
+    pub const ALL: &[ErrorCode] = &[
+        ErrorCode::Denied,
+        ErrorCode::ApprovalUnavailable,
+        ErrorCode::DecisionLogUnavailable,
+        ErrorCode::JournalError,
+        ErrorCode::UnknownTool,
+        ErrorCode::ServerUnavailable,
+        ErrorCode::Timeout,
+        ErrorCode::ProtocolError,
+        ErrorCode::UnsupportedResponse,
+        ErrorCode::CredentialsUnavailable,
+        ErrorCode::InternalError,
+    ];
+
+    /// The code as the model sees it, such as `denied`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Denied => "denied",
+            ErrorCode::ApprovalUnavailable => "approval_unavailable",
+            ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
+            ErrorCode::JournalError => "journal_error",
+            ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::ServerUnavailable => "server_unavailable",
+            ErrorCode::Timeout => "timeout",
+            ErrorCode::ProtocolError => "protocol_error",
+            ErrorCode::UnsupportedResponse => "unsupported_response",
+            ErrorCode::CredentialsUnavailable => "credentials_unavailable",
+            ErrorCode::InternalError => "internal_error",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An error for a model: the only kind of error that reaches one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelError {
+    code: ErrorCode,
+    message: String,
+    reason: String,
+    next: String,
+    details: Option<Value>,
+}
+
+impl ModelError {
+    /// An error with `code`, and three sentences: what failed, why, and what
+    /// to try next. Each is cut at [`MAX_TEXT_BYTES`].
+    pub fn new(
+        code: ErrorCode,
+        message: impl Into<String>,
+        reason: impl Into<String>,
+        next: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            message: cut(message.into(), MAX_TEXT_BYTES),
+            reason: cut(reason.into(), MAX_TEXT_BYTES),
+            next: cut(next.into(), MAX_TEXT_BYTES),
+            details: None,
+        }
+    }
+
+    /// Adds `details`. Details longer than [`MAX_DETAILS_BYTES`] serialized
+    /// become their serialized text, cut and marked [`TRUNCATED`].
+    pub fn details(mut self, details: Value) -> Self {
+        let text = details.to_string();
+        self.details = Some(if text.len() <= MAX_DETAILS_BYTES {
+            details
+        } else {
+            Value::String(cut(text, MAX_DETAILS_BYTES))
+        });
+        self
+    }
+
+    /// The error's code.
+    pub fn code(&self) -> ErrorCode {
+        self.code
+    }
+
+    /// What failed.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Why it failed.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    /// What to try instead.
+    pub fn next(&self) -> &str {
+        &self.next
+    }
+
+    /// The details, when there are any.
+    pub fn details_value(&self) -> Option<&Value> {
+        self.details.as_ref()
+    }
+
+    /// The text rendering, at most [`MAX_TEXT_BYTES`]: `<code>: ` and the
+    /// three sentences.
+    pub fn text(&self) -> String {
+        let mut text = format!("{}:", self.code);
+        for sentence in [&self.message, &self.reason, &self.next] {
+            if !sentence.is_empty() {
+                text.push(' ');
+                text.push_str(sentence);
+            }
+        }
+        cut(text, MAX_TEXT_BYTES)
+    }
+
+    /// The structured form: `{code, message, reason, next}`, and `details`
+    /// when there are any.
+    pub fn structured(&self) -> Value {
+        let mut object = Map::new();
+        object.insert("code".into(), self.code.as_str().into());
+        object.insert("message".into(), self.message.clone().into());
+        object.insert("reason".into(), self.reason.clone().into());
+        object.insert("next".into(), self.next.clone().into());
+        if let Some(details) = &self.details {
+            object.insert("details".into(), details.clone());
+        }
+        Value::Object(object)
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+/// `text`, or, when it is longer than `max` bytes, its longest prefix that
+/// leaves room for [`TRUNCATED`], cut at a character boundary, and the marker.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max - TRUNCATED.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(TRUNCATED);
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn dx_002_codes_are_unique_snake_case() {
+        let mut seen = std::collections::HashSet::new();
+        for code in ErrorCode::ALL {
+            let name = code.as_str();
+            assert!(seen.insert(name), "{name} twice");
+            assert!(
+                name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{name}"
+            );
+            assert_eq!(code.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn dx_002_renders_text_and_structured_content() {
+        let error = ModelError::new(
+            ErrorCode::Denied,
+            "`repo__create_pull_request` is not allowed by rule `no-pull-requests`.",
+            "Pull requests need a person.",
+            "Do not retry this call; ask the user.",
+        )
+        .details(json!({"rule": "no-pull-requests"}));
+
+        assert_eq!(
+            error.text(),
+            "denied: `repo__create_pull_request` is not allowed by rule `no-pull-requests`. \
+             Pull requests need a person. Do not retry this call; ask the user."
+        );
+        assert_eq!(
+            error.structured(),
+            json!({
+                "code": "denied",
+                "message": "`repo__create_pull_request` is not allowed by rule `no-pull-requests`.",
+                "reason": "Pull requests need a person.",
+                "next": "Do not retry this call; ask the user.",
+                "details": {"rule": "no-pull-requests"},
+            })
+        );
+    }
+
+    #[test]
+    fn dx_002_long_errors_are_cut_at_their_bounds() {
+        let long = "é".repeat(100_000);
+        let error = ModelError::new(ErrorCode::ProtocolError, &long, &long, &long)
+            .details(json!({"message": long}));
+
+        assert!(error.text().len() <= MAX_TEXT_BYTES);
+        assert!(error.text().ends_with(TRUNCATED));
+        for sentence in [error.message(), error.reason(), error.next()] {
+            assert!(sentence.len() <= MAX_TEXT_BYTES);
+            assert!(sentence.ends_with(TRUNCATED));
+        }
+        let details = error.details_value().expect("details");
+        let details = details.as_str().expect("cut details are text");
+        assert!(details.len() <= MAX_DETAILS_BYTES);
+        assert!(details.ends_with(TRUNCATED));
+        assert_eq!(error.text(), error.clone().text(), "deterministic");
+    }
+}

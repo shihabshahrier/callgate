@@ -3,13 +3,16 @@
 //! protocol metadata on every request, no session) and falls back for
 //! 2025-11-25 clients (`initialize`, a session).
 
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -21,18 +24,124 @@ use tokio_util::sync::CancellationToken;
 /// The path of the Streamable HTTP endpoint.
 pub const HTTP_PATH: &str = "/mcp";
 
+/// Longest client name a [`CallContext`] keeps, in characters.
+const MAX_CLIENT_NAME_CHARS: usize = 128;
+
+/// What the front end knows about who sent a call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallContext {
+    client: Option<String>,
+}
+
+impl CallContext {
+    /// A call from an unnamed client.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The client's name, as it gave it (`clientInfo.name`). The name is the
+    /// client's own claim: control characters are dropped, it is cut at 128
+    /// characters, and an empty name counts as none.
+    pub fn with_client(mut self, name: &str) -> Self {
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CLIENT_NAME_CHARS)
+            .collect();
+        let name = name.trim();
+        self.client = (!name.is_empty()).then(|| name.to_owned());
+        self
+    }
+
+    /// The client's name, when it gave one.
+    pub fn client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+}
+
+/// `error` as the model sees it: a tool result with `isError: true`, the
+/// error's text as its only content, and its structured form as
+/// `structuredContent` (DX-002).
+pub fn error_result(error: &ModelError) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(error.text())]);
+    result.structured_content = Some(error.structured());
+    result
+}
+
+/// What a front end serves: the tools a client sees, and the answer to each
+/// call. Passthrough (EXP-003) and code mode (EXP-002) each implement it.
+#[async_trait]
+pub trait Surface: Send + Sync + fmt::Debug + 'static {
+    /// The tools a client sees now.
+    async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData>;
+
+    /// The answer to one `tools/call` from `from`. A refusal the model
+    /// should read (a denial, an unknown tool) is a result with `isError:
+    /// true` ([`error_result`]), not an `Err`, which is a protocol error.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData>;
+
+    /// The definition of `name` when the surface knows it without asking
+    /// anyone, so its arguments can be checked against its schema before
+    /// the call. `None` (the default) leaves the arguments to the tool.
+    fn tool(&self, _name: &str) -> Option<Tool> {
+        None
+    }
+}
+
+/// A fixed list of tools whose calls all fail: what a front end serves until
+/// a surface is given.
+#[derive(Debug)]
+struct Fixed(Vec<Tool>);
+
+#[async_trait]
+impl Surface for Fixed {
+    async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+        Ok(self.0.clone())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(error_result(&ModelError::new(
+            ErrorCode::UnknownTool,
+            format!("There is no tool `{}` here.", request.name),
+            "This server answers no tool calls.",
+            "Use a tool from tools/list.",
+        )))
+    }
+
+    fn tool(&self, name: &str) -> Option<Tool> {
+        self.0.iter().find(|tool| tool.name == name).cloned()
+    }
+}
+
 /// What callgate shows an MCP client: its tools, and how it answers calls.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FrontEnd {
-    tools: Arc<[Tool]>,
+    surface: Arc<dyn Surface>,
+}
+
+impl Default for FrontEnd {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl FrontEnd {
-    /// A front end that exposes `tools`.
+    /// A front end that lists `tools` and answers no call.
     pub fn new(tools: Vec<Tool>) -> Self {
-        Self {
-            tools: tools.into(),
-        }
+        Self::with_surface(Arc::new(Fixed(tools)))
+    }
+
+    /// A front end that serves `surface`.
+    pub fn with_surface(surface: Arc<dyn Surface>) -> Self {
+        Self { surface }
     }
 
     /// Serves one MCP client on this process's stdin and stdout until the
@@ -109,22 +218,25 @@ impl ServerHandler for FrontEnd {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tools.to_vec()))
+        Ok(ListToolsResult::with_all_items(
+            self.surface.list_tools().await?,
+        ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tools.iter().find(|tool| tool.name == name).cloned()
+        self.surface.tool(name)
     }
 
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        Err(ErrorData::invalid_params(
-            format!("unknown tool `{}`", request.name),
-            None,
-        ))
+        let mut from = CallContext::new();
+        if let Some(info) = context.peer.peer_info() {
+            from = from.with_client(&info.client_info.name);
+        }
+        self.surface.call_tool(request, &from).await.map(Into::into)
     }
 }
 
@@ -241,5 +353,23 @@ mod tests {
         let front = FrontEnd::default();
         assert_eq!(front.get_info().server_info.name, "callgate");
         assert!(front.get_tool("github.get_issue").is_none());
+    }
+
+    /// A client's name is its own claim: it is bounded and loses control
+    /// characters before anything records it.
+    #[test]
+    fn exp_003_client_names_are_bounded_and_printable() {
+        assert_eq!(
+            CallContext::new().with_client("claude-code").client(),
+            Some("claude-code")
+        );
+        assert_eq!(
+            CallContext::new().with_client("a\nb\u{1b}[31m").client(),
+            Some("ab[31m")
+        );
+        assert_eq!(CallContext::new().with_client(" \t ").client(), None);
+        let long = "x".repeat(1000);
+        let kept = CallContext::new().with_client(&long);
+        assert_eq!(kept.client().map(str::len), Some(MAX_CLIENT_NAME_CHARS));
     }
 }

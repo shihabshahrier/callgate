@@ -1,0 +1,34 @@
+{
+  "name": "flaky",
+  "tools": [
+    {
+      "name": "fetch_rates",
+      "description": "Fetch today's exchange rates.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ],
+  "responses": {
+    "fetch_rates": {
+      "sequence": [
+        {
+          "tool_error": "temporarily unavailable, try again"
+        },
+        {
+          "protocol_error": {
+            "code": -32603,
+            "message": "internal error"
+          }
+        },
+        {
+          "json": {
+            "USD_BDT": 121.5
+          }
+        }
+      ]
+    }
+  }
+}

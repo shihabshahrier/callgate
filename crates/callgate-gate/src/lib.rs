@@ -170,6 +170,9 @@ pub struct Decision {
     pub rules: Vec<String>,
     /// The deciding rule's reason, for the model.
     pub reason: Option<String>,
+    /// The rule that decided a deny or an ask, when a rule did: the one a
+    /// denial names to the model (DX-002).
+    pub rule: Option<String>,
     /// The hash of the call's canonical arguments.
     pub args_hash: ArgsHash,
     /// The hash of the policy that decided.
@@ -352,6 +355,7 @@ impl Gate {
             code: code.map(str::to_owned),
             rules: evaluation.matched,
             reason: evaluation.reason,
+            rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,
         };
