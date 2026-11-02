@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/check.rs
+expression: result.stderr
+---
+callgate.toml:5:15: error: `concurrency` in [server.github] must be from 1 to 256, found 0
