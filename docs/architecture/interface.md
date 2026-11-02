@@ -129,6 +129,14 @@ BM25 over tool name, server name, description and parameter names, with exact na
 - **Exact match:** a query that is a tool's `server.tool` or tool name (trimmed, without regard to case) puts that tool first.
 - **Results:** tools that score above 0, or match exactly, best first, with ties by `server.tool`. `servers` keeps only those servers' tools. At most 50 results; the meta-tool's default `limit` is 10 (EXP-002).
 
+`Catalog::describe(tools, detail)` writes the hits at a `Detail` (DIS-002), in the order given, leaving out names that are no tool:
+
+- **`name`:** `server.tool`, one per line.
+- **`signature`:** one line of Python per tool, the stub's own signature, then `...` and a comment: `def get_issue(*, owner: str, repo: str, issue_number: int) -> Issue: ...  # github.get_issue — Get an issue.` The comment is `server.tool` and the first sentence of the description (at most 160 characters), on one line and cleaned like a docstring. 20 lines fit in 1,000 tokens.
+- **`full`:** each tool's `get_tool` stub.
+
+`Catalog::get_tool("server.tool")` (DIS-003) is the tool's stub, `python_tool_stub`; `None` when there is no such tool. The name splits at its first dot: server names have none, tool names may.
+
 ### Pinning (CON-004)
 
 `tools.lock` records a hash of each tool's name, description, input schema, output schema and annotations. On a change, the tool is quarantined (hidden from search, calls fail with `tool_quarantined`) until the operator runs `callgate tools accept <tool>` after reviewing `callgate tools diff`.

@@ -27,6 +27,9 @@ pub const MAX_DEPTH: usize = 16;
 /// characters.
 const MAX_DOC_CHARS: usize = 500;
 
+/// Longest first sentence in a `signature` line, in characters.
+const MAX_SENTENCE_CHARS: usize = 160;
+
 /// Longest parameter description kept, in characters.
 const MAX_PARAM_DOC_CHARS: usize = 200;
 
@@ -64,7 +67,7 @@ pub fn python_stub(server: &str, tools: &[Tool]) -> String {
         tools.iter().map(|tool| tool.name.as_ref()),
         &mut module.taken,
     );
-    let functions: Vec<String> = tools
+    let functions: Vec<Function> = tools
         .iter()
         .zip(&names)
         .map(|(tool, name)| module.function(server, tool, name))
@@ -93,9 +96,37 @@ pub fn python_stub(server: &str, tools: &[Tool]) -> String {
     }
     for function in functions {
         out.push_str("\n\n");
-        out.push_str(&function);
+        out.push_str(&function.render());
     }
     out
+}
+
+/// One tool as one line of Python (DIS-002's `signature` detail): its
+/// stub's signature, `...`, and a comment with `server.tool` and the first
+/// sentence of its description.
+pub(crate) fn python_signature(server: &str, tool: &Tool) -> String {
+    let mut module = Module::default();
+    for name in IMPORTS {
+        module.taken.insert((*name).to_owned());
+    }
+    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
+    let function = module.function(server, tool, &name);
+    let mut line = format!(
+        "{}: ...  # {}.{}",
+        function.head(),
+        comment_text(server),
+        comment_text(&tool.name)
+    );
+    let sentence = tool
+        .description
+        .as_deref()
+        .map(|text| first_sentence(&clean(first_paragraph(text))))
+        .filter(|text| !text.is_empty());
+    if let Some(sentence) = sentence {
+        line.push_str(" — ");
+        line.push_str(&comment_text(&cut(&sentence, MAX_SENTENCE_CHARS)));
+    }
+    line
 }
 
 /// The stub of one tool, for `get_tool`: the module of `server` with only
@@ -175,6 +206,50 @@ impl Ty {
 }
 
 // --- the module ------------------------------------------------------------------------
+
+/// One tool's function in the stub.
+struct Function {
+    name: String,
+    params: Vec<String>,
+    returns: String,
+    doc: String,
+}
+
+impl Function {
+    /// `def <name>(*, <params>) -> <returns>`, on one line.
+    fn head(&self) -> String {
+        if self.params.is_empty() {
+            format!("def {}() -> {}", self.name, self.returns)
+        } else {
+            format!(
+                "def {}(*, {}) -> {}",
+                self.name,
+                self.params.join(", "),
+                self.returns
+            )
+        }
+    }
+
+    /// The function with its docstring; one parameter per line when the
+    /// signature is longer than [`MAX_LINE`].
+    fn render(&self) -> String {
+        let one_line = format!("{}:", self.head());
+        let signature = if one_line.chars().count() <= MAX_LINE || self.params.is_empty() {
+            one_line
+        } else {
+            let mut lines = format!("def {}(\n    *,\n", self.name);
+            for param in &self.params {
+                lines.push_str(&format!("    {param},\n"));
+            }
+            lines.push_str(&format!(") -> {}:", self.returns));
+            lines
+        };
+        format!(
+            "{signature}\n    \"\"\"{}\"\"\"\n    ...\n",
+            docstring_body(&self.doc, "    ")
+        )
+    }
+}
 
 /// A `TypedDict` of the stub.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,7 +348,7 @@ impl<'a> Root<'a> {
 
 impl Module {
     /// The stub of one tool, named `name`.
-    fn function(&mut self, server: &str, tool: &Tool, name: &str) -> String {
+    fn function(&mut self, server: &str, tool: &Tool, name: &str) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
         let mut root = Root::of(&input);
         let tool_class = pascal(name).unwrap_or_else(|| "Tool".to_owned());
@@ -362,26 +437,12 @@ impl Module {
             }
         }
 
-        let returns = returns.render();
-        let one_line = if params.is_empty() {
-            format!("def {name}() -> {returns}:")
-        } else {
-            format!("def {name}(*, {}) -> {returns}:", params.join(", "))
-        };
-        let signature = if one_line.chars().count() <= MAX_LINE {
-            one_line
-        } else {
-            let mut lines = format!("def {name}(\n    *,\n");
-            for param in &params {
-                lines.push_str(&format!("    {param},\n"));
-            }
-            lines.push_str(&format!(") -> {returns}:"));
-            lines
-        };
-        format!(
-            "{signature}\n    \"\"\"{}\"\"\"\n    ...\n",
-            docstring_body(&doc, "    ")
-        )
+        Function {
+            name: name.to_owned(),
+            params,
+            returns: returns.render(),
+            doc,
+        }
     }
 
     /// The type of `schema`, at `depth`. `hint` names a class made for it
@@ -987,6 +1048,29 @@ fn first_paragraph(text: &str) -> &str {
         at += line.len();
     }
     &text[..end]
+}
+
+/// The first sentence of `text`: up to the first `.`, `!` or `?` that ends
+/// the text or is followed by whitespace, on one line.
+fn first_sentence(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let chars: Vec<char> = flat.chars().collect();
+    let end = chars
+        .iter()
+        .enumerate()
+        .position(|(i, c)| {
+            matches!(c, '.' | '!' | '?') && chars.get(i + 1).is_none_or(|next| *next == ' ')
+        })
+        .map_or(chars.len(), |i| i + 1);
+    chars[..end]
+        .iter()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `text` cut at `max` characters, ending with `…` when cut.
