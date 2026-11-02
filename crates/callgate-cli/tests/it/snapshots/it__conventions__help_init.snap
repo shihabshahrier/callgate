@@ -1,0 +1,37 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Import the MCP servers of Claude Code and Cursor into a new callgate.toml, and point the clients at callgate
+
+Usage: callgate init [OPTIONS]
+
+Options:
+      --dry-run          Print the servers, secrets and files it would import and change; change nothing
+      --json             Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet            Print nothing on stdout on success; problems still go to stderr
+      --undo             Put back the servers the last init replaced, from its backups
+      --client <CLIENT>  Import from this client only [default: every client with a config] [possible values: claude-code, cursor]
+      --color <WHEN>     Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+      --secrets <STORE>  Where the secrets go; written as [secrets] backend [default: keychain] [possible values: keychain, env, file]
+      --config <FILE>    Where to write the config [default: ./callgate.toml]
+  -h, --help             Print help
+
+Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
+and ./.cursor/mcp.json). Each literal value in a server's env, and a bearer
+token in its Authorization header, becomes a secret named <server>-<key> in the
+--secrets store, referenced as secret:<name>; values are never printed. Before a
+client file changes, it is copied to <file>.callgate-<time>.bak, readable only
+by you because it holds the original's tokens.
+
+Only the mcpServers sections of a client file change, so what the client writes
+elsewhere in it meanwhile is kept. --undo puts the original servers back from the
+backups and leaves the rest of each file as it is now; if the servers changed
+since init, it changes nothing and names the backup.
+
+Exit status:
+  0  imported (with --dry-run: nothing changed; with --undo: restored)
+  1  nothing to import, the config exists, a secret is missing from the env or
+     file store, a file could not be changed (and nothing else was), or (with
+     --undo) the servers changed since init
+  2  usage error
