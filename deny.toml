@@ -18,9 +18,9 @@ ignore = [
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     # monty 1.4 (callgate-worker, EXE-002) encodes snapshots with postcard 1.1,
     # whose heapless 0.7 uses atomic-polyfill; its author archived it, and no
-    # vulnerability is reported. Remove when postcard moves to heapless 0.8 or
-    # monty drops postcard. Needs the architect's approval (#104).
-    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (monty 1.4, the worker)" },
+    # vulnerability is reported. Approved on #104. Remove when monty moves to
+    # postcard 2 or to heapless 0.8 or later, or drops postcard (#110).
+    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (monty 1.4, the worker); #110" },
 ]
 
 [licenses]
