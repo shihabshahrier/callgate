@@ -179,9 +179,14 @@ fn dis_002_full_is_each_tools_get_tool_stub() {
         assert_eq!(parsed.params(&ident), stub.params(&ident), "{name}");
         assert_eq!(parsed.returns(&ident), stub.returns(&ident), "{name}");
         assert_eq!(parsed.docstring(&ident), stub.docstring(&ident), "{name}");
+        // The return type may be a union or a list of classes (#99): each
+        // class it names is defined in the output.
         let returns = stub.returns(&ident);
-        if returns != "Any" {
-            parsed.class(&returns);
+        let classes: Vec<String> = stub.classes().iter().map(|c| c.name.to_string()).collect();
+        for word in returns.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if classes.iter().any(|class| class == word) {
+                parsed.class(word);
+            }
         }
     }
 }
