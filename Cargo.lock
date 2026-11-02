@@ -608,11 +608,14 @@ dependencies = [
 name = "callgate-secrets"
 version = "0.0.1"
 dependencies = [
+ "aho-corasick",
  "apple-native-keyring-store",
  "async-trait",
+ "base64 0.23.1",
  "keyring-core",
  "rstest",
  "secrecy",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",

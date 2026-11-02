@@ -4,16 +4,9 @@
 name: prerelease-build
 
 on:
+  # Manual only while the repository is private (each run uses two macOS
+  # runners, which count 10x against the Actions quota).
   workflow_dispatch:
-  # Also on pull requests that change the packaging, so every target is built
-  # and smoke-tested before such a change merges. (macOS runner minutes cost
-  # money while the repository is private, hence the path filter.)
-  pull_request:
-    paths:
-      - ".github/workflows/prerelease-build.yml"
-      - "packaging/**"
-      - "crates/callgate-cli/pyproject.toml"
-      - "xtask/src/package.rs"
 
 permissions: {}
 

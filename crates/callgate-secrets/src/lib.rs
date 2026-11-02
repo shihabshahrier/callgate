@@ -3,19 +3,22 @@
 //! Config files name secrets (`secret:github-readonly`), never their values.
 //! A [`SecretStore`] resolves a [`SecretName`] to a [`SecretString`] in the
 //! host process only: values are held as `secrecy` secrets (zeroized on
-//! drop), and no `Debug` or `Display` here ever prints one.
+//! drop), and no `Debug` or `Display` here ever prints one. A [`Redactor`]
+//! replaces loaded values, and their encodings, in text and JSON.
 
 mod env;
 mod error;
 mod file;
 mod keychain;
 mod name;
+mod redact;
 
 pub use env::{ENV_PREFIX, EnvStore, env_var_name};
 pub use error::SecretError;
 pub use file::FileStore;
 pub use keychain::{KEYCHAIN_SERVICE, KeychainStore};
 pub use name::{SecretName, UserId};
+pub use redact::{RedactingStream, Redactor};
 pub use secrecy::{ExposeSecret, SecretString};
 
 use async_trait::async_trait;
