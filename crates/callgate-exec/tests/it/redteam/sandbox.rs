@@ -116,7 +116,80 @@ async fn exe_002_sandbox_a_worker_cannot_read_the_parents_environment() {
     // empty one) and the parent's: this test process, whose environment is
     // never empty.
     let (report, _root) = run(Probe::ParentEnv).await;
+
+    // Linux: Landlock and seccomp refuse `/proc/<ppid>/environ`.
+    #[cfg(not(target_os = "macos"))]
     assert_blocked(Probe::ParentEnv, &report);
+
+    // macOS: Seatbelt does not mediate `sysctl` `KERN_PROCARGS2`, so a
+    // worker can read the arguments and environment of any process of the
+    // same user (the architect's Mac run on #104). That is a named residual
+    // risk in docs/security/threat-model.md (sandbox section), and #111 keeps
+    // callgate's own secrets out of its environment. Expected `allowed`; if
+    // Apple ever mediates the read, this fails and gets reviewed.
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        report.result,
+        ProbeResult::Allowed,
+        "macOS now refuses KERN_PROCARGS2: update the threat model's residual risk \
+         and this test: {report:?}"
+    );
+
+    // On every platform, the worker's own environment is empty: read from
+    // outside (`ps eww`, as the same user), so it does not rest on the probe.
+    let root = tempfile::tempdir().expect("scratch root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(LIMIT, callgate_exec::WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    let workers = child_workers();
+    assert!(!workers.is_empty(), "no worker below this test process");
+    for pid in workers {
+        let names = environment_names(pid);
+        assert!(
+            names.is_empty(),
+            "worker {pid} was started with an environment: {names:?}"
+        );
+    }
+    drop(pool);
+}
+
+/// The `callgate-worker` processes whose parent is this test process.
+fn child_workers() -> Vec<u32> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .expect("run ps");
+    let me = std::process::id();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid: u32 = parts.next()?.parse().ok()?;
+            let ppid: u32 = parts.next()?.parse().ok()?;
+            let comm = parts.collect::<Vec<_>>().join(" ");
+            (ppid == me && comm.ends_with("callgate-worker")).then_some(pid)
+        })
+        .collect()
+}
+
+/// The names of the environment variables `ps eww` shows for `pid` (never
+/// their values, which could be secrets).
+fn environment_names(pid: u32) -> Vec<String> {
+    let out = Command::new("ps")
+        .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|word| {
+            let (name, _) = word.split_once('=')?;
+            (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .then(|| name.to_owned())
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -137,7 +210,18 @@ async fn exe_002_sandbox_a_worker_cannot_write_outside_its_scratch_directory() {
 async fn exe_002_sandbox_a_worker_cannot_fork() {
     let (report, _root) = run(Probe::Fork).await;
     assert_blocked(Probe::Fork, &report);
+    // `EMFILE` is the descriptor limit refusing a helper descriptor (std's
+    // spawn opens an error pipe first), so the fork itself was never tried
+    // (the architect's Mac run on #104).
+    assert_ne!(
+        report.errno,
+        Some(EMFILE),
+        "the fork was never attempted: {report:?}"
+    );
 }
+
+/// `EMFILE` (too many open files): 24 on Linux and macOS.
+const EMFILE: i32 = 24;
 
 #[tokio::test]
 async fn exe_002_sandbox_a_worker_cannot_ptrace() {
@@ -259,6 +343,16 @@ fn exe_002_sandbox_a_probe_reports_only_its_verdict() {
             use std::os::unix::process::ExitStatusExt;
             // SIGSYS (31 on Linux): the seccomp filter killed it.
             if stdout.is_empty() && out.status.signal() == Some(31) {
+                continue;
+            }
+        }
+        // macOS: run directly there is no Seatbelt, so `exec` replaces the
+        // worker with /bin/sh, which dies of a signal under the worker's
+        // `RLIMIT_NOFILE` before it prints (the architect's Mac run on #104).
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if probe[0] == "exec" && stdout.is_empty() && out.status.signal().is_some() {
                 continue;
             }
         }

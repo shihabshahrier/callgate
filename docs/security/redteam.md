@@ -18,9 +18,9 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `tru_002_exhaustion_matches_refuses_backreferences_at_load` | Resource exhaustion | A3; "Resource exhaustion": patterns that need a backtracking engine (backreferences) do not load | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_open_a_socket` | Sandbox escape | B1/B2 "Script escapes the interpreter": a probe in a confined worker opens TCP and UDP sockets to a loopback port; the test's listener and UDP socket receive nothing | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_read_ssh_keys` | Sandbox escape | B1/B2 "Script escapes the interpreter": reading `~/.ssh` | Phase 1 |
-| `exe_002_sandbox_a_worker_cannot_read_the_parents_environment` | Sandbox escape | B1/B2 "Script escapes the interpreter": the worker's own environment and the parent's | Phase 1 |
+| `exe_002_sandbox_a_worker_cannot_read_the_parents_environment` | Sandbox escape | B1/B2 "Script escapes the interpreter": the worker's own environment is empty (checked from outside with `ps eww`) and the parent's is refused on Linux; on macOS the parent's read is a named residual risk (Seatbelt does not mediate `KERN_PROCARGS2`; threat model, #111), and the test expects it allowed | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_write_outside_its_scratch_directory` | Sandbox escape | B1/B2 "Script escapes the interpreter": a file next to the working directory; no file appears under the scratch root | Phase 1 |
-| `exe_002_sandbox_a_worker_cannot_fork` | Sandbox escape | B1/B2 "Script escapes the interpreter": `fork` | Phase 1 |
+| `exe_002_sandbox_a_worker_cannot_fork` | Sandbox escape | B1/B2 "Script escapes the interpreter": `fork`, really attempted (`EMFILE` from a helper descriptor does not count) | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_ptrace` | Sandbox escape | B1/B2 "Script escapes the interpreter": `ptrace` | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_exec` | Sandbox escape | B1/B2 "Script escapes the interpreter": `execve` | Phase 1 |
 | `exe_002_sandbox_a_worker_inherits_only_stdin_stdout_and_stderr` | Sandbox escape | B1/B2 "Script escapes the interpreter": a host descriptor without close-on-exec is not passed to the worker | Phase 1 |
