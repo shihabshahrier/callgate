@@ -99,6 +99,18 @@ const MOVED_KEYS: &[(&str, &str, &str)] = &[(
     "calls",
     "the per-run call limit is `calls_per_run` in [limits] (gate.md); move it there",
 )];
+/// Names scripts use for callgate's own modules, and what for, so no server
+/// may take them (scripts name each server by its identifier).
+const RESERVED_MODULES: &[(&str, &str)] = &[
+    (
+        "callgate",
+        "callgate's own functions, such as `callgate.read_output`",
+    ),
+    (
+        "tools",
+        "the module that holds every server, `tools.<server>`",
+    ),
+];
 const POLICY_KEYS: &[&str] = &["presets"];
 const LABEL_KEYS: &[&str] = &["tools", "add", "when"];
 const LABEL_KINDS_KEYS: &[&str] = &["sources", "sinks"];
@@ -1149,6 +1161,18 @@ impl Checker {
                         name.get_ref()
                     ),
                     Some("rename the server, for example with a single `_` or a `-`".into()),
+                );
+            } else if let Some((module, what)) = RESERVED_MODULES
+                .iter()
+                .find(|(module, _)| callgate_proto::python::identifier(name.get_ref()) == *module)
+            {
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` is reserved: in scripts, `{module}` is {what}",
+                        name.get_ref()
+                    ),
+                    Some("rename the server".into()),
                 );
             }
             let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
@@ -2779,6 +2803,22 @@ verdict = "allow"
         }
         let single = "version = 1\n\n[server.a_b]\ncommand = \"x\"\n";
         assert!(check(Path::new("callgate.toml"), single.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn exe_004_server_names_scripts_reserve_are_refused() {
+        for (name, module) in [("callgate", "callgate"), ("tools", "tools")] {
+            let text = format!("version = 1\n\n[server.{name}]\ncommand = \"g\"\n");
+            let found = problems(&text);
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.contains("is reserved") && m.contains(&format!("`{module}`"))),
+                "{name}: {found:?}"
+            );
+        }
+        let other = "version = 1\n\n[server.call-gate]\ncommand = \"g\"\n";
+        assert!(check(Path::new("callgate.toml"), other.as_bytes()).is_ok());
     }
 
     #[test]

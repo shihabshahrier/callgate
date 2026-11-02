@@ -314,6 +314,31 @@ fn exe_001_wire_integers_of_any_size_are_exact() {
     }
 }
 
+/// The suspension limit (`calls_per_run` + 1000 suspensions: tool calls,
+/// reads and lookups) is a limit of its own on the wire and in the journal,
+/// `suspensions` (decision on #109).
+#[test]
+fn exe_003_wire_suspensions_is_a_limit_of_its_own() {
+    let text = r#"{"type":"failed","kind":"limit","message":"m","line":null,"partial_output":"","limit":"suspensions"}"#;
+    let decoded = callgate_proto::decode_worker_message(&raw(text));
+    let Ok(Some((
+        WorkerMessage::Failed {
+            limit: Some(limit), ..
+        },
+        _,
+    ))) = decoded
+    else {
+        panic!("a `failed` with limit `suspensions` does not decode: {decoded:?}");
+    };
+    assert_eq!(limit.as_str(), "suspensions");
+    assert_ne!(limit, LimitKind::ToolCalls);
+    assert!(
+        LimitKind::ALL.contains(&limit),
+        "LimitKind::ALL lacks it: {:?}",
+        LimitKind::ALL
+    );
+}
+
 /// `failed.limit` names the limit exactly when `kind` is `limit`. The worker
 /// is untrusted (threat model A3): a `failed` that says `limit` without
 /// naming one, or names a limit for another kind, is a protocol error, so a

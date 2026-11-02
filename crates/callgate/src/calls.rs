@@ -19,7 +19,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, python_functions, python_stub};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
-    CallRecord, CallStatus, Journal, RejectedCall, ResultRecord, RunEnd, RunFinished, RunRecord,
+    CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
+    RunRecord,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, error_result};
 use callgate_policy::Caller;
@@ -384,6 +385,12 @@ impl Calls {
         .caller(Caller::Code)
         .violation(kind);
         self.journal.rejected(call).await;
+    }
+
+    /// A script's `callgate.read_output` (EXE-004): a host function, so
+    /// only this record, no call, decision or result.
+    pub(crate) async fn read_output(&self, read: OutputRead) {
+        self.journal.read_output(read).await;
     }
 
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
@@ -826,7 +833,7 @@ impl RunIds {
 }
 
 const LOW_80: u128 = (1 << 80) - 1;
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[cfg(test)]
 mod tests {

@@ -245,6 +245,38 @@ impl Session {
         ran
     }
 
+    /// [`Session::violate`], and the most CPU time a worker used meanwhile
+    /// (Linux). A CPU limit is judged on this, not on wall time: on a loaded
+    /// box, 1 s of CPU can take several seconds of wall time.
+    #[cfg(target_os = "linux")]
+    async fn violate_on_cpu(&self, code: &str) -> (Ran, Duration) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = AtomicBool::new(false);
+        let run = async {
+            let ran = self.violate(code).await;
+            done.store(true, Ordering::Relaxed);
+            ran
+        };
+        let watch = async {
+            // Each worker's CPU time when first seen: the run's is what it
+            // adds.
+            let mut first: BTreeMap<u32, Duration> = BTreeMap::new();
+            let mut most = Duration::ZERO;
+            while !done.load(Ordering::Relaxed) {
+                for pid in live(&workers(self.pid)) {
+                    if let Some(used) = cpu_time(pid) {
+                        let start = *first.entry(pid).or_insert(used);
+                        most = most.max(used.saturating_sub(start));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            most
+        };
+        tokio::join!(run, watch)
+    }
+
     /// Ends the session and waits for serve to exit.
     async fn stop(mut self) {
         drop(self.client);
@@ -300,6 +332,30 @@ fn live(workers: &BTreeMap<u32, String>) -> BTreeSet<u32> {
         .filter(|(_, state)| !state.starts_with('Z'))
         .map(|(pid, _)| *pid)
         .collect()
+}
+
+/// The CPU time `pid` has used (Linux: `/proc/<pid>/schedstat`, in ns).
+#[cfg(target_os = "linux")]
+fn cpu_time(pid: u32) -> Option<Duration> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
+    text.split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+        .map(Duration::from_nanos)
+}
+
+/// With `cpu_ms = 1000`, the host sets the worker's soft `RLIMIT_CPU` to
+/// the CPU time it has used plus 1 s, rounded up to whole seconds
+/// (runtime.md, "Limits"). So the run uses at least about 1 s and at most
+/// 2 s of CPU. This checks it with room for sampling: the last sample can
+/// be a few milliseconds before the worker dies.
+#[cfg(target_os = "linux")]
+fn assert_one_second_of_cpu(used: Duration, what: &str) {
+    assert!(
+        used >= Duration::from_millis(500) && used <= Duration::from_millis(2500),
+        "{what}: the worker used {used:?} of CPU with cpu_ms = 1000 (expected 1 s to 2 s)"
+    );
 }
 
 /// The pool once it has been the same for 300 ms: at least one worker.
@@ -420,12 +476,19 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_cpu_time_kills_a_busy_loop() {
+    // Judged on the CPU the worker used, which load does not stretch; wall
+    // time stays at 60 s, so a run that ends sooner ended on CPU time.
     let setup = Setup::new("cpu_ms = 1000, wall_ms = 60000", 100);
-    let ran = exceed(&setup, "cpu_time", &["while True:\n    pass\n"]).await;
-    assert!(
-        ran[0].took < Duration::from_secs(3),
-        "the run took {:?} with cpu_ms = 1000",
-        ran[0].took
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let (_, used) = session.violate_on_cpu("while True:\n    pass\n").await;
+    session.good("print('after')", "after").await;
+    session.stop().await;
+    assert_one_second_of_cpu(used, "a busy loop");
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["cpu_time"],
+        "the journal does not end the run with limit cpu_time"
     );
 }
 
@@ -509,6 +572,35 @@ async fn exe_003_recursion_kills_deep_recursion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_suspensions_past_the_limit_end_the_run_as_suspensions() {
+    // A run may suspend `calls_per_run` + 1000 times: tool calls, reads of
+    // truncated output (`callgate.read_output`, EXE-004) and lookups. Past
+    // that the run ends as its own limit, `suspensions`, not as `tool_calls`
+    // (decision on #109): here the script makes exactly its 3 tool calls,
+    // then only reads.
+    let setup = Setup::new("wall_ms = 20000", 3);
+    let ran = exceed(
+        &setup,
+        "suspensions",
+        &["import callgate\n\
+           for i in range(3):\n    svc.ping()\n\
+           while True:\n    try:\n        callgate.read_output('out_nope')\n    \
+           except Exception:\n        pass\n"],
+    )
+    .await;
+    assert_eq!(setup.calls_to("ping"), 3, "every tool call was made");
+    let text = ran[0].answer.text();
+    assert!(
+        text.contains("1003"),
+        "the message does not name the limit (`calls_per_run` + 1000): {text}"
+    );
+    assert!(
+        !text.contains("tool calls (`calls_per_run`)"),
+        "the message blames tool calls, and the script made only its 3: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_message_size_refuses_an_oversized_call() {
     // A 10 MiB argument is over the protocol's 8 MiB message bound: the call
     // never reaches the server.
@@ -573,44 +665,52 @@ async fn exe_003_caught_recursion_stays_bounded() {
     // script that catches it in a loop and recurses again still ends, as
     // `limit_exceeded` on wall time or (Linux) CPU time, within the limit.
     // Had the error not been caught, the run would end on `recursion`.
-    let mut cases = vec![(
-        "recursion = 100, wall_ms = 1000, cpu_ms = 60000",
-        "wall_time",
-        Duration::from_millis(2000),
-    )];
-    if cfg!(target_os = "linux") {
-        cases.push((
-            "recursion = 100, cpu_ms = 1000, wall_ms = 60000",
-            "cpu_time",
-            Duration::from_secs(3),
-        ));
+    let caught = |class: &str| {
+        format!(
+            "def f(n):\n    return f(n + 1)\n\nwhile True:\n    try:\n        f(0)\n    except {class}:\n        pass\n"
+        )
+    };
+    let classes = ["RecursionError", "Exception", "BaseException"];
+    let not_caught =
+        "`recursion` means the error was not caught (if #126 shipped, update this test)";
+
+    // Wall time, on every platform: CPU time stays at 60 s.
+    let setup = Setup::new("recursion = 100, wall_ms = 1000, cpu_ms = 60000", 100);
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    for class in classes {
+        let ran = session.violate(&caught(class)).await;
+        assert!(
+            ran.took < Duration::from_millis(2000),
+            "wall_ms = 1000, except {class}: the run took {:?}",
+            ran.took
+        );
+        session.good("print('after')", "after").await;
     }
-    for (limits, limit, within) in cases {
-        let setup = Setup::new(limits, 100);
+    session.stop().await;
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["wall_time"; 3],
+        "with wall_ms = 1000, a caught recursion loop must end on wall_time; {not_caught}"
+    );
+
+    // CPU time (Linux): wall time stays at 60 s, and the run is judged on
+    // the CPU the worker used, which load does not stretch.
+    #[cfg(target_os = "linux")]
+    {
+        let setup = Setup::new("recursion = 100, cpu_ms = 1000, wall_ms = 60000", 100);
         let session = setup.serve().await;
         session.good("print('warm')", "warm").await;
-        let mut ran = Vec::new();
-        for class in ["RecursionError", "Exception", "BaseException"] {
-            let code = format!(
-                "def f(n):\n    return f(n + 1)\n\nwhile True:\n    try:\n        f(0)\n    except {class}:\n        pass\n"
-            );
-            ran.push((class, session.violate(&code).await));
+        for class in classes {
+            let (_, used) = session.violate_on_cpu(&caught(class)).await;
+            assert_one_second_of_cpu(used, &format!("except {class}"));
             session.good("print('after')", "after").await;
         }
         session.stop().await;
-
-        for (class, run) in &ran {
-            assert!(
-                run.took < within,
-                "{limits}, except {class}: the run took {:?}",
-                run.took
-            );
-        }
         assert_eq!(
             limits_recorded(setup.dir.path()).await,
-            [limit; 3],
-            "with {limits}, a caught recursion loop must end on {limit}; `recursion` means \
-             the error was not caught (if #126 shipped, update this test)"
+            ["cpu_time"; 3],
+            "with cpu_ms = 1000, a caught recursion loop must end on cpu_time; {not_caught}"
         );
     }
 }

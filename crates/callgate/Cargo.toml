@@ -53,6 +53,8 @@ criterion.workspace = true
 # the protocol-violation test (script.rs). Path only, no version: cargo
 # strips such dev-dependencies when publishing.
 callgate-testkit = { path = "../callgate-testkit" }
+# Answers checked against `execute_code`'s output schema (script.rs tests).
+jsonschema.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

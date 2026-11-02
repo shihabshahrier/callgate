@@ -507,6 +507,7 @@ expression: schema
                 "output",
                 "recursion",
                 "message_size",
+                "suspensions",
                 null
               ]
             },

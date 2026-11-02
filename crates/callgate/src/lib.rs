@@ -29,6 +29,7 @@ pub mod bench;
 
 mod calls;
 mod code;
+mod outputs;
 mod passthrough;
 mod redaction;
 mod script;
