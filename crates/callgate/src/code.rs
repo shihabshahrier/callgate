@@ -52,7 +52,7 @@ const EXECUTE_CODE: &str = "execute_code";
 /// The code-mode surface.
 pub(crate) struct CodeMode {
     calls: Arc<Calls>,
-    scripts: Scripts,
+    scripts: Arc<Scripts>,
     tools: Vec<Tool>,
 }
 
@@ -65,7 +65,7 @@ impl fmt::Debug for CodeMode {
 }
 
 impl CodeMode {
-    pub(crate) fn new(calls: Arc<Calls>, scripts: Scripts) -> Self {
+    pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>) -> Self {
         Self {
             calls,
             scripts,

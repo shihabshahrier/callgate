@@ -79,7 +79,11 @@ impl Service {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             _ => {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
-                Arc::new(CodeMode::new(calls, Scripts::new(worker_path(), size)))
+                // Pre-warmed (runtime.md, "Worker pool"): the first script
+                // finds the workers ready.
+                let scripts = Arc::new(Scripts::new(worker_path(), size));
+                scripts.warm();
+                Arc::new(CodeMode::new(calls, scripts))
             }
         };
         Ok(Service {

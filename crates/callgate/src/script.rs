@@ -3,9 +3,11 @@
 //! run, decided by the gate and journaled like any other ([`Calls::call`]),
 //! so the worker only ever asks.
 //!
-//! - The pool starts on the first script and stays warm (runtime.md,
-//!   "Worker pool"). If it cannot start, `execute_code` answers
-//!   `executor_unavailable`, and a `warn` event says why.
+//! - The pool starts in the background when `serve` starts, so the first
+//!   script finds it warm (runtime.md, "Worker pool"). If it cannot start,
+//!   one `warn` event says why, and `execute_code` answers
+//!   `executor_unavailable`; a start is tried again at most once per backoff
+//!   (1 s, doubling to 60 s), never on every call.
 //! - A worker that breaks the sandbox protocol (the clearest sign of an
 //!   interpreter escape, threat model A3) is killed, and the attempt is
 //!   journaled as a rejected call (`protocol_violation`) and logged.
@@ -18,7 +20,8 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize};
 use callgate_exec::{Executor, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool};
@@ -35,11 +38,31 @@ use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
 
-/// Runs scripts on a worker pool that starts on first use.
+/// The first wait before a failed pool start is tried again.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait between tries.
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// Runs scripts on a pool of warm workers.
 pub(crate) struct Scripts {
     worker: PathBuf,
     size: usize,
-    pool: tokio::sync::Mutex<Option<WorkerPool>>,
+    /// Held while the pool starts, so a script that arrives meanwhile waits
+    /// for that start instead of beginning another.
+    state: tokio::sync::Mutex<PoolState>,
+}
+
+/// Where the pool is.
+enum PoolState {
+    /// Not started yet.
+    Idle,
+    Ready(WorkerPool),
+    /// The last start failed at `at`; the next waits until `at + retry`.
+    Failed {
+        at: Instant,
+        retry: Duration,
+    },
 }
 
 impl fmt::Debug for Scripts {
@@ -58,30 +81,50 @@ impl Scripts {
         Self {
             worker,
             size: size.max(1),
-            pool: tokio::sync::Mutex::new(None),
+            state: tokio::sync::Mutex::new(PoolState::Idle),
         }
     }
 
-    /// The pool, started now if it is not running.
+    /// Starts the pool in the background (`serve`'s start-up).
+    pub(crate) fn warm(self: &Arc<Self>) {
+        let scripts = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = scripts.pool().await;
+        });
+    }
+
+    /// The pool: the running one, the one being started, or a new start
+    /// when the last failed and its backoff is over.
     async fn pool(&self) -> Result<WorkerPool, ModelError> {
-        let mut pool = self.pool.lock().await;
-        if let Some(pool) = pool.as_ref() {
-            return Ok(pool.clone());
-        }
+        let mut state = self.state.lock().await;
+        let retry = match &*state {
+            PoolState::Ready(pool) => return Ok(pool.clone()),
+            PoolState::Failed { at, retry } if at.elapsed() < *retry => {
+                return Err(unavailable());
+            }
+            PoolState::Failed { retry, .. } => Some(*retry),
+            PoolState::Idle => None,
+        };
         match WorkerPool::start(Sandbox::new(&self.worker), self.size).await {
             Ok(started) => {
                 tracing::info!(workers = self.size, "the script sandbox is ready");
-                *pool = Some(started.clone());
+                *state = PoolState::Ready(started.clone());
                 Ok(started)
             }
             Err(error) => {
-                tracing::warn!(error = %error, "the script sandbox could not start");
-                Err(ModelError::new(
-                    ErrorCode::ExecutorUnavailable,
-                    "callgate cannot run scripts here.",
-                    "The script sandbox could not start on this machine.",
-                    "Make each call with `call_tool` instead.",
-                ))
+                match retry {
+                    // Said once; a later failure is the same news.
+                    None => tracing::warn!(error = %error, "the script sandbox could not start"),
+                    Some(_) => {
+                        tracing::debug!(error = %error, "the script sandbox still cannot start");
+                    }
+                }
+                let retry = retry.map_or(FIRST_RETRY, |last| (last * 2).min(MAX_RETRY));
+                *state = PoolState::Failed {
+                    at: Instant::now(),
+                    retry,
+                };
+                Err(unavailable())
             }
         }
     }
@@ -315,6 +358,16 @@ impl ToolHost for Host<'_> {
     }
 }
 
+/// `executor_unavailable`.
+fn unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        "callgate cannot run scripts here.",
+        "The script sandbox could not start on this machine.",
+        "Make each call with `call_tool` instead.",
+    )
+}
+
 /// The calls' lines and the run id, after the output.
 fn trailer(run_id: &str, summary: &[Summary]) -> String {
     let count = summary.len();
@@ -539,6 +592,77 @@ mod tests {
             Arc::new(crate::redaction::LoadedSecrets::default()),
         );
         (calls, journal)
+    }
+
+    /// The `callgate-worker` the nextest setup script `worker` built.
+    fn worker_path() -> PathBuf {
+        if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+            return PathBuf::from(path);
+        }
+        let exe = std::env::current_exe().expect("the test executable");
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| dir.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .expect("callgate-worker is built (cargo nextest run builds it)")
+    }
+
+    /// Pre-warming (decision 4 on #102): the pool starts in the background,
+    /// so the first script starts no worker and does not wait for one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exe_003_the_first_script_finds_the_pool_warm() {
+        let scripts = Arc::new(Scripts::new(worker_path(), 2));
+        scripts.warm();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let warm = loop {
+            let ready = match &*scripts.state.lock().await {
+                PoolState::Ready(pool) => Some(pool.clone()),
+                _ => None,
+            };
+            if let Some(pool) = ready {
+                break pool;
+            }
+            assert!(Instant::now() < deadline, "the pool did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(warm.metrics().started, 2);
+
+        let (calls, _journal) = calls();
+        let begun = Instant::now();
+        let answer = scripts
+            .run(&calls, "print(1)", None, &CallContext::new())
+            .await;
+        let took = begun.elapsed();
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        assert_eq!(
+            warm.metrics().started,
+            2,
+            "the first script started a worker"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "the first script took {took:?}"
+        );
+    }
+
+    /// A pool that cannot start is tried again only after its backoff: calls
+    /// meanwhile answer `executor_unavailable` at once.
+    #[tokio::test]
+    async fn exe_003_a_failed_pool_start_is_not_retried_on_every_call() {
+        let scripts = Scripts::new(PathBuf::from("/nonexistent/callgate-worker"), 1);
+        // Each guard is dropped before the next call takes the lock.
+        let failed = async |scripts: &Scripts| match &*scripts.state.lock().await {
+            PoolState::Failed { at, retry } => (*at, *retry),
+            _ => panic!("not failed"),
+        };
+        assert!(scripts.pool().await.is_err());
+        let (first, retry) = failed(&scripts).await;
+        assert_eq!(retry, FIRST_RETRY);
+        assert!(scripts.pool().await.is_err());
+        let (again, _) = failed(&scripts).await;
+        assert_eq!(again, first, "the second call started the pool again");
     }
 
     /// A worker that breaks the protocol is killed, and the attempt is
