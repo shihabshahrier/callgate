@@ -6,8 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-# Published once it has content (#6).
-publish = false
+# Published with `callgate-cli`, which ships its `callgate-worker` binary
+# (decision on #112; decisions.md: each release publishes the dependency
+# closure of `callgate` and `callgate-cli`).
+readme = "README.md"
+include = ["src/**/*", "README.md"]
 
 [dependencies]
 callgate-proto.workspace = true

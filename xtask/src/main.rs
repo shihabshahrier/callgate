@@ -10,6 +10,7 @@ mod changelog;
 mod ci;
 mod package;
 mod reconcile;
+mod worker;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -42,8 +43,13 @@ commands:
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
-                                         (for example linux-x64) with <binary> in it
-  version                                print the workspace version";
+                                         (for example linux-x64) with <binary> and the
+                                         callgate-worker beside it in it
+  version                                print the workspace version
+  worker-deps                            check that callgate-worker depends only on the
+                                         allowlist in xtask/data/worker-dependencies.txt
+  install-check                          cargo install callgate-cli into a temporary root,
+                                         check both binaries are there and execute_code runs";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,6 +67,8 @@ fn main() -> ExitCode {
         ["disk"] => disk(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
         ["reconcile", rest @ ..] => reconcile::run(rest),
+        ["worker-deps"] => worker::deps(&workspace_root()),
+        ["install-check"] => worker::install(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);
             ExitCode::SUCCESS

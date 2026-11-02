@@ -148,6 +148,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "cargo-deny: the worker's dependency allowlist",
+            minutes(10),
+            "cargo",
+            &["xtask", "worker-deps"],
+            None,
+            &[],
+        ),
     ];
     if bench {
         steps.push(command(
