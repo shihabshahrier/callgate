@@ -27,6 +27,8 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
+use crate::redaction::LoadedSecrets;
+
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
 
@@ -47,6 +49,8 @@ pub(crate) struct Passthrough {
     /// Each server's tools as last listed, by their downstream names.
     listings: Mutex<HashMap<String, HashSet<String>>>,
     run_ids: RunIds,
+    /// What is redacted from every answer and tool list (CRD-003).
+    secrets: Arc<LoadedSecrets>,
 }
 
 impl fmt::Debug for Passthrough {
@@ -64,6 +68,7 @@ impl Passthrough {
         journal: Arc<Journal>,
         servers: Vec<String>,
         run_ids: RunIds,
+        secrets: Arc<LoadedSecrets>,
     ) -> Self {
         Self {
             dispatcher,
@@ -72,6 +77,7 @@ impl Passthrough {
             servers,
             listings: Mutex::new(HashMap::new()),
             run_ids,
+            secrets,
         }
     }
 
@@ -225,6 +231,22 @@ impl Passthrough {
 #[async_trait]
 impl Surface for Passthrough {
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+        Ok(self.secrets.tools(self.listed_tools().await))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData> {
+        // Whatever the answer, a loaded secret in it does not reach the model.
+        Ok(self.secrets.result(self.answer(request, from).await))
+    }
+}
+
+impl Passthrough {
+    /// Every server's tools, as `<server>__<tool>`.
+    async fn listed_tools(&self) -> Vec<Tool> {
         let mut listing = JoinSet::new();
         for server in &self.servers {
             let dispatcher = self.dispatcher.clone();
@@ -264,14 +286,11 @@ impl Surface for Passthrough {
                 ),
             }
         }
-        Ok(tools)
+        tools
     }
 
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    /// The answer to one call, before redaction.
+    async fn answer(&self, request: CallToolRequestParams, from: &CallContext) -> CallToolResult {
         let name = request.name.as_ref();
         let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
         let Some((server, tool)) = name
@@ -282,11 +301,11 @@ impl Surface for Passthrough {
                 name,
                 "Passthrough tool names have the form `<server>__<tool>`.",
             );
-            return Ok(self.reject(name, arguments, &error, from).await);
+            return self.reject(name, arguments, &error, from).await;
         };
         if !self.servers.iter().any(|known| known == server) {
             let error = unknown_tool(name, &format!("No server is named `{server}`."));
-            return Ok(self.reject(name, arguments, &error, from).await);
+            return self.reject(name, arguments, &error, from).await;
         }
         match self.offers(server, tool).await {
             Ok(true) => {}
@@ -295,15 +314,15 @@ impl Surface for Passthrough {
                     name,
                     &format!("Server `{server}` does not list a tool `{tool}`."),
                 );
-                return Ok(self.reject(name, arguments, &error, from).await);
+                return self.reject(name, arguments, &error, from).await;
             }
             Err(error) => {
                 tracing::warn!(server = %server, error = %error, "passthrough: cannot list tools");
                 let error = dispatch_error(name, &error);
-                return Ok(self.reject(name, arguments, &error, from).await);
+                return self.reject(name, arguments, &error, from).await;
             }
         }
-        Ok(self.run(name, server, tool, arguments, from).await)
+        self.run(name, server, tool, arguments, from).await
     }
 }
 

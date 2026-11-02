@@ -90,6 +90,8 @@ callgate authenticates its own clients (API keys first, then OIDC via `openidcon
 
 The redactor holds the set of secret values currently loaded (and their common encodings: base64, URL-encoded). It replaces occurrences in tool results, worker output, logs and journal entries with `[REDACTED:<secret name>]`. Configured argument paths (for example `args.password`) are also redacted in the journal.
 
+In `callgate serve`, the set grows as secrets are loaded. The secret store the dispatcher resolves `secret:` references through records each value it hands out before the server gets it, so a server started long after `serve` is redacted from its first answer. Every answer to the model is redacted (results, error messages, the tool list), and the journal redacts call arguments and the rejected names it records. A redacted result is stored with `result_mac` instead of `result_hash`. A result that no longer parses once redacted is replaced by an error, never passed on unredacted.
+
 What the redactor matches (CRD-003, `callgate_secrets::Redactor`):
 - **Encodings.** Each value is matched as written, and in these forms:
   - JSON-escaped, as inside a JSON string;
