@@ -466,8 +466,10 @@ mod tests {
 
     #[tokio::test]
     async fn exp_001_http_refuses_requests_that_carry_an_origin() {
-        // A web page (any Origin, even a loopback one) must not reach the
-        // front end; MCP clients outside a browser send no Origin.
+        // A web page must not reach the front end: any Origin but serve's
+        // own loopback origins on the port it bound is refused, a loopback
+        // one without that port included (decision on #19). MCP clients
+        // outside a browser send no Origin.
         let server = FrontEnd::default()
             .serve_http("127.0.0.1:0".parse().expect("an address"))
             .await
