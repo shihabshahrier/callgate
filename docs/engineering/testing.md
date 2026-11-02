@@ -80,16 +80,16 @@ A non-published crate that every test layer uses.
 
 ## Box nightly
 
-While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the Actions runner's user, which also runs CI jobs from unmerged pull requests. So the run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
 
 `callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
 
 1. `callgate-nightly-mirror.service` (as `ubuntu`, with ubuntu's git login) fetches `main` into the box's mirror, `/srv/git/callgate.git`. `ghrunner` can read the mirror but not write it. If the fetch fails, the run still tests the mirror's last `main`, and the summary names that commit.
-2. `callgate-nightly.service` (as `ghrunner`) runs `scripts/box-nightly.sh`. It runs behind the runner's firewall (`ghrunner-firewall.service`), with the runner's limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`), and can write only its own directories and the toolchains. The run:
+2. `callgate-nightly.service` (as `ghrunner`) runs `scripts/box-nightly.sh`. It runs behind the runners' firewall (`ghrunner-firewall.service`, which covers `ghrunner` too), with the runners' limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`), and can write only its own directories and the toolchains. The run:
    1. Stops if a GitHub credential is reachable: a token variable, a logged-in `gh`, or a readable `hosts.yml` or `.git-credentials`.
    2. Stops if less than 8 GB is free.
    3. Fetches `main` from the mirror into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
-   4. Installs the nightly toolchain and the cargo-fuzz version that `.github/workflows/nightly.yml` names, so the box fuzzes with what CI would use.
+   4. Installs whatever is missing of the toolchains the checkout names: the workspace toolchain (`rust-toolchain.toml`), the nightly and cargo-fuzz (`.github/workflows/nightly.yml`), and cargo-nextest (`.github/workflows/ci.yml`). So the box runs what CI would, and a wiped `~/.cargo` heals by itself.
    5. Runs `cargo nextest run --profile redteam`.
    6. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
    7. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
@@ -119,7 +119,7 @@ systemctl list-timers callgate-nightly.timer                # the next run
 sudo systemctl disable --now callgate-nightly.timer         # stop the nightly runs
 ```
 
-The installer refuses to enable the timer unless, as `ghrunner`, `gh auth status` fails, ubuntu's gh login is unreadable, and the mirror is readable but not writable.
+The installer also installs `ghrunner`'s rustup, if it is missing, from `static.rust-lang.org`, checked against its published sha256. It then installs the toolchains, so the first night does not start cold. It refuses to enable the timer unless, as `ghrunner`, `gh auth status` fails, ubuntu's gh login is unreadable, and the mirror is readable but not writable.
 
 To run by hand without posting anything:
 - the run side: `BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_REPO=<a clone> BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`, from a shell where `gh` is not logged in;

@@ -1,6 +1,6 @@
-# The dev box's nightly checks (#83), run side: scripts/box-nightly.sh as the
-# GitHub Actions runner's user, behind the runner's firewall and with its
-# resource limits. It holds no GitHub credential (#86): it fetches main from the
+# The dev box's nightly checks (#83), run side: scripts/box-nightly.sh as
+# ghrunner, the nightly's own user (the Actions runners run as ghr-callgate and
+# ghr-bb), behind the runners' firewall and with their resource limits. It holds no GitHub credential (#86): it fetches main from the
 # box's read-only mirror and writes summary.json, and the report unit, as
 # another user, posts it. scripts/box-nightly-install.sh installs it;
 # docs/engineering/testing.md ("Box nightly") describes it.

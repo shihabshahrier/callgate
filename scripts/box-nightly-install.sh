@@ -4,7 +4,11 @@
 # - the run side, box-nightly.sh, and the report side, box-nightly-report.py, as
 #   root-owned copies (so a run cannot change what runs the next night);
 # - the systemd units: the mirror fetch and the report as ubuntu, the run as
-#   ghrunner, and the timer;
+#   ghrunner (the nightly's own user; the Actions runners run as ghr-callgate
+#   and ghr-bb), and the timer;
+# - ghrunner's rustup and the toolchains the checkout names (rust-toolchain.toml,
+#   and the nightly, cargo-fuzz and cargo-nextest that CI pins), which the
+#   run then keeps current itself;
 # - the box's read-only mirror of callgate, /srv/git/callgate.git (ubuntu's,
 #   readable by ghrunner), and the run directories, /var/lib/callgate-nightly
 #   (ghrunner's, readable by ubuntu).
@@ -26,12 +30,12 @@ if [ $# != 1 ] || ! [[ $1 =~ ^[1-9][0-9]*$ ]]; then
 fi
 [ "$(id -u)" = 0 ] || die "run it as root (sudo)"
 [ "$(getent passwd ghrunner | cut -d: -f6)" = /home/ghrunner ] ||
-    die "there is no ghrunner user with the home /home/ghrunner (the GitHub Actions runner's user)"
+    die "there is no ghrunner user with the home /home/ghrunner (the nightly's user)"
 [ "$(getent passwd ubuntu | cut -d: -f6)" = /home/ubuntu ] ||
     die "there is no ubuntu user with the home /home/ubuntu (the user whose gh login posts)"
 systemctl cat ghrunner-firewall.service > /dev/null 2>&1 ||
     die "there is no ghrunner-firewall.service (the runner's firewall)"
-for tool in git jq python3 gh flock; do
+for tool in git jq python3 gh flock curl sha256sum; do
     command -v "$tool" > /dev/null || die "$tool is not installed"
 done
 runuser -u ubuntu -- gh auth status > /dev/null 2>&1 ||
@@ -58,6 +62,47 @@ for dir in /home/ghrunner/.cargo /home/ghrunner/.rustup; do
     [ -d "$dir" ] || install -d -o ghrunner -g ghrunner -m 755 "$dir"
 done
 runuser -u ubuntu -- install -d -m 700 /home/ubuntu/.local/state/callgate-nightly
+
+# ghrunner's toolchains, from what this checkout names.
+repo=$(cd "$source/.." && pwd)
+channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' "$repo/rust-toolchain.toml")
+mapfile -t components < <(sed -n 's/^components *= *\[\(.*\)\].*/\1/p' "$repo/rust-toolchain.toml" | tr -d '" ' | tr ',' '\n')
+nightly=$(sed -n 's/^ *NIGHTLY: *\(nightly-[0-9-]*\) *$/\1/p' "$repo/.github/workflows/nightly.yml")
+fuzz_version=$(sed -n '/cargo-fuzz@/{s/.*cargo-fuzz@\([0-9][0-9.]*\).*/\1/p;q;}' "$repo/.github/workflows/nightly.yml")
+nextest_version=$(sed -n '/cargo-nextest@/{s/.*cargo-nextest@\([0-9][0-9.]*\).*/\1/p;q;}' "$repo/.github/workflows/ci.yml")
+[[ $channel =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $nightly =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ &&
+    $fuzz_version =~ ^[0-9.]+$ && $nextest_version =~ ^[0-9.]+$ ]] ||
+    die "cannot read the toolchain versions from rust-toolchain.toml, nightly.yml and ci.yml"
+as_ghrunner_home() {
+    runuser -u ghrunner -- env -i HOME=/home/ghrunner PATH=/home/ghrunner/.cargo/bin:/usr/local/bin:/usr/bin:/bin \
+        CARGO_TERM_COLOR=never "$@"
+}
+if [ ! -x /home/ghrunner/.cargo/bin/rustup ]; then
+    # rustup-init over HTTPS from the Rust project, checked against its
+    # published sha256 (which catches a corrupt download).
+    url=https://static.rust-lang.org/rustup/dist/$(uname -m)-unknown-linux-gnu/rustup-init
+    download=$(runuser -u ghrunner -- mktemp -d)
+    as_ghrunner_home curl --proto '=https' --tlsv1.2 -sSf -o "$download/rustup-init" "$url" ||
+        die "cannot download $url"
+    as_ghrunner_home curl --proto '=https' --tlsv1.2 -sSf -o "$download/rustup-init.sha256" "$url.sha256" ||
+        die "cannot download $url.sha256"
+    [ "$(sha256sum "$download/rustup-init" | cut -d ' ' -f 1)" = "$(cut -d ' ' -f 1 "$download/rustup-init.sha256")" ] ||
+        die "rustup-init does not match its published sha256"
+    chmod 755 "$download/rustup-init"
+    as_ghrunner_home "$download/rustup-init" -y --no-modify-path --profile minimal --default-toolchain none
+    rm -rf "$download"
+fi
+component_flags=()
+for component in "${components[@]}"; do
+    component_flags+=(--component "$component")
+done
+as_ghrunner_home rustup toolchain install "$channel" --profile minimal "${component_flags[@]}"
+as_ghrunner_home rustup toolchain install "$nightly" --profile minimal
+[ "$(as_ghrunner_home cargo "+$nightly" fuzz --version 2> /dev/null)" = "cargo-fuzz $fuzz_version" ] ||
+    as_ghrunner_home cargo "+$nightly" install --locked "cargo-fuzz@$fuzz_version"
+[ "$(as_ghrunner_home cargo "+$channel" nextest --version 2> /dev/null | cut -d ' ' -f 1,2)" = "cargo-nextest $nextest_version" ] ||
+    as_ghrunner_home cargo "+$channel" install --locked "cargo-nextest@$nextest_version"
+echo "toolchains for ghrunner: $channel (${components[*]}), $nightly, cargo-fuzz $fuzz_version, cargo-nextest $nextest_version"
 
 if [ ! -d /srv/git/callgate.git ]; then
     install -d -m 755 /srv/git

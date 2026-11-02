@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The dev box's nightly checks (#83): the red-team suite and every cargo-fuzz
 # target, on the latest main. This is the run side. It runs as ghrunner, the
-# Actions runner's user, which also runs CI jobs from unmerged pull requests,
-# so it has no GitHub credential and makes no GitHub call (#86). It writes
+# nightly's own user, and executes code from main, so it holds no GitHub
+# credential and makes no GitHub call (#86). It writes
 # summary.json (schema 1, below) and the crash inputs into a run directory.
 # box-nightly-report.py, as another user, checks that summary and posts it.
 # The units in scripts/systemd/ run both; docs/engineering/testing.md
@@ -26,8 +26,10 @@
 #                             box-nightly.test.sh replaces them with fakes. gh
 #                             is only asked whether it is logged in: it must not be.
 #
-# The nightly toolchain and the cargo-fuzz version are read from the checked-out
-# .github/workflows/nightly.yml, so the box fuzzes with what CI would use.
+# The toolchains are the ones the checkout names: rust-toolchain.toml for the
+# workspace, the nightly and cargo-fuzz from .github/workflows/nightly.yml, and
+# cargo-nextest from .github/workflows/ci.yml, so the box runs what CI would.
+# Each run installs whichever is missing (a wiped ~/.cargo heals by itself).
 #
 # summary.json, schema 1 (box-nightly-report.py checks every field):
 #   {"schema": 1, "run": "<YYYY-mm-ddTHHMMSSZ>", "commit": "<40 hex>" | null,
@@ -212,17 +214,24 @@ sha=$(git -C "$clone" rev-parse HEAD)
 workflow=$clone/.github/workflows/nightly.yml
 found=$(sed -n 's/^ *NIGHTLY: *\(nightly-[0-9-]*\) *$/\1/p' "$workflow" 2> /dev/null || true)
 fuzz_version=$(sed -n '/cargo-fuzz@/{s/.*cargo-fuzz@\([0-9][0-9.]*\).*/\1/p;q;}' "$workflow" 2> /dev/null || true)
-if ! [[ $found =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $fuzz_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    record "toolchain" fail "cannot read one NIGHTLY toolchain and the cargo-fuzz version from .github/workflows/nightly.yml"
+nextest_version=$(sed -n '/cargo-nextest@/{s/.*cargo-nextest@\([0-9][0-9.]*\).*/\1/p;q;}' \
+    "$clone/.github/workflows/ci.yml" 2> /dev/null || true)
+version='^[0-9]+\.[0-9]+\.[0-9]+$'
+if ! [[ $found =~ ^nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $fuzz_version =~ $version && $nextest_version =~ $version ]]; then
+    record "toolchain" fail "cannot read one NIGHTLY toolchain and the cargo-fuzz version from .github/workflows/nightly.yml, and the cargo-nextest version from .github/workflows/ci.yml"
     finish
 fi
 nightly=$found
 if ! {
-    "$rustup" toolchain install "$nightly" --profile minimal &&
+    # The workspace toolchain, as rust-toolchain.toml names it.
+    (cd "$clone" && "$rustup" toolchain install) &&
+        "$rustup" toolchain install "$nightly" --profile minimal &&
         { [ "$("$cargo" +"$nightly" fuzz --version 2> /dev/null)" = "cargo-fuzz $fuzz_version" ] ||
-            "$cargo" +"$nightly" install --locked "cargo-fuzz@$fuzz_version"; }
+            "$cargo" +"$nightly" install --locked "cargo-fuzz@$fuzz_version"; } &&
+        { [ "$(cd "$clone" && "$cargo" nextest --version 2> /dev/null | cut -d ' ' -f 1,2)" = "cargo-nextest $nextest_version" ] ||
+            (cd "$clone" && "$cargo" install --locked "cargo-nextest@$nextest_version"); }
 } > "$logs/toolchain.log" 2>&1; then
-    record "toolchain" fail "cannot install $nightly and cargo-fuzz $fuzz_version: $(last_lines 2 "$logs/toolchain.log")"
+    record "toolchain" fail "cannot install the toolchains, cargo-fuzz $fuzz_version and cargo-nextest $nextest_version: $(last_lines 2 "$logs/toolchain.log")"
     finish
 fi
 

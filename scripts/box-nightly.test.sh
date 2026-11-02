@@ -11,13 +11,14 @@ nightly=$scripts/box-nightly.sh
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 
-fixture_repo() { # fixture_repo <dir> <nightly.yml text>
+fixture_repo() { # fixture_repo <dir> <nightly.yml text> [ci.yml text]
     git init -q -b main "$1"
     git -C "$1" config user.name "Ada Author"
     git -C "$1" config user.email "ada@example.com"
     git -C "$1" config commit.gpgsign false
     mkdir -p "$1/.github/workflows"
     printf '%s\n' "$2" > "$1/.github/workflows/nightly.yml"
+    printf '%s\n' "${3:-jobs: {\}}" > "$1/.github/workflows/ci.yml"
     git -C "$1" add -A
     git -C "$1" commit -q -m base
 }
@@ -29,7 +30,13 @@ fixture_repo "$origin" 'env:
 jobs:
   fuzz:
     steps:
-      - run: cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2'
+      - run: cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2' '
+jobs:
+  test:
+    steps:
+      - uses: taiki-e/install-action
+        with:
+          tool: cargo-nextest@0.9.149,cargo-insta@1.49.0'
 fixture_repo "$t/origin-without-nightly" 'jobs: {}'
 
 mkdir -p "$t/bin"
@@ -42,6 +49,7 @@ env | grep -E '^(GH_TOKEN|GITHUB_TOKEN|CREDENTIALS_DIRECTORY)=' >> "$FAKE/leak.l
 case $1 in +*) shift ;; esac
 case "$1 ${2:-}" in
     "fuzz --version") echo "cargo-fuzz ${FAKE_FUZZ_VERSION:-0.13.2}" ;;
+    "nextest --version") echo "cargo-nextest ${FAKE_NEXTEST_VERSION:-0.9.149} (fake 2026-10-28)" ;;
     "install --locked") ;;
     # shellcheck disable=SC2086 # one target per word
     "fuzz list") printf '%s\n' ${FAKE_TARGETS-alpha beta gamma} ;;
@@ -79,6 +87,7 @@ EOF
 cat > "$t/bin/rustup" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/rustup.log"
+echo "$PWD: $*" >> "$FAKE/rustup-where.log"
 EOF
 
 cat > "$t/bin/gh" << 'EOF'
@@ -157,7 +166,8 @@ check "the corpus lives outside the clone" has "$c/fuzz-run.log" "fuzz run beta 
 check "the corpus persists" [ -f "$c/home/corpus/beta/input-beta" ]
 check "fuzzing uses the workflow's nightly" has "$c/cargo.log" "+nightly-2026-10-31 fuzz run alpha"
 check "the nightly toolchain is installed" has "$c/rustup.log" "toolchain install nightly-2026-10-31 --profile minimal"
-check "cargo-fuzz is not reinstalled at the right version" lacks "$c/cargo.log" "install"
+check "the workspace toolchain is installed in the clone" has "$c/rustup-where.log" "$c/home/callgate: toolchain install"
+check "cargo-fuzz and cargo-nextest are not reinstalled at the right versions" lacks "$c/cargo.log" "install"
 check "the red-team suite runs with its profile" has "$c/cargo.log" "nextest run --profile redteam"
 check "gh is only asked whether it is logged in" is "$(sort -u "$c/gh.log")" "auth status"
 check "cargo never sees a credential" [ ! -s "$c/leak.log" ]
@@ -248,6 +258,10 @@ check "a workflow without the versions builds nothing" [ ! -e "$c/cargo.log" ]
 c=$(new_case)
 run "$c" FAKE_FUZZ_VERSION=0.12.0
 check "another cargo-fuzz version is replaced" has "$c/cargo.log" "+nightly-2026-10-31 install --locked cargo-fuzz@0.13.2"
+
+c=$(new_case)
+run "$c" FAKE_NEXTEST_VERSION=0.9.100
+check "another cargo-nextest version is replaced, with ci.yml's version" has "$c/cargo.log" "install --locked cargo-nextest@0.9.149"
 
 c=$(new_case)
 run "$c" FAKE_BUILD_STATUS=101
