@@ -13,6 +13,7 @@ mod meta_tools;
 mod output;
 mod passthrough;
 mod redteam;
+mod runs;
 mod schema;
 mod secrets;
 mod serve;

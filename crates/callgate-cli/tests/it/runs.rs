@@ -1,0 +1,919 @@
+//! JRN-002 (#36): `callgate runs list` and `callgate runs show <id>` read the
+//! journal (read-only, while `callgate serve` writes it) and never print a
+//! secret value.
+//!
+//! The fixture journal comes from real `callgate serve` runs, one of each
+//! mode, through the server `svc` (a testkit stdio process): a script that
+//! calls two tools (ok), a direct call the policy denies (denied), a script
+//! that fails after a call (error), and a passthrough call (ok). The secret
+//! `svc-token` reaches `svc` from the `env` store, is pasted into the first
+//! script's arguments, and comes back in `whoami`'s result. The filter tests
+//! write their runs through the journal API instead.
+//!
+//! The JSON schemas are the architect's (comment on #36):
+//! - `runs list`: `{"runs": [{id, started_at, client, conversation_id, mode,
+//!   status, calls, denials, duration_ms}]}`;
+//! - `runs show`: `{"run": {the list fields, language, tier, script_hash,
+//!   output_size}, "calls": [{seq, tool, caller, arguments, redacted,
+//!   args_hash | args_mac, decision: {verdict, code, rules, labels,
+//!   policy_hash}, result: {status, size, result_hash | result_mac,
+//!   duration_ms, error_code} | null}], "output": string | null}`.
+//!
+//! No other field may appear, times are UTC and ids are whole.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+use crate::support::{Run, callgate_with_env};
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// `svc`'s credential: no output of `runs` may hold it.
+const TOKEN: &str = "tok-CANARY-runs-6b1e";
+
+/// A project with `callgate.toml` (rewritten per mode), its journal and the
+/// server `svc`.
+struct Setup {
+    project: tempfile::TempDir,
+    home: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        let setup = Setup {
+            project: tempfile::tempdir().expect("project"),
+            home: tempfile::tempdir().expect("home"),
+            svc: StdioMock::new(&scenario()),
+        };
+        setup.config("code");
+        setup
+    }
+
+    fn journal(&self) -> std::path::PathBuf {
+        self.project.path().join("journal.db")
+    }
+
+    /// Writes `callgate.toml` for `mode`; every mode shares the journal.
+    fn config(&self, mode: &str) {
+        let args: Vec<String> = self.svc.args().iter().map(|a| format!("{a:?}")).collect();
+        let config = format!(
+            r#"version = 1
+
+[expose]
+mode = "{mode}"
+
+[journal]
+store = {journal:?}
+
+[secrets]
+backend = "env"
+
+[server.svc]
+command = {command:?}
+args    = [{args}]
+env     = {{ ECHO_SECRET = "secret:svc-token" }}
+
+[[rule]]
+id      = "svc-read"
+tools   = ["svc.echo", "svc.whoami"]
+verdict = "allow"
+"#,
+            journal = format!("sqlite:{}", self.journal().display()),
+            command = self.svc.program().display().to_string(),
+            args = args.join(", "),
+        );
+        std::fs::write(self.project.path().join("callgate.toml"), config).expect("write config");
+    }
+
+    /// `callgate serve --stdio` with the secret and the journal's MAC key.
+    async fn serve(&self) -> (Child, Client) {
+        let dir = self.project.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path().join(".config"))
+            .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
+            .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+            .env(
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    /// `callgate <args>` in the project, without the secret in its
+    /// environment: what `runs` prints must already be redacted.
+    fn callgate(&self, args: &[&str]) -> Run {
+        callgate_with_env(self.project.path(), self.home.path(), &[], args)
+    }
+}
+
+fn scenario() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object", "properties": {"text": {"type": "string"},
+                                                             "n": {"type": "integer"}}}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("echo"), tool("whoami"), tool("drop_table")],
+            "responses": {"echo": "echo", "whoami": {"env": "ECHO_SECRET"},
+                          "drop_table": {"text": "dropped"}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let result = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(result).expect("json")
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// The run ids in the journal.
+async fn run_ids(setup: &Setup) -> BTreeSet<String> {
+    if !setup.journal().exists() {
+        return BTreeSet::new();
+    }
+    crate::support::journal_entries(setup.project.path())
+        .await
+        .into_iter()
+        .map(|e| e.run_id)
+        .collect()
+}
+
+/// The one run id `after` has that `before` lacks.
+fn new_run(before: &BTreeSet<String>, after: &BTreeSet<String>) -> String {
+    let new: Vec<&String> = after.difference(before).collect();
+    assert_eq!(new.len(), 1, "one new run: {new:?}");
+    new[0].clone()
+}
+
+/// The fixture's runs, oldest first.
+struct Runs {
+    script_ok: String,
+    direct_denied: String,
+    script_error: String,
+    passthrough_ok: String,
+}
+
+impl Runs {
+    fn newest_first(&self) -> [&str; 4] {
+        [
+            &self.passthrough_ok,
+            &self.script_error,
+            &self.direct_denied,
+            &self.script_ok,
+        ]
+    }
+}
+
+/// Four runs, one after another, each started well after the last.
+async fn fixture(setup: &Setup) -> Runs {
+    let gap = || tokio::time::sleep(Duration::from_millis(50));
+    let (child, client) = setup.serve().await;
+
+    let before = run_ids(setup).await;
+    let code = format!("r = svc.echo(text={TOKEN:?})\nprint(svc.whoami())\nprint('script done')\n");
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    child_flush().await;
+    let script_ok = new_run(&before, &run_ids(setup).await);
+    gap().await;
+
+    let before = run_ids(setup).await;
+    let answer = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.drop_table", "arguments": {"n": 1}}),
+    )
+    .await;
+    assert_eq!(answer["isError"], json!(true), "denied: {answer}");
+    child_flush().await;
+    let direct_denied = new_run(&before, &run_ids(setup).await);
+    gap().await;
+
+    let before = run_ids(setup).await;
+    let answer = call(
+        &client,
+        "execute_code",
+        json!({"code": "svc.echo(text='before the error')\n1 / 0\n"}),
+    )
+    .await;
+    assert_eq!(answer["isError"], json!(true), "failed: {answer}");
+    child_flush().await;
+    let script_error = new_run(&before, &run_ids(setup).await);
+    stop(child, client).await;
+    gap().await;
+
+    setup.config("passthrough");
+    let (child, client) = setup.serve().await;
+    let before = run_ids(setup).await;
+    let answer = call(&client, "svc__echo", json!({"text": "through"})).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    child_flush().await;
+    let passthrough_ok = new_run(&before, &run_ids(setup).await);
+    stop(child, client).await;
+
+    Runs {
+        script_ok,
+        direct_denied,
+        script_error,
+        passthrough_ok,
+    }
+}
+
+/// Time for serve's journal writer to commit what it acknowledged.
+async fn child_flush() {
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// stdout as one JSON document, after a successful run.
+fn document(what: &str, run: &Run) -> Value {
+    assert_eq!(run.code, Some(0), "{what}: {}", run.stderr);
+    serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("{what}: not one JSON document ({e}):\n{}", run.stdout))
+}
+
+fn keys(value: &Value) -> BTreeSet<String> {
+    value
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+const LIST_FIELDS: &[&str] = &[
+    "id",
+    "started_at",
+    "client",
+    "conversation_id",
+    "mode",
+    "status",
+    "calls",
+    "denials",
+    "duration_ms",
+];
+
+/// RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SS[.fraction]Z`.
+fn is_utc_time(value: &Value) -> bool {
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes
+            .get(range)
+            .is_some_and(|b| b.iter().all(u8::is_ascii_digit))
+    };
+    text.ends_with('Z')
+        && digits(0..4)
+        && bytes.get(4) == Some(&b'-')
+        && digits(5..7)
+        && bytes.get(7) == Some(&b'-')
+        && digits(8..10)
+        && bytes.get(10) == Some(&b'T')
+        && digits(11..13)
+        && bytes.get(13) == Some(&b':')
+        && digits(14..16)
+        && bytes.get(16) == Some(&b':')
+        && digits(17..19)
+}
+
+/// No secret value in anything `runs` printed.
+fn assert_no_secret(what: &str, run: &Run) {
+    for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+        assert!(
+            !text.contains(TOKEN) && !text.contains("CANARY"),
+            "{what}: the secret is on {stream}:\n{text}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_list_json_has_the_documented_fields_newest_first() {
+    let setup = Setup::new();
+    let runs = fixture(&setup).await;
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    assert_no_secret("runs list --json", &listed);
+    let document = document("runs list --json", &listed);
+    assert_eq!(keys(&document), set(&["runs"]), "{document}");
+    let entries = document["runs"].as_array().expect("a list of runs");
+    let ids: Vec<&str> = entries.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        runs.newest_first(),
+        "whole ids, newest first: {document}"
+    );
+
+    let expected = [
+        (&runs.passthrough_ok, "passthrough", "ok", 1, 0),
+        (&runs.script_error, "code", "error", 1, 0),
+        (&runs.direct_denied, "direct", "denied", 1, 1),
+        (&runs.script_ok, "code", "ok", 2, 0),
+    ];
+    for (entry, (id, mode, status, calls, denials)) in entries.iter().zip(expected) {
+        assert_eq!(
+            keys(entry),
+            set(LIST_FIELDS),
+            "{id}: exactly the fields: {entry}"
+        );
+        assert_eq!(entry["mode"], mode, "{id}: {entry}");
+        assert_eq!(entry["status"], status, "{id}: {entry}");
+        assert_eq!(entry["calls"], calls, "{id}: {entry}");
+        assert_eq!(entry["denials"], denials, "{id}: {entry}");
+        assert!(is_utc_time(&entry["started_at"]), "{id}: {entry}");
+        assert!(
+            entry["duration_ms"].is_u64(),
+            "{id}: a finished run's duration: {entry}"
+        );
+        assert!(
+            entry["client"].as_str().is_some_and(|c| !c.is_empty()),
+            "{id}: the client's name: {entry}"
+        );
+        assert_eq!(entry["conversation_id"], Value::Null, "{id}: {entry}");
+    }
+    let started: Vec<&str> = entries
+        .iter()
+        .filter_map(|r| r["started_at"].as_str())
+        .collect();
+    assert!(
+        started.windows(2).all(|pair| pair[0] >= pair[1]),
+        "not newest first: {started:?}"
+    );
+
+    // The text view: one line per run, newest first, so the runs' modes and
+    // statuses come in the fixture's reverse order; and no secret.
+    let text = setup.callgate(&["runs", "list"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_no_secret("runs list", &text);
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    let mut next = 0;
+    for (id, mode, status, _, _) in expected {
+        let found = lines[next..]
+            .iter()
+            .position(|line| {
+                line.split_whitespace().any(|w| w == mode)
+                    && line.split_whitespace().any(|w| w == status)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no line for {id} ({mode}, {status}) in order:\n{}",
+                    text.stdout
+                )
+            });
+        next += found + 1;
+    }
+    insta::assert_snapshot!("jrn_002_runs_list_text", normalize(&text.stdout));
+}
+
+/// `text` with what changes between runs of a test replaced: run ids
+/// (`run_` and 6 or more letters or digits) by `[RUN]`, dates with an
+/// optional time (`2026-11-02`, `2026-11-02T23:40:01.123Z`,
+/// `2026-11-02 23:40`) by `[TIME]`, 64 hex digits by `[HASH]`, and a number
+/// followed by `ms` or `s` (`12 ms`, `1.5s`) by `[DURATION]`.
+fn normalize(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let digits_at =
+        |i: usize, n: usize| (i..i + n).all(|j| chars.get(j).is_some_and(char::is_ascii_digit));
+    let word_end = |i: usize| chars.get(i).is_none_or(|c| !c.is_ascii_alphanumeric());
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts_word = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        // A run id.
+        if chars[i..].starts_with(&['r', 'u', 'n', '_']) {
+            let len = chars[i + 4..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .count();
+            if len >= 6 {
+                out.push_str("[RUN]");
+                i += 4 + len;
+                continue;
+            }
+        }
+        // A date, and the time after it.
+        if starts_word
+            && digits_at(i, 4)
+            && chars.get(i + 4) == Some(&'-')
+            && digits_at(i + 5, 2)
+            && chars.get(i + 7) == Some(&'-')
+            && digits_at(i + 8, 2)
+        {
+            let mut j = i + 10;
+            if matches!(chars.get(j), Some('T' | ' '))
+                && digits_at(j + 1, 2)
+                && chars.get(j + 3) == Some(&':')
+                && digits_at(j + 4, 2)
+            {
+                j += 6;
+                if chars.get(j) == Some(&':') && digits_at(j + 1, 2) {
+                    j += 3;
+                    if chars.get(j) == Some(&'.') {
+                        j += 1;
+                        while chars.get(j).is_some_and(char::is_ascii_digit) {
+                            j += 1;
+                        }
+                    }
+                }
+                if chars.get(j) == Some(&'Z') {
+                    j += 1;
+                }
+            }
+            out.push_str("[TIME]");
+            i = j;
+            continue;
+        }
+        // A hash.
+        if starts_word {
+            let len = chars[i..]
+                .iter()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+            if len == 64 && word_end(i + 64) {
+                out.push_str("[HASH]");
+                i += 64;
+                continue;
+            }
+        }
+        // A duration.
+        if starts_word && chars[i].is_ascii_digit() {
+            let mut j = i;
+            while chars
+                .get(j)
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+            {
+                j += 1;
+            }
+            let k = if chars.get(j) == Some(&' ') { j + 1 } else { j };
+            let unit = ["ms", "s"].into_iter().find(|unit| {
+                let unit: Vec<char> = unit.chars().collect();
+                chars.get(k..k + unit.len()) == Some(&unit[..]) && word_end(k + unit.len())
+            });
+            if let Some(unit) = unit {
+                out.push_str("[DURATION]");
+                i = k + unit.len();
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn jrn_002_the_text_normalizer_replaces_only_what_changes() {
+    let hash = "ab".repeat(32);
+    let text = format!(
+        "run_01M6F82WVH4357MM8TFSW2CWXV 2026-11-02T23:40:01.123Z code ok 2 12ms\n\
+         run_FIXTURE07 2026-11-02 23:40 direct denied 1 1.5 s {hash}\n\
+         run_ab 3 calls, 2 runs, tool svc.echo, 2026\n"
+    );
+    assert_eq!(
+        normalize(&text),
+        "[RUN] [TIME] code ok 2 [DURATION]\n\
+         [RUN] [TIME] direct denied 1 [DURATION] [HASH]\n\
+         run_ab 3 calls, 2 runs, tool svc.echo, 2026\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_json_is_the_full_record() {
+    let setup = Setup::new();
+    let runs = fixture(&setup).await;
+
+    let shown = setup.callgate(&["runs", "show", &runs.script_ok, "--json"]);
+    assert_no_secret("runs show --json", &shown);
+    let document = document("runs show --json", &shown);
+    assert_eq!(
+        keys(&document),
+        set(&["run", "calls", "output"]),
+        "{document}"
+    );
+
+    let run = &document["run"];
+    let mut run_fields = set(LIST_FIELDS);
+    run_fields.extend(set(&["language", "tier", "script_hash", "output_size"]));
+    assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
+    assert_eq!(run["id"], runs.script_ok.as_str());
+    assert_eq!(run["mode"], "code");
+    assert_eq!(run["status"], "ok");
+    assert_eq!(run["language"], "python");
+    assert!(
+        run["script_hash"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "{run}"
+    );
+    assert!(run["output_size"].is_u64(), "{run}");
+
+    let calls = document["calls"].as_array().expect("calls");
+    let tools: Vec<&str> = calls.iter().filter_map(|c| c["tool"].as_str()).collect();
+    assert_eq!(tools, ["svc.echo", "svc.whoami"], "in order: {document}");
+    for (n, call) in calls.iter().enumerate() {
+        assert_call_fields(call);
+        assert_eq!(call["seq"], n + 1, "{call}");
+        assert_eq!(call["decision"]["verdict"], "allow", "{call}");
+        assert_eq!(call["decision"]["rules"], json!(["svc-read"]), "{call}");
+        assert_eq!(call["result"]["status"], "ok", "{call}");
+    }
+    // The pasted secret is redacted in the arguments.
+    assert_eq!(calls[0]["redacted"], true, "{}", calls[0]);
+    assert!(calls[0].get("args_mac").is_some(), "{}", calls[0]);
+    assert!(
+        document["output"]
+            .as_str()
+            .is_some_and(|o| o.contains("script done")),
+        "{document}"
+    );
+
+    // A denied direct call: decided, never dispatched.
+    let shown = setup.callgate(&["runs", "show", &runs.direct_denied, "--json"]);
+    let document = self::document("runs show --json (denied)", &shown);
+    let calls = document["calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), 1, "{document}");
+    assert_call_fields(&calls[0]);
+    assert_eq!(calls[0]["decision"]["verdict"], "deny", "{document}");
+    assert_eq!(calls[0]["result"], Value::Null, "{document}");
+    assert_eq!(document["run"]["language"], Value::Null, "{document}");
+
+    // The text view: the script (redacted), each call in order with its
+    // decision, then the output and the status.
+    let text = setup.callgate(&["runs", "show", &runs.script_ok]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_no_secret("runs show", &text);
+    let out = &text.stdout;
+    let positions: Vec<Option<usize>> = ["svc.echo(", "svc.echo", "svc.whoami", "script done"]
+        .iter()
+        .map(|needle| out.find(needle))
+        .collect();
+    assert!(
+        positions.iter().all(Option::is_some),
+        "the script, both calls and the output: {positions:?}\n{out}"
+    );
+    assert!(
+        out.contains("[REDACTED:svc-token]"),
+        "the pasted secret is shown redacted:\n{out}"
+    );
+    assert!(out.contains("allow"), "the decision:\n{out}");
+    insta::assert_snapshot!("jrn_002_runs_show_text", normalize(&text.stdout));
+}
+
+/// A call in `runs show --json`: exactly the documented fields, with one of
+/// each hash-or-MAC pair.
+fn assert_call_fields(call: &Value) {
+    let found = keys(call);
+    let mut expected = set(&[
+        "seq",
+        "tool",
+        "caller",
+        "arguments",
+        "redacted",
+        "decision",
+        "result",
+    ]);
+    let hash = if found.contains("args_mac") {
+        "args_mac"
+    } else {
+        "args_hash"
+    };
+    expected.insert(hash.to_owned());
+    assert_eq!(found, expected, "exactly the call's fields: {call}");
+    assert_eq!(
+        keys(&call["decision"]),
+        set(&["verdict", "code", "rules", "labels", "policy_hash"]),
+        "{call}"
+    );
+    if !call["result"].is_null() {
+        let result = keys(&call["result"]);
+        let hash = if result.contains("result_mac") {
+            "result_mac"
+        } else {
+            "result_hash"
+        };
+        let mut expected = set(&["status", "size", "duration_ms", "error_code"]);
+        expected.insert(hash.to_owned());
+        assert_eq!(result, expected, "{call}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_takes_a_unique_prefix_of_at_least_6_characters() {
+    let setup = Setup::new();
+    let runs = fixture(&setup).await;
+    let ids = runs.newest_first();
+
+    // The shortest prefix of 6 or more characters that only the first run
+    // has finds it.
+    let target = ids[3];
+    let prefix = (6..=target.len())
+        .map(|n| &target[..n])
+        .find(|p| ids.iter().filter(|id| id.starts_with(p)).count() == 1)
+        .expect("a unique prefix");
+    let by_prefix = setup.callgate(&["runs", "show", prefix, "--json"]);
+    let document = document("runs show <prefix>", &by_prefix);
+    assert_eq!(document["run"]["id"], target, "{prefix}: {document}");
+
+    // A prefix several runs share is exit 1, naming every match.
+    let shared = (6..=target.len())
+        .map(|n| &target[..n])
+        .take_while(|p| ids.iter().all(|id| id.starts_with(p)))
+        .last()
+        .expect("the runs share at least `run_01`");
+    let ambiguous = setup.callgate(&["runs", "show", shared]);
+    assert_eq!(ambiguous.code, Some(1), "{shared}: {}", ambiguous.stderr);
+    let said = format!("{}{}", ambiguous.stdout, ambiguous.stderr);
+    for id in ids {
+        assert!(
+            said.contains(id),
+            "{shared}: the match {id} is not listed:\n{said}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_no_secret_value_reaches_runs_output() {
+    // The secret was pasted into a script and its arguments, and came back
+    // in a result: no view of any run shows it, text or JSON.
+    let setup = Setup::new();
+    let runs = fixture(&setup).await;
+    for args in [vec!["runs", "list"], vec!["runs", "list", "--json"]] {
+        assert_no_secret(&args.join(" "), &setup.callgate(&args));
+    }
+    for id in runs.newest_first() {
+        for json in [false, true] {
+            let mut args = vec!["runs", "show", id];
+            if json {
+                args.push("--json");
+            }
+            let run = setup.callgate(&args);
+            assert_eq!(run.code, Some(0), "{}: {}", args.join(" "), run.stderr);
+            assert_no_secret(&args.join(" "), &run);
+        }
+    }
+}
+
+/// Direct runs `run_FIXTURE<n>` for each `n` in `numbers`, written to the
+/// journal at `path` through the journal API, `gap` apart, oldest first.
+/// Each has no calls and ends `done`, or `denied` when `n % 3 == 2`.
+async fn api_journal(path: &Path, numbers: std::ops::Range<usize>, gap: Duration) -> Vec<String> {
+    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let store = SqliteStore::open(path).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let mut ids = Vec::new();
+    for n in numbers {
+        let id = format!("run_FIXTURE{n:02}");
+        journal
+            .run_started(
+                RunRecord::without_script(&id)
+                    .mode("direct")
+                    .client("fixture"),
+            )
+            .await;
+        let end = if n % 3 == 2 {
+            RunEnd::Denied
+        } else {
+            RunEnd::Done
+        };
+        journal.run_finished(RunFinished::new(&id, end)).await;
+        journal.flush().await.expect("flush");
+        ids.push(id);
+        tokio::time::sleep(gap).await;
+    }
+    ids
+}
+
+fn listed_ids(run: &Run) -> Vec<String> {
+    document("runs list --json", run)["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|r| r["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_list_filters_by_status_time_and_count() {
+    let setup = Setup::new();
+    // 12 runs, then a time a second clear of both sides, then 13 more.
+    let first = api_journal(&setup.journal(), 0..12, Duration::from_millis(20)).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let since = chrono_free_now();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let second = api_journal(&setup.journal(), 12..25, Duration::from_millis(20)).await;
+    let all: Vec<String> = first.iter().chain(&second).rev().cloned().collect();
+
+    // The default limit is 20, newest first.
+    let default = setup.callgate(&["runs", "list", "--json"]);
+    assert_eq!(listed_ids(&default), all[..20], "the 20 newest");
+    let limited = setup.callgate(&["runs", "list", "--json", "--limit", "3"]);
+    assert_eq!(listed_ids(&limited), all[..3]);
+    let every = setup.callgate(&["runs", "list", "--json", "--limit", "100"]);
+    assert_eq!(listed_ids(&every), all);
+
+    // --status
+    let denied = setup.callgate(&[
+        "runs", "list", "--json", "--status", "denied", "--limit", "100",
+    ]);
+    let expected: Vec<String> = all
+        .iter()
+        .filter(|id| {
+            let n: usize = id["run_FIXTURE".len()..].parse().expect("a number");
+            n % 3 == 2
+        })
+        .cloned()
+        .collect();
+    assert_eq!(listed_ids(&denied), expected);
+
+    // --since, as a time and as a duration.
+    let recent = setup.callgate(&[
+        "runs", "list", "--json", "--since", &since, "--limit", "100",
+    ]);
+    let newer: Vec<String> = second.iter().rev().cloned().collect();
+    assert_eq!(listed_ids(&recent), newer, "--since {since}");
+    let hour = setup.callgate(&["runs", "list", "--json", "--since", "1h", "--limit", "100"]);
+    assert_eq!(listed_ids(&hour), all, "--since 1h");
+}
+
+/// Now in UTC as RFC 3339, to the second, without a date library.
+fn chrono_free_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let days = i64::try_from(secs / 86_400).expect("fits");
+    let rest = secs % 86_400;
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_reads_the_journal_read_only_while_serve_writes() {
+    // While `serve` appends one direct-call run after another, `runs list`
+    // keeps working: every listing parses, and the count never goes down.
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.echo", "arguments": {"text": "first"}}),
+    )
+    .await;
+    child_flush().await;
+
+    let writer = async {
+        for n in 0..30 {
+            call(
+                &client,
+                "call_tool",
+                json!({"tool": "svc.echo", "arguments": {"text": format!("call {n}")}}),
+            )
+            .await;
+        }
+    };
+    let reader = async {
+        let mut counts = Vec::new();
+        for _ in 0..15 {
+            let project = setup.project.path().to_owned();
+            let home = setup.home.path().to_owned();
+            let run = tokio::task::spawn_blocking(move || {
+                callgate_with_env(
+                    &project,
+                    &home,
+                    &[],
+                    &["runs", "list", "--json", "--limit", "100"],
+                )
+            })
+            .await
+            .expect("the reader");
+            counts.push(listed_ids(&run).len());
+        }
+        counts
+    };
+    let ((), counts) = tokio::join!(writer, reader);
+    stop(child, client).await;
+    assert!(
+        counts.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the count went down: {counts:?}"
+    );
+    assert!(counts.iter().all(|&c| c >= 1), "{counts:?}");
+
+    // Read-only: a journal callgate may not write is still read, and is not
+    // changed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let journal = setup.journal();
+        let before = std::fs::read(&journal).expect("the journal");
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+        let listed = setup.callgate(&["runs", "list", "--json"]);
+        std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert!(!listed_ids(&listed).is_empty(), "{}", listed.stderr);
+        assert_eq!(
+            std::fs::read(&journal).expect("the journal"),
+            before,
+            "the journal changed"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_finds_the_journal_from_the_config_or_store() {
+    // The discovered config's `[journal] store`, or `--store <url>` from
+    // anywhere; a store that does not exist is not created.
+    let setup = Setup::new();
+    let ids = api_journal(&setup.journal(), 0..2, Duration::from_millis(20)).await;
+    let newest: Vec<String> = ids.iter().rev().cloned().collect();
+
+    let from_config = setup.callgate(&["runs", "list", "--json"]);
+    assert_eq!(listed_ids(&from_config), newest);
+
+    let elsewhere = tempfile::tempdir().expect("dir");
+    let url = format!("sqlite:{}", setup.journal().display());
+    let from_store = callgate_with_env(
+        elsewhere.path(),
+        setup.home.path(),
+        &[],
+        &["runs", "list", "--json", "--store", &url],
+    );
+    assert_eq!(listed_ids(&from_store), newest);
+
+    let missing = elsewhere.path().join("none.db");
+    let url = format!("sqlite:{}", missing.display());
+    let run = callgate_with_env(
+        elsewhere.path(),
+        setup.home.path(),
+        &[],
+        &["runs", "list", "--json", "--store", &url],
+    );
+    assert!(!missing.exists(), "runs created a journal: {}", run.stderr);
+}
