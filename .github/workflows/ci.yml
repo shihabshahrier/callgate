@@ -111,6 +111,11 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
+      # The keychain backend against the real macOS login keychain (CRD-001, #32);
+      # every other run uses the mock keychain.
+      - name: The real OS keychain (macOS)
+        if: runner.os == 'macOS'
+        run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
 
   deny:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
