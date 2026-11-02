@@ -59,6 +59,7 @@ const SERVER_KEYS: &[&str] = &[
     "command",
     "args",
     "env",
+    "env_inherit",
     "url",
     "auth",
     "headers",
@@ -560,7 +561,9 @@ pub fn load_with(
             };
             let name = name.get_ref().to_string();
             let mut server = if let Some(command) = text(entry, "command") {
-                let mut server = ServerConfig::stdio(&name, command).args(strings(entry, "args"));
+                let mut server = ServerConfig::stdio(&name, command)
+                    .args(strings(entry, "args"))
+                    .env_inherit(strings(entry, "env_inherit"));
                 if let Some(vars) = table(entry, "env") {
                     for (key, value) in vars.iter() {
                         if let Some(value) = value.get_ref().as_str() {
@@ -1130,6 +1133,18 @@ impl Checker {
             if let Some(env) = table.get("env") {
                 self.env(env, &ctx);
             }
+            if let Some(inherit) = table.get("env_inherit") {
+                if url.is_some() {
+                    // The dispatcher refuses it too.
+                    self.error(
+                        Some(inherit.span()),
+                        format!("`env_inherit` in {ctx} applies to stdio servers"),
+                        None,
+                    );
+                } else {
+                    self.env_inherit(inherit, &ctx);
+                }
+            }
             if let Some(auth) = table.get("auth") {
                 if command.is_some() {
                     // The dispatcher refuses it too (#31: what passes check connects).
@@ -1200,6 +1215,41 @@ impl Checker {
             let what = format!("`env.{}` in {ctx}", name.get_ref());
             if let Some(text) = self.string(value, &what) {
                 self.secret_reference(text, value.span(), &what);
+            }
+        }
+    }
+
+    /// `env_inherit`: names of callgate's variables a stdio server also gets
+    /// (#114). Names only; never callgate's own `CALLGATE_*`.
+    fn env_inherit(&mut self, value: &Value<'_>, ctx: &str) {
+        let what = format!("`env_inherit` in {ctx}");
+        let Some(items) = self.array_of(value, &what, "an array of variable names") else {
+            return;
+        };
+        for item in items {
+            let Some(name) = self.string(item, &format!("each entry of {what}")) else {
+                continue;
+            };
+            if name.starts_with("CALLGATE_") {
+                self.error(
+                    Some(item.span()),
+                    format!("{what} names `{name}`, one of callgate's own variables"),
+                    Some(
+                        "callgate never passes `CALLGATE_*` to a server; give the server what it \
+                         needs through `env`"
+                            .into(),
+                    ),
+                );
+            } else if !callgate_mcp::inheritable(name) {
+                self.error(
+                    Some(item.span()),
+                    format!("{what} names `{name}`, which is not an environment variable name"),
+                    Some(
+                        "use upper-case letters, digits and `_`, not starting with a digit \
+                         (`[A-Z_][A-Z0-9_]*`)"
+                            .into(),
+                    ),
+                );
             }
         }
     }
@@ -2492,6 +2542,39 @@ mod tests {
 
     /// What passes `check` loads: servers with their settings, the mode,
     /// the journal, and whether any setting needs the secret store.
+    #[test]
+    fn crd_002_env_inherit_names_variables_a_stdio_server_also_gets() {
+        let loaded = loaded(
+            "version = 1\n\n[server.svc]\ncommand = \"svc\"\nenv_inherit = [\"HTTPS_PROXY\", \"NO_PROXY\"]\n",
+        );
+        let expected = ServerConfig::stdio("svc", "svc").env_inherit(["HTTPS_PROXY", "NO_PROXY"]);
+        assert_eq!(format!("{:?}", loaded.servers[0]), format!("{expected:?}"));
+
+        let refused = |entry: &str, says: &str| {
+            let text = format!(
+                "version = 1\n\n[server.svc]\n{entry}\nenv_inherit = [\"OK_NAME\", {says}]\n"
+            );
+            let problems = check(Path::new("callgate.toml"), text.as_bytes()).expect_err("refused");
+            problems
+                .iter()
+                .find(|p| p.message.contains("env_inherit"))
+                .map(|p| (p.message.clone(), p.position.as_ref().map(|at| at.line)))
+                .unwrap_or_else(|| panic!("{entry} {says}: {problems:?}"))
+        };
+        let (message, line) = refused("command = \"svc\"", "\"CALLGATE_SECRET_X\"");
+        assert!(message.contains("one of callgate's own"), "{message}");
+        assert_eq!(line, Some(5));
+        let (message, _) = refused("command = \"svc\"", "\"https_proxy\"");
+        assert!(
+            message.contains("not an environment variable name"),
+            "{message}"
+        );
+        let (message, _) = refused("command = \"svc\"", "7");
+        assert!(message.contains("env_inherit"), "{message}");
+        let (message, _) = refused("url = \"https://svc.example/mcp\"", "\"X\"");
+        assert!(message.contains("applies to stdio servers"), "{message}");
+    }
+
     #[test]
     fn exp_003_a_checked_config_loads() {
         let loaded = loaded(

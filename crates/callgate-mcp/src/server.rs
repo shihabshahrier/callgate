@@ -28,6 +28,8 @@ pub(crate) enum Transport {
         command: PathBuf,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        /// Names of more of callgate's variables to pass on (`env_inherit`).
+        inherit: Vec<String>,
     },
     Http {
         url: String,
@@ -48,6 +50,7 @@ impl ServerConfig {
                 command: command.into(),
                 args: Vec::new(),
                 env: Vec::new(),
+                inherit: Vec::new(),
             },
             timeout: DEFAULT_TIMEOUT,
             concurrency: DEFAULT_CONCURRENCY,
@@ -87,6 +90,19 @@ impl ServerConfig {
         match &mut self.transport {
             Transport::Stdio { env, .. } => env.push((key.into(), value.into())),
             Transport::Http { .. } => self.misplaced_setting = Some("env"),
+        }
+        self
+    }
+
+    /// Names of more of callgate's environment variables a stdio server's
+    /// process gets, when they are set (`[server.<name>] env_inherit`, for
+    /// example `HTTPS_PROXY`): names only, never values. Each must be an
+    /// environment variable name (`[A-Z_][A-Z0-9_]*`) and not `CALLGATE_*`;
+    /// [`Dispatcher::new`](crate::Dispatcher::new) refuses anything else.
+    pub fn env_inherit(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        match &mut self.transport {
+            Transport::Stdio { inherit, .. } => inherit.extend(names.into_iter().map(Into::into)),
+            Transport::Http { .. } => self.misplaced_setting = Some("env_inherit"),
         }
         self
     }
