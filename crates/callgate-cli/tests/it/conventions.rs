@@ -117,7 +117,8 @@ fn dx_001_an_unknown_flag_is_a_usage_error_on_every_command() {
 /// `callgate secrets list` in `project` with `home`: every candidate config is
 /// invalid, so the error names the one that was read. (Any command that
 /// reads the config discovers it the same way; `secrets list` is the first
-/// that does.)
+/// that does.) Linux only, like the test that uses it.
+#[cfg(target_os = "linux")]
 fn discovery(project: &Path, home: &Path, env: &[(&str, &str)], extra: &[&str]) -> Run {
     callgate_with_env(project, home, env, &args(&["secrets", "list"], extra))
 }
