@@ -551,7 +551,8 @@ fn server_env(mock: &StdioMock) -> BTreeMap<String, String> {
         .as_object()
         .expect("env")
         .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+        // A name the scenario asked for but the process lacks is `null`.
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
         .collect()
 }
 
