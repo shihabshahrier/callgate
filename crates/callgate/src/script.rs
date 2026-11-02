@@ -699,6 +699,19 @@ mod tests {
         ));
         assert!(texts[1].starts_with("What it printed before it failed:\npartial\n"));
 
+        // A message that ends a sentence gets no second stop.
+        let denied = failed(
+            "run_1",
+            FailureKind::Runtime,
+            "PermissionError: `open` is not available. Call tools instead.",
+            Some(1),
+            "",
+            &[],
+        );
+        let denied = texts(&denied).join("\n");
+        assert!(denied.contains("Call tools instead. It raised"), "{denied}");
+        assert!(!denied.contains(".."), "{denied}");
+
         let limit = failed(
             "run_2",
             FailureKind::Limit,
