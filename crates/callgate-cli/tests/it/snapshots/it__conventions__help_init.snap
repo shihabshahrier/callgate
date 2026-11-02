@@ -18,11 +18,14 @@ Options:
   -h, --help             Print help
 
 Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
-and ./.cursor/mcp.json). Each literal value in a server's env, and a bearer
-token in its Authorization header, becomes a secret named <server>-<key> in the
---secrets store, referenced as secret:<name>; values are never printed. Before a
-client file changes, it is copied to <file>.callgate-<time>.bak, readable only
-by you because it holds the original's tokens.
+and ./.cursor/mcp.json). Each literal value in a server's env, and every header
+value, becomes a secret named <server>-<key> in the --secrets store, referenced
+as secret:<name>: a bearer token in Authorization goes to the server's auth, and
+other headers to its headers. Values are never printed. Env values shorter than
+4 characters stay literal and are listed by name; a header value that short
+stops the import. Before a client file changes, it is copied to
+<file>.callgate-<time>.bak, readable only by you because it holds the original's
+tokens.
 
 Only the mcpServers sections of a client file change, so what the client writes
 elsewhere in it meanwhile is kept. --undo puts the original servers back from the
