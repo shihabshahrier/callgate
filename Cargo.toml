@@ -47,6 +47,8 @@ fs4 = { version = "1.1.0", default-features = false }
 # numbers as the workspace's arbitrary-precision serde_json holds them.
 jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
+# Operating-system randomness: run ids and the journal MAC key (EXP-003).
+getrandom = "0.4.3"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or its

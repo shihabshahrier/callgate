@@ -13,6 +13,9 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use std::time::Duration;
+
+use callgate_mcp::ServerConfig;
 use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
 use toml::Spanned;
@@ -63,6 +66,10 @@ const SERVER_KEYS: &[&str] = &[
 /// Bounds of `[server.<name>] concurrency` (CON-003, #18).
 const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+/// `[expose] mode` (interface.md, "Modes"); `code` is the default.
+const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
+/// What separates the server from the tool in a passthrough tool name.
+const PASSTHROUGH_SEPARATOR: &str = "__";
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
 /// Keys that live elsewhere: where they are reported, the key, and where it
@@ -286,10 +293,7 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
             .and_then(|v| v.get_ref().as_str())
             .map(str::to_owned)
     };
-    let home = env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let home = home_dir(&env);
     let file = match text("file") {
         Some(path) => match (path.strip_prefix("~/"), &home) {
             (Some(rest), Some(home)) => Some(home.join(rest)),
@@ -302,6 +306,14 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
         file,
         data_dir: user_data_dir(&env),
     }
+}
+
+/// The home directory: `HOME`, or `USERPROFILE` on Windows.
+fn home_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// The user data directory: `%APPDATA%` (or the roaming profile under the
@@ -357,6 +369,15 @@ pub fn check_with(
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Summary, Vec<Diagnostic>> {
+    analyze(main, bytes, read).map(|(summary, _)| summary)
+}
+
+/// [`check_with`], and the policy the gate compiles from every `[[rule]]`.
+fn analyze(
+    main: &Path,
+    bytes: &[u8],
+    read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Result<(Summary, Policy), Vec<Diagnostic>> {
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
     let mut checker = Checker::new(source, main.display().to_string());
@@ -395,9 +416,199 @@ pub fn check_with(
     }
     checker.policy();
     let warnings = checker.take_warnings();
-    checker.finish().map(|()| Summary {
-        warnings,
-        ..summary
+    let policy = checker.compiled.take().unwrap_or_default();
+    checker.finish().map(|()| {
+        (
+            Summary {
+                warnings,
+                ..summary
+            },
+            policy,
+        )
+    })
+}
+
+/// How `callgate serve` shows tools to a client (`[expose] mode`,
+/// interface.md "Modes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposeMode {
+    /// `search_tools`, `call_tool` and `execute_code` (the default).
+    Code,
+    /// Every downstream tool, namespaced `server__tool` (EXP-003).
+    Passthrough,
+    /// Code mode plus the `[expose] direct` tools.
+    Hybrid,
+}
+
+/// The `[journal]` section, with what is not set left to the journal's
+/// defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalSettings {
+    /// The SQLite database: the path of `store = "sqlite:<path>"`, where a
+    /// leading `~/` is the home directory and a relative path is relative to
+    /// the main config file's directory; by default `callgate/journal.db` in
+    /// the user data directory. `None` when neither is known.
+    pub path: Option<PathBuf>,
+    /// `redact`: argument paths kept out of the journal.
+    pub redact: Vec<String>,
+    /// `queue_capacity`, in records.
+    pub queue_capacity: Option<usize>,
+    /// `write_timeout`.
+    pub write_timeout: Option<Duration>,
+}
+
+/// A config that [`check`] accepts, ready for `callgate serve`: what passes
+/// `check` is exactly what loads.
+#[derive(Debug)]
+pub struct Loaded {
+    /// The downstream servers, in the order the file lists them.
+    pub servers: Vec<ServerConfig>,
+    /// Every `[[rule]]`, of the main file and the included ones, compiled.
+    pub policy: Policy,
+    /// `[expose] mode`.
+    pub expose: ExposeMode,
+    /// `[journal]`.
+    pub journal: JournalSettings,
+    /// `[secrets]`.
+    pub secrets: SecretsSettings,
+    /// Whether a server setting refers to a `secret:<name>`.
+    pub uses_secrets: bool,
+    /// What `check` would warn about.
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Checks `bytes`, the config at `main`, and loads it.
+pub fn load(main: &Path, bytes: &[u8]) -> Result<Loaded, Vec<Diagnostic>> {
+    load_with(main, bytes, &mut |path| read_config(path))
+}
+
+/// [`load`], reading included files with `read`.
+pub fn load_with(
+    main: &Path,
+    bytes: &[u8],
+    read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
+) -> Result<Loaded, Vec<Diagnostic>> {
+    let (summary, policy) = analyze(main, bytes, read)?;
+    // `analyze` accepted the file, so every value below has its checked type.
+    let source = decode(bytes).map_err(|d| vec![d])?;
+    let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
+    let root = root.get_ref();
+    fn table<'a, 'i>(parent: &'a DeTable<'i>, key: &str) -> Option<&'a DeTable<'i>> {
+        parent.get(key).and_then(|value| value.get_ref().as_table())
+    }
+    fn text(parent: &DeTable<'_>, key: &str) -> Option<String> {
+        parent
+            .get(key)
+            .and_then(|value| value.get_ref().as_str())
+            .map(str::to_owned)
+    }
+    fn strings(parent: &DeTable<'_>, key: &str) -> Vec<String> {
+        parent
+            .get(key)
+            .and_then(|value| value.get_ref().as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn number(parent: &DeTable<'_>, key: &str) -> Option<i64> {
+        match parent.get(key).map(|value| value.get_ref()) {
+            Some(DeValue::Integer(i)) => integer(i),
+            _ => None,
+        }
+    }
+    fn duration(parent: &DeTable<'_>, key: &str) -> Option<Duration> {
+        text(parent, key)
+            .and_then(|t| duration_ms(&t, true))
+            .map(Duration::from_millis)
+    }
+
+    let env = |name: &str| std::env::var_os(name);
+    let mut uses_secrets = false;
+    let mut servers = Vec::new();
+    if let Some(entries) = table(root, "server") {
+        // A table iterates by key; the file's order is the order of the spans.
+        let mut entries: Vec<_> = entries.iter().collect();
+        entries.sort_by_key(|(name, _)| name.span().start);
+        for (name, entry) in entries {
+            let Some(entry) = entry.get_ref().as_table() else {
+                continue;
+            };
+            let name = name.get_ref().to_string();
+            let mut server = if let Some(command) = text(entry, "command") {
+                let mut server = ServerConfig::stdio(&name, command).args(strings(entry, "args"));
+                if let Some(vars) = table(entry, "env") {
+                    for (key, value) in vars.iter() {
+                        if let Some(value) = value.get_ref().as_str() {
+                            uses_secrets |= value.starts_with("secret:");
+                            server = server.env(key.get_ref().to_string(), value);
+                        }
+                    }
+                }
+                server
+            } else if let Some(url) = text(entry, "url") {
+                let mut server = ServerConfig::http(&name, url);
+                if let Some(auth) = text(entry, "auth") {
+                    uses_secrets |= auth.starts_with("secret:");
+                    server = server.auth(auth);
+                }
+                server
+            } else {
+                continue;
+            };
+            if let Some(timeout) = duration(entry, "timeout") {
+                server = server.timeout(timeout);
+            }
+            if let Some(limit) = number(entry, "concurrency").and_then(|n| usize::try_from(n).ok())
+            {
+                server = server.concurrency(limit);
+            }
+            servers.push(server);
+        }
+    }
+
+    let expose = match table(root, "expose")
+        .and_then(|t| text(t, "mode"))
+        .as_deref()
+    {
+        Some("passthrough") => ExposeMode::Passthrough,
+        Some("hybrid") => ExposeMode::Hybrid,
+        _ => ExposeMode::Code,
+    };
+    let section = table(root, "journal");
+    let store = section.and_then(|t| text(t, "store"));
+    let path = match store.as_deref().and_then(|s| s.strip_prefix("sqlite:")) {
+        Some(path) => match (path.strip_prefix("~/"), home_dir(&env)) {
+            (Some(rest), Some(home)) => Some(home.join(rest)),
+            _ => {
+                let path = PathBuf::from(path);
+                Some(match main.parent() {
+                    Some(dir) if path.is_relative() => dir.join(path),
+                    _ => path,
+                })
+            }
+        },
+        None => user_data_dir(&env).map(|dir| dir.join("callgate").join("journal.db")),
+    };
+    let journal = JournalSettings {
+        path,
+        redact: section.map(|t| strings(t, "redact")).unwrap_or_default(),
+        queue_capacity: section
+            .and_then(|t| number(t, "queue_capacity"))
+            .and_then(|n| usize::try_from(n).ok()),
+        write_timeout: section.and_then(|t| duration(t, "write_timeout")),
+    };
+    Ok(Loaded {
+        servers,
+        policy,
+        expose,
+        journal,
+        secrets: secrets_settings(bytes),
+        uses_secrets,
+        warnings: summary.warnings,
     })
 }
 
@@ -479,6 +690,8 @@ struct Checker {
     operator_labels: HashMap<String, String>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// The compiled policy, once [`Checker::policy`] has built it.
+    compiled: Option<Policy>,
     /// Warnings, by file order like the errors.
     warnings: Vec<(usize, Diagnostic)>,
 }
@@ -495,6 +708,7 @@ impl Checker {
             label_kinds: HashMap::new(),
             operator_labels: HashMap::new(),
             policy_rules: Vec::new(),
+            compiled: None,
             warnings: Vec::new(),
         }
     }
@@ -683,7 +897,19 @@ impl Checker {
             && let Some(table) = self.table(value, "`expose`")
         {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
-            self.optional_string(table, "mode", "[expose]");
+            if let Some(mode) = table.get("mode")
+                && let Some(text) = self.string(mode, "`mode` in [expose]")
+            {
+                if !EXPOSE_MODES.contains(&text) {
+                    self.error(
+                        Some(mode.span()),
+                        format!("unknown mode `{text}` in [expose]"),
+                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                    );
+                } else if text == "passthrough" {
+                    self.passthrough_names(root);
+                }
+            }
             if let Some(direct) = table.get("direct") {
                 self.tool_patterns(direct, "`direct` in [expose]");
             }
@@ -742,7 +968,18 @@ impl Checker {
             && let Some(table) = self.table(value, "`journal`")
         {
             self.unknown_keys(table, "in [journal]", JOURNAL_KEYS);
-            self.optional_string(table, "store", "[journal]");
+            if let Some((store, span)) = self.optional_string(table, "store", "[journal]")
+                && store.strip_prefix("sqlite:").is_none_or(str::is_empty)
+            {
+                self.error(
+                    Some(span),
+                    format!("`store` in [journal] must be `sqlite:<path>`, not `{store}`"),
+                    Some(
+                        "for example `store = \"sqlite:~/.local/share/callgate/journal.db\"`"
+                            .into(),
+                    ),
+                );
+            }
             if let Some(redact) = table.get("redact") {
                 self.strings(redact, "`redact` in [journal]");
             }
@@ -780,6 +1017,28 @@ impl Checker {
     }
 
     // --- sections ------------------------------------------------------------------
+
+    /// In passthrough mode a client calls `<server>__<tool>`, and callgate
+    /// splits the name at the first `__`: a server name with `__` in it would
+    /// route its tools to another server.
+    fn passthrough_names(&mut self, root: &DeTable<'_>) {
+        let Some(servers) = root.get("server").and_then(|v| v.get_ref().as_table()) else {
+            return;
+        };
+        for (name, _) in servers.iter() {
+            if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
+                         mode uses between the server and the tool",
+                        name.get_ref()
+                    ),
+                    Some("rename the server, for example with a single `_` or a `-`".into()),
+                );
+            }
+        }
+    }
 
     fn servers(&mut self, value: &Value<'_>) -> usize {
         let Some(servers) = self.table(value, "`server`") else {
@@ -1350,7 +1609,14 @@ impl Checker {
         if !self.diagnostics.is_empty() {
             return;
         }
-        if let Err(error) = Policy::new(std::mem::take(&mut self.policy_rules)) {
+        match Policy::new(std::mem::take(&mut self.policy_rules)) {
+            Ok(policy) => self.compiled = Some(policy),
+            Err(error) => self.policy_error(&error),
+        }
+    }
+
+    fn policy_error(&mut self, error: &callgate_policy::PolicyError) {
+        {
             let at = self
                 .rule_ids
                 .get(&error.rule)
@@ -2016,6 +2282,128 @@ mod tests {
         assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
         assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
         assert_eq!(closest("zzz", SERVER_KEYS), None);
+    }
+
+    fn loaded(text: &str) -> Loaded {
+        load_with(
+            Path::new("/conf/callgate.toml"),
+            text.as_bytes(),
+            &mut |path| {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    path.display().to_string(),
+                ))
+            },
+        )
+        .unwrap_or_else(|problems| panic!("{problems:?}"))
+    }
+
+    fn problems(text: &str) -> Vec<String> {
+        check(Path::new("callgate.toml"), text.as_bytes())
+            .expect_err("invalid")
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    }
+
+    /// What passes `check` loads: servers with their settings, the mode,
+    /// the journal, and whether any setting needs the secret store.
+    #[test]
+    fn exp_003_a_checked_config_loads() {
+        let loaded = loaded(
+            r#"version = 1
+
+[expose]
+mode = "passthrough"
+
+[journal]
+store = "sqlite:data/journal.db"
+redact = ["args.password"]
+queue_capacity = 500
+write_timeout = "5s"
+
+[server.repo]
+command = "repo-server"
+args = ["--fast"]
+env = { TOKEN = "secret:repo-token", LEVEL = "2" }
+timeout = "90s"
+concurrency = 3
+
+[server.crm]
+url = "https://crm.example.com/mcp"
+
+[[rule]]
+id = "read"
+tools = ["repo.list_issues"]
+verdict = "allow"
+"#,
+        );
+
+        assert_eq!(loaded.expose, ExposeMode::Passthrough);
+        let names: Vec<&str> = loaded.servers.iter().map(ServerConfig::name).collect();
+        assert_eq!(names, ["repo", "crm"]);
+        let expected = ServerConfig::stdio("repo", "repo-server")
+            .args(["--fast"])
+            .env("LEVEL", "2")
+            .env("TOKEN", "secret:repo-token")
+            .timeout(Duration::from_secs(90))
+            .concurrency(3);
+        assert_eq!(format!("{:?}", loaded.servers[0]), format!("{expected:?}"));
+        assert!(loaded.uses_secrets);
+        assert_eq!(
+            loaded.journal,
+            JournalSettings {
+                path: Some(PathBuf::from("/conf/data/journal.db")),
+                redact: vec!["args.password".into()],
+                queue_capacity: Some(500),
+                write_timeout: Some(Duration::from_secs(5)),
+            }
+        );
+        assert_eq!(loaded.policy.canonical(), {
+            let rule =
+                callgate_policy::Rule::new("read", Verdict::Allow).tools(["repo.list_issues"]);
+            Policy::new(vec![rule]).expect("policy").canonical()
+        });
+
+        let plain = loaded_default();
+        assert_eq!(plain.expose, ExposeMode::Code);
+        assert!(!plain.uses_secrets);
+    }
+
+    fn loaded_default() -> Loaded {
+        loaded("version = 1\n\n[server.a]\ncommand = \"a\"\n")
+    }
+
+    #[test]
+    fn exp_003_passthrough_refuses_server_names_with_double_underscores() {
+        let text =
+            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[server.a__b]\ncommand = \"x\"\n";
+        let found = problems(text);
+        assert!(
+            found.iter().any(|m| m.contains("`a__b` contains `__`")),
+            "{found:?}"
+        );
+        // Other modes have no such names, so they keep the name.
+        let code = "version = 1\n\n[server.a__b]\ncommand = \"x\"\n";
+        assert!(check(Path::new("callgate.toml"), code.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn exp_003_unknown_modes_and_stores_are_errors() {
+        let found = problems("version = 1\n\n[expose]\nmode = \"pasthrough\"\n");
+        assert!(
+            found
+                .iter()
+                .any(|m| m.contains("unknown mode `pasthrough`")),
+            "{found:?}"
+        );
+        for store in ["journal.db", "sqlite:", "postgres://db/journal"] {
+            let found = problems(&format!("version = 1\n\n[journal]\nstore = {store:?}\n"));
+            assert!(
+                found.iter().any(|m| m.contains("must be `sqlite:<path>`")),
+                "{store}: {found:?}"
+            );
+        }
     }
 
     #[test]

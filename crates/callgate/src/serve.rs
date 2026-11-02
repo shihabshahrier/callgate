@@ -1,0 +1,343 @@
+//! The MCP front end (EXP-001), as `callgate serve` runs it: stdio, or
+//! Streamable HTTP on a loopback address, for 2026-07-28 and 2025-11-25
+//! clients.
+//!
+//! [`Service::start`] opens what a loaded config describes. In passthrough
+//! mode (EXP-003) that is the journal, the downstream servers and the gate:
+//! every call is journaled, decided and only then dispatched.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use callgate_gate::Gate;
+use callgate_journal::{Journal, JournalConfig, SqliteStore};
+use callgate_mcp::Dispatcher;
+use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString, env_var_name};
+
+pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
+
+use crate::config::{ExposeMode, Loaded};
+use crate::passthrough::{Passthrough, RunIds};
+
+/// The secret that holds the journal MAC key: 32 random bytes, base64
+/// (data.md, "Redaction").
+pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// What `callgate serve` runs for a loaded config: the front end, and what
+/// has to stop with it.
+#[derive(Debug)]
+pub struct Service {
+    front: FrontEnd,
+    parts: Option<Parts>,
+}
+
+#[derive(Debug)]
+struct Parts {
+    dispatcher: Arc<Dispatcher>,
+    journal: Arc<Journal>,
+}
+
+/// Why `callgate serve` could not start, or did not stop cleanly. The
+/// message is for the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServeError(String);
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+impl Service {
+    /// Opens what `loaded` describes. Call it inside a tokio runtime.
+    ///
+    /// - `code` mode serves no tools yet (EXP-002);
+    /// - `passthrough` opens the secrets backend (when a server setting or
+    ///   journal redaction needs it), the journal MAC key (when redaction can
+    ///   apply), the journal database, the dispatcher and the gate;
+    /// - `hybrid` is refused (EXP-004).
+    pub async fn start(loaded: Loaded) -> Result<Service, ServeError> {
+        match loaded.expose {
+            ExposeMode::Code => Ok(Service {
+                front: FrontEnd::new(Vec::new()),
+                parts: None,
+            }),
+            ExposeMode::Hybrid => Err(ServeError(
+                "`mode = \"hybrid\"` in [expose] is not available yet (EXP-004); use \
+                 `passthrough` or `code`"
+                    .into(),
+            )),
+            ExposeMode::Passthrough => passthrough(loaded).await,
+        }
+    }
+
+    /// The front end to serve. Clones share the service.
+    pub fn front_end(&self) -> FrontEnd {
+        self.front.clone()
+    }
+
+    /// Stops the downstream servers, then waits until the journal has
+    /// stored every record.
+    pub async fn stop(self) -> Result<(), ServeError> {
+        let Some(parts) = self.parts else {
+            return Ok(());
+        };
+        parts.dispatcher.shutdown().await;
+        parts
+            .journal
+            .flush()
+            .await
+            .map_err(|error| ServeError(format!("the journal did not store every record: {error}")))
+    }
+}
+
+async fn passthrough(loaded: Loaded) -> Result<Service, ServeError> {
+    // data.md: the MAC key is needed only when redaction can apply.
+    let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
+    let secrets = if redaction {
+        let backend = crate::secrets::open(&loaded.secrets).map_err(|error| {
+            ServeError(format!(
+                "cannot open the `{}` secrets backend: {error}",
+                loaded.secrets.backend
+            ))
+        })?;
+        Some(backend.into_shared())
+    } else {
+        None
+    };
+
+    let mut config = JournalConfig::default().redact(loaded.journal.redact.iter().cloned());
+    if let Some(capacity) = loaded.journal.queue_capacity {
+        config = config.queue_capacity(capacity);
+    }
+    if let Some(timeout) = loaded.journal.write_timeout {
+        config = config.write_timeout(timeout);
+    }
+    if let Some(store) = &secrets {
+        config = config.mac_key(journal_mac_key(store.as_ref()).await?);
+    }
+    let path = loaded.journal.path.as_deref().ok_or_else(|| {
+        ServeError(
+            "no journal database: set `store = \"sqlite:<path>\"` in [journal] (no user data \
+             directory was found for the default)"
+                .into(),
+        )
+    })?;
+    let store = open_store(path).await?;
+    let journal = Arc::new(Journal::new(Arc::new(store), config));
+
+    let names = loaded
+        .servers
+        .iter()
+        .map(|server| server.name().to_owned())
+        .collect();
+    let mut dispatcher =
+        Dispatcher::new(loaded.servers).map_err(|error| ServeError(error.to_string()))?;
+    if let Some(store) = secrets {
+        dispatcher = dispatcher.with_secrets(store);
+    }
+    let dispatcher = Arc::new(dispatcher);
+    let gate = Gate::new(loaded.policy, journal.clone());
+    let run_ids = RunIds::new().map_err(|error| {
+        ServeError(format!(
+            "no operating-system randomness for run ids: {error}"
+        ))
+    })?;
+    let surface = Passthrough::new(dispatcher.clone(), gate, journal.clone(), names, run_ids);
+    Ok(Service {
+        front: FrontEnd::with_surface(Arc::new(surface)),
+        parts: Some(Parts {
+            dispatcher,
+            journal,
+        }),
+    })
+}
+
+/// Opens the journal database at `path`. Missing directories are created,
+/// readable only by this user (the journal holds call arguments).
+async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir).map_err(|error| {
+            ServeError(format!(
+                "cannot create the journal directory {}: {error}",
+                dir.display()
+            ))
+        })?;
+    }
+    SqliteStore::open(path).await.map_err(|error| {
+        ServeError(format!(
+            "cannot open the journal at {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// The journal MAC key from `store`. A missing key is generated and stored
+/// when the backend can write; otherwise the error says how to create it.
+async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError> {
+    let name = SecretName::parse(JOURNAL_MAC_SECRET)
+        .map_err(|error| ServeError(format!("secret `{JOURNAL_MAC_SECRET}`: {error}")))?;
+    let missing = match store.get(&name, None).await {
+        Ok(value) => return decode_mac_key(value.expose_secret()),
+        Err(error) if error.code() == "secret_missing" => error,
+        Err(error) => {
+            return Err(ServeError(format!(
+                "cannot read the journal MAC key, secret `{JOURNAL_MAC_SECRET}`: {error}"
+            )));
+        }
+    };
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|error| {
+        ServeError(format!(
+            "no operating-system randomness for the journal MAC key: {error}"
+        ))
+    })?;
+    let encoded = SecretString::from(STANDARD.encode(key));
+    match store.put(&name, None, encoded).await {
+        Ok(()) => Ok(key),
+        Err(error) if error.code() == "read_only" => Err(ServeError(format!(
+            "the journal MAC key, secret `{JOURNAL_MAC_SECRET}`, is missing ({missing}), and \
+             the `{}` backend cannot store it; create it: {}",
+            store.backend(),
+            how_to_create(store.backend(), &name)
+        ))),
+        Err(error) => Err(ServeError(format!(
+            "cannot store a new journal MAC key as secret `{JOURNAL_MAC_SECRET}`: {error}"
+        ))),
+    }
+}
+
+/// How to create the MAC key for `backend` (data.md, "Redaction").
+fn how_to_create(backend: &str, name: &SecretName) -> String {
+    match backend {
+        "env" => format!(
+            "export {}=\"$(head -c 32 /dev/urandom | base64)\"",
+            env_var_name(name)
+        ),
+        "file" => format!(
+            "add `\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"` to secrets.toml (mode 600), with \
+             32 random bytes as base64"
+        ),
+        _ => {
+            format!("head -c 32 /dev/urandom | base64 | callgate secrets set {JOURNAL_MAC_SECRET}")
+        }
+    }
+}
+
+/// `text`, base64 of exactly 32 bytes, surrounding whitespace ignored. The
+/// error names the secret, never the value.
+fn decode_mac_key(text: &str) -> Result<[u8; 32], ServeError> {
+    let text = text.trim();
+    let bytes = STANDARD
+        .decode(text)
+        .or_else(|_| STANDARD_NO_PAD.decode(text))
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    bytes.ok_or_else(|| {
+        ServeError(format!(
+            "secret `{JOURNAL_MAC_SECRET}` is not a journal MAC key: it must be 32 bytes, base64"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_secrets::{EnvStore, SecretError, UserId};
+
+    use super::*;
+
+    /// A writable store in memory.
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<Option<String>>);
+
+    #[async_trait::async_trait]
+    impl SecretStore for Memory {
+        async fn get(
+            &self,
+            name: &SecretName,
+            _user: Option<&UserId>,
+        ) -> Result<SecretString, SecretError> {
+            let stored = self.0.lock().expect("lock").clone();
+            match stored {
+                Some(value) => Ok(SecretString::from(value)),
+                // An empty environment store's own `secret_missing`.
+                None => EnvStore::from_vars(Vec::new()).get(name, None).await,
+            }
+        }
+
+        async fn put(
+            &self,
+            _name: &SecretName,
+            _user: Option<&UserId>,
+            value: SecretString,
+        ) -> Result<(), SecretError> {
+            *self.0.lock().expect("lock") = Some(value.expose_secret().to_owned());
+            Ok(())
+        }
+
+        async fn delete(
+            &self,
+            _name: &SecretName,
+            _user: Option<&UserId>,
+        ) -> Result<(), SecretError> {
+            *self.0.lock().expect("lock") = None;
+            Ok(())
+        }
+
+        fn backend(&self) -> &'static str {
+            "keychain"
+        }
+    }
+
+    /// data.md: a missing key is generated once and then reused, so MACs
+    /// stay the same across restarts.
+    #[tokio::test]
+    async fn jrn_001_a_missing_mac_key_is_generated_once_where_the_store_can_write() {
+        let store = Memory::default();
+
+        let first = journal_mac_key(&store).await.expect("generated");
+        let again = journal_mac_key(&store).await.expect("read back");
+
+        assert_eq!(first, again);
+        let stored = store.0.lock().expect("lock").clone().expect("stored");
+        assert_eq!(STANDARD.decode(stored).expect("base64"), first);
+    }
+
+    #[tokio::test]
+    async fn jrn_001_a_missing_mac_key_on_a_read_only_store_says_how_to_create_it() {
+        let store = EnvStore::from_vars(Vec::new());
+
+        let error = journal_mac_key(&store).await.expect_err("cannot generate");
+
+        assert!(
+            error
+                .to_string()
+                .contains("export CALLGATE_SECRET_CALLGATE_JOURNAL_MAC="),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn jrn_001_a_mac_key_is_32_bytes_of_base64_and_never_shown() {
+        let key = STANDARD.encode([7u8; 32]);
+        assert_eq!(decode_mac_key(&format!("  {key}\n")).ok(), Some([7; 32]));
+        assert_eq!(
+            decode_mac_key(key.trim_end_matches('=')).ok(),
+            Some([7; 32]),
+            "unpadded"
+        );
+        let short = STANDARD.encode([7u8; 16]);
+        let error = decode_mac_key(&short).expect_err("16 bytes");
+        assert!(!error.to_string().contains(&short), "{error}");
+        assert!(decode_mac_key("not base64!").is_err());
+    }
+}

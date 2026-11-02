@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use callgate::config::{self, Diagnostic, SecretsSettings, Summary};
 use callgate::secrets::{Backend, ExposeSecret, SecretName, SecretString};
-use callgate::serve::FrontEnd;
+use callgate::serve::Service;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 /// The file `callgate check` reads when no FILE is given.
@@ -193,18 +193,7 @@ fn check(path: &Path, default: bool) -> ExitCode {
 /// line; `missing_hint` is the hint when that default file does not exist.
 fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
     let name = path.display().to_string();
-    let bytes = match config::read_config(path) {
-        Ok(bytes) => bytes,
-        Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
-            eprintln!("{name}: error: there is no {DEFAULT_CONFIG} in the current directory");
-            eprintln!("  hint: {missing_hint}");
-            return None;
-        }
-        Err(err) => {
-            eprintln!("{name}: error: cannot read the file: {err}");
-            return None;
-        }
-    };
+    let bytes = read(path, default, missing_hint)?;
     match config::check(path, &bytes) {
         Ok(summary) => {
             for warning in &summary.warnings {
@@ -214,6 +203,23 @@ fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
         }
         Err(diagnostics) => {
             eprint!("{}", render_all(&name, &diagnostics));
+            None
+        }
+    }
+}
+
+/// The config file at `path`, or `None` once the problem is printed.
+fn read(path: &Path, default: bool, missing_hint: &str) -> Option<Vec<u8>> {
+    let name = path.display().to_string();
+    match config::read_config(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("{name}: error: there is no {DEFAULT_CONFIG} in the current directory");
+            eprintln!("  hint: {missing_hint}");
+            None
+        }
+        Err(err) => {
+            eprintln!("{name}: error: cannot read the file: {err}");
             None
         }
     }
@@ -236,8 +242,19 @@ fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if load(&path, false, "").is_none() {
+    let name = path.display().to_string();
+    let Some(bytes) = read(&path, false, "") else {
         return ExitCode::FAILURE;
+    };
+    let loaded = match config::load(&path, &bytes) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            eprint!("{}", render_all(&name, &diagnostics));
+            return ExitCode::FAILURE;
+        }
+    };
+    for warning in &loaded.warnings {
+        eprint!("{}", render(&name, warning, "warning"));
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -249,19 +266,27 @@ fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // EXP-002 and EXP-003 fill in the tools callgate exposes.
-    let front = FrontEnd::new(Vec::new());
     let served = runtime.block_on(async move {
-        match http {
+        let service = Service::start(loaded)
+            .await
+            .map_err(|err| err.to_string())?;
+        let front = service.front_end();
+        let served = match http {
             None => front.serve_stdio().await,
-            Some(address) => {
-                let server = front.serve_http(address).await?;
-                println!("listening {}", server.url());
-                let _ = io::stdout().flush();
-                stop_signal().await;
-                server.shutdown().await
-            }
-        }
+            Some(address) => match front.serve_http(address).await {
+                Ok(server) => {
+                    println!("listening {}", server.url());
+                    let _ = io::stdout().flush();
+                    stop_signal().await;
+                    server.shutdown().await
+                }
+                Err(err) => Err(err),
+            },
+        };
+        // The servers stop and the journal is flushed even when serving failed.
+        let stopped = service.stop().await;
+        served.map_err(|err| err.to_string())?;
+        stopped.map_err(|err| err.to_string())
     });
     match served {
         Ok(()) => ExitCode::SUCCESS,

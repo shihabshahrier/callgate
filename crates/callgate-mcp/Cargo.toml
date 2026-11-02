@@ -12,8 +12,11 @@ readme = "README.md"
 include = ["src/**/*", "README.md"]
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 callgate-gate.workspace = true
+# Errors written for models (DX-002), rendered as tool results.
+callgate-proto.workspace = true
 # `secret:` references in server settings, resolved at start (#16, CRD-001).
 callgate-secrets.workspace = true
 # MCP clients for downstream servers (data.md, "Downstream connections"):
