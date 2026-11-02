@@ -113,9 +113,13 @@ fn serve() -> Result<(), Fatal> {
 
 /// Sends one message as one frame.
 pub(crate) fn send(message: &WorkerMessage) -> Result<(), Fatal> {
-    let frame = message.encode()?;
+    write_frame(&message.encode()?)
+}
+
+/// Writes one encoded frame.
+pub(crate) fn write_frame(frame: &[u8]) -> Result<(), Fatal> {
     let mut out = io::stdout().lock();
-    out.write_all(&frame)?;
+    out.write_all(frame)?;
     out.flush()?;
     Ok(())
 }

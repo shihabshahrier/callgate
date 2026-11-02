@@ -78,7 +78,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
   - its `env` table, with `secret:` references resolved. These win over the variables above.
 
   Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.
-- **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with the first script, one per CPU. If they cannot start, `execute_code` answers `executor_unavailable` and the reason goes to stderr.
+- **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
 ## `callgate secrets`

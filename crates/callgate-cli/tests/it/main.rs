@@ -10,6 +10,7 @@ mod init;
 mod isolation;
 mod meta_tools;
 mod passthrough;
+mod redteam;
 mod schema;
 mod secrets;
 mod serve;
