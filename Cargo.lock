@@ -525,6 +525,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 name = "callgate"
 version = "0.0.1"
 dependencies = [
+ "callgate-mcp",
  "callgate-policy",
  "callgate-secrets",
  "toml",
@@ -549,9 +550,12 @@ version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "callgate",
+ "callgate-testkit",
  "clap",
  "insta",
+ "rmcp",
  "rpassword",
+ "rstest",
  "serde_json",
  "tempfile",
  "tokio",
@@ -601,6 +605,7 @@ dependencies = [
 name = "callgate-mcp"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "callgate-gate",
  "callgate-policy",
  "callgate-secrets",
@@ -611,6 +616,7 @@ dependencies = [
  "rstest",
  "serde_json",
  "tokio",
+ "tokio-util",
  "trybuild",
 ]
 
@@ -664,6 +670,7 @@ dependencies = [
  "futures-util",
  "insta",
  "proptest",
+ "reqwest",
  "rmcp",
  "rstest",
  "serde",

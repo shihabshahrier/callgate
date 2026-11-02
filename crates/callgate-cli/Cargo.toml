@@ -25,16 +25,24 @@ clap.workspace = true
 rpassword.workspace = true
 # `secrets list --json`.
 serde_json.workspace = true
-# The runtime the secret stores' async operations run on.
-tokio = { workspace = true, features = ["rt"] }
+# The runtime for `callgate serve` and its stop signals; the secret stores'
+# async operations run on it too.
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# Path only, no version: cargo strips such dev-dependencies when publishing,
+# and the test kit is never published.
+callgate-testkit = { path = "../callgate-testkit" }
 # The binary the tests run has the mock keychain (`CALLGATE_TEST_KEYCHAIN=mock`,
 # #32). Only test builds get it: a release build has no dev-dependencies.
 callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-io"] }
+rstest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

@@ -4,6 +4,7 @@
 mod check;
 mod headers;
 mod secrets;
+mod serve;
 mod smoke;
 mod support;
 mod version;

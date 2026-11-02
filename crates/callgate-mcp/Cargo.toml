@@ -6,25 +6,33 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-# Published once it has content (#6).
-publish = false
+# Published with the facade that depends on it (decisions.md: each release
+# publishes the dependency closure of `callgate` and `callgate-cli`).
+readme = "README.md"
+include = ["src/**/*", "README.md"]
 
 [dependencies]
+axum.workspace = true
 callgate-gate.workspace = true
 # `secret:` references in server settings, resolved at start (#16, CRD-001).
 callgate-secrets.workspace = true
 # `[server] headers`, sent through rmcp's `custom_headers` (#17).
 http.workspace = true
 # MCP clients for downstream servers (data.md, "Downstream connections"):
-# child processes, Streamable HTTP over reqwest, and TLS through rustls.
+# child processes, Streamable HTTP over reqwest, and TLS through rustls. And
+# the MCP server side of the front end (EXP-001): stdio and Streamable HTTP.
 rmcp = { workspace = true, features = [
     "client",
     "reqwest",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
+    "server",
+    "transport-io",
+    "transport-streamable-http-server",
 ] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["process", "sync"] }
+tokio = { workspace = true, features = ["net", "process", "rt", "sync"] }
+tokio-util.workspace = true
 
 [dev-dependencies]
 # Path only, no version: cargo strips such dev-dependencies when publishing,
@@ -35,7 +43,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 rmcp = { workspace = true, features = ["client", "server"] }
 rstest.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 trybuild.workspace = true
 
 [lints]
