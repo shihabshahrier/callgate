@@ -378,6 +378,9 @@ async fn connect(
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
             if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
                 let token = resolve(name, reference, secrets).await?;
+                // reqwest drops `Authorization` when a redirect goes to another
+                // host, so a redirecting server cannot pass the token on. Keep
+                // that in mind before swapping in another HTTP client.
                 transport_config = transport_config.auth_header(token.expose_secret().to_owned());
             }
             let transport = StreamableHttpClientTransport::from_config(transport_config);

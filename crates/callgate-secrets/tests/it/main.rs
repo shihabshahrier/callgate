@@ -3,4 +3,5 @@
 mod env;
 mod file;
 mod names;
+mod redact;
 mod redacted;

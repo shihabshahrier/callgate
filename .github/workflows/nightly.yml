@@ -3,8 +3,8 @@
 name: nightly
 
 on:
-  schedule:
-    - cron: "41 2 * * *" # 02:41 UTC, before the ci workflow's nightly run
+  # Scheduled runs are paused while the repository is private (Actions minutes);
+  # run it by hand (or on the dev box) until the box schedule exists (#83).
   workflow_dispatch:
 
 permissions: {}
