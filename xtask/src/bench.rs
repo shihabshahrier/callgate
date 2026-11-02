@@ -20,7 +20,8 @@
 //!
 //! ```text
 //! {"schema": 1, "commit": "<40 hex>", "dirty": <bool>, "at": "<YYYY-mm-ddTHH:MM:SSZ>",
-//!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null},
+//!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
+//!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
 //!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
@@ -30,10 +31,9 @@
 //! ```
 //!
 //! An entry whose `budget` is `null` is reported only: its `pass` is `null`,
-//! and the top-level `pass` leaves it out.
-//!
-//! ```text
-//! ```
+//! and the top-level `pass` leaves it out. `machine.load` is the 1-minute
+//! load average when the benches start and end (`/proc/loadavg`; `null`
+//! where there is none), so a reader can tell a busy box from a regression.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,10 +98,14 @@ pub const BUDGETS: &[Budget] = &[
     },
 ];
 
-/// The bench targets to run, each once.
+/// The bench targets to run, each once, in [`BUDGETS`]' order.
 fn groups() -> Vec<&'static str> {
-    let mut groups: Vec<&'static str> = BUDGETS.iter().map(|b| b.group).collect();
-    groups.dedup();
+    let mut groups: Vec<&'static str> = Vec::new();
+    for budget in BUDGETS {
+        if !groups.contains(&budget.group) {
+            groups.push(budget.group);
+        }
+    }
     groups
 }
 
@@ -177,6 +181,7 @@ fn run(root: &Path) -> Result<bool, String> {
         &["build", "--release", "--locked", "-p", "callgate-worker"],
         &[],
     )?;
+    let load_start = load();
     let worker = target
         .join("release")
         .join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX));
@@ -193,6 +198,7 @@ fn run(root: &Path) -> Result<bool, String> {
         ],
     )?;
 
+    let load_end = load();
     let mut benches = Vec::new();
     let mut pass = true;
     println!("bench-check: G7 against overview.md's budgets");
@@ -208,7 +214,7 @@ fn run(root: &Path) -> Result<bool, String> {
         "commit": git(root, &["rev-parse", "HEAD"]),
         "dirty": git(root, &["status", "--porcelain"]).is_some_and(|s| !s.is_empty()),
         "at": now_utc(),
-        "machine": machine(),
+        "machine": machine(load_start.zip(load_end)),
         "benches": benches,
         "pass": pass,
     });
@@ -355,8 +361,18 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// The machine the numbers are from.
-fn machine() -> Value {
+/// The 1-minute load average, where the system reports one.
+fn load() -> Option<f64> {
+    fs::read_to_string("/proc/loadavg")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The machine the numbers are from, and its load at the start and end.
+fn machine(load: Option<(f64, f64)>) -> Value {
     let host = fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_owned())
@@ -377,6 +393,7 @@ fn machine() -> Value {
         "arch": std::env::consts::ARCH,
         "cpus": std::thread::available_parallelism().map_or(1, usize::from),
         "cpu": cpu,
+        "load": load.map(|(start, end)| json!({"start": start, "end": end})),
     })
 }
 
