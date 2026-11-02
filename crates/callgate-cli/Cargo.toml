@@ -39,6 +39,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
+callgate-gate.workspace = true
 # Path only, no version: cargo strips such dev-dependencies when publishing,
 # and the test kit is never published.
 callgate-testkit = { path = "../callgate-testkit" }
@@ -48,6 +50,7 @@ callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 # EXP-002: the meta-tools' schemas are valid JSON Schema.
 jsonschema.workspace = true
+proptest.workspace = true
 # EXP-003's decision records, read from the journal `callgate serve` wrote.
 callgate-journal.workspace = true
 sqlx.workspace = true

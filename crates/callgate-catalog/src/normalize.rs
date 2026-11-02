@@ -13,8 +13,9 @@ pub const MAX_ERROR_CHARS: usize = 2_000;
 const TRUNCATED: &str = " … [truncated]";
 /// The message of an error result that has no text.
 const NO_MESSAGE: &str = "the tool reported an error without a message";
-/// Largest compiled `pattern` regex an output schema may use.
-const MAX_PATTERN_BYTES: usize = 1024 * 1024;
+/// Largest compiled `pattern` regex a tool's schema may use (input or
+/// output).
+pub(crate) const MAX_PATTERN_BYTES: usize = 1024 * 1024;
 
 /// A normalized tool result.
 #[derive(Debug, Clone, PartialEq)]

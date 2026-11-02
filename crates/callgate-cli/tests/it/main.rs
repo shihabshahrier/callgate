@@ -3,11 +3,14 @@
 
 mod check;
 mod conventions;
+#[cfg(unix)]
+mod durability;
 mod headers;
 mod init;
 mod meta_tools;
 mod passthrough;
 mod redteam;
+mod schema;
 mod secrets;
 mod serve;
 mod serve_logs;

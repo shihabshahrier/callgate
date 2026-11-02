@@ -43,8 +43,11 @@ pub enum ErrorCode {
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
-    /// A meta-tool's arguments do not match its input schema.
+    /// A call's arguments do not match its tool's input schema (or a
+    /// meta-tool's).
     InvalidArguments,
+    /// The tool's input schema does not compile, so no call to it is made.
+    ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
     /// The tool ran and reported an error (`isError: true`).
@@ -83,6 +86,7 @@ impl ErrorCode {
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::InvalidArguments,
+        ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
@@ -104,6 +108,7 @@ impl ErrorCode {
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::InvalidArguments => "invalid_arguments",
+            ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",

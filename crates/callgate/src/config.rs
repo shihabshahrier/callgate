@@ -164,7 +164,13 @@ const LIMITS_KEYS: &[&str] = &[
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
-const JOURNAL_KEYS: &[&str] = &["store", "redact", "queue_capacity", "write_timeout"];
+const JOURNAL_KEYS: &[&str] = &[
+    "store",
+    "redact",
+    "queue_capacity",
+    "write_timeout",
+    "durability",
+];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
@@ -501,6 +507,8 @@ pub struct JournalSettings {
     pub queue_capacity: Option<usize>,
     /// `write_timeout`.
     pub write_timeout: Option<Duration>,
+    /// `durability`: `process` (the default) or `fsync`.
+    pub durability: callgate_journal::Durability,
 }
 
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
@@ -658,6 +666,10 @@ pub fn load_with(
             .and_then(|t| number(t, "queue_capacity"))
             .and_then(|n| usize::try_from(n).ok()),
         write_timeout: section.and_then(|t| duration(t, "write_timeout")),
+        durability: section
+            .and_then(|t| text(t, "durability"))
+            .and_then(|name| callgate_journal::Durability::parse(&name))
+            .unwrap_or_default(),
     };
     let limits = table(root, "execute").and_then(|t| table(t, "limits"));
     let limit = |key: &str| {
@@ -1062,6 +1074,24 @@ impl Checker {
             }
             if let Some(v) = table.get("write_timeout") {
                 self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
+            }
+            if let Some(v) = table.get("durability")
+                && let Some(text) = self.string(v, "`durability` in [journal]")
+                && callgate_journal::Durability::parse(text).is_none()
+            {
+                let names: Vec<&str> = callgate_journal::Durability::ALL
+                    .iter()
+                    .map(|d| d.as_str())
+                    .collect();
+                self.error(
+                    Some(v.span()),
+                    format!("unknown durability `{text}` in [journal]"),
+                    Some(format!(
+                        "`durability` is {}: `process` survives a crash of callgate, `fsync` \
+                         also a power loss, at a disk sync per decision",
+                        list(&names)
+                    )),
+                );
             }
         }
         if let Some(value) = root.get("telemetry")
@@ -2552,6 +2582,7 @@ store = "sqlite:data/journal.db"
 redact = ["args.password"]
 queue_capacity = 500
 write_timeout = "5s"
+durability = "fsync"
 
 [server.repo]
 command = "repo-server"
@@ -2592,6 +2623,7 @@ verdict = "allow"
                 redact: vec!["args.password".into()],
                 queue_capacity: Some(500),
                 write_timeout: Some(Duration::from_secs(5)),
+                durability: callgate_journal::Durability::Fsync,
             }
         );
         assert_eq!(loaded.policy.canonical(), {
@@ -2608,6 +2640,38 @@ verdict = "allow"
              headers = { X-Api-Key = \"secret:crm-key\" }\n",
         );
         assert!(headers.uses_secrets, "a header is a secret reference");
+    }
+
+    #[test]
+    fn jrn_001_journal_durability_is_process_or_fsync() {
+        let durability = |line: &str| {
+            loaded(&format!(
+                "version = 1\n\n[journal]\nstore = \"sqlite:j.db\"\n{line}\n"
+            ))
+            .journal
+            .durability
+        };
+        assert_eq!(durability(""), callgate_journal::Durability::Process);
+        assert_eq!(
+            durability("durability = \"process\""),
+            callgate_journal::Durability::Process
+        );
+        assert_eq!(
+            durability("durability = \"fsync\""),
+            callgate_journal::Durability::Fsync
+        );
+        let problems = check(
+            Path::new("callgate.toml"),
+            b"version = 1\n\n[journal]\ndurability = \"full\"\n",
+        )
+        .expect_err("refused");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.message.contains("unknown durability `full`")
+                    && p.position.as_ref().map(|at| at.line) == Some(4)),
+            "{problems:?}"
+        );
     }
 
     fn loaded_default() -> Loaded {
