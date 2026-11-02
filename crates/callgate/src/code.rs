@@ -126,7 +126,15 @@ impl CodeMode {
             ));
         };
         match self.calls.lookup(server, tool).await {
-            Ok(Some(found)) => Ok(text_result(python_tool_stub(server, &found))),
+            // The stub is written from the redacted tool (CRD-003).
+            Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
+                Some(shown) => Ok(text_result(python_tool_stub(server, &shown))),
+                None => Err(unknown_tool(
+                    name,
+                    &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
+                    NEXT,
+                )),
+            },
             Ok(None) => Err(unknown_tool(
                 name,
                 &format!("Server `{server}` does not list a tool `{tool}`."),
@@ -236,7 +244,10 @@ impl Surface for CodeMode {
                 "Call a server's tool through `call_tool`, or in a script with `execute_code`.",
             )),
         };
-        Ok(answer.unwrap_or_else(|error| error_result(&error)))
+        // Whatever the answer (search results, stubs, a tool's result or an
+        // error), a loaded secret in it does not reach the model (CRD-003).
+        let answer = answer.unwrap_or_else(|error| error_result(&error));
+        Ok(self.calls.secrets().result(answer))
     }
 }
 

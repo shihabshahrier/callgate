@@ -53,7 +53,8 @@ impl Surface for Passthrough {
                 }));
             }
         }
-        Ok(tools)
+        // Descriptions and schemas are the servers' (CRD-003).
+        Ok(self.calls.secrets().tools(tools))
     }
 
     async fn call_tool(
@@ -61,6 +62,15 @@ impl Surface for Passthrough {
         request: CallToolRequestParams,
         from: &CallContext,
     ) -> Result<CallToolResult, ErrorData> {
+        // Whatever the answer, a loaded secret in it does not reach the model.
+        let answer = self.answer(request, from).await;
+        Ok(self.calls.secrets().result(answer))
+    }
+}
+
+impl Passthrough {
+    /// The answer to one call, before redaction.
+    async fn answer(&self, request: CallToolRequestParams, from: &CallContext) -> CallToolResult {
         let name = request.name.as_ref();
         let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
         let calls = &self.calls;
@@ -73,11 +83,11 @@ impl Surface for Passthrough {
                 "Passthrough tool names have the form `<server>__<tool>`.",
                 NEXT,
             );
-            return Ok(calls.reject(MODE, name, arguments, &error, from).await);
+            return calls.reject(MODE, name, arguments, &error, from).await;
         };
         if !calls.servers().iter().any(|known| known == server) {
             let error = unknown_tool(name, &format!("No server is named `{server}`."), NEXT);
-            return Ok(calls.reject(MODE, name, arguments, &error, from).await);
+            return calls.reject(MODE, name, arguments, &error, from).await;
         }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
@@ -87,17 +97,17 @@ impl Surface for Passthrough {
                     &format!("Server `{server}` does not list a tool `{tool}`."),
                     NEXT,
                 );
-                return Ok(calls.reject(MODE, name, arguments, &error, from).await);
+                return calls.reject(MODE, name, arguments, &error, from).await;
             }
             Err(error) => {
                 tracing::warn!(server = %server, error = %error, "passthrough: cannot list tools");
                 let error = dispatch_error(name, &error);
-                return Ok(calls.reject(MODE, name, arguments, &error, from).await);
+                return calls.reject(MODE, name, arguments, &error, from).await;
             }
         };
         // The result goes back unchanged.
-        Ok(calls
+        calls
             .run(MODE, name, server, &found, arguments, from, |result| result)
-            .await)
+            .await
     }
 }

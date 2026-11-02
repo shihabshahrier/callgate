@@ -23,6 +23,7 @@ use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
 use crate::passthrough::Passthrough;
+use crate::redaction::{LoadedSecrets, Recording};
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -108,14 +109,20 @@ impl Service {
 async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
-    let secrets = if redaction {
+    // Every secret value the store hands out joins `secrets_loaded`, so it is
+    // redacted from what the model gets and from the journal (CRD-003).
+    let secrets_loaded = Arc::new(LoadedSecrets::default());
+    let secrets: Option<Arc<dyn SecretStore>> = if redaction {
         let backend = crate::secrets::open(&loaded.secrets).map_err(|error| {
             ServeError(format!(
                 "cannot open the `{}` secrets backend: {error}",
                 loaded.secrets.backend
             ))
         })?;
-        Some(backend.into_shared())
+        Some(Arc::new(Recording::new(
+            backend.into_shared(),
+            secrets_loaded.clone(),
+        )))
     } else {
         None
     };
@@ -128,7 +135,9 @@ async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
         config = config.write_timeout(timeout);
     }
     if let Some(store) = &secrets {
-        config = config.mac_key(journal_mac_key(store.as_ref()).await?);
+        config = config
+            .mac_key(journal_mac_key(store.as_ref()).await?)
+            .secret_values(secrets_loaded.clone());
     }
     let path = loaded.journal.path.as_deref().ok_or_else(|| {
         ServeError(
@@ -157,7 +166,14 @@ async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
-    let calls = Calls::new(dispatcher.clone(), gate, journal.clone(), names, run_ids);
+    let calls = Calls::new(
+        dispatcher.clone(),
+        gate,
+        journal.clone(),
+        names,
+        run_ids,
+        secrets_loaded,
+    );
     Ok((
         Arc::new(calls),
         Parts {

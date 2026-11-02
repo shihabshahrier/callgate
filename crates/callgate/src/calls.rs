@@ -28,6 +28,8 @@ use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
+use crate::redaction::LoadedSecrets;
+
 /// Longest downstream tool name used, in characters (the MCP guidance for
 /// tool names).
 const MAX_TOOL_NAME_CHARS: usize = 128;
@@ -44,9 +46,13 @@ pub(crate) struct Calls {
     servers: Vec<String>,
     /// Each server's tools as last listed.
     tools: Mutex<BTreeMap<String, Vec<Tool>>>,
-    /// The catalog of `tools`, built when first needed after they changed.
-    catalog: Mutex<Option<Arc<Catalog>>>,
+    /// The catalog of `tools`, redacted, built when first needed after they
+    /// changed or a secret was loaded, with the secrets' generation it was
+    /// built at.
+    catalog: Mutex<Option<(u64, Arc<Catalog>)>>,
     run_ids: RunIds,
+    /// What is redacted from every answer, tool list and catalog (CRD-003).
+    secrets: Arc<LoadedSecrets>,
 }
 
 impl fmt::Debug for Calls {
@@ -70,6 +76,7 @@ impl Calls {
         journal: Arc<Journal>,
         servers: Vec<String>,
         run_ids: RunIds,
+        secrets: Arc<LoadedSecrets>,
     ) -> Self {
         Self {
             dispatcher,
@@ -79,12 +86,18 @@ impl Calls {
             tools: Mutex::new(BTreeMap::new()),
             catalog: Mutex::new(None),
             run_ids,
+            secrets,
         }
     }
 
     /// The server names, in config order.
     pub(crate) fn servers(&self) -> &[String] {
         &self.servers
+    }
+
+    /// The secrets loaded so far: what no answer to the model may hold.
+    pub(crate) fn secrets(&self) -> &LoadedSecrets {
+        &self.secrets
     }
 
     /// Keeps `tools` as `server`'s listing.
@@ -164,10 +177,14 @@ impl Calls {
         Ok(tools.into_iter().find(|t| t.name == tool))
     }
 
-    /// The catalog of every server's tools (DIS-001). Servers not listed
-    /// yet are listed first.
+    /// The catalog of every server's tools (DIS-001), built from their
+    /// redacted listings, so neither search results nor descriptions hold a
+    /// loaded secret (CRD-003). Servers not listed yet are listed first.
     pub(crate) async fn catalog(&self) -> Arc<Catalog> {
-        if let Some(catalog) = lock(&self.catalog).clone() {
+        let generation = self.secrets.generation();
+        if let Some((built, catalog)) = lock(&self.catalog).clone()
+            && built == generation
+        {
             return catalog;
         }
         let missing = {
@@ -179,12 +196,23 @@ impl Calls {
         if missing {
             self.list_all().await;
         }
-        let entries: Vec<(String, Tool)> = lock(&self.tools)
+        let listed: Vec<(String, Vec<Tool>)> = lock(&self.tools)
             .iter()
-            .flat_map(|(server, tools)| tools.iter().map(|t| (server.clone(), t.clone())))
+            .map(|(server, tools)| (server.clone(), tools.clone()))
+            .collect();
+        // Listing may have started servers, and so loaded their secrets.
+        let generation = self.secrets.generation();
+        let entries: Vec<(String, Tool)> = listed
+            .into_iter()
+            .flat_map(|(server, tools)| {
+                self.secrets
+                    .tools(tools)
+                    .into_iter()
+                    .map(move |tool| (server.clone(), tool))
+            })
             .collect();
         let catalog = Arc::new(Catalog::new(entries));
-        *lock(&self.catalog) = Some(catalog.clone());
+        *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
 
