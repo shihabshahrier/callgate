@@ -10,7 +10,7 @@ callgate is a security product. Its tests are the specification we can run. Ever
 2. **Tests name requirements.** Test function names start with the requirement ID in lower case: `gat_004_trifecta_run_needs_approval`. A test covering several IDs names the main one and lists the others in a doc comment.
 3. **Tests change only on purpose.** An implementation commit never edits a test silently. Changes to tests written by the tester go in a separate commit starting with `test-change:` with a reason, and the tester approves it.
 4. **Invariants are tests.** Each threat-model invariant (I1–I8) has a test suite that runs on every pull request. Breaking one blocks the merge.
-5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions; a regression past the budget fails CI.
+5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions (`cargo xtask bench-check`); a regression past the budget fails the box nightly. CI does not time anything, because shared-runner timing is noise.
 6. **Untrusted input means fuzzing.** Every parser that reads untrusted input gets a fuzz target in the same pull request that adds the parser.
 7. **No real models or real accounts in CI.** CI uses the scripted fake model and mock servers. Real-model runs belong to the benchmark ([plan.md](../benchmark/plan.md)).
 8. **Deterministic or quarantined.** A flaky test is fixed or moved to a quarantine group within a day, with an issue. Tests never sleep to wait; they wait on events with timeouts.
@@ -91,8 +91,9 @@ While the repository is private, the dev box runs the scheduled checks instead o
    3. Fetches `main` from the mirror into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
    4. Installs whatever is missing of the toolchains the checkout names: the workspace toolchain (`rust-toolchain.toml`), the nightly and cargo-fuzz (`.github/workflows/nightly.yml`), and cargo-nextest (`.github/workflows/ci.yml`). So the box runs what CI would, and a wiped `~/.cargo` heals by itself.
    5. Runs `cargo nextest run --profile redteam`.
-   6. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
-   7. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
+   6. Runs `cargo xtask bench-check` (G7, #119): the criterion benches in release mode against overview.md's budgets. Its `phase1.json` goes into the run directory. A miss fails the night.
+   7. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+   8. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
 3. `callgate-nightly-report.service` (as `ubuntu`, started when the run unit ends, whether it passed or failed) runs `scripts/box-nightly-report.py`. It treats the run directory as untrusted data:
    - it executes nothing from it;
    - it opens every path component without following symlinks;
@@ -181,12 +182,19 @@ cargo nextest run --profile redteam           # red-team tests only: test(/(^|::
 cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
 cargo xtask mcp-conformance                   # official MCP conformance, both revisions
+cargo xtask bench-check                       # G7 benches against their budgets (box only)
 cargo xtask fuzz <target> --time 300          # one fuzz target
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
 
 `cargo xtask ci [--base <rev>]` runs the `ci` workflow's pull-request checks on this machine, in its job order: no committed pending snapshots, fmt, clippy, `cargo insta test` with the nextest `ci` profile (tests, doctests and snapshots), cargo-deny, the bench harness tests and lint, zizmor, the DCO script's lint and tests and the DCO check of `<rev>..HEAD`, and both changelog checks. It runs every step even after one fails. For each step it prints `ok` or `FAIL`, the command and the time, and for a failing step the end of its output. The full output of each step is in `target/xtask-ci/`. It exits non-zero if any step failed or the tree has uncommitted or untracked changes.
+
+`cargo xtask bench-check` builds `callgate-worker` in release mode and runs the `callgate` crate's criterion benches `gate_overhead` and `tier0_latency` (`crates/callgate/benches/`, through the facade's `bench` feature).
+- **What they measure.** `gate_overhead` times `Calls::call` for one allowed call against an in-process downstream server that answers at once (`mock_alone` is the same call straight to that server, and is subtracted). `tier0_latency` runs a one-call script through `execute_code` on a warm pool, minus the same call through passthrough.
+- **p50 and p99.** p50 is criterion's median estimate. Criterion reports no percentiles, so p99 is taken from 2,000 calls the bench times one by one after criterion's run.
+- **Output.** It compares the numbers with overview.md's budgets, writes `target/bench/phase1.json` (schema 1, described in `xtask/src/bench.rs`) and exits 1 on any miss. `scripts/phase1-gate.sh` reads that file for G7 when it is of the gate's commit and from a clean tree.
+- **Where it runs.** CI does not run it, because shared-runner timing is noise; the box nightly does.
 
 The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. To keep the report equal to what CI would say:
 

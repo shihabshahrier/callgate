@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod bench;
 mod changelog;
 mod ci;
 mod package;
@@ -20,6 +21,9 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  bench-check                            run the G7 benches (gate overhead, Tier 0 latency)
+                                         in release mode against overview.md's budgets,
+                                         write target/bench/phase1.json; fails on any miss
   ci [--base <rev>]                      run every check .github/workflows/ci.yml runs on a
                                          pull request (base: origin/main) and print a report
                                          headed by the commit, to post on the pull request
@@ -41,6 +45,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["bench-check"] => bench::check(&workspace_root()),
         ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
         ["ci", "--base", base] => ci::run(&workspace_root(), base),
         ["changelog", "--check"] => changelog::check(&workspace_root(), None),
