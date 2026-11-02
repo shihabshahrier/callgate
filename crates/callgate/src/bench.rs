@@ -89,6 +89,7 @@ impl Bench {
         let took = begun.elapsed();
         let (answer, end) = match end {
             CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
         };

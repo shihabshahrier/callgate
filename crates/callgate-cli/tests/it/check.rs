@@ -2147,3 +2147,33 @@ fn jrn_001_check_accepts_only_known_durability_values() {
     );
     assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn crd_002_check_env_inherit_takes_variable_names_only() {
+    // `env_inherit` names more of serve's variables for a stdio server to
+    // get: names only, `[A-Z_][A-Z0-9_]*`, and never a `CALLGATE_*` one
+    // (decision on #114).
+    for value in ["[]", "[\"HTTPS_PROXY\", \"NO_PROXY\"]", "[\"_X1\"]"] {
+        assert_valid(
+            &check_text(&config_with_server_key("env_inherit", value)),
+            "callgate.toml",
+        );
+    }
+    let wrong = server_key_not_reported(
+        "env_inherit",
+        &[
+            "[\"CALLGATE_SECRET_GITHUB\"]",
+            "[\"CALLGATE_LOG\"]",
+            "[\"https_proxy\"]",
+            "[\"1ABC\"]",
+            "[\"A-B\"]",
+            "[\"\"]",
+            "[\"HTTPS_PROXY=http://proxy\"]",
+            "[\"HTTPS PROXY\"]",
+            "[1]",
+            "\"HTTPS_PROXY\"",
+            "{ HTTPS_PROXY = \"x\" }",
+        ],
+    );
+    assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
+}
