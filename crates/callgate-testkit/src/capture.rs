@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::pin::Pin;
 
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -43,8 +44,11 @@ struct Pending {
 /// after each one is recorded and before the server handles it.
 pub(crate) type CallHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
+/// A send started by the transport itself, kept until it completes.
+type PendingSend<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send>>;
+
 /// Wraps the server end of a transport and records every message.
-pub(crate) struct RecordingTransport<T> {
+pub(crate) struct RecordingTransport<T: Transport<RoleServer>> {
     inner: T,
     recorder: Recorder,
     pending: HashMap<String, Pending>,
@@ -53,16 +57,20 @@ pub(crate) struct RecordingTransport<T> {
     session_protocol: Option<String>,
     calls: u64,
     on_call: Option<CallHook>,
-    /// Answer `server/discover` as a 2025-era server does: method not found.
+    /// Answer as a 2025-era server does: `server/discover` is an unknown
+    /// method, and no other request is served before `initialize`.
     legacy_only: bool,
     /// Stop reading when a call arrives after this many calls.
     freeze_after_calls: Option<u64>,
     /// Set once frozen. rmcp may drop a pending `receive` and call it again,
     /// so the freeze has to outlive the future that started it.
     frozen: bool,
+    /// A refusal being sent. Kept here, not in the `receive` future, for the
+    /// same reason: a dropped `receive` must not lose it.
+    refusal: Option<PendingSend<T::Error>>,
 }
 
-impl<T> RecordingTransport<T> {
+impl<T: Transport<RoleServer>> RecordingTransport<T> {
     pub(crate) fn new(inner: T, recorder: Recorder, on_call: Option<CallHook>) -> Self {
         Self {
             inner,
@@ -74,6 +82,7 @@ impl<T> RecordingTransport<T> {
             legacy_only: false,
             freeze_after_calls: None,
             frozen: false,
+            refusal: None,
         }
     }
 
@@ -84,8 +93,11 @@ impl<T> RecordingTransport<T> {
         self
     }
 
-    /// Makes the transport answer `server/discover` itself with "method not
-    /// found", as a server written before 2026-07-28 does.
+    /// Makes the transport answer as a server written before 2026-07-28:
+    /// `server/discover` gets "method not found" (`-32601`), and any other
+    /// request before `initialize` has been answered, except `ping`, gets
+    /// "invalid request" (`-32600`). Without this, rmcp would serve a request
+    /// that carries 2026-07-28 metadata statelessly.
     pub(crate) fn legacy_only(mut self, legacy_only: bool) -> Self {
         self.legacy_only = legacy_only;
         self
@@ -170,12 +182,20 @@ where
             if self.frozen {
                 std::future::pending::<()>().await;
             }
+            if let Some(refusal) = self.refusal.as_mut() {
+                let sent = refusal.await;
+                self.refusal = None;
+                if sent.is_err() {
+                    return None;
+                }
+            }
             let mut message = self.inner.receive().await?;
             self.observe_incoming(&mut message);
             let JsonRpcMessage::Request(request) = &message else {
                 return Some(message);
             };
-            if request.request.method() == "tools/call"
+            let method = request.request.method();
+            if method == "tools/call"
                 && self
                     .freeze_after_calls
                     .is_some_and(|limit| self.calls > limit)
@@ -183,17 +203,25 @@ where
                 self.frozen = true;
                 continue;
             }
-            if !self.legacy_only || request.request.method() != "server/discover" {
+            let refusal = match method {
+                _ if !self.legacy_only => None,
+                "server/discover" => Some((ErrorCode::METHOD_NOT_FOUND, "Method not found")),
+                "initialize" | "ping" => None,
+                _ if self.session_protocol.is_none() => Some((
+                    ErrorCode::INVALID_REQUEST,
+                    "Invalid request: the server is not initialized",
+                )),
+                _ => None,
+            };
+            let Some((code, text)) = refusal else {
                 return Some(message);
-            }
+            };
             let refusal = ServerJsonRpcMessage::error(
-                rmcp::ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None),
+                rmcp::ErrorData::new(code, text, None),
                 Some(request.id.clone()),
             );
             self.observe_outgoing(&refusal);
-            if self.inner.send(refusal).await.is_err() {
-                return None;
-            }
+            self.refusal = Some(Box::pin(self.inner.send(refusal)));
         }
     }
 

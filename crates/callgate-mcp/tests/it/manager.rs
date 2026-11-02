@@ -131,7 +131,7 @@ async fn con_003_a_killed_stdio_server_is_restarted_on_the_next_call() {
     get_issue(&dispatcher, 1).await.expect("first call");
     let first = mock.pids()[0];
 
-    StdioMock::kill(first);
+    mock.kill(first);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let result = get_issue(&dispatcher, 2)
         .await

@@ -2,7 +2,8 @@
 
 use std::process::ExitCode;
 
-#[tokio::main]
+// One thread: many tests start mocks in parallel.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     callgate_testkit::stdio::run_mock_process(std::env::args().skip(1).collect()).await
 }
