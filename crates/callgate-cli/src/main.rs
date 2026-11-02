@@ -250,18 +250,21 @@ fn main() -> ExitCode {
             ),
         },
         Some(("secrets", args)) => secrets(args, output),
-        Some(("init", args)) => init::run(&init::Options {
-            dry_run: args.get_flag("dry-run"),
-            undo: args.get_flag("undo"),
-            client: args
-                .get_one::<String>("client")
-                .and_then(|flag| init::Client::parse(flag)),
-            store: args
-                .get_one::<String>("secrets")
-                .and_then(|flag| init::Store::parse(flag))
-                .unwrap_or(init::Store::Keychain),
-            config: args.get_one::<PathBuf>("config").cloned(),
-        }),
+        Some(("init", args)) => init::run(
+            &init::Options {
+                dry_run: args.get_flag("dry-run"),
+                undo: args.get_flag("undo"),
+                client: args
+                    .get_one::<String>("client")
+                    .and_then(|flag| init::Client::parse(flag)),
+                store: args
+                    .get_one::<String>("secrets")
+                    .and_then(|flag| init::Store::parse(flag))
+                    .unwrap_or(init::Store::Keychain),
+                config: args.get_one::<PathBuf>("config").cloned(),
+            },
+            output,
+        ),
         _ => unreachable!("clap requires a known subcommand"),
     }
 }

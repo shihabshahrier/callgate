@@ -28,7 +28,7 @@ use callgate::secrets::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::block_on;
+use crate::{Output, block_on};
 
 /// The largest client config read (`~/.claude.json` keeps history too).
 const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
@@ -72,6 +72,14 @@ impl Client {
             Client::Cursor => "Cursor",
         }
     }
+
+    /// The client as `--client` names it.
+    fn flag(self) -> &'static str {
+        match self {
+            Client::ClaudeCode => "claude-code",
+            Client::Cursor => "cursor",
+        }
+    }
 }
 
 /// The secret store the imported secrets go to (`init --secrets`).
@@ -112,18 +120,77 @@ impl<T: Into<String>> From<T> for Failure {
 }
 
 /// `callgate init`.
-pub fn run(options: &Options) -> ExitCode {
+pub fn run(options: &Options, output: Output) -> ExitCode {
+    let mut report = Report::new(output);
     let result = if options.undo {
-        undo()
+        undo(&mut report)
     } else {
-        import(options)
+        import(options, &mut report)
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            report.finish(None);
+            ExitCode::SUCCESS
+        }
         Err(Failure(message)) => {
-            eprintln!("callgate init: error: {message}");
+            eprintln!("callgate init: {}: {message}", output.label("error"));
+            report.finish(Some(&message));
             ExitCode::FAILURE
         }
+    }
+}
+
+/// What `init` tells the user (DX-001): lines on stdout as it goes, none
+/// with `--quiet`, or with `--json` one document at the end, also on
+/// failure (docs/reference/cli.md). Warnings and errors go to stderr.
+struct Report {
+    output: Output,
+    document: Map<String, Value>,
+}
+
+impl Report {
+    fn new(output: Output) -> Self {
+        Self {
+            output,
+            document: Map::new(),
+        }
+    }
+
+    /// A line for people, on stdout.
+    fn line(&self, text: impl std::fmt::Display) {
+        if !self.output.json && !self.output.quiet {
+            println!("{text}");
+        }
+    }
+
+    /// A warning, on stderr, and in the document's `warnings`.
+    fn warn(&mut self, text: String) {
+        eprintln!("callgate init: {}: {text}", self.output.label("warning"));
+        self.push("warnings", Value::String(text));
+    }
+
+    fn set(&mut self, key: &str, value: Value) {
+        self.document.insert(key.to_owned(), value);
+    }
+
+    fn push(&mut self, key: &str, value: Value) {
+        if let Value::Array(items) = self
+            .document
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            items.push(value);
+        }
+    }
+
+    fn finish(mut self, error: Option<&str>) {
+        if !self.output.json {
+            return;
+        }
+        if let Some(message) = error {
+            self.set("error", json!({ "message": message }));
+        }
+        println!("{}", Value::Object(self.document));
     }
 }
 
@@ -682,7 +749,8 @@ fn secret_base(server: &str, key: &str) -> String {
 
 // --- the import ----------------------------------------------------------------------
 
-fn import(options: &Options) -> Result<(), Failure> {
+fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
+    report.set("dry_run", json!(options.dry_run));
     let home = home_dir().ok_or("the home directory is not known (HOME is not set)")?;
     let project = std::env::current_dir()
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
@@ -714,31 +782,50 @@ fn import(options: &Options) -> Result<(), Failure> {
         .collect();
     let config_text = render_config(&files, &servers, options.store);
 
-    print_plan(&files, &servers);
+    report.set("config", json!(config_path.display().to_string()));
+    report.set(
+        "secrets",
+        json!({
+            "store": options.store.backend(),
+            "names": secrets.iter().filter_map(|setting| match setting {
+                Setting::Secret { name, .. } => Some(name.to_string()),
+                Setting::Literal(_) => None,
+            }).collect::<Vec<_>>(),
+            "stored": false,
+        }),
+    );
+    print_plan(&files, &servers, report);
     for server in &servers {
         if let Transport::Http {
             legacy_sse: true, ..
         } = server.transport
         {
-            println!(
-                "warning: server `{}` uses legacy SSE, which callgate does not support; it is \
-                 imported as Streamable HTTP and connects only if the server also speaks that",
+            report.warn(format!(
+                "server `{}` uses legacy SSE, which callgate does not support; it is imported \
+                 as Streamable HTTP and connects only if the server also speaks that",
                 server.name
-            );
+            ));
         }
     }
     if options.dry_run {
         if !secrets.is_empty() {
-            println!(
+            report.line(format_args!(
                 "would store {} secret(s) in the `{}` store: {}",
                 secrets.len(),
                 options.store.backend(),
                 secret_names(&secrets)
-            );
+            ));
         }
-        println!("would write: {}", config_path.display());
+        report.line(format_args!("would write: {}", config_path.display()));
         for file in &files {
-            println!("would change: {} (after a backup)", file.path.display());
+            report.line(format_args!(
+                "would change: {} (after a backup)",
+                file.path.display()
+            ));
+            report.push(
+                "files",
+                json!({"file": file.path.display().to_string(), "backup": null}),
+            );
         }
         return Ok(());
     }
@@ -756,21 +843,24 @@ fn import(options: &Options) -> Result<(), Failure> {
         forget(&stored);
         return Err(format!("cannot write {}: {error}", config_path.display()).into());
     }
-    println!("wrote: {}", config_path.display());
+    report.line(format_args!("wrote: {}", config_path.display()));
     if !secrets.is_empty() {
         let verb = if options.store == Store::Keychain {
             "stored"
         } else {
             "uses"
         };
-        println!(
+        report.line(format_args!(
             "{verb} {} secret(s) in the `{}` store: {}",
             secrets.len(),
             options.store.backend(),
             secret_names(&secrets)
-        );
+        ));
+        if let Some(Value::Object(section)) = report.document.get_mut("secrets") {
+            section.insert("stored".into(), json!(options.store == Store::Keychain));
+        }
     }
-    rewire(&files)
+    rewire(&files, report)
 }
 
 impl Server {
@@ -798,14 +888,14 @@ fn secret_names(secrets: &[&Setting]) -> String {
 
 /// Per file and scope, each server with its transport, and which of its
 /// values became secrets and which stayed literal, by name only (#17).
-fn print_plan(files: &[ClientFile], servers: &[Server]) {
+fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
     for (index, file) in files.iter().enumerate() {
         for (_, scope) in &file.places {
-            println!(
+            report.line(format_args!(
                 "{} ({scope}), {}:",
                 file.client.label(),
                 file.path.display()
-            );
+            ));
             for server in servers
                 .iter()
                 .filter(|s| s.file == index && s.scope == *scope)
@@ -855,7 +945,25 @@ fn print_plan(files: &[ClientFile], servers: &[Server]) {
                         literals.join(", ")
                     );
                 }
-                println!("{line}");
+                report.line(&line);
+                report.push(
+                    "servers",
+                    json!({
+                        "name": server.name,
+                        "original": server.original,
+                        "client": file.client.flag(),
+                        "scope": scope,
+                        "file": file.path.display().to_string(),
+                        "transport": transport,
+                        "secrets": settings.iter().filter_map(|(key, setting)| match setting {
+                            Setting::Secret { name, .. } => {
+                                Some(json!({"setting": key, "secret": name.to_string()}))
+                            }
+                            Setting::Literal(_) => None,
+                        }).collect::<Vec<_>>(),
+                        "literal": literals,
+                    }),
+                );
             }
         }
     }
@@ -1077,13 +1185,17 @@ struct Changed {
 
 /// Backs up every client file, records the backups for `--undo`, then points
 /// each imported `mcpServers` section at callgate.
-fn rewire(files: &[ClientFile]) -> Result<(), Failure> {
-    rewire_with(files, &mut || {})
+fn rewire(files: &[ClientFile], report: &mut Report) -> Result<(), Failure> {
+    rewire_with(files, &mut || {}, report)
 }
 
 /// [`rewire`], running `between` after each edit is computed and before the
 /// file is compared and replaced: where another program's write would land.
-fn rewire_with(files: &[ClientFile], between: &mut dyn FnMut()) -> Result<(), Failure> {
+fn rewire_with(
+    files: &[ClientFile],
+    between: &mut dyn FnMut(),
+    report: &mut Report,
+) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot find this callgate binary: {error}"))?;
     let entry = json!({
@@ -1126,16 +1238,23 @@ fn rewire_with(files: &[ClientFile], between: &mut dyn FnMut()) -> Result<(), Fa
         })?;
     }
     for change in &changed {
-        println!(
+        report.line(format_args!(
             "rewired: {} (backup: {})",
             change.file.display(),
             change.backup.display()
+        ));
+        report.push(
+            "files",
+            json!({
+                "file": change.file.display().to_string(),
+                "backup": change.backup.display().to_string(),
+            }),
         );
     }
-    println!(
+    report.line(
         "Each backup is the original file, with any literal tokens or secrets it held, so it is \
          readable only by you (mode 600). `callgate init --undo` puts the original servers back \
-         and deletes the backups; delete them yourself once you no longer need them."
+         and deletes the backups; delete them yourself once you no longer need them.",
     );
     Ok(())
 }
@@ -1586,12 +1705,13 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
 /// wrote; if one does not (the user or another tool changed the servers),
 /// it changes nothing. Each backup is deleted once its file is restored.
 /// `callgate.toml` stays.
-fn undo() -> Result<(), Failure> {
-    undo_with(&mut || {})
+fn undo(report: &mut Report) -> Result<(), Failure> {
+    report.set("undo", json!(true));
+    undo_with(&mut || {}, report)
 }
 
 /// [`undo`], with [`swap`]'s test hook.
-fn undo_with(between: &mut dyn FnMut()) -> Result<(), Failure> {
+fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failure> {
     let record = undo_record().ok_or("no user data directory is known")?;
     let text = match fs::read(&record) {
         Ok(bytes) if bytes.len() <= 1024 * 1024 => bytes,
@@ -1637,10 +1757,17 @@ fn undo_with(between: &mut dyn FnMut()) -> Result<(), Failure> {
         match restored {
             Ok(()) => {
                 let _ = fs::remove_file(&change.backup);
-                println!(
+                report.line(format_args!(
                     "restored: {} (the servers from {})",
                     change.file.display(),
                     change.backup.display()
+                ));
+                report.push(
+                    "restored",
+                    json!({
+                        "file": change.file.display().to_string(),
+                        "backup": change.backup.display().to_string(),
+                    }),
                 );
             }
             Err(failure) => failed.push(failure.0),
@@ -1650,7 +1777,7 @@ fn undo_with(between: &mut dyn FnMut()) -> Result<(), Failure> {
         return Err(format!("could not restore everything: {}", failed.join("; ")).into());
     }
     let _ = fs::remove_file(&record);
-    println!("Everything else in those files is left as it is now, and so is callgate.toml.");
+    report.line("Everything else in those files is left as it is now, and so is callgate.toml.");
     Ok(())
 }
 
