@@ -51,6 +51,9 @@ Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
 callgate/callgate.toml in the user config directory. It refuses to start if
 the file is not a valid config.
 
+Stdout carries the protocol (--stdio) or the `listening <url>` line (--http),
+so --json and --quiet change nothing; --color applies to messages on stderr.
+
 Exit status:
   0  the client closed stdin (--stdio), or the server was stopped (--http)
   1  the config is not valid, or the server could not start or failed
@@ -76,6 +79,32 @@ fn cli() -> Command {
         .about("Code mode with one gate for every MCP tool call")
         .subcommand_required(true)
         .arg_required_else_help(true)
+        // DX-001: the output flags every command takes (docs/reference/cli.md).
+        .arg(
+            Arg::new("json")
+                .long("json")
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Print one JSON document on stdout, also on failure (docs/reference/cli.md)"),
+        )
+        .arg(
+            Arg::new("quiet")
+                .long("quiet")
+                .short('q')
+                .global(true)
+                .action(ArgAction::SetTrue)
+                .help("Print nothing on stdout on success; problems still go to stderr"),
+        )
+        .arg(
+            Arg::new("color")
+                .long("color")
+                .value_name("WHEN")
+                .global(true)
+                .value_parser(["auto", "always", "never"])
+                .default_value("auto")
+                .hide_possible_values(true)
+                .help("Color messages: auto (on a terminal, unless NO_COLOR is set), always or never"),
+        )
         .subcommand(
             Command::new("check")
                 .about("Validate a callgate.toml; starts no servers and resolves no secrets")
@@ -177,7 +206,6 @@ fn cli() -> Command {
                     Command::new("set")
                         .about("Store a secret; the value is read from stdin, never from the command line")
                         .arg(Arg::new("name").value_name("NAME").required(true))
-                        .arg(json_flag())
                         // Caught here so the value is refused without being echoed.
                         .arg(
                             Arg::new("value")
@@ -188,48 +216,40 @@ fn cli() -> Command {
                         ),
                 )
                 .subcommand(
-                    Command::new("list")
-                        .about("List the secrets in the store (names only)")
-                        .arg(json_flag()),
+                    Command::new("list").about("List the secrets in the store (names only)"),
                 )
                 .subcommand(
                     Command::new("rm")
                         .about("Remove a secret")
-                        .arg(Arg::new("name").value_name("NAME").required(true))
-                        .arg(json_flag()),
+                        .arg(Arg::new("name").value_name("NAME").required(true)),
                 ),
         )
 }
 
-/// `--json` (DX-001): one JSON document on stdout, also on failure.
-fn json_flag() -> Arg {
-    Arg::new("json")
-        .long("json")
-        .action(ArgAction::SetTrue)
-        .help("Print one JSON document on stdout, also on failure (docs/reference/cli.md)")
-}
-
 fn main() -> ExitCode {
     let matches = cli().get_matches();
+    let output = Output::from(&matches);
     match matches.subcommand() {
         Some(("check", args)) => match args.get_one::<PathBuf>("file") {
-            Some(file) => check(file, false),
-            None => check(Path::new(DEFAULT_CONFIG), true),
+            Some(file) => check(file, false, output),
+            None => check(Path::new(DEFAULT_CONFIG), true, output),
         },
         Some(("serve", args)) => match args.get_one::<SocketAddr>("http").copied() {
             Some(address) if !address.ip().is_loopback() => {
                 eprintln!(
-                    "callgate serve: error: --http {address} is not a loopback address; use \
-                     127.0.0.1 or ::1 (callgate does not authenticate its clients yet)"
+                    "callgate serve: {}: --http {address} is not a loopback address; use \
+                     127.0.0.1 or ::1 (callgate does not authenticate its clients yet)",
+                    output.label("error")
                 );
                 ExitCode::from(2)
             }
             http => serve(
                 args.get_one::<PathBuf>("config").map(PathBuf::as_path),
                 http,
+                output,
             ),
         },
-        Some(("secrets", args)) => secrets(args),
+        Some(("secrets", args)) => secrets(args, output),
         Some(("init", args)) => init::run(&init::Options {
             dry_run: args.get_flag("dry-run"),
             undo: args.get_flag("undo"),
@@ -246,52 +266,164 @@ fn main() -> ExitCode {
     }
 }
 
+/// The output flags every command takes (DX-001).
+#[derive(Debug, Clone, Copy)]
+struct Output {
+    /// `--json`: one JSON document on stdout, whatever happens.
+    json: bool,
+    /// `--quiet`: nothing on stdout on success.
+    quiet: bool,
+    /// Whether messages on stderr are colored: `--color always`, or `auto` on
+    /// a terminal when `NO_COLOR` is unset or empty.
+    color: bool,
+}
+
+impl Output {
+    fn from(matches: &ArgMatches) -> Self {
+        let color = match matches.get_one::<String>("color").map(String::as_str) {
+            Some("always") => true,
+            Some("never") => false,
+            _ => {
+                std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+                    && io::stderr().is_terminal()
+            }
+        };
+        Self {
+            json: matches.get_flag("json"),
+            quiet: matches.get_flag("quiet"),
+            color,
+        }
+    }
+
+    /// `label` (`error`, `warning` or `hint`) as it starts a message, in its
+    /// color when color is on.
+    fn label(self, label: &str) -> String {
+        if !self.color {
+            return label.to_owned();
+        }
+        let code = match label {
+            "error" => "1;31",
+            "warning" => "1;33",
+            _ => "1;36",
+        };
+        format!("\x1b[{code}m{label}\x1b[0m")
+    }
+}
+
 /// `callgate check [FILE]`: exit 0 when valid, 1 when not (or unreadable).
-fn check(path: &Path, default: bool) -> ExitCode {
+/// With `--json`, stdout gets one document (docs/reference/cli.md):
+/// `{"file", "valid", "servers", "rules", "errors", "warnings"}`.
+fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     let name = path.display().to_string();
-    match load(
-        path,
-        default,
-        "run `callgate check <FILE>` to check a config elsewhere",
-    ) {
-        Some(summary) => {
-            println!(
-                "{name}: ok ({}, {})",
-                plural(summary.servers, "server"),
-                plural(summary.rules, "rule")
+    let unreadable = |message: String, hint: Option<String>| {
+        let diagnostic = Diagnostic {
+            file: None,
+            position: None,
+            message,
+            hint,
+        };
+        eprint!("{}", render(&name, &diagnostic, "error", output));
+        if output.json {
+            print_check_json(&name, None, &[diagnostic], &[]);
+        }
+        ExitCode::FAILURE
+    };
+    let bytes = match config::read_config(path) {
+        Ok(bytes) => bytes,
+        Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
+            return unreadable(
+                format!("there is no {DEFAULT_CONFIG} in the current directory"),
+                Some("run `callgate check <FILE>` to check a config elsewhere".into()),
             );
+        }
+        Err(err) => return unreadable(format!("cannot read the file: {err}"), None),
+    };
+    match config::check(path, &bytes) {
+        Ok(summary) => {
+            for warning in &summary.warnings {
+                eprint!("{}", render(&name, warning, "warning", output));
+            }
+            if output.json {
+                print_check_json(&name, Some(&summary), &[], &summary.warnings);
+            } else if !output.quiet {
+                println!(
+                    "{name}: ok ({}, {})",
+                    plural(summary.servers, "server"),
+                    plural(summary.rules, "rule")
+                );
+            }
             ExitCode::SUCCESS
         }
-        None => ExitCode::FAILURE,
+        Err(diagnostics) => {
+            eprint!("{}", render_all(&name, &diagnostics, output));
+            if output.json {
+                print_check_json(&name, None, &diagnostics, &[]);
+            }
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// `check`'s one JSON document: every problem, not only the first
+/// [`MAX_SHOWN`], with its file, line, column, message and hint.
+fn print_check_json(
+    name: &str,
+    summary: Option<&config::Summary>,
+    errors: &[Diagnostic],
+    warnings: &[Diagnostic],
+) {
+    let problem = |diagnostic: &Diagnostic| {
+        serde_json::json!({
+            "file": diagnostic
+                .file
+                .as_ref()
+                .map_or_else(|| name.to_owned(), |file| file.display().to_string()),
+            "line": diagnostic.position.map(|at| at.line),
+            "column": diagnostic.position.map(|at| at.column),
+            "message": diagnostic.message,
+            "hint": diagnostic.hint,
+        })
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "file": name,
+            "valid": summary.is_some(),
+            "servers": summary.map(|s| s.servers),
+            "rules": summary.map(|s| s.rules),
+            "errors": errors.iter().map(problem).collect::<Vec<_>>(),
+            "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
+        })
+    );
 }
 
 /// Reads and checks the config at `path`; on a problem, reports it on stderr
 /// and returns `None`. `default` says `path` was not given on the command
 /// line; `missing_hint` is the hint when that default file does not exist.
-fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
+fn load(path: &Path, default: bool, missing_hint: &str, output: Output) -> Option<Summary> {
     let name = path.display().to_string();
+    let error = output.label("error");
     let bytes = match config::read_config(path) {
         Ok(bytes) => bytes,
         Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
-            eprintln!("{name}: error: there is no {DEFAULT_CONFIG} in the current directory");
-            eprintln!("  hint: {missing_hint}");
+            eprintln!("{name}: {error}: there is no {DEFAULT_CONFIG} in the current directory");
+            eprintln!("  {}: {missing_hint}", output.label("hint"));
             return None;
         }
         Err(err) => {
-            eprintln!("{name}: error: cannot read the file: {err}");
+            eprintln!("{name}: {error}: cannot read the file: {err}");
             return None;
         }
     };
     match config::check(path, &bytes) {
         Ok(summary) => {
             for warning in &summary.warnings {
-                eprint!("{}", render(&name, warning, "warning"));
+                eprint!("{}", render(&name, warning, "warning", output));
             }
             Some(summary)
         }
         Err(diagnostics) => {
-            eprint!("{}", render_all(&name, &diagnostics));
+            eprint!("{}", render_all(&name, &diagnostics, output));
             None
         }
     }
@@ -300,21 +432,26 @@ fn load(path: &Path, default: bool, missing_hint: &str) -> Option<Summary> {
 /// `callgate serve [--stdio | --http <ADDR>]`: the MCP front end, on stdio
 /// until the client closes stdin, or on HTTP until a stop signal. Stdout
 /// carries only protocol messages (stdio) or the `listening <url>` line
-/// (HTTP); everything else goes to stderr.
-fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
+/// (HTTP); everything else goes to stderr. Stdout is the protocol's, so
+/// `--json` and `--quiet` leave it alone; `--color` applies to stderr.
+fn serve(config: Option<&Path>, http: Option<SocketAddr>, output: Output) -> ExitCode {
+    let error = output.label("error");
     let path = match config::discover(config) {
         Ok((path, _)) => path,
         Err(looked) => {
             let looked: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
             eprintln!(
-                "callgate serve: error: no config found; looked for {}",
+                "callgate serve: {error}: no config found; looked for {}",
                 looked.join(" and ")
             );
-            eprintln!("  hint: pass `--config <FILE>`, or set CALLGATE_CONFIG");
+            eprintln!(
+                "  {}: pass `--config <FILE>`, or set CALLGATE_CONFIG",
+                output.label("hint")
+            );
             return ExitCode::FAILURE;
         }
     };
-    if load(&path, false, "").is_none() {
+    if load(&path, false, "", output).is_none() {
         return ExitCode::FAILURE;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -323,7 +460,7 @@ fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("callgate serve: error: cannot start the async runtime: {err}");
+            eprintln!("callgate serve: {error}: cannot start the async runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -344,7 +481,7 @@ fn serve(config: Option<&Path>, http: Option<SocketAddr>) -> ExitCode {
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("callgate serve: error: {err}");
+            eprintln!("callgate serve: {error}: {err}");
             ExitCode::FAILURE
         }
     }
@@ -396,14 +533,14 @@ impl From<callgate::secrets::SecretError> for SecretsFailure {
 /// document whatever happens: on failure,
 /// `{"backend", "name", "error": {"code", "message"}}`, and the message for
 /// people still goes to stderr.
-fn secrets(args: &ArgMatches) -> ExitCode {
+fn secrets(args: &ArgMatches, output: Output) -> ExitCode {
     let Some((command, sub)) = args.subcommand() else {
         unreachable!("clap requires a secrets subcommand");
     };
-    let json = sub.get_flag("json");
+    let json = output.json;
     let name = sub.try_get_one::<String>("name").ok().flatten().cloned();
     let mut backend_name = None;
-    match run_secrets(command, sub, args, &mut backend_name) {
+    match run_secrets(command, sub, args, output, &mut backend_name) {
         Ok(action) => {
             if let (Some(action), true) = (action, json) {
                 println!(
@@ -414,9 +551,13 @@ fn secrets(args: &ArgMatches) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            eprintln!("callgate secrets {command}: error: {}", failure.message);
+            eprintln!(
+                "callgate secrets {command}: {}: {}",
+                output.label("error"),
+                failure.message
+            );
             if let Some(hint) = failure.hint {
-                eprintln!("  hint: {hint}");
+                eprintln!("  {}: {hint}", output.label("hint"));
             }
             if json {
                 let mut document = serde_json::json!({
@@ -440,6 +581,7 @@ fn run_secrets(
     command: &str,
     sub: &ArgMatches,
     args: &ArgMatches,
+    output: Output,
     backend_name: &mut Option<&'static str>,
 ) -> Result<Option<&'static str>, SecretsFailure> {
     if command == "set" && sub.get_many::<String>("value").is_some() {
@@ -460,15 +602,18 @@ fn run_secrets(
         })?),
         None => None,
     };
-    let settings = secrets_settings(args.get_one::<PathBuf>("config").map(PathBuf::as_path))
-        .ok_or_else(|| {
-            SecretsFailure::new("invalid_config", "the config is not valid (see above)", 1)
-        })?;
+    let settings = secrets_settings(
+        args.get_one::<PathBuf>("config").map(PathBuf::as_path),
+        output,
+    )
+    .ok_or_else(|| {
+        SecretsFailure::new("invalid_config", "the config is not valid (see above)", 1)
+    })?;
     let backend = callgate::secrets::open(&settings)?;
     *backend_name = Some(backend.store().backend());
     match (command, name) {
         ("list", _) => {
-            print_secrets(&backend, sub.get_flag("json"))?;
+            print_secrets(&backend, output)?;
             Ok(None)
         }
         ("set", Some(name)) => {
@@ -486,7 +631,7 @@ fn run_secrets(
 
 /// The `[secrets]` settings of the discovered config, or the defaults when
 /// there is none; `None` (after reporting) when the config is not valid.
-fn secrets_settings(flag: Option<&Path>) -> Option<SecretsSettings> {
+fn secrets_settings(flag: Option<&Path>, output: Output) -> Option<SecretsSettings> {
     let Ok((path, _)) = config::discover(flag) else {
         return Some(config::secrets_settings(b""));
     };
@@ -494,21 +639,25 @@ fn secrets_settings(flag: Option<&Path>) -> Option<SecretsSettings> {
     let bytes = match config::read_config(&path) {
         Ok(bytes) => bytes,
         Err(err) => {
-            eprintln!("{name}: error: cannot read the file: {err}");
+            eprintln!(
+                "{name}: {}: cannot read the file: {err}",
+                output.label("error")
+            );
             return None;
         }
     };
     match config::check(&path, &bytes) {
         Ok(_) => Some(config::secrets_settings(&bytes)),
         Err(diagnostics) => {
-            eprint!("{}", render_all(&name, &diagnostics));
+            eprint!("{}", render_all(&name, &diagnostics, output));
             None
         }
     }
 }
 
 /// The secrets of `backend`, by name (or variable, for `env`), never values.
-fn print_secrets(backend: &Backend, json: bool) -> Result<(), SecretsFailure> {
+/// With `--quiet` (and no `--json`), nothing is printed.
+fn print_secrets(backend: &Backend, output: Output) -> Result<(), SecretsFailure> {
     let (kind, entries): (&str, Vec<String>) = match backend {
         Backend::Keychain(keychain) => (
             "name",
@@ -518,7 +667,7 @@ fn print_secrets(backend: &Backend, json: bool) -> Result<(), SecretsFailure> {
         Backend::File(file) => ("name", file.names().map(ToString::to_string).collect()),
     };
     let backend_name = backend.store().backend();
-    if json {
+    if output.json {
         let secrets: Vec<serde_json::Value> = entries
             .iter()
             .map(|entry| serde_json::json!({ kind: entry }))
@@ -527,7 +676,7 @@ fn print_secrets(backend: &Backend, json: bool) -> Result<(), SecretsFailure> {
             "{}",
             serde_json::json!({ "backend": backend_name, "secrets": secrets })
         );
-    } else {
+    } else if !output.quiet {
         for entry in &entries {
             println!("{entry}\t{backend_name}");
         }
@@ -613,11 +762,11 @@ fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
 }
 
 /// The first [`MAX_SHOWN`] problems, then how many more there are.
-fn render_all(name: &str, diagnostics: &[Diagnostic]) -> String {
+fn render_all(name: &str, diagnostics: &[Diagnostic], output: Output) -> String {
     let mut out: String = diagnostics
         .iter()
         .take(MAX_SHOWN)
-        .map(|d| render(name, d, "error"))
+        .map(|d| render(name, d, "error", output))
         .collect();
     if diagnostics.len() > MAX_SHOWN {
         let more = diagnostics.len() - MAX_SHOWN;
@@ -629,9 +778,10 @@ fn render_all(name: &str, diagnostics: &[Diagnostic]) -> String {
 
 /// `<file>:<line>:<column>: <severity>: <message>`, then the hint on its own
 /// line. `<file>` is the included file the problem is in, or else `name`.
-fn render(name: &str, diagnostic: &Diagnostic, severity: &str) -> String {
+fn render(name: &str, diagnostic: &Diagnostic, severity: &str, output: Output) -> String {
     let included = diagnostic.file.as_ref().map(|f| f.display().to_string());
     let name = included.as_deref().unwrap_or(name);
+    let severity = output.label(severity);
     let mut out = match diagnostic.position {
         Some(at) => format!(
             "{name}:{}:{}: {severity}: {}\n",
@@ -640,7 +790,7 @@ fn render(name: &str, diagnostic: &Diagnostic, severity: &str) -> String {
         None => format!("{name}: {severity}: {}\n", diagnostic.message),
     };
     if let Some(hint) = &diagnostic.hint {
-        let _ = writeln!(out, "  hint: {hint}");
+        let _ = writeln!(out, "  {}: {hint}", output.label("hint"));
     }
     out
 }
@@ -658,6 +808,12 @@ mod tests {
     use super::*;
     use callgate::config::Position;
 
+    const PLAIN: Output = Output {
+        json: false,
+        quiet: false,
+        color: false,
+    };
+
     fn diagnostics(count: usize) -> Vec<Diagnostic> {
         (1..=count)
             .map(|line| Diagnostic {
@@ -671,7 +827,7 @@ mod tests {
 
     #[test]
     fn dx_001_check_shows_at_most_50_errors() {
-        let text = render_all("c.toml", &diagnostics(53));
+        let text = render_all("c.toml", &diagnostics(53), PLAIN);
         assert_eq!(text.lines().count(), 51);
         assert!(text.contains("c.toml:50:1: error: problem 50\n"), "{text}");
         assert!(!text.contains("problem 51"), "{text}");
@@ -701,7 +857,7 @@ mod tests {
 
     #[test]
     fn dx_001_check_shows_50_errors_without_a_count() {
-        let text = render_all("c.toml", &diagnostics(50));
+        let text = render_all("c.toml", &diagnostics(50), PLAIN);
         assert_eq!(text.lines().count(), 50);
         assert!(!text.contains("more"), "{text}");
     }

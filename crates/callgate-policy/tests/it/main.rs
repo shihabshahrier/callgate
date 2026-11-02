@@ -8,4 +8,5 @@ mod default_deny;
 mod load;
 mod patterns;
 mod properties;
+mod redteam;
 mod support;
