@@ -4,8 +4,9 @@
 # the release binaries and records their hashes, runs the suites that live
 # here (and a `cargo install`ed build, #112), and writes the gate report: one row per gate item with its result
 # and evidence. Items that need a run elsewhere (BikroyBuddy's scenarios, the
-# Mac, real clients, a real model, benchmarks that do not exist yet) are
-# reported as "not run here", with what they need.
+# Mac, real clients, a real model) are reported as "not run here", with what
+# they need. G7 comes from the benchmark report the box's
+# `cargo xtask bench-check` writes, when it is of the same commit.
 #
 # Usage: phase1-gate.sh [--require-all]
 #
@@ -17,6 +18,8 @@
 #                       target/phase1-gate); the run writes <out>/<commit>/
 #   PHASE1_GATE_CARGO   the cargo command (default: cargo);
 #                       phase1-gate.test.sh replaces it with a fake
+#   PHASE1_GATE_BENCH   bench-check's report, for G7 (default:
+#                       target/bench/phase1.json)
 #
 # The report directory holds report.md (for the Phase 1 tracking issue),
 # summary.json and one log per step:
@@ -104,7 +107,96 @@ record G2 "not run" "10 scripted BikroyBuddy tasks in both modes; $needs_bikroyb
 record G3 "not run" "5 tasks with a real model; the owner's model key (AGT-03)"
 record G4 "not run" "BikroyBuddy's phase1 workload with the I1 reconciliation; $needs_bikroybuddy"
 record G6-macos "not run" "cargo nextest run --profile redteam on the owner's or architect's Mac at $commit (S4)"
-record G7 "not run" "criterion benchmarks of Gate::check and Tier 0 execute_code do not exist yet (S5, builder)"
+# G7 (S5): the box's `cargo xtask bench-check` writes target/bench/phase1.json
+# (schema 1, xtask/src/bench.rs). It counts only when it is of this commit,
+# from a clean tree, and a whole report: both budgeted entries with their
+# numbers. Anything else leaves G7 not run, and never stops the gate.
+bench=${PHASE1_GATE_BENCH:-$root/target/bench/phase1.json}
+g7=$(python3 -I -c '
+import json, math, sys
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+def ms(value):
+    return "%g ms" % value
+
+def invalid(why):
+    print("invalid\t" + why)
+    sys.exit()
+
+# Budgeted entries, and whether each has a p99 budget.
+BUDGETED = {"gate_overhead": True, "tier0_latency": False}
+try:
+    try:
+        text = open(sys.argv[1], encoding="utf-8").read()
+    except OSError:
+        print("missing")
+        sys.exit()
+    try:
+        report = json.loads(text)
+    except ValueError:
+        invalid("it is not JSON")
+    if not isinstance(report, dict) or report.get("schema") != 1:
+        invalid("it is not schema 1")
+    if report.get("commit") != sys.argv[2] or report.get("dirty") is not False:
+        print("stale")
+        sys.exit()
+    benches = report.get("benches")
+    if not isinstance(benches, list) or not all(isinstance(b, dict) for b in benches):
+        invalid("it has no list of benches")
+    by_name = {b.get("name"): b for b in benches}
+    within_all = True
+    parts = []
+    for bench in benches:
+        name = bench.get("name")
+        if name in BUDGETED:
+            continue
+        if isinstance(name, str) and number(bench.get("p50_ms")):
+            parts.append("%s p50 %.3f ms (reported, no budget)" % (name, bench["p50_ms"]))
+    for name, has_p99 in BUDGETED.items():
+        bench = by_name.get(name)
+        budget = bench.get("budget") if bench else None
+        if not isinstance(budget, dict) or not number(bench.get("p50_ms")) or not number(budget.get("p50_ms")):
+            invalid("it has no whole %s entry" % name)
+        if has_p99 and (not number(bench.get("p99_ms")) or not number(budget.get("p99_ms"))):
+            invalid("its %s entry has no p99" % name)
+        within = bench["p50_ms"] < budget["p50_ms"] and (not has_p99 or bench["p99_ms"] < budget["p99_ms"])
+        if bench.get("pass") is not within:
+            invalid("its %s entry says pass %s against its own numbers" % (name, json.dumps(bench.get("pass"))))
+        within_all = within_all and within
+        text = "%s p50 %.3f ms (budget < %s)" % (name, bench["p50_ms"], ms(budget["p50_ms"]))
+        if has_p99:
+            text += ", p99 %.3f ms (budget < %s)" % (bench["p99_ms"], ms(budget["p99_ms"]))
+        parts.insert(len(parts) if name == "tier0_latency" else 0, text)
+    if report.get("pass") is not within_all:
+        invalid("its pass disagrees with its entries")
+    machine = report.get("machine") if isinstance(report.get("machine"), dict) else {}
+    host = machine.get("host") if isinstance(machine.get("host"), str) else "an unnamed host"
+    load = machine.get("load")
+    if isinstance(load, dict) and all(number(load.get(k)) for k in ("start", "end")):
+        host += ", load %.1f to %.1f" % (load["start"], load["end"])
+    print(("pass" if within_all else "fail") + "\t" + host + "\t" + "; ".join(parts))
+except SystemExit:
+    raise
+except Exception as error:
+    invalid("it does not read as a report (%s)" % type(error).__name__)
+' "$bench" "$commit" 2>/dev/null || echo "invalid	its reader failed")
+IFS=$'\t' read -r g7_result g7_where g7_text <<<"$g7"
+case $g7_result in
+pass | fail)
+    record G7 "$g7_result" "cargo xtask bench-check at $commit on $g7_where: $g7_text"
+    ;;
+stale)
+    record G7 "not run" "$bench is of another commit or a dirty tree; run cargo xtask bench-check at $commit on the dev box (S5)"
+    ;;
+missing)
+    record G7 "not run" "$bench is missing; run cargo xtask bench-check at $commit on the dev box (S5)"
+    ;;
+*)
+    record G7 "not run" "$bench is not a whole bench-check report: $g7_where; run cargo xtask bench-check at $commit on the dev box (S5)"
+    ;;
+esac
 record D2 "not run" "Tier 0 adequacy over the benchmark script corpus (S7)"
 
 failed=0

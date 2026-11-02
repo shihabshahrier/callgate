@@ -92,15 +92,15 @@ Direct `call_tool` and passthrough calls skip steps 2–4 and 6's worker handlin
 
 ## Performance budgets
 
-Measured in CI with benchmarks; a regression past the budget fails the build.
+The two G7 rows are measured on the dev box by criterion benchmarks, which `cargo xtask bench-check` runs against these budgets every night (testing.md, "Box nightly"); a miss fails the night. CI does not run them, because shared-runner timing is noise. The other rows have no benchmark yet.
 
 | Path | Budget |
 |---|---|
 | `Gate::check`, 200-rule policy | p99 < 100 µs |
-| Gate overhead per call end to end (excluding downstream time) | p50 < 1 ms, p99 < 5 ms |
+| Gate overhead per call end to end (excluding downstream time; journal `durability = "process"`, the default), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms; with `fsync`, reported only |
 | `search_tools` over 5,000 tools | p99 < 5 ms |
 | Worker checkout from a warm pool | p50 < 5 ms |
-| Tier 0 `execute_code` added latency (trivial script) | p50 < 50 ms |
+| Tier 0 `execute_code` added latency (trivial script), [`tier0_latency`](../../crates/callgate/benches/tier0_latency.rs) | p50 < 50 ms |
 | Idle memory of the binary with 10 servers configured | < 30 MB |
 | Suspended runs per replica (store-backed) | ≥ 10,000 |
 

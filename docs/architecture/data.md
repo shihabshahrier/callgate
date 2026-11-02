@@ -182,6 +182,12 @@ Per call, records arrive in a fixed order: the call record (enqueued before `Gat
 
 Writes from the hot path go through a bounded queue to a batching writer, so journaling adds no more than 1 ms p99 to a call. Records are never dropped: when the queue is full (`[journal] queue_capacity`, default 10,000, range 100 to 1,000,000) the hot path waits asynchronously, and each wait emits a metric and a rate-limited warning. A write that does not complete within `[journal] write_timeout` (default `30s`, range `1s` to `10m`) counts as a store error. If the store returns an error, the run is marked `journal_error`, its pending calls fail with that code, and no further call in the run is dispatched: no audit, no action. The only synchronous write is the decision record, which must exist before a permit is returned (invariant I1); it is batched with other decisions arriving in the same millisecond.
 
+**Durability (`[journal] durability`, decision on #122).** What "the decision record exists" survives is a setting:
+- **`process` (the default):** SQLite in WAL mode with `synchronous = NORMAL`. A decision is in the WAL before its permit is returned, so it survives any crash of callgate itself, including `SIGKILL`, before the call it permits is sent. A power loss or an OS crash can lose the most recent entries, whose calls may already have been sent. The WAL is synced at each checkpoint. This is the auditd-style default, and the gate's overhead budget (overview.md, G7) is measured with it.
+- **`fsync`:** `synchronous = FULL`, and `fullfsync` on macOS. Every decision is on stable storage before its call is sent, so a power loss loses none. It costs a disk sync per decision, about 9 to 13 ms on the dev box's disk. `cargo xtask bench-check` reports that cost (`gate_overhead_fsync`) and sets no budget for it. Choose it for strict audit, where a lost decision is worse than slower calls.
+
+`callgate check` accepts only these two values.
+
 Retention and export (JRN-007): configurable retention by age, export to JSON Lines, and redaction rules applied at write time.
 
 ## Telemetry (JRN-006)
