@@ -82,6 +82,11 @@ verdict = "allow"
     /// `callgate serve --stdio` with the secrets in its environment, and an
     /// rmcp client on its pipes. Its stderr is captured.
     async fn serve(&self) -> (Child, Client) {
+        self.serve_with(TOKEN).await
+    }
+
+    /// [`Setup::serve`] with `token` as the server's secret.
+    async fn serve_with(&self, token: &str) -> (Child, Client) {
         let dir = self.dir.path();
         let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
             .args(["serve", "--stdio"])
@@ -91,7 +96,7 @@ verdict = "allow"
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
-            .env("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)
+            .env("CALLGATE_SECRET_ECHO_TOKEN", token)
             .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -233,5 +238,80 @@ async fn crd_003_serve_redacts_a_credential_in_a_servers_error_message() {
     assert!(
         !stderr.contains("CANARY"),
         "callgate logged the credential:\n{stderr}"
+    );
+}
+
+/// Every journal entry `serve` wrote, through the journal API (the run ids
+/// from one query, as in the EXP-003 tests).
+async fn journal_entries(dir: &Path) -> Vec<callgate_journal::Entry> {
+    use callgate_journal::Store as _;
+    let path = dir.join("journal.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .read_only(true),
+        )
+        .await
+        .expect("open the journal read-only");
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT run_id FROM journal_entries ORDER BY run_id")
+            .fetch_all(&pool)
+            .await
+            .expect("the run ids");
+    pool.close().await;
+    let store = callgate_journal::SqliteStore::open(&path)
+        .await
+        .expect("the journal store");
+    let mut entries = Vec::new();
+    for id in ids {
+        entries.extend(store.entries(&id).await.expect("a run's entries"));
+    }
+    entries
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_a_secret_equal_to_a_result_key_never_empties_the_answer() {
+    // A secret equal to a key of the result's own JSON (`content`). Either
+    // only values are redacted and the model gets the redacted text, or the
+    // result no longer holds together and the model gets `internal_error`;
+    // never the unredacted answer, and never an empty success that silently
+    // dropped the content. The journal stores the redacted value with
+    // `result_mac` either way (data.md, "Redaction").
+    let setup = Setup::new();
+    let (child, client) = setup.serve_with("content").await;
+
+    let result = whoami(&client).await;
+    let stderr = stop(child, client).await;
+
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert!(
+        !model_sees.contains("account: content"),
+        "the unredacted answer reached the model: {model_sees}"
+    );
+    let error = result.is_error == Some(true) && model_sees.contains("internal_error");
+    let redacted_text = model_sees.contains("account: [REDACTED:echo-token]");
+    assert!(
+        error || redacted_text,
+        "neither the redacted answer nor an error: {model_sees}"
+    );
+    let entries = journal_entries(setup.dir.path()).await;
+    let results: Vec<&serde_json::Value> = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Result)
+        .map(|e| &e.data)
+        .collect();
+    assert_eq!(results.len(), 1, "{entries:#?}");
+    assert_eq!(results[0]["redacted"], true, "{}", results[0]);
+    assert!(results[0].get("result_mac").is_some(), "{}", results[0]);
+    assert!(results[0].get("result_hash").is_none(), "{}", results[0]);
+    assert!(
+        !results[0].to_string().contains("account: content"),
+        "the journal holds the unredacted answer: {}",
+        results[0]
+    );
+    assert!(
+        !stderr.contains("account: content"),
+        "callgate logged the unredacted answer:\n{stderr}"
     );
 }
