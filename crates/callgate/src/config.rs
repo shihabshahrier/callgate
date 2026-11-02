@@ -81,7 +81,16 @@ const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
-const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
+/// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
+/// hard maximum.
+const EXECUTE_LIMITS: &[(&str, i64)] = &[
+    ("wall_ms", 600_000),
+    ("cpu_ms", 600_000),
+    ("memory_mb", 4096),
+    ("output_kb", 1024),
+    ("recursion", 10_000),
+];
+const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "cpu_ms", "memory_mb", "output_kb", "recursion"];
 /// Keys that live elsewhere: where they are reported, the key, and where it
 /// belongs. Each setting has one home, so two copies cannot disagree.
 const MOVED_KEYS: &[(&str, &str, &str)] = &[(
@@ -450,6 +459,22 @@ pub enum ExposeMode {
     Hybrid,
 }
 
+/// `[execute.limits]` (runtime.md, "Limits"; EXE-003). Each is from 1 to
+/// its hard maximum when set; `None` keeps the executor's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecuteLimits {
+    /// Wall time of a run, tool calls included, in milliseconds.
+    pub wall_ms: Option<u64>,
+    /// CPU time of a run, in milliseconds.
+    pub cpu_ms: Option<u64>,
+    /// Interpreter memory, in MiB.
+    pub memory_mb: Option<u64>,
+    /// Output returned to the model, in KB.
+    pub output_kb: Option<u64>,
+    /// Deepest call stack.
+    pub recursion: Option<u32>,
+}
+
 /// The `[journal]` section, with what is not set left to the journal's
 /// defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -479,6 +504,10 @@ pub struct Loaded {
     pub expose: ExposeMode,
     /// `[journal]`.
     pub journal: JournalSettings,
+    /// `[execute.limits]`: what is not set keeps the executor's default.
+    pub execute_limits: ExecuteLimits,
+    /// `calls_per_run` in `[limits]`: most tool calls one run may make.
+    pub calls_per_run: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
@@ -619,11 +648,29 @@ pub fn load_with(
             .and_then(|n| usize::try_from(n).ok()),
         write_timeout: section.and_then(|t| duration(t, "write_timeout")),
     };
+    let limits = table(root, "execute").and_then(|t| table(t, "limits"));
+    let limit = |key: &str| {
+        limits
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
+    let execute_limits = ExecuteLimits {
+        wall_ms: limit("wall_ms"),
+        cpu_ms: limit("cpu_ms"),
+        memory_mb: limit("memory_mb"),
+        output_kb: limit("output_kb"),
+        recursion: limit("recursion").and_then(|n| u32::try_from(n).ok()),
+    };
+    let calls_per_run = table(root, "limits")
+        .and_then(|t| number(t, "calls_per_run"))
+        .and_then(|n| u64::try_from(n).ok());
     Ok(Loaded {
         servers,
         policy,
         expose,
         journal,
+        execute_limits,
+        calls_per_run,
         secrets: secrets_settings(bytes),
         uses_secrets,
         warnings: summary.warnings,
@@ -1320,9 +1367,9 @@ impl Checker {
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
         {
             self.unknown_keys(limits, "in [execute.limits]", EXECUTE_LIMITS_KEYS);
-            for key in EXECUTE_LIMITS_KEYS {
+            for (key, max) in EXECUTE_LIMITS {
                 if let Some(v) = limits.get(*key) {
-                    self.count(v, &format!("`{key}` in [execute.limits]"), 1);
+                    self.bounded(v, &format!("`{key}` in [execute.limits]"), 1, *max);
                 }
             }
         }

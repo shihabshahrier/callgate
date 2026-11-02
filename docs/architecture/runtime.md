@@ -160,7 +160,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Recursion depth | 1,000 | Monty |
 | Suspensions per run | 1,000 | Monty and host |
 
-All limits are configurable in `[execute.limits]` and can be tightened per tool or user by policy.
+All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`) and can be tightened per tool or user by policy. Each is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `callgate check` refuses anything else.
 
 ## Testing the runtime
 
