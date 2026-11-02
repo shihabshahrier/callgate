@@ -672,6 +672,7 @@ dependencies = [
  "insta",
  "jsonschema",
  "nix",
+ "proptest",
  "rmcp",
  "rpassword",
  "rstest",
