@@ -18,7 +18,7 @@
 ### Changed
 
 - `callgate check` refuses an unknown `[expose] mode`, a `[journal] store` that is not
-  `sqlite:<path>`, and, in passthrough mode, a server name that contains `__`.
+  `sqlite:<path>`, and, in every mode, a server name that contains `__`.
 
 - `callgate serve` refuses to start in `hybrid` mode until EXP-004.
 
@@ -27,6 +27,10 @@
 - The journal MAC key (`callgate.journal-mac`) is loaded when redaction can apply. A
   missing key is generated where the secrets backend can store it; otherwise startup fails
   and says how to create it, never printing a value.
+
+- A call to a tool that is not offered is refused before the gate and still journaled: a
+  run with a `rejected` call that keeps the requested name (bounded) and the arguments'
+  hash, never the arguments.
 
 - Errors for models never carry callgate's own messages about a failed call, which can
   name host paths and secrets; only a server's own protocol error text is passed on.
