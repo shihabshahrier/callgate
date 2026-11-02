@@ -13,6 +13,10 @@
 //! - Every line is redacted, with every secret value `serve` has loaded,
 //!   before it is written. A line that cannot be written (stderr closed) is
 //!   dropped, and `serve` keeps serving.
+//! - Control characters in messages and fields (a server's stderr line, a
+//!   name a model sent) are escaped, in text and JSON alike, so a line
+//!   cannot rewrite the terminal or forge another line's start (C0, DEL and
+//!   C1; a tab stays).
 
 use std::fmt;
 use std::io::{self, Write as _};
@@ -24,6 +28,7 @@ use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer as _;
+use tracing_subscriber::field::MakeExt as _;
 use tracing_subscriber::filter::{EnvFilter, Targets};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
@@ -79,9 +84,20 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
             .with_filter(ceiling)
             .boxed()
     } else {
+        // Each field's text, escaped; the message without its name.
+        let fields = tracing_subscriber::fmt::format::debug_fn(|writer, field, value| {
+            let text = escape_controls(&format!("{value:?}"));
+            if field.name() == "message" {
+                write!(writer, "{text}")
+            } else {
+                write!(writer, "{field}={text}")
+            }
+        })
+        .delimited(" ");
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
             .with_ansi(settings.color)
+            .fmt_fields(fields)
             .with_filter(filter)
             .with_filter(ceiling)
             .boxed()
@@ -181,8 +197,54 @@ where
         if !nested.is_empty() {
             record.insert("fields".into(), Value::Object(nested));
         }
-        writeln!(writer, "{}", Value::Object(record))
+        // serde_json escapes C0 controls itself, but not DEL and C1.
+        writeln!(
+            writer,
+            "{}",
+            escape_json_controls(&Value::Object(record).to_string())
+        )
     }
+}
+
+/// Whether `c` is a control character a log line escapes: C0 but tab, DEL,
+/// and C1.
+fn escaped(c: char) -> bool {
+    c.is_control() && c != '\t'
+}
+
+/// `text` with every control character but tab written as an escape
+/// (`\r`, `\n`, `\u{1b}`).
+fn escape_controls(text: &str) -> String {
+    if !text.chars().any(escaped) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if escaped(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A JSON line with DEL and C1 characters, which can only be inside its
+/// strings, as `\u00XX` escapes.
+fn escape_json_controls(line: &str) -> String {
+    if !line.chars().any(escaped) {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    for c in line.chars() {
+        if escaped(c) {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// An event's message and fields, as JSON.
@@ -276,6 +338,20 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn dx_001_control_characters_are_escaped() {
+        assert_eq!(escape_controls("a\tb"), "a\tb");
+        assert_eq!(escape_controls("a\r\nb"), "a\\r\\nb");
+        assert_eq!(
+            escape_controls("\u{1b}[2J\u{7f}\u{9b}"),
+            "\\u{1b}[2J\\u{7f}\\u{9b}"
+        );
+        let json = escape_json_controls("{\"m\":\"x\u{7f}\u{85}\"}");
+        assert_eq!(json, "{\"m\":\"x\\u007f\\u0085\"}");
+        let parsed: Value = serde_json::from_str(&json).expect("still JSON");
+        assert_eq!(parsed["m"], "x\u{7f}\u{85}");
+    }
 
     #[test]
     fn dx_001_timestamps_are_rfc_3339_utc() {
