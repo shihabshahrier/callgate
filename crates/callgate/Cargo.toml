@@ -21,5 +21,9 @@ callgate-policy.workspace = true
 callgate-secrets.workspace = true
 toml.workspace = true
 
+[features]
+# The mock keychain for tests (#32); see callgate-secrets' `test-hooks`.
+test-hooks = ["callgate-secrets/test-hooks"]
+
 [lints]
 workspace = true

@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
           # the 7-day cooldown until 2026-11-04; see testing.md, tool versions.
@@ -111,6 +111,11 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
+      # The keychain backend against the real macOS login keychain (CRD-001, #32);
+      # every other run uses the mock keychain.
+      - name: The real OS keychain (macOS)
+        if: runner.os == 'macOS'
+        run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
 
   deny:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
@@ -125,7 +130,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2.87.31
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: cargo-deny@0.20.2
           fallback: none

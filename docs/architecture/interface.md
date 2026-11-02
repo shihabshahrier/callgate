@@ -165,6 +165,10 @@ write_timeout  = "30s"     # 1s to 10m; a slower write fails the run closed (jou
 otlp_endpoint = ""          # off unless set
 ```
 
+Each `[server.<name>]` also takes two connection-manager limits (CON-003):
+- `timeout`: a duration from `1s` to `30m`, default `60s`. It bounds each request to the server (starting it, a tool call, a page of `tools/list`, a health check), counted from when the request is sent. Waiting for a concurrency slot does not count.
+- `concurrency`: an integer from 1 to 256, default 8. It is the most requests in flight to that server; more wait their turn and do not fail.
+
 ### Server credentials
 
 An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
