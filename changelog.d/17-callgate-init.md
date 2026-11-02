@@ -5,6 +5,7 @@
   `.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate with
   one `serve --stdio` entry. `--dry-run` shows the servers, secrets and files first;
   `--client` limits it to one client; `--undo` restores the client files byte for byte.
+  Server names keep letters, digits, `_` and `-`, with no `__` (a run of `_` becomes one).
 
 ### Security
 

@@ -620,10 +620,15 @@ impl Names {
     }
 }
 
-/// `original` under the server-name rule: letters, digits, `_` and `-`.
+/// `original` under the server-name rule: letters, digits, `_` and `-`, and
+/// never `__`, which passthrough mode puts between a server and its tool
+/// (#74), so a run of `_` becomes one.
 fn server_name(original: &str) -> String {
     let mut name = String::new();
     for c in original.chars() {
+        if c == '_' && name.ends_with('_') {
+            continue;
+        }
         if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
             name.push(c);
         } else if !name.ends_with('-') {
@@ -1297,6 +1302,7 @@ mod tests {
         assert_eq!(names.claim(&server_name("my-notes")), "my-notes-3");
         assert_eq!(server_name("  @@ "), "server");
         assert_eq!(server_name("a.b/c"), "a-b-c");
+        assert_eq!(server_name("my__notes___v2"), "my_notes_v2");
         assert_eq!(server_name(&"x".repeat(100)).len(), MAX_NAME);
     }
 
