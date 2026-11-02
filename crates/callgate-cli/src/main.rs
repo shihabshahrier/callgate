@@ -29,6 +29,9 @@ Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
 callgate/callgate.toml in the user config directory. It refuses to start if
 the file is not a valid config.
 
+Stdout carries the protocol (--stdio) or the `listening <url>` line (--http),
+so --json and --quiet change nothing; --color applies to messages on stderr.
+
 Exit status:
   0  the client closed stdin (--stdio), or the server was stopped (--http)
   1  the config is not valid, or the server could not start or failed

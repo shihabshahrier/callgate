@@ -31,6 +31,15 @@ With `--json`:
 - `file` in a problem is the included file it is in, or the main file.
 - `line` and `column` are `null` for a problem about the whole file, for example a file that cannot be read.
 
+## `callgate serve [--stdio | --http <ADDR>]`
+
+Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp-surface)). The config is found in the discovery order above, and `serve` refuses to start if `callgate check` would refuse it.
+
+- `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin.
+- `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address (`127.0.0.1` or `::1`; port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
+- **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`), so `--json` and `--quiet` change nothing. `--color` applies to the messages on stderr.
+- **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
+
 ## `callgate secrets`
 
 Manages secrets in the store that `[secrets] backend` names (CRD-001): `keychain` (the default), `env` or `file`. The config is found in the discovery order above. Without a config, the store is the keychain. `env` and `file` are read-only, so `set` and `rm` fail on them with `read_only`.
