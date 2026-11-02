@@ -1,0 +1,296 @@
+---
+source: crates/callgate-catalog/tests/it/discovery.rs
+expression: "catalog.describe(PICK, detail)"
+---
+# server: github · 1 tool
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class CreateIssueResult(TypedDict):
+    id: str
+    url: str
+
+
+def create_issue(
+    *,
+    owner: str,
+    repo: str,
+    title: str,
+    body: str | None = None,
+    parent_issue_number: float | None = None,
+    parent_owner: str | None = None,
+    parent_repo: str | None = None,
+) -> CreateIssueResult | None:
+    """Create a new issue in a GitHub repository with a title and optional body.
+
+    Calls `github.create_issue`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        title: Issue title
+        body: Issue body content (optional)
+        parent_issue_number: Issue number of the parent issue. The new issue is created and attached to this parent in the same operation.
+        parent_owner: Repository owner of the parent issue. Must be provided with parent_repo. Omit both to use owner and repo. Only used when parent_issue_number is provided.
+        parent_repo: Repository name of the parent issue. Must be provided with parent_owner. Omit both to use owner and repo. Only used when parent_issue_number is provided.
+    """
+    ...
+
+
+# server: github · 1 tool
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class ListIssuesFieldFiltersItem(TypedDict):
+    field_name: str
+    value: str
+
+
+class ListIssuesResultIssuesItemFieldValuesItem(TypedDict):
+    field: str
+    value: NotRequired[str]
+    values: NotRequired[list[str] | None]
+
+
+class ListIssuesResultIssuesItemUserDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class ListIssuesResultIssuesItemUser(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[ListIssuesResultIssuesItemUserDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+class ListIssuesResultIssuesItem(TypedDict):
+    assignees: NotRequired[list[str] | None]
+    body: NotRequired[str | None]
+    comments: NotRequired[int | None]
+    created_at: NotRequired[str | None]
+    field_values: NotRequired[list[ListIssuesResultIssuesItemFieldValuesItem] | None]
+    labels: NotRequired[list[str] | None]
+    number: NotRequired[int | None]
+    state: NotRequired[str | None]
+    title: NotRequired[str | None]
+    updated_at: NotRequired[str | None]
+    user: NotRequired[ListIssuesResultIssuesItemUser | None]
+
+
+class ListIssuesResultPageInfo(TypedDict):
+    endCursor: NotRequired[str]
+    hasNextPage: bool
+    hasPreviousPage: bool
+    startCursor: NotRequired[str]
+
+
+class ListIssuesResult(TypedDict):
+    issues: list[ListIssuesResultIssuesItem] | None
+    pageInfo: ListIssuesResultPageInfo
+    totalCount: int
+
+
+def list_issues(
+    *,
+    owner: str,
+    repo: str,
+    after: str | None = None,
+    direction: Literal["ASC", "DESC"] | None = None,
+    field_filters: list[ListIssuesFieldFiltersItem] | None = None,
+    fields: list[Literal["number", "title", "body", "state", "user", "labels", "assignees", "comments", "created_at", "updated_at", "field_values"]] | None = None,
+    labels: list[str] | None = None,
+    orderBy: Literal["CREATED_AT", "UPDATED_AT", "COMMENTS"] | None = None,
+    perPage: float | None = None,
+    since: str | None = None,
+    state: Literal["OPEN", "CLOSED"] | None = None,
+) -> ListIssuesResult:
+    """List issues in a GitHub repository. For pagination, use the 'endCursor' from the previous response's 'pageInfo' in the 'after' parameter.
+
+    Calls `github.list_issues`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        after: Cursor for pagination. Use the cursor from the previous response.
+        direction: Order direction. If provided, the 'orderBy' also needs to be provided.
+        field_filters: Filter by custom issue field values. Each entry takes a field_name and a value; the server looks up the field and coerces the value to its type (single-select option name, text, number, or YYYY-MM-DD…
+        fields: Subset of fields to return for each issue. If omitted, all fields are returned. Use this to reduce response size when you only need specific fields; omitting 'body' and 'field_values' in particular d…
+        labels: Filter by labels
+        orderBy: Order issues by field. If provided, the 'direction' also needs to be provided.
+        perPage: Results per page for pagination (min 1, max 100)
+        since: Filter by date (ISO 8601 timestamp)
+        state: Filter by state, by default both open and closed issues are returned when not provided
+    """
+    ...
+
+
+# server: github · 1 tool
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class GetFileContentsResultItem(TypedDict):
+    download_url: NotRequired[str | None]
+    git_url: NotRequired[str | None]
+    html_url: NotRequired[str | None]
+    name: NotRequired[str | None]
+    path: NotRequired[str | None]
+    sha: NotRequired[str | None]
+    size: NotRequired[int | None]
+    submodule_git_url: NotRequired[str | None]
+    target: NotRequired[str | None]
+    type: NotRequired[str | None]
+    url: NotRequired[str | None]
+
+
+class GetFileContentsResultContentItem(TypedDict):
+    text: str
+    type: Literal["text"]
+
+
+class GetFileContentsResultContentItem2Resource(TypedDict):
+    blob: NotRequired[str | None]
+    mimeType: NotRequired[str]
+    text: NotRequired[str | None]
+    uri: str
+
+
+class GetFileContentsResultContentItem2(TypedDict):
+    resource: GetFileContentsResultContentItem2Resource
+    type: Literal["resource"]
+
+
+class GetFileContentsResultContentItem3(TypedDict):
+    name: str
+    size: NotRequired[int | None]
+    title: NotRequired[str]
+    type: Literal["resource_link"]
+    uri: str
+
+
+class GetFileContentsResult(TypedDict):
+    content: list[GetFileContentsResultContentItem | GetFileContentsResultContentItem2 | GetFileContentsResultContentItem3]
+
+
+def get_file_contents(
+    *,
+    owner: str,
+    repo: str,
+    fields: list[Literal["type", "name", "path", "size", "sha", "url", "git_url", "html_url", "download_url"]] | None = None,
+    path: str = "/",
+    ref: str | None = None,
+    sha: str | None = None,
+) -> list[GetFileContentsResultItem | None] | GetFileContentsResult | None:
+    """Get the contents of a file or directory from a GitHub repository
+
+    Calls `github.get_file_contents`.
+
+    Parameters:
+        owner: Repository owner (username or organization)
+        repo: Repository name
+        fields: Subset of fields to return for each entry when the path is a directory. If omitted, all fields are returned. Ignored when the path is a single file. Use this to reduce response size when listing dire…
+        path: Path to file/directory
+        ref: Accepts optional git refs such as `refs/tags/{tag}`, `refs/heads/{branch}` or `refs/pull/{pr_number}/head`
+        sha: Accepts optional commit SHA. If specified, it will be used instead of ref
+    """
+    ...
+
+
+# server: github · 1 tool
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class CreatePullRequestResult(TypedDict):
+    html_url: NotRequired[str]
+    id: str
+
+
+class CreatePullRequestResult2(TypedDict):
+    reason: str
+    status: Literal["awaiting_user_submission"]
+
+
+def create_pull_request(
+    *,
+    owner: str,
+    repo: str,
+    title: str,
+    head: str,
+    base: str,
+    body: str | None = None,
+    draft: bool | None = None,
+    maintainer_can_modify: bool | None = None,
+    reviewers: list[str] | None = None,
+) -> CreatePullRequestResult | CreatePullRequestResult2:
+    """Create a new pull request in a GitHub repository.
+
+    Calls `github.create_pull_request`.
+
+    Parameters:
+        owner: Repository owner
+        repo: Repository name
+        title: PR title
+        head: Branch containing changes
+        base: Branch to merge into
+        body: PR description
+        draft: Create as draft PR
+        maintainer_can_modify: Allow maintainer edits
+        reviewers: GitHub usernames or ORG/team-slug team reviewers to request reviews from
+    """
+    ...
+
+
+# server: github · 1 tool
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class GetMeResultDetails(TypedDict):
+    bio: NotRequired[str]
+    blog: NotRequired[str]
+    company: NotRequired[str]
+    created_at: str
+    email: NotRequired[str]
+    followers: int
+    following: int
+    hireable: NotRequired[bool]
+    location: NotRequired[str]
+    name: NotRequired[str]
+    owned_private_repos: NotRequired[int]
+    private_gists: NotRequired[int]
+    public_gists: int
+    public_repos: int
+    total_private_repos: NotRequired[int]
+    twitter_username: NotRequired[str]
+    updated_at: str
+
+
+class GetMeResult(TypedDict):
+    avatar_url: NotRequired[str]
+    details: NotRequired[GetMeResultDetails | None]
+    id: NotRequired[int]
+    login: str
+    profile_url: NotRequired[str]
+
+
+def get_me() -> GetMeResult:
+    """Get details of the authenticated GitHub user. Use this when a request is about the user's own profile for GitHub. Or when information is missing to build other tool calls.
+
+    Calls `github.get_me`.
+    """
+    ...

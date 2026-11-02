@@ -1,0 +1,36 @@
+---
+source: crates/callgate-catalog/tests/it/stubs.rs
+expression: stub
+---
+# server: brave-search · 2 tools
+"""Server `brave-search` is `brave_search` in scripts."""
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+def brave_web_search(*, query: str, count: float = 10, offset: float = 0) -> Any:
+    """Performs a web search using the Brave Search API, ideal for general queries, news, articles, and online content. Use this for broad information gathering, recent events, or when you need diverse web sources. Supports pagination, content filtering, and freshness controls. Maximum 20 results per request, with offset for pagination.
+
+    Calls `brave-search.brave_web_search`.
+
+    Parameters:
+        query: Search query (max 400 chars, 50 words)
+        count: Number of results (1-20, default 10)
+        offset: Pagination offset (max 9, default 0)
+    """
+    ...
+
+
+def brave_local_search(*, query: str, count: float = 5) -> Any:
+    """Searches for local businesses and places using Brave's Local Search API. Best for queries related to physical locations, businesses, restaurants, services, etc. Returns detailed information including:
+    - Business names and addresses
+    - Ratings and review counts
+    - Phone numbers and opening hours
+    Use this when the query implies 'near me' or mentions specific locations. Automatically falls back to web search if no local results are found.
+
+    Calls `brave-search.brave_local_search`.
+
+    Parameters:
+        query: Local search query (e.g. 'pizza near Central Park')
+        count: Number of results (1-20, default 5)
+    """
+    ...
