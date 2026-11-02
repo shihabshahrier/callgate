@@ -15,6 +15,22 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 /// At most this many problems are printed; the rest are counted.
 const MAX_SHOWN: usize = 50;
 
+mod init;
+
+const INIT_HELP: &str = "\
+Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
+and ./.cursor/mcp.json). Each literal value in a server's env, and a bearer
+token in its Authorization header, becomes a secret named <server>-<key> in the
+--secrets store, referenced as secret:<name>; values are never printed. Before a
+client file changes, it is copied to <file>.callgate-<time>.bak, readable only
+by you because it holds the original's tokens.
+
+Exit status:
+  0  imported (with --dry-run: nothing changed; with --undo: restored)
+  1  nothing to import, the config exists, a secret is missing from the env or
+     file store, or a file could not be changed (and nothing else was)
+  2  usage error";
+
 const CHECK_EXIT_STATUS: &str = "\
 Exit status:
   0  the file is a valid config
@@ -51,6 +67,49 @@ fn cli() -> Command {
                         .value_parser(value_parser!(PathBuf)),
                 )
                 .after_help(CHECK_EXIT_STATUS),
+        )
+        .subcommand(
+            Command::new("init")
+                .about(
+                    "Import the MCP servers of Claude Code and Cursor into a new callgate.toml, \
+                     and point the clients at callgate",
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the servers, secrets and files it would import and change; change nothing"),
+                )
+                .arg(
+                    Arg::new("undo")
+                        .long("undo")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with_all(["dry-run", "client", "secrets", "config"])
+                        .help("Restore the client files the last init changed, from their backups"),
+                )
+                .arg(
+                    Arg::new("client")
+                        .long("client")
+                        .value_name("CLIENT")
+                        .value_parser(["claude-code", "cursor"])
+                        .help("Import from this client only [default: every client with a config]"),
+                )
+                .arg(
+                    Arg::new("secrets")
+                        .long("secrets")
+                        .value_name("STORE")
+                        .value_parser(["keychain", "env", "file"])
+                        .default_value("keychain")
+                        .help("Where the secrets go; written as [secrets] backend"),
+                )
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Where to write the config [default: ./callgate.toml]"),
+                )
+                .after_help(INIT_HELP),
         )
         .subcommand(
             Command::new("secrets")
@@ -104,6 +163,18 @@ fn main() -> ExitCode {
             None => check(Path::new(DEFAULT_CONFIG), true),
         },
         Some(("secrets", args)) => secrets(args),
+        Some(("init", args)) => init::run(&init::Options {
+            dry_run: args.get_flag("dry-run"),
+            undo: args.get_flag("undo"),
+            client: args
+                .get_one::<String>("client")
+                .and_then(|flag| init::Client::parse(flag)),
+            store: args
+                .get_one::<String>("secrets")
+                .and_then(|flag| init::Store::parse(flag))
+                .unwrap_or(init::Store::Keychain),
+            config: args.get_one::<PathBuf>("config").cloned(),
+        }),
         _ => unreachable!("clap requires a known subcommand"),
     }
 }
