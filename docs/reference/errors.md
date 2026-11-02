@@ -57,10 +57,22 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 ### invalid_arguments
 
-A meta-tool's arguments do not match its input schema: an unknown key, a wrong type, a missing required argument or a value out of range.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
+```
+
+```text
+invalid_arguments: `svc__find` was not called: its arguments do not match its input schema at `/count`. The value is not of type "integer" (the value: "3"). Fix the arguments to match the tool's schema (`get_tool` shows it) and call it again.
+```
+
+### tool_schema_invalid
+
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+
+```text
+tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ### unknown_tool
@@ -97,10 +109,18 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. `details` and the second text block are as for `script_error`.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
-limit_exceeded: The script was stopped at line 1: MemoryError: memory limit exceeded: 104899741 bytes > 67108864 bytes. It hit one of its run's limits, so callgate stopped it. Do less in one script: fewer calls, smaller values, or print only what you need.
+limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+### unknown_handle
+
+A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (more than 64 MiB of outputs) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+
+```text
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session, and only for the session that made them. Run the script that printed it again.
 ```
 
 ## Downstream servers

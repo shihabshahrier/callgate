@@ -42,7 +42,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use store::{MemoryStore, SqliteStore, Store, StoreError};
+pub use store::{Durability, MemoryStore, SqliteStore, Store, StoreError};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -165,6 +165,7 @@ pub struct RejectedCall {
     code: String,
     arguments: Value,
     violation: Option<String>,
+    reason: Option<String>,
 }
 
 impl RejectedCall {
@@ -191,6 +192,7 @@ impl RejectedCall {
             code: code.into(),
             arguments,
             violation: None,
+            reason: None,
         }
     }
 
@@ -207,6 +209,14 @@ impl RejectedCall {
         self.violation = Some(kind.into());
         self
     }
+
+    /// What the call was checked against when it was refused: `schema` for
+    /// arguments its tool's input schema refuses, or a schema that does not
+    /// compile (#113).
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// How a call ended.
@@ -218,6 +228,9 @@ pub enum CallStatus {
     ToolError,
     /// The call did not complete (timeout, transport failure, ...).
     Failed,
+    /// The run ended while the call was in flight (its wall time ran out):
+    /// no result was received, and a late one is never recorded.
+    Abandoned,
 }
 
 impl CallStatus {
@@ -227,6 +240,7 @@ impl CallStatus {
             Self::Ok => "ok",
             Self::ToolError => "tool_error",
             Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -240,6 +254,8 @@ pub struct ResultRecord {
     result: Value,
     labels_added: Vec<String>,
     duration_ms: Option<u64>,
+    /// Why the call was abandoned, for [`CallStatus::Abandoned`].
+    reason: Option<String>,
 }
 
 impl ResultRecord {
@@ -257,6 +273,17 @@ impl ResultRecord {
             result,
             labels_added: Vec::new(),
             duration_ms: None,
+            reason: None,
+        }
+    }
+
+    /// The end of call `sequence` of `run_id`, abandoned in flight for
+    /// `reason` (`run_wall_time`): it has no result, so no size, hash or
+    /// MAC (decision on #107).
+    pub fn abandoned(run_id: impl Into<String>, sequence: u64, reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::new(run_id, sequence, CallStatus::Abandoned, Value::Null)
         }
     }
 
@@ -303,6 +330,7 @@ pub struct RunFinished {
     run_id: String,
     end: RunEnd,
     output_size: Option<u64>,
+    limit: Option<String>,
 }
 
 impl RunFinished {
@@ -312,6 +340,7 @@ impl RunFinished {
             run_id: run_id.into(),
             end,
             output_size: None,
+            limit: None,
         }
     }
 
@@ -319,6 +348,76 @@ impl RunFinished {
     pub fn output_size(mut self, bytes: u64) -> Self {
         self.output_size = Some(bytes);
         self
+    }
+
+    /// The limit the run hit (`wall_time`, `cpu_time`, `memory`,
+    /// `tool_calls`, `output`, `recursion` or `message_size`; EXE-003).
+    pub fn limit(mut self, limit: impl Into<String>) -> Self {
+        self.limit = Some(limit.into());
+        self
+    }
+}
+
+/// Longest handle an [`OutputRead`] keeps, in characters.
+const MAX_HANDLE_CHARS: usize = 128;
+
+/// A script's `callgate.read_output` (EXE-004): a page of an output an
+/// earlier run stored. It is a host function, not a call, so it has no
+/// decision or result; the record links the reading run to the run that
+/// printed the output, for the taint that will follow it (GAT-004). The
+/// handle is the script's: control characters are dropped and it is cut at
+/// 128 characters, ending with `…`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputRead {
+    run_id: String,
+    sequence: u64,
+    handle: String,
+    found: Option<Found>,
+}
+
+/// What a read found: the output's run, and the byte range returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    source_run_id: String,
+    offset: u64,
+    bytes: u64,
+}
+
+impl OutputRead {
+    /// Run `run_id`'s request `sequence` read `handle`, which named no
+    /// output it may read (`unknown_handle`).
+    pub fn unknown(run_id: impl Into<String>, sequence: u64, handle: &str) -> Self {
+        let mut kept: String = handle.chars().filter(|c| !c.is_control()).collect();
+        if kept.chars().count() > MAX_HANDLE_CHARS {
+            kept = kept.chars().take(MAX_HANDLE_CHARS - 1).collect();
+            kept.push('…');
+        }
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            handle: kept,
+            found: None,
+        }
+    }
+
+    /// Run `run_id`'s request `sequence` read `bytes` bytes from `offset` of
+    /// `handle`, an output of run `source_run_id`.
+    pub fn read(
+        run_id: impl Into<String>,
+        sequence: u64,
+        handle: &str,
+        source_run_id: impl Into<String>,
+        offset: u64,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            found: Some(Found {
+                source_run_id: source_run_id.into(),
+                offset,
+                bytes,
+            }),
+            ..Self::unknown(run_id, sequence, handle)
+        }
     }
 }
 
@@ -355,10 +454,13 @@ pub enum EntryKind {
     Result,
     /// A run ended.
     RunFinished,
+    /// A script read a stored output (`callgate.read_output`).
+    ReadOutput,
 }
 
 impl EntryKind {
-    /// The kind as stored: `run_started`, `call`, `decision`, `result` or `run_finished`.
+    /// The kind as stored: `run_started`, `call`, `decision`, `result`,
+    /// `run_finished` or `read_output`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -366,6 +468,7 @@ impl EntryKind {
             Self::Decision => "decision",
             Self::Result => "result",
             Self::RunFinished => "run_finished",
+            Self::ReadOutput => "read_output",
         }
     }
 }
@@ -380,6 +483,7 @@ impl FromStr for EntryKind {
             "decision" => Self::Decision,
             "result" => Self::Result,
             "run_finished" => Self::RunFinished,
+            "read_output" => Self::ReadOutput,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -565,6 +669,7 @@ enum Body {
     Rejected(RejectedCall),
     Result(ResultRecord),
     RunFinished(RunFinished),
+    ReadOutput(OutputRead),
     Decision(Box<Decision>, Stored),
 }
 
@@ -647,6 +752,13 @@ impl Journal {
     pub async fn run_finished(&self, finished: RunFinished) {
         let run_id = finished.run_id.clone();
         self.enqueue(run_id, Body::RunFinished(finished)).await;
+    }
+
+    /// Records a script's `callgate.read_output`. Does not wait for the
+    /// store; waits only while the queue is full.
+    pub async fn read_output(&self, read: OutputRead) {
+        let run_id = read.run_id.clone();
+        self.enqueue(run_id, Body::ReadOutput(read)).await;
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -983,6 +1095,16 @@ impl Writer {
                     Some(done),
                 )
             }
+            Body::Result(result) if result.status == CallStatus::Abandoned => {
+                let data = json!({
+                    "sequence": result.sequence,
+                    "status": result.status.as_str(),
+                    "reason": result.reason,
+                    "duration_ms": result.duration_ms,
+                    "at_ms": at_ms,
+                });
+                (EntryKind::Result, data, None)
+            }
             Body::Result(result) => {
                 let canonical = canonical_json(&result.result);
                 let redacted = self
@@ -1018,17 +1140,39 @@ impl Writer {
                 }
                 (EntryKind::Result, data, None)
             }
+            Body::ReadOutput(read) => {
+                let mut data = json!({
+                    "sequence": read.sequence,
+                    "function": "callgate.read_output",
+                    "handle": read.handle,
+                    "at_ms": at_ms,
+                });
+                if let Value::Object(fields) = &mut data {
+                    match read.found {
+                        Some(found) => {
+                            fields.insert("status".into(), json!("ok"));
+                            fields.insert("source_run_id".into(), json!(found.source_run_id));
+                            fields.insert("offset".into(), json!(found.offset));
+                            fields.insert("bytes".into(), json!(found.bytes));
+                        }
+                        None => {
+                            fields.insert("status".into(), json!("unknown_handle"));
+                        }
+                    }
+                }
+                (EntryKind::ReadOutput, data, None)
+            }
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
-                (
-                    EntryKind::RunFinished,
-                    json!({
-                        "state": finished.end.as_str(),
-                        "output_size": finished.output_size,
-                        "at_ms": at_ms,
-                    }),
-                    None,
-                )
+                let mut data = json!({
+                    "state": finished.end.as_str(),
+                    "output_size": finished.output_size,
+                    "at_ms": at_ms,
+                });
+                if let (Some(limit), Value::Object(fields)) = (&finished.limit, &mut data) {
+                    fields.insert("limit".into(), json!(limit));
+                }
+                (EntryKind::RunFinished, data, None)
             }
         })
     }
@@ -1117,6 +1261,9 @@ impl Writer {
         data.insert("code".into(), json!(call.code));
         if let Some(kind) = &call.violation {
             data.insert("violation".into(), json!(kind));
+        }
+        if let Some(reason) = &call.reason {
+            data.insert("reason".into(), json!(reason));
         }
         let (_, redacted) = self.redact_arguments(&call.arguments);
         if redacted {
@@ -1348,6 +1495,38 @@ mod tests {
     /// control characters) and the caller, and only the arguments' hash. It
     /// admits no decision.
     #[tokio::test]
+    async fn gat_002_a_call_refused_by_its_schema_records_the_reason() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let args = json!({"name": 5});
+        journal
+            .rejected(
+                RejectedCall::new("run_1", 1, "svc.find", args.clone(), "invalid_arguments")
+                    .reason("schema"),
+            )
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "svc.nope",
+                json!({}),
+                "unknown_tool",
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert_eq!(entries[0].data["status"], "rejected");
+        assert_eq!(entries[0].data["code"], "invalid_arguments");
+        assert_eq!(entries[0].data["reason"], "schema");
+        assert_eq!(entries[0].data["args_hash"], args_hash(&args).to_string());
+        assert!(
+            entries[1].data.get("reason").is_none(),
+            "{}",
+            entries[1].data
+        );
+    }
+
+    #[tokio::test]
     async fn jrn_001_a_rejected_call_keeps_the_name_and_hash_but_not_the_arguments() {
         let journal = Arc::new(Journal::new(
             Arc::new(MemoryStore::new()),
@@ -1391,6 +1570,43 @@ mod tests {
             .check(&Call::new(tool, args.clone()), &RunState::new("run_1"))
             .await;
         assert!(matches!(outcome, Outcome::Denied(_)), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn exe_004_a_read_output_links_the_reading_run_to_the_output_s_run() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        journal
+            .read_output(OutputRead::read(
+                "run_2", 1, "out_abc", "run_1", 65535, 4096,
+            ))
+            .await;
+        let made_up = format!("out_\u{1b}[31m{}", "x".repeat(200));
+        journal
+            .read_output(OutputRead::unknown("run_2", 2, &made_up))
+            .await;
+        journal.flush().await.expect("flush");
+
+        let entries = journal.entries("run_2").await.expect("entries");
+        assert_eq!(entries[0].kind, EntryKind::ReadOutput);
+        assert_eq!(
+            EntryKind::from_str("read_output"),
+            Ok(EntryKind::ReadOutput)
+        );
+        let read = &entries[0].data;
+        assert_eq!(read["function"], "callgate.read_output");
+        assert_eq!(read["sequence"], 1);
+        assert_eq!(read["handle"], "out_abc");
+        assert_eq!(read["status"], "ok");
+        assert_eq!(read["source_run_id"], "run_1");
+        assert_eq!(read["offset"], 65535);
+        assert_eq!(read["bytes"], 4096);
+        let unknown = &entries[1].data;
+        assert_eq!(unknown["status"], "unknown_handle");
+        assert!(unknown.get("source_run_id").is_none(), "{unknown}");
+        let handle = unknown["handle"].as_str().expect("handle");
+        assert!(handle.starts_with("out_[31m"), "{handle}");
+        assert_eq!(handle.chars().count(), MAX_HANDLE_CHARS);
+        assert!(handle.ends_with('…'));
     }
 
     /// A run without a script (one passthrough call, #36) records its mode,

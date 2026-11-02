@@ -252,3 +252,33 @@ pub fn mentions(text: &str, word: &str) -> bool {
         !before.is_some_and(is_name) && !after.is_some_and(is_name)
     })
 }
+
+/// Every entry of every run in the journal `callgate serve` wrote to
+/// `<dir>/journal.db`, through the journal API, in run id order (the run ids
+/// from one read-only query, as in the EXP-003 tests).
+pub async fn journal_entries(dir: &Path) -> Vec<callgate_journal::Entry> {
+    use callgate_journal::Store as _;
+    let path = dir.join("journal.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .read_only(true),
+        )
+        .await
+        .expect("open the journal read-only");
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT run_id FROM journal_entries ORDER BY run_id")
+            .fetch_all(&pool)
+            .await
+            .expect("the run ids");
+    pool.close().await;
+    let store = callgate_journal::SqliteStore::open(&path)
+        .await
+        .expect("the journal store");
+    let mut entries = Vec::new();
+    for id in ids {
+        entries.extend(store.entries(&id).await.expect("a run's entries"));
+    }
+    entries
+}

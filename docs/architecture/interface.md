@@ -66,9 +66,20 @@ In Phase 1, code mode (EXP-002) works like this:
 - `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.
 - A `call_tool` call is a run of its own with mode `direct` (#36), gated and journaled like a passthrough call. The model gets the tool's result normalized (TYP-003): text as it is, anything else as JSON, and a tool's error as `tool_error`. An unknown tool is refused before the gate and journaled as a rejected call.
 - `execute_code` runs the script in the Tier 0 worker pool (EXE-002) as a run of its own with mode `code`. Each tool call the script makes is a call of that run, refused before the gate if the script's stubs do not name it, otherwise decided by the gate and journaled like any other. The worker never holds a loaded secret: the stubs are written from the redacted listings, and each result and error message is redacted before the script sees it.
-  - **Done:** `output` is what the script printed, then its final value on a line of its own (a string as it is, anything else as JSON; `None` adds nothing). `calls` has `seq`, `tool`, `status` (`ok`, `tool_error`, `denied`, `failed` or `rejected`) and, for any other than `ok`, `error_code`. The text block is the output, then `run <run_id>: <n> tool calls` and a `#<seq> <tool> <status>` line per call.
-  - **Failed:** a DX-002 error: `script_error` (it does not parse, uses a feature Monty lacks, or raised an uncaught exception), `limit_exceeded`, or `internal_error` (the worker itself failed; a worker that broke the sandbox protocol is killed, the attempt journaled as a `protocol_violation`, and the answer names the run whose journal entry has the cause). `details` holds `run_id`, `line` and `calls`, and a second text block gives what the script printed before it failed.
-  - The pool starts with the first script and keeps one worker per CPU warm. If it cannot start, `execute_code` answers `executor_unavailable`, and callgate's log says why.
+  - **Done:** `output` is what the script printed, then its final value on a line of its own (a string as it is, anything else as JSON; `None` adds nothing). Nothing else of the run reaches the model: no variables, no tool results. `calls` has `seq`, `tool`, `status` (`ok`, `tool_error`, `denied`, `failed` or `rejected`) and, for any other than `ok`, `error_code`. The text block is the output, then `run <run_id>: <n> tool calls` and a `#<seq> <tool> <status>` line per call.
+  - **Failed:** a DX-002 error: `script_error` (it does not parse, uses a feature Monty lacks, or raised an uncaught exception), `limit_exceeded`, or `internal_error` (the worker itself failed; a worker that broke the sandbox protocol is killed, the attempt journaled as a `protocol_violation`, and the answer names the run whose journal entry has the cause). `details` holds `run_id`, `line`, `calls` and `truncated`, and a second text block gives what the script printed before it failed.
+  - **Truncation (EXE-004).** The output, or a failed script's partial output, is redacted (CRD-003) and, past `output_kb` (64 KB by default), cut at the last character boundary at or below it. `truncated` is then `{"handle": "out_…", "total_bytes": N, "returned_bytes": M}` (otherwise `false`), `output` is the first `M` bytes, and the text block adds one line after them: `[output truncated: 64 KB of 195.3 KB shown. Read more in a script with callgate.read_output("out_…", offset=65535)]`. Sizes count 1 KB as 1,024 bytes, as `output_kb` does. If the output cannot be kept, `handle` is `null` and the line says the rest could not be kept.
+  - **`callgate.read_output(handle, offset=0, limit=65536) -> str`.** A later script in the same session reads a kept output with it, positional or keyword arguments, without an `import`. `offset` and `limit` are bytes; the start and the end each move down to a character boundary, a page holds at most `limit` bytes (and at most 1 MiB) but at least one character unless it is at the end, and at or past the end it is `''`, so reading page after page gives back exactly the whole output. It is a host function, not a tool: it is not gated, makes no downstream request, is not in `calls`, and is journaled as a `read_output` record (data.md, "Journal"). The source run's taint will carry into the reading run with GAT-004 (Phase 2), through that record.
+  - **Kept outputs.** Kept redacted, in memory, per session: the stdio connection, or the HTTP session (`Mcp-Session-Id`). A stateless 2026-07-28 HTTP request has no session, so its outputs belong to its principal, the one local user until HTTP clients authenticate. A session keeps at most 64 MiB, evicting the least recently read first, and an output lives 30 minutes after it was kept or last read. Each output is at most 16 MiB (the run's output cap, EXE-003). A handle is `out_` and 128 random bits in Crockford base32 (26 characters). An evicted, expired, made-up or other session's handle raises `RuntimeError` in the script with the DX-002 code `unknown_handle`, which a script that does not catch it fails with as its `script_error`.
+  - The pool starts in the background when `serve` starts and keeps one worker per CPU warm. If it cannot start, one `warn` event says why, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
+
+### Arguments
+
+Every call's arguments are checked against the tool's `inputSchema` from its server's last listing before the gate, on every path: passthrough, `call_tool` and scripts (#113, GAT-002; threat model B1/B2).
+- The schema is compiled as `jsonschema` reads it: draft 2020-12 unless its `$schema` names another, with no reference fetched (a remote `$ref` does not compile), linear-time patterns and format assertions off. Compiled schemas are cached by the SHA-256 of their JSON.
+- Arguments the schema refuses get `invalid_arguments`. The message names the JSON pointer of the first problem and what was expected, with the value masked, and quotes at most 100 characters of the value, escaped. The call is journaled as a rejected call with `reason: schema` (data.md, "Journal"): no decision, no downstream request, and a direct call's run ends `rejected`. A script sees the error as an exception and goes on.
+- A schema that does not compile makes every call to its tool fail with `tool_schema_invalid`, journaled the same way. The check fails closed and is never skipped.
+- Arguments the schema accepts go to the server exactly as sent, never coerced.
 
 Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
 
@@ -82,7 +93,7 @@ failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limite
 
 ### Naming
 
-Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output.
+Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output. Scripts keep `callgate` (callgate's own functions, such as `callgate.read_output`) and `tools` (every server, `tools.<server>`) for themselves, so `callgate check` refuses a server with either name.
 
 ### Script stubs (Python)
 
@@ -176,6 +187,7 @@ version = 1
 command  = "github-mcp-server"
 args     = ["stdio"]
 env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+env_inherit = ["HTTPS_PROXY"]                            # names of more of serve's variables to pass on (cli.md)
 
 [server.linear]
 url      = "https://mcp.linear.app/mcp"
@@ -230,6 +242,7 @@ store          = "sqlite:~/.local/share/callgate/journal.db"
 redact         = ["args.password", "args.token"]
 queue_capacity = 10000     # records; 100 to 1,000,000; the hot path waits when full, never drops
 write_timeout  = "30s"     # 1s to 10m; a slower write fails the run closed (journal_error)
+durability     = "process" # or "fsync": also survive a power loss, a disk sync per decision (data.md, "Journal")
 
 [telemetry]
 otlp_endpoint = ""          # off unless set

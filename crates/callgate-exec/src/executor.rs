@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use callgate_proto::errors::ModelError;
-use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use callgate_proto::{FailureKind, Language, LimitKind, Limits, Position, Stream};
 use serde_json::{Map, Value};
 
 use crate::ExecError;
@@ -46,6 +46,66 @@ pub trait ToolHost: Send + Sync {
 
     /// A chunk the script printed. The worker bounds the run's output.
     fn output(&self, stream: Stream, chunk: &str);
+
+    /// Answers `callgate.read_output` (EXE-004): a page of an output an
+    /// earlier run stored. It is a host function, not a tool call: `seq`
+    /// counts it with the run's calls, but nothing is gated or sent
+    /// downstream. A host that stores no outputs (the default) answers
+    /// `unknown_handle`.
+    fn read_output(&self, seq: u64, read: OutputRead) -> impl Future<Output = ToolOutcome> + Send {
+        let _ = (seq, read);
+        std::future::ready(ToolOutcome::Error(ModelError::new(
+            ErrorCode::UnknownHandle,
+            "This output is no longer available.",
+            "This host keeps no outputs to read.",
+            "Run the script again.",
+        )))
+    }
+}
+
+/// A `callgate.read_output(handle, offset, limit)` request, as the worker
+/// sent it: checked for shape only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutputRead {
+    /// The handle, as the script gave it (at most [`OutputRead::MAX_HANDLE_BYTES`]).
+    pub handle: String,
+    /// The first byte wanted.
+    pub offset: u64,
+    /// How many bytes, at most.
+    pub limit: u64,
+}
+
+impl OutputRead {
+    /// The longest handle a request may carry; real ones are far shorter.
+    pub const MAX_HANDLE_BYTES: usize = 128;
+
+    /// A request for `limit` bytes of `handle` from `offset`.
+    pub fn new(handle: impl Into<String>, offset: u64, limit: u64) -> Self {
+        Self {
+            handle: handle.into(),
+            offset,
+            limit,
+        }
+    }
+
+    /// The request in a `call`'s arguments: exactly `handle` (a string of at
+    /// most [`Self::MAX_HANDLE_BYTES`]), `offset` and `limit` (unsigned
+    /// integers). Anything else is `None`: the worker never sends it.
+    pub fn from_arguments(arguments: &Map<String, Value>) -> Option<Self> {
+        if arguments.len() != 3 {
+            return None;
+        }
+        let handle = arguments.get("handle")?.as_str()?;
+        if handle.len() > Self::MAX_HANDLE_BYTES {
+            return None;
+        }
+        Some(Self::new(
+            handle,
+            arguments.get("offset")?.as_u64()?,
+            arguments.get("limit")?.as_u64()?,
+        ))
+    }
 }
 
 /// One script to run.
@@ -71,7 +131,19 @@ pub struct RunRequest {
     /// The run's start, Unix milliseconds (ADR-008). The script's clock is
     /// frozen at it; a replay passes the original run's.
     pub clock_ms: u64,
+    /// Most tool calls the run may make (`[limits] calls_per_run`): the
+    /// next ends it with the `tool_calls` limit.
+    pub max_calls: u32,
+    /// CPU time the run may use (`RLIMIT_CPU`, Linux; one-second
+    /// granularity). Elsewhere wall time bounds it.
+    pub cpu_ms: u64,
 }
+
+/// Tool calls per run, by default (runtime.md, "Limits").
+pub const DEFAULT_MAX_CALLS: u32 = 100;
+
+/// CPU time per run, by default (runtime.md, "Limits").
+pub const DEFAULT_CPU_MS: u64 = 30_000;
 
 /// The default limits (runtime.md, "Limits"): 256 MiB of interpreter
 /// memory, a call stack 1,000 deep, 30 s of run time and 1,000 suspensions.
@@ -100,7 +172,23 @@ impl RunRequest {
             limits: DEFAULT_LIMITS,
             seed: 0,
             clock_ms: now,
+            max_calls: DEFAULT_MAX_CALLS,
+            cpu_ms: DEFAULT_CPU_MS,
         }
+    }
+
+    /// Most tool calls the run may make.
+    #[must_use]
+    pub fn max_calls(mut self, max_calls: u32) -> Self {
+        self.max_calls = max_calls;
+        self
+    }
+
+    /// CPU time the run may use, in milliseconds.
+    #[must_use]
+    pub fn cpu_ms(mut self, cpu_ms: u64) -> Self {
+        self.cpu_ms = cpu_ms;
+        self
     }
 
     /// The tools the script may call: their stubs, and for each function in
@@ -177,6 +265,8 @@ pub enum RunOutcome {
         /// How the worker broke the sandbox protocol, when it did (the run
         /// is then `internal`, and the worker killed).
         violation: Option<Violation>,
+        /// The limit the run hit, for `kind: Limit`.
+        limit: Option<LimitKind>,
     },
 }
 

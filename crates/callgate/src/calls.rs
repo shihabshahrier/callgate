@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use callgate_catalog::{Catalog, python_functions, python_stub};
+use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, python_functions, python_stub};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
-    CallRecord, CallStatus, Journal, RejectedCall, ResultRecord, RunEnd, RunFinished, RunRecord,
+    CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
+    RunRecord,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, error_result};
 use callgate_policy::Caller;
@@ -53,6 +54,9 @@ pub(crate) struct Calls {
     run_ids: RunIds,
     /// What is redacted from every answer, tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
+    /// The tools' input schemas, compiled, that every call is checked
+    /// against before the gate (#113).
+    schemas: InputSchemas,
 }
 
 impl fmt::Debug for Calls {
@@ -87,6 +91,7 @@ impl Calls {
             catalog: Mutex::new(None),
             run_ids,
             secrets,
+            schemas: InputSchemas::new(),
         }
     }
 
@@ -260,7 +265,7 @@ impl Calls {
     }
 
     /// Starts the run of one call; `mode` is `direct` or `passthrough`.
-    async fn start(&self, mode: &str, from: &CallContext) -> String {
+    pub(crate) async fn start(&self, mode: &str, from: &CallContext) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::without_script(&run_id).mode(mode);
         if let Some(client) = from.client() {
@@ -326,6 +331,45 @@ impl Calls {
         log_call(run_id, name, "rejected", &[], begun, error.code().as_str());
     }
 
+    /// The error for a call to `name` (of `server`) that its tool's input
+    /// schema refused.
+    fn schema_error(&self, name: &str, server: &str, refusal: ArgumentsError) -> ModelError {
+        match refusal {
+            ArgumentsError::Invalid {
+                pointer,
+                message,
+                value,
+            } => {
+                let place = if pointer.is_empty() {
+                    "the top level".to_owned()
+                } else {
+                    format!("`{pointer}`")
+                };
+                ModelError::new(
+                    ErrorCode::InvalidArguments,
+                    format!(
+                        "`{name}` was not called: its arguments do not match its input schema at {place}."
+                    ),
+                    sentence(&format!("{message} (the value: {value})")),
+                    "Fix the arguments to match the tool's schema (`get_tool` shows it) and call \
+                     it again.",
+                )
+            }
+            ArgumentsError::SchemaInvalid { reason } => ModelError::new(
+                ErrorCode::ToolSchemaInvalid,
+                format!("`{name}` cannot be called: its input schema does not compile."),
+                format!(
+                    "callgate checks every call against its tool's schema and never skips a broken \
+                     one: {}.",
+                    self.secrets.text(&reason).trim_end_matches('.')
+                ),
+                format!(
+                    "Use another tool, or tell the user that the server `{server}` must fix the tool's schema."
+                ),
+            ),
+        }
+    }
+
     /// Call `seq` of run `run_id` refused because the script's worker broke
     /// the sandbox protocol (threat model A3): journaled as rejected, with
     /// code `protocol_violation`, the name it asked for (already escaped and
@@ -341,6 +385,12 @@ impl Calls {
         .caller(Caller::Code)
         .violation(kind);
         self.journal.rejected(call).await;
+    }
+
+    /// A script's `callgate.read_output` (EXE-004): a host function, so
+    /// only this record, no call, decision or result.
+    pub(crate) async fn read_output(&self, read: OutputRead) {
+        self.journal.read_output(read).await;
     }
 
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
@@ -368,6 +418,7 @@ impl Calls {
         };
         let (shown, end) = match self.call(call, arguments).await {
             CallEnd::Answered(result) => (answer(result), RunEnd::Done),
+            CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
         };
@@ -375,9 +426,11 @@ impl Calls {
         shown
     }
 
-    /// One call of a run: journaled, decided by the gate, made with the
-    /// gate's permit (the only way to the dispatcher), and its result
-    /// journaled.
+    /// One call of a run: checked against its tool's input schema,
+    /// journaled, decided by the gate, made with the gate's permit (the only
+    /// way to the dispatcher), and its result journaled. Arguments the
+    /// schema refuses, or a schema that does not compile, end it before the
+    /// gate: a rejected call with reason `schema` (#113).
     pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
         let Dispatch {
             run_id,
@@ -389,6 +442,23 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
+        if let Err(refusal) = self.schemas.check(&tool.input_schema, &arguments) {
+            let error = self.schema_error(name, server, refusal);
+            let call =
+                RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
+                    .caller(caller)
+                    .reason("schema");
+            self.journal.rejected(call).await;
+            log_call(
+                run_id,
+                &namespaced,
+                "rejected",
+                &[],
+                begun,
+                error.code().as_str(),
+            );
+            return CallEnd::Rejected(error);
+        }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision.
         self.journal
@@ -475,13 +545,32 @@ impl Calls {
         end
     }
 
+    /// Call `seq` of run `run_id` was in flight when the run ended for
+    /// `reason`: its end, with no result (decision on #107).
+    pub(crate) async fn abandoned(&self, run_id: &str, seq: u64, reason: &str) {
+        self.journal
+            .result(ResultRecord::abandoned(run_id, seq, reason))
+            .await;
+    }
+
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
-        let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
-        let finished =
-            RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX));
-        self.journal.run_finished(finished).await;
+        self.journal
+            .run_finished(finished(run_id, end, answer))
+            .await;
     }
+
+    /// Ends a script's run that failed on `limit` (EXE-003).
+    pub(crate) async fn finish_on_limit(&self, run_id: &str, answer: &CallToolResult, limit: &str) {
+        let record = finished(run_id, RunEnd::Failed, answer).limit(limit);
+        self.journal.run_finished(record).await;
+    }
+}
+
+/// The record that ends run `run_id`, with the size of `answer`.
+fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
+    let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
+    RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
 }
 
 /// The one `info` line of a call (#103): its run, tool, verdict, the rules
@@ -525,6 +614,9 @@ pub(crate) struct Dispatch<'a> {
 pub(crate) enum CallEnd {
     /// The tool answered (perhaps with `isError`).
     Answered(CallToolResult),
+    /// Refused before the gate: its arguments do not match its tool's
+    /// input schema, or the schema does not compile.
+    Rejected(ModelError),
     /// The gate did not allow it.
     Denied(ModelError),
     /// It could not be made, or failed on the way.
@@ -741,7 +833,7 @@ impl RunIds {
 }
 
 const LOW_80: u128 = (1 << 80) - 1;
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[cfg(test)]
 mod tests {

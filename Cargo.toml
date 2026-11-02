@@ -22,6 +22,7 @@ callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.1" }
 callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
+callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
 # Matching every secret pattern in one pass, longest match first (CRD-003).
@@ -98,6 +99,7 @@ libc = "0.2.191"
 
 # Test-only crates (dev-dependencies). Versions from docs/engineering/testing.md where listed.
 assert_cmd = "2.2.2"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 insta = "1.49.0"
 proptest = "1.12.0"
 rstest = "0.28.0"

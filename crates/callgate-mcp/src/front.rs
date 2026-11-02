@@ -29,10 +29,24 @@ pub const HTTP_PATH: &str = "/mcp";
 /// Longest client name a [`CallContext`] keeps, in characters.
 const MAX_CLIENT_NAME_CHARS: usize = 128;
 
+/// Longest HTTP session id a [`Session`] keeps, in bytes; rmcp's are UUIDs.
+const MAX_SESSION_ID_BYTES: usize = 128;
+
+/// The MCP session a call came in, which scopes what callgate keeps for a
+/// client between calls, such as stored outputs (EXE-004).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Session {
+    /// The stdio connection: a `serve --stdio` process serves one client.
+    Stdio,
+    /// A 2025-11-25 Streamable HTTP session, by its `Mcp-Session-Id`.
+    Http(String),
+}
+
 /// What the front end knows about who sent a call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallContext {
     client: Option<String>,
+    session: Option<Session>,
 }
 
 impl CallContext {
@@ -59,6 +73,28 @@ impl CallContext {
     pub fn client(&self) -> Option<&str> {
         self.client.as_deref()
     }
+
+    /// A call that came in `session`.
+    pub fn with_session(mut self, session: Session) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// The session the call came in; `None` for a stateless 2026-07-28 HTTP
+    /// request, which has no session.
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
+    }
+}
+
+/// The session of a request that came in with `extensions`: the stdio
+/// connection when it did not come over HTTP, or the HTTP session it names.
+fn session_of(extensions: &rmcp::model::Extensions) -> Option<Session> {
+    let Some(parts) = extensions.get::<http::request::Parts>() else {
+        return Some(Session::Stdio);
+    };
+    let id = parts.headers.get("mcp-session-id")?.to_str().ok()?;
+    (!id.is_empty() && id.len() <= MAX_SESSION_ID_BYTES).then(|| Session::Http(id.to_owned()))
 }
 
 /// `error` as the model sees it: a tool result with `isError: true`, the
@@ -288,6 +324,9 @@ impl ServerHandler for FrontEnd {
         let mut from = CallContext::new();
         if let Some(info) = context.peer.peer_info() {
             from = from.with_client(&info.client_info.name);
+        }
+        if let Some(session) = session_of(&context.extensions) {
+            from = from.with_session(session);
         }
         self.surface.call_tool(request, &from).await.map(Into::into)
     }
@@ -580,6 +619,30 @@ mod tests {
         let front = FrontEnd::default();
         assert_eq!(front.get_info().server_info.name, "callgate");
         assert!(front.get_tool("github.get_issue").is_none());
+    }
+
+    #[test]
+    fn exe_004_a_call_knows_its_session() {
+        let mut extensions = rmcp::model::Extensions::new();
+        assert_eq!(session_of(&extensions), Some(Session::Stdio));
+        let request = |id: Option<&str>| {
+            let mut builder = http::Request::builder().uri("/mcp");
+            if let Some(id) = id {
+                builder = builder.header("Mcp-Session-Id", id);
+            }
+            builder.body(()).expect("request").into_parts().0
+        };
+        extensions.insert(request(Some("3f1c")));
+        assert_eq!(session_of(&extensions), Some(Session::Http("3f1c".into())));
+        for stateless in [None, Some(""), Some(&*"s".repeat(129))] {
+            extensions.insert(request(stateless));
+            assert_eq!(session_of(&extensions), None, "{stateless:?}");
+        }
+        assert_eq!(CallContext::new().session(), None);
+        assert_eq!(
+            CallContext::new().with_session(Session::Stdio).session(),
+            Some(&Session::Stdio)
+        );
     }
 
     /// A client's name is its own claim: it is bounded and loses control
