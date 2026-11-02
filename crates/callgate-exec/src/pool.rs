@@ -30,10 +30,10 @@ use crate::sandbox::{Sandbox, Worker};
 /// Runs a worker serves before it is replaced, by default (runtime.md).
 pub const MAX_RUNS: u32 = 50;
 
-/// Extra wall time over a run's `duration_ms` before the host kills the
-/// worker: the interpreter enforces the limit itself and reports it; this
-/// catches a worker that stopped answering.
-const WALL_GRACE: Duration = Duration::from_secs(2);
+/// How long past a run's wall-time deadline the host waits for the worker
+/// to report a script it stopped itself (the interpreter enforces the same
+/// limit on its own running time) before it kills the worker.
+const REPORT_GRACE: Duration = Duration::from_millis(250);
 
 /// The exit status a worker over its hard memory ceiling ends with
 /// (`monty_types::OOM_EXIT_CODE`).
@@ -422,17 +422,20 @@ impl Run<'_> {
             limits: request.limits,
             seed: request.seed,
         };
-        worker.channel.send(&start).await.map_err(Broken::from)?;
-        // The worker's own time: waiting on the host's tool calls does not
-        // count (runtime.md: wall time excludes waiting for approval).
-        let mut budget = Duration::from_millis(request.limits.duration_ms) + WALL_GRACE;
+        // Wall time counts everything, the tool calls included (EXE-003);
+        // only waiting for an approval will not (Phase 2 suspends the run).
+        let deadline = tokio::time::Instant::from_std(self.started)
+            + Duration::from_millis(request.limits.duration_ms);
+        let kill_at = deadline + REPORT_GRACE;
+        tokio::time::timeout_at(kill_at, worker.channel.send(&start))
+            .await
+            .map_err(|_| Broken::Timeout)?
+            .map_err(Broken::from)?;
         loop {
-            let waiting = Instant::now();
-            let message = tokio::time::timeout(budget, worker.channel.recv())
+            let message = tokio::time::timeout_at(kill_at, worker.channel.recv())
                 .await
                 .map_err(|_| Broken::Timeout)?
                 .map_err(Broken::from)?;
-            budget = budget.saturating_sub(waiting.elapsed());
             match message {
                 WorkerMessage::Log { stream, chunk } => {
                     if stream == Stream::Stdout {
@@ -458,12 +461,20 @@ impl Run<'_> {
                         )));
                     };
                     self.calls += 1;
-                    let outcome = host.call(seq, name, arguments, position).await;
+                    let outcome = tokio::time::timeout_at(
+                        deadline,
+                        host.call(seq, name, arguments, position),
+                    )
+                    .await
+                    .map_err(|_| Broken::Timeout)?;
                     let result = HostMessage::Result {
                         seq,
                         outcome: wire(outcome),
                     };
-                    worker.channel.send(&result).await.map_err(Broken::from)?;
+                    tokio::time::timeout_at(kill_at, worker.channel.send(&result))
+                        .await
+                        .map_err(|_| Broken::Timeout)?
+                        .map_err(Broken::from)?;
                 }
                 WorkerMessage::Done {
                     output,
@@ -711,6 +722,50 @@ mod tests {
             matches!(&outcome, RunOutcome::Done { value, .. } if *value == json!(2)),
             "{outcome:?}"
         );
+    }
+
+    /// Answers every call after 5 s.
+    struct SlowHost;
+
+    impl ToolHost for SlowHost {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            ToolOutcome::Result(Value::Null)
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn exe_002_wall_time_counts_the_time_in_tool_calls() {
+        let (pool, _root) = pool(1).await;
+        let limits = Limits {
+            duration_ms: 300,
+            ..DEFAULT_LIMITS
+        };
+        let request = RunRequest::new(
+            "run-1",
+            Language::Python,
+            "print(\"before\")\nrepo.list_issues(owner=\"a\")\nprint(\"after\")",
+        )
+        .tools(STUBS, names())
+        .limits(limits);
+        let started = Instant::now();
+        let outcome = pool.run(request, &SlowHost).await.expect("ran");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        match outcome {
+            RunOutcome::Failed {
+                kind: FailureKind::Limit,
+                partial_output,
+                ..
+            } => assert_eq!(partial_output, "before\n"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(pool.metrics().killed_limit, 1);
     }
 
     #[tokio::test]

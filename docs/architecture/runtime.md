@@ -117,6 +117,7 @@ The executor enforces wall time, memory, CPU and output size; the gate enforces 
 - Checkout target: p50 under 5 ms.
 - A worker is recycled after a configurable number of runs (default 50) and killed and replaced after any limit violation, crash or protocol error.
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
+- Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails as `limit`, with the stdout the worker had sent.
 
 ## Run lifecycle
 
