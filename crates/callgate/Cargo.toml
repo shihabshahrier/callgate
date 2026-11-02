@@ -23,6 +23,10 @@ callgate-mcp.workspace = true
 callgate-secrets.workspace = true
 # `callgate serve` in passthrough mode (EXP-003): every call goes through the
 # gate, is journaled, and refusals reach the model as DX-002 errors.
+# search_tools, get_tool and call_tool's normalized results (EXP-002).
+callgate-catalog.workspace = true
+# execute_code runs scripts in the Tier 0 worker pool (EXE-002).
+callgate-exec.workspace = true
 callgate-gate.workspace = true
 callgate-journal.workspace = true
 callgate-proto.workspace = true
@@ -37,6 +41,11 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+# A fake worker's frames, in a temporary directory (script.rs tests).
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 # The mock keychain for tests (#32); see callgate-secrets' `test-hooks`.

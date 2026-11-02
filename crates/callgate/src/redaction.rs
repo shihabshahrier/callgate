@@ -39,6 +39,9 @@ pub(crate) struct LoadedSecrets {
 struct Inner {
     secrets: BTreeMap<String, (SecretName, SecretString)>,
     redactor: Redactor,
+    /// Bumped whenever a value is added, so what was redacted with fewer
+    /// secrets can be redone.
+    generation: u64,
 }
 
 impl fmt::Debug for LoadedSecrets {
@@ -55,6 +58,7 @@ impl Default for LoadedSecrets {
             inner: Mutex::new(Inner {
                 secrets: BTreeMap::new(),
                 redactor: Redactor::new(Vec::new()),
+                generation: 0,
             }),
         }
     }
@@ -87,6 +91,13 @@ impl LoadedSecrets {
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
         inner.redactor = redactor;
+        inner.generation += 1;
+    }
+
+    /// Changes whenever a secret value joins the set: anything redacted
+    /// before must be redone.
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     /// The redactor for the secrets loaded now, or `None` while there are
@@ -94,6 +105,14 @@ impl LoadedSecrets {
     fn redactor(&self) -> Option<Redactor> {
         let inner = self.lock();
         (!inner.secrets.is_empty()).then(|| inner.redactor.clone())
+    }
+
+    /// `text` with every loaded secret redacted.
+    pub(crate) fn text(&self, text: &str) -> String {
+        match self.redactor() {
+            Some(redactor) => redactor.redact(text),
+            None => text.to_owned(),
+        }
     }
 
     /// `result` as the model may see it. A result that no longer parses
@@ -130,6 +149,12 @@ impl LoadedSecrets {
                 serde_json::from_value(walk(&redactor, &TOOL, &value)).ok()
             })
             .collect()
+    }
+}
+
+impl callgate_mcp::LineRedactor for LoadedSecrets {
+    fn redact_line(&self, line: &str) -> String {
+        self.text(line)
     }
 }
 
@@ -471,6 +496,35 @@ mod tests {
             listed[0].description.as_deref(),
             Some("Uses [REDACTED:echo-token].")
         );
+    }
+
+    /// The generation moves when a new value joins the set, and only then,
+    /// so a catalog built before is rebuilt with it.
+    #[tokio::test]
+    async fn crd_003_a_new_secret_value_moves_the_generation() {
+        let loaded = Arc::new(LoadedSecrets::default());
+        let store = Recording::new(
+            Arc::new(EnvStore::from_vars([
+                (
+                    "CALLGATE_SECRET_ONE".to_owned(),
+                    "tok-CANARY-1111".to_owned(),
+                ),
+                (
+                    "CALLGATE_SECRET_TWO".to_owned(),
+                    "tok-CANARY-2222".to_owned(),
+                ),
+            ])),
+            loaded.clone(),
+        );
+        assert_eq!(loaded.generation(), 0);
+        let one = SecretName::parse("one").expect("name");
+        store.get(&one, None).await.expect("one");
+        assert_eq!(loaded.generation(), 1);
+        store.get(&one, None).await.expect("one again");
+        assert_eq!(loaded.generation(), 1, "the same value again");
+        let two = SecretName::parse("two").expect("name");
+        store.get(&two, None).await.expect("two");
+        assert_eq!(loaded.generation(), 2);
     }
 
     /// Loaded secrets holding `value` as `echo-token`.

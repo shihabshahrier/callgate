@@ -32,6 +32,10 @@ sha2.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
+# `callgate serve`'s logs on stderr (#103): the start line, and the
+# subscriber every crate's lines go through.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
@@ -42,6 +46,8 @@ callgate-testkit = { path = "../callgate-testkit" }
 # #32). Only test builds get it: a release build has no dev-dependencies.
 callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
+# EXP-002: the meta-tools' schemas are valid JSON Schema.
+jsonschema.workspace = true
 # EXP-003's decision records, read from the journal `callgate serve` wrote.
 callgate-journal.workspace = true
 sqlx.workspace = true
