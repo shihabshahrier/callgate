@@ -1,0 +1,160 @@
+//! Entry points for the G7 benchmarks in `benches/` (#119), behind the
+//! `bench` feature: not callgate's API, with no stability promise, and not
+//! in any build without the feature.
+//!
+//! - [`Bench::call`] times `Calls::call` for one allowed call: the call
+//!   record, the gate, the permit, the dispatcher's own work and the result
+//!   record. The run it belongs to is started and finished outside the
+//!   timing.
+//! - [`Bench::passthrough`] and [`Bench::execute_code`] go through the real
+//!   surfaces, as a client's `tools/call` does, so their difference is what
+//!   a script adds to the same call (Tier 0 latency).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use callgate_journal::RunEnd;
+use callgate_mcp::{CallContext, Surface};
+use callgate_policy::Caller;
+use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
+use serde_json::{Map, Value};
+
+use crate::calls::{CallEnd, Calls, Dispatch};
+use crate::code::CodeMode;
+use crate::config::Loaded;
+use crate::passthrough::Passthrough;
+use crate::script::{ScriptLimits, Scripts};
+use crate::serve::{Parts, Redaction, open};
+
+/// The calls of a loaded config, as `serve` makes them, without a front end.
+pub struct Bench {
+    calls: Arc<Calls>,
+    parts: Parts,
+    passthrough: Passthrough,
+    code: CodeMode,
+}
+
+impl std::fmt::Debug for Bench {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bench").finish_non_exhaustive()
+    }
+}
+
+impl Bench {
+    /// Opens `loaded` as `serve` does (journal, dispatcher, gate); scripts
+    /// run in one `worker` process.
+    pub async fn open(loaded: Loaded, worker: PathBuf) -> Result<Self, String> {
+        let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
+        let (calls, parts) = open(loaded, Redaction::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            passthrough: Passthrough::new(calls.clone()),
+            code: CodeMode::new(calls.clone(), Arc::new(Scripts::new(worker, 1, limits))),
+            calls,
+            parts,
+        })
+    }
+
+    /// `server`'s tool `tool`, listing the server when needed.
+    pub async fn tool(&self, server: &str, tool: &str) -> Result<Tool, String> {
+        self.calls
+            .lookup(server, tool)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("`{server}` offers no tool `{tool}`"))
+    }
+
+    /// One allowed call to `server`'s `tool` through `Calls::call`, in a
+    /// run of its own, and how long `Calls::call` took. A call that is not
+    /// answered, or answered with an error, is an `Err`.
+    pub async fn call(
+        &self,
+        server: &str,
+        tool: &Tool,
+        arguments: Value,
+    ) -> Result<Duration, String> {
+        let run_id = self.calls.start("direct", &CallContext::new()).await;
+        let name = format!("{server}.{}", tool.name);
+        let dispatch = Dispatch {
+            run_id: &run_id,
+            seq: 1,
+            name: &name,
+            server,
+            tool,
+            caller: Caller::Direct,
+        };
+        let begun = Instant::now();
+        let end = self.calls.call(dispatch, arguments).await;
+        let took = begun.elapsed();
+        let (answer, end) = match end {
+            CallEnd::Answered(result) => (result, RunEnd::Done),
+            CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
+            CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
+            CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
+        };
+        self.calls.finish(&run_id, end, &answer).await;
+        answered(&name, &answer)?;
+        Ok(took)
+    }
+
+    /// The call to `server`'s `tool` as a passthrough client makes it
+    /// (`server__tool`), from the request to the answer.
+    pub async fn passthrough(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<(), String> {
+        let name = format!("{server}__{tool}");
+        let answer = call_tool(&self.passthrough, &name, arguments).await?;
+        answered(&name, &answer)
+    }
+
+    /// `code` through `execute_code`, as a code-mode client runs it.
+    pub async fn execute_code(&self, code: &str) -> Result<(), String> {
+        let mut arguments = Map::new();
+        arguments.insert("code".into(), Value::String(code.to_owned()));
+        let answer = call_tool(&self.code, "execute_code", Value::Object(arguments)).await?;
+        answered("execute_code", &answer)
+    }
+
+    /// Stops the downstream servers and waits for the journal.
+    pub async fn close(self) -> Result<(), String> {
+        self.parts.dispatcher.shutdown().await;
+        self.parts
+            .journal
+            .flush()
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+async fn call_tool(
+    surface: &dyn Surface,
+    name: &str,
+    arguments: Value,
+) -> Result<CallToolResult, String> {
+    let Value::Object(arguments) = arguments else {
+        return Err("arguments must be an object".into());
+    };
+    let request = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
+    surface
+        .call_tool(request, &CallContext::new())
+        .await
+        .map_err(|error| error.message.to_string())
+}
+
+/// `Ok` for an answer that is not an error.
+fn answered(name: &str, answer: &CallToolResult) -> Result<(), String> {
+    if answer.is_error == Some(true) {
+        let text: Vec<&str> = answer
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|t| t.text.as_str()))
+            .collect();
+        return Err(format!("`{name}` failed: {}", text.join("\n")));
+    }
+    Ok(())
+}

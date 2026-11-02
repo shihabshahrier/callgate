@@ -57,10 +57,22 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 ### invalid_arguments
 
-A meta-tool's arguments do not match its input schema: an unknown key, a wrong type, a missing required argument or a value out of range.
+A call's arguments do not match its tool's input schema, or a meta-tool's arguments do not match its own: an unknown key, a wrong type, a missing required argument or a value out of range. For a tool, the message names the JSON pointer of the first problem and quotes at most 100 characters of the value (interface.md, "Arguments"); the call was not made.
 
 ```text
 invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
+```
+
+```text
+invalid_arguments: `svc__find` was not called: its arguments do not match its input schema at `/count`. The value is not of type "integer" (the value: "3"). Fix the arguments to match the tool's schema (`get_tool` shows it) and call it again.
+```
+
+### tool_schema_invalid
+
+The tool's input schema does not compile (an unknown type, a remote `$ref`, a pattern too large), so callgate cannot check a call's arguments and makes no call to the tool. It never skips the check.
+
+```text
+tool_schema_invalid: `svc__broken` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "not-a-type" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
 ```
 
 ### unknown_tool
