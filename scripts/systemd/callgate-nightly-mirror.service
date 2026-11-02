@@ -1,0 +1,20 @@
+# Updates the box's read-only mirror of callgate, /srv/git/callgate.git, before
+# each nightly run (#86). It runs as ubuntu with ubuntu's own git login; the run
+# side (ghrunner) can read the mirror but not write it, and has no login.
+[Unit]
+Description=callgate nightly: fetch main into the box's mirror
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+Environment=HOME=/home/ubuntu
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/git -C /srv/git/callgate.git fetch --quiet --prune origin +refs/heads/main:refs/heads/main
+TimeoutStartSec=5min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/git/callgate.git

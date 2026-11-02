@@ -290,6 +290,21 @@ pub fn check(root: &Path) -> ExitCode {
                 "callgate-cli",
             ]));
             let binary = root.join("target/release").join(platform.exe);
+            // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
+            // in builds with the `test-hooks` feature, which a release never has.
+            let hooks = fs::read(&binary).map(|bytes| has_test_hooks(&bytes));
+            match &hooks {
+                Ok(true) => eprintln!(
+                    "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
+                    binary.display()
+                ),
+                Err(error) => eprintln!("  cannot read {}: {error}", binary.display()),
+                Ok(false) => {}
+            }
+            step(
+                "release binary has no test hooks (no `CALLGATE_TEST_` string)",
+                built && matches!(hooks, Ok(false)),
+            );
             let out = scratch.join("npm").join(platform.name);
             let packed = built
                 && write_platform_package(platform, &binary, &out).is_ok()
@@ -413,9 +428,27 @@ fn run(command: &mut Command) -> bool {
     }
 }
 
+/// The prefix of every test hook's variable name (#32).
+const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
+
+/// Whether a binary has a test hook compiled in.
+fn has_test_hooks(binary: &[u8]) -> bool {
+    binary
+        .windows(TEST_HOOK_MARKER.len())
+        .any(|window| window == TEST_HOOK_MARKER)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crd_001_a_binary_with_a_test_hook_is_caught() {
+        assert!(has_test_hooks(b"\0\x7fELF..CALLGATE_TEST_KEYCHAIN\0mock"));
+        assert!(!has_test_hooks(
+            b"\0\x7fELF..CALLGATE_SECRET_GITHUB\0CALLGATE_TES"
+        ));
+    }
 
     fn root_manifest() -> Value {
         let text = include_str!("../../packaging/npm/callgate/package.json");

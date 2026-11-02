@@ -1,0 +1,626 @@
+//! The dispatcher: the only path from callgate to a downstream server
+//! (data.md, "Dispatcher"; overview.md, "The central invariant").
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use callgate_gate::{Call, Permit, args_hash};
+use callgate_secrets::{SecretName, SecretStore};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams, Tool,
+};
+use rmcp::service::ServiceError;
+use serde_json::Value;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::connection::SECRET_PREFIX;
+use crate::connection::{Health, Server};
+use crate::error::{DispatchError, service_error, timed_out};
+use crate::server::{ServerConfig, Transport, is_server_name};
+
+/// How often started stdio servers are health-checked, unless
+/// [`Dispatcher::with_health_interval`] says otherwise.
+const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+/// The shortest health-check interval, so a check loop never spins.
+const MIN_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
+/// Most `tools/list` pages read from one server; a server that keeps
+/// returning a cursor is cut off instead of read for ever.
+const MAX_TOOL_PAGES: usize = 100;
+
+/// Sends permitted tool calls to downstream servers, and lists their tools.
+///
+/// Servers start on first use: a stdio server's process is spawned, an HTTP
+/// server's connection opened, and the protocol generation found by probing
+/// with `server/discover` and falling back to a 2025-era `initialize`
+/// session. A connection that has closed is replaced on its next use; a stdio
+/// server that keeps exiting soon after it starts is held back for a while
+/// instead. Each server has its own request timeout and concurrency limit,
+/// and started stdio servers are health-checked in the background.
+pub struct Dispatcher {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    /// Where `secret:<name>` references in server settings are resolved.
+    secrets: std::sync::RwLock<Option<Arc<dyn SecretStore>>>,
+    servers: HashMap<String, Server>,
+    health_interval_ms: AtomicU64,
+    health_checks_started: AtomicBool,
+}
+
+impl fmt::Debug for Dispatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<&str> = self.inner.servers.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        f.debug_struct("Dispatcher")
+            .field("servers", &names)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Dispatcher {
+    /// A dispatcher for `servers`. Starts nothing. Refuses (`invalid_config`)
+    /// a server name that is not letters, digits, `_` and `-`, a name used
+    /// twice, an HTTP URL that is not `http://` or `https://`, an empty
+    /// command, `args` or `env` on an HTTP server, `auth` on a stdio one, an
+    /// `auth` that is not `secret:<name>`, `auth` over `http://` to a host
+    /// that is not loopback (the token would travel in cleartext), a
+    /// `secret:` reference whose name is not a valid secret name, a zero
+    /// timeout, and a concurrency of zero.
+    pub fn new(servers: Vec<ServerConfig>) -> Result<Self, DispatchError> {
+        let mut map = HashMap::with_capacity(servers.len());
+        for config in servers {
+            validate(&config)?;
+            if map.contains_key(&config.name) {
+                return Err(invalid_config(&config.name, "two servers have this name"));
+            }
+            map.insert(config.name.clone(), Server::new(config));
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                servers: map,
+                health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
+                health_checks_started: AtomicBool::new(false),
+                secrets: std::sync::RwLock::new(None),
+            }),
+        })
+    }
+
+    /// The store that resolves `secret:<name>` references in servers' `env`
+    /// and `auth` (CRD-001), when a server starts. Without one, a server with
+    /// such a reference fails to start.
+    pub fn with_secrets(self, store: Arc<dyn SecretStore>) -> Self {
+        *self
+            .inner
+            .secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        self
+    }
+
+    /// How often started stdio servers are health-checked (default 30 s, at
+    /// least 10 ms). A server that does not answer is stopped, and the next
+    /// request starts it again.
+    pub fn with_health_interval(self, interval: Duration) -> Self {
+        let interval = interval.max(MIN_HEALTH_INTERVAL);
+        self.inner
+            .health_interval_ms
+            .store(millis(interval), Ordering::Relaxed);
+        self
+    }
+
+    /// Every tool `server` offers, following pagination. Listing is not a
+    /// tool call, so it needs no permit. Each page is one request, bounded by
+    /// the server's timeout.
+    pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
+        let server = self.server(server)?;
+        let lease = self.lease(server).await?;
+        let mut tools = Vec::new();
+        let mut cursor = None;
+        for _ in 0..MAX_TOOL_PAGES {
+            let params = cursor
+                .take()
+                .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let page = request(server, lease.peer.list_tools(params)).await?;
+            tools.extend(page.tools);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(tools),
+            }
+        }
+        Err(DispatchError::new(
+            "protocol_error",
+            Some(server.name()),
+            format!("the tool list goes on past {MAX_TOOL_PAGES} pages"),
+        ))
+    }
+
+    /// Sends `call` (`<server>.<tool>`) downstream. The permit is consumed:
+    /// one permit, one call. A call for another tool than the permit's
+    /// (`tool_mismatch`), or with other arguments (`args_mismatch`), is
+    /// refused before anything leaves the process. A tool that reports an error (`isError: true`)
+    /// is an `Ok` result. A call whose server dies under it fails
+    /// (`server_unavailable`) and is not sent again: its outcome is unknown.
+    pub async fn call(&self, permit: Permit, call: Call) -> Result<CallToolResult, DispatchError> {
+        // data.md, "Dispatcher", step 1: the call must be the permitted one,
+        // the same tool (#30) with the same arguments.
+        let server = call.tool().split_once('.').map(|(server, _)| server);
+        if permit.tool() != call.tool() {
+            return Err(DispatchError::new(
+                "tool_mismatch",
+                server,
+                format!(
+                    "the permit was issued for `{}`, not for `{}`",
+                    permit.tool(),
+                    call.tool()
+                ),
+            ));
+        }
+        if args_hash(call.args()) != *permit.args_hash() {
+            return Err(DispatchError::new(
+                "args_mismatch",
+                server,
+                format!(
+                    "the arguments of `{}` are not the ones its permit was issued for",
+                    call.tool()
+                ),
+            ));
+        }
+        let (server_name, tool) = split_tool(call.tool())?;
+        let server = self.server(server_name)?;
+        let arguments = match call.args() {
+            Value::Object(arguments) => Some(arguments.clone()),
+            Value::Null => None,
+            other => {
+                return Err(DispatchError::new(
+                    "invalid_arguments",
+                    Some(server_name),
+                    format!(
+                        "the arguments of `{}` must be a JSON object, not {}",
+                        call.tool(),
+                        json_kind(other)
+                    ),
+                ));
+            }
+        };
+
+        let lease = self.lease(server).await?;
+        let mut params = CallToolRequestParams::new(tool.to_owned());
+        if let Some(arguments) = arguments {
+            params = params.with_arguments(arguments);
+        }
+        // Dropping the request on a timeout sends `notifications/cancelled`.
+        match request(server, lease.peer.call_tool_once(params)).await? {
+            CallToolResponse::Complete(result) => Ok(result),
+            CallToolResponse::InputRequired(_) => Err(unsupported_response(
+                server_name,
+                "the server asked for input during the call",
+            )),
+            CallToolResponse::Task(_) => Err(unsupported_response(
+                server_name,
+                "the server answered with a task to poll",
+            )),
+            _ => Err(unsupported_response(
+                server_name,
+                "the server answered with a response kind callgate does not know",
+            )),
+        }
+    }
+
+    /// Checks `server` now: `ping` on a 2025-era connection, `server/discover`
+    /// on a 2026-07-28 one, bounded by the server's timeout. A server that
+    /// does not answer is stopped, and the next request starts it again. A
+    /// server that was never started is reported as such, and not started.
+    pub async fn health(&self, server: &str) -> Result<Health, DispatchError> {
+        Ok(self.server(server)?.health().await)
+    }
+
+    /// Stops every started server: closes connections and ends stdio
+    /// processes (killed if they do not exit after their stdin closes).
+    pub async fn shutdown(&self) {
+        let mut stopping = JoinSet::new();
+        for server in self.inner.servers.values() {
+            if let Some(client) = server.take_for_shutdown().await {
+                stopping.spawn(client.cancel());
+            }
+        }
+        while stopping.join_next().await.is_some() {}
+    }
+
+    fn server(&self, name: &str) -> Result<&Server, DispatchError> {
+        self.inner.servers.get(name).ok_or_else(|| {
+            DispatchError::new("unknown_server", Some(name), "no server has this name")
+        })
+    }
+
+    async fn lease<'s>(
+        &self,
+        server: &'s Server,
+    ) -> Result<crate::connection::Lease<'s>, DispatchError> {
+        let secrets = self
+            .inner
+            .secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let lease = server.lease(secrets.as_deref()).await?;
+        self.start_health_checks();
+        Ok(lease)
+    }
+
+    /// Starts the background health checks, once, when the first server
+    /// starts (inside the runtime; `new` may run outside one).
+    fn start_health_checks(&self) {
+        if self
+            .inner
+            .health_checks_started
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+    }
+}
+
+/// Every interval, checks each running stdio server, until the dispatcher
+/// is dropped.
+async fn health_checks(inner: Weak<Inner>) {
+    loop {
+        let Some(interval) = inner
+            .upgrade()
+            .map(|inner| Duration::from_millis(inner.health_interval_ms.load(Ordering::Relaxed)))
+        else {
+            return;
+        };
+        tokio::time::sleep(interval).await;
+        let Some(dispatcher) = inner.upgrade() else {
+            return;
+        };
+        // In parallel, so one hung server does not delay the others' checks.
+        let mut checks = JoinSet::new();
+        for (name, server) in &dispatcher.servers {
+            if server.is_stdio() && server.is_running().await {
+                let dispatcher = Arc::clone(&dispatcher);
+                let name = name.clone();
+                checks.spawn(async move {
+                    if let Some(server) = dispatcher.servers.get(&name) {
+                        server.health().await;
+                    }
+                });
+            }
+        }
+        drop(dispatcher);
+        while checks.join_next().await.is_some() {}
+    }
+}
+
+/// One request to `server`, bounded by its timeout.
+async fn request<T>(
+    server: &Server,
+    request: impl Future<Output = Result<T, ServiceError>>,
+) -> Result<T, DispatchError> {
+    match tokio::time::timeout(server.timeout(), request).await {
+        Ok(result) => result.map_err(|error| service_error(server.name(), error)),
+        Err(_) => Err(timed_out(server.name(), server.timeout())),
+    }
+}
+
+fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
+    let name = config.name.as_str();
+    if !is_server_name(name) {
+        return Err(invalid_config(
+            name,
+            "a server name uses letters, digits, `_` and `-`",
+        ));
+    }
+    if let Some(setting) = config.misplaced_setting {
+        let applies = if setting == "auth" {
+            "HTTP servers, and this is a stdio server (give it the secret through `env`)"
+        } else {
+            "stdio servers, and this is an HTTP server"
+        };
+        return Err(invalid_config(
+            name,
+            format!("`{setting}` applies to {applies}"),
+        ));
+    }
+    let references = match &config.transport {
+        Transport::Stdio { env, .. } => env
+            .iter()
+            .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
+            .collect::<Vec<_>>(),
+        Transport::Http { url, auth } => {
+            if let Some(auth) = auth
+                && !auth.starts_with(SECRET_PREFIX)
+            {
+                return Err(invalid_config(
+                    name,
+                    "`auth` takes `secret:<name>` (a bearer token from the secret store); \
+                     OAuth arrives with CRD-004",
+                ));
+            }
+            if auth.is_some() && cleartext_to_another_host(url) {
+                return Err(invalid_config(
+                    name,
+                    "`auth` sends a bearer token; use `https://`, or `http://` only to a \
+                     loopback address",
+                ));
+            }
+            auth.iter()
+                .filter_map(|a| a.strip_prefix(SECRET_PREFIX))
+                .collect()
+        }
+    };
+    for reference in references {
+        if let Err(error) = SecretName::parse(reference) {
+            return Err(invalid_config(
+                name,
+                format!("`secret:{reference}`: {error}"),
+            ));
+        }
+    }
+    if config.timeout.is_zero() {
+        return Err(invalid_config(name, "the timeout is zero"));
+    }
+    if !(1..=Semaphore::MAX_PERMITS).contains(&config.concurrency) {
+        return Err(invalid_config(
+            name,
+            format!(
+                "the concurrency is {}; it must be at least 1",
+                config.concurrency
+            ),
+        ));
+    }
+    match &config.transport {
+        Transport::Stdio { command, .. } if command.as_os_str().is_empty() => {
+            Err(invalid_config(name, "the command is empty"))
+        }
+        Transport::Http { url, .. }
+            if !(url.starts_with("http://") || url.starts_with("https://")) =>
+        {
+            Err(invalid_config(
+                name,
+                format!("`{url}` is not an `http://` or `https://` URL"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether `url` is `http://` to a host other than `localhost`, 127.0.0.0/8
+/// or `::1`: anything sent there crosses the network unencrypted.
+fn cleartext_to_another_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    !loopback
+}
+
+/// `<server>.<tool>`, split at the first `.` (server names have none).
+fn split_tool(tool: &str) -> Result<(&str, &str), DispatchError> {
+    match tool.split_once('.') {
+        Some((server, name)) if !server.is_empty() && !name.is_empty() => Ok((server, name)),
+        _ => Err(DispatchError::new(
+            "unknown_server",
+            None,
+            format!("`{tool}` names no server: tools are called as `<server>.<tool>`"),
+        )),
+    }
+}
+
+fn invalid_config(server: &str, message: impl Into<String>) -> DispatchError {
+    DispatchError::new("invalid_config", Some(server), message)
+}
+
+/// A response callgate cannot pass on yet: input requests and tasks reach
+/// the client with the MCP front end's passthrough (EXP-003).
+fn unsupported_response(server: &str, what: &str) -> DispatchError {
+    DispatchError::new(
+        "unsupported_response",
+        Some(server),
+        format!("{what}, which callgate does not pass through yet"),
+    )
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_secrets::EnvStore;
+    use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
+    use serde_json::json;
+
+    use super::*;
+
+    const TOKEN: &str = "ghp-CANARY-spawn-0123";
+
+    fn store() -> Arc<dyn SecretStore> {
+        Arc::new(EnvStore::from_vars([(
+            "CALLGATE_SECRET_GITHUB_READONLY".to_owned(),
+            TOKEN.to_owned(),
+        )]))
+    }
+
+    /// A stdio mock that records the digests of `vars` when it starts.
+    fn recording(vars: &[&str]) -> StdioMock {
+        let scenario =
+            Scenario::from_json(&json!({"name": "github", "record_env": vars}).to_string())
+                .expect("a valid scenario");
+        StdioMock::new(&scenario)
+    }
+
+    /// #16: `secret:` in `env` is resolved from the store when the process
+    /// starts; the process gets the value, the config and errors never do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_secret_references_in_env_are_resolved_at_spawn() {
+        let mock = recording(&["GITHUB_TOKEN", "PLAIN"]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("GITHUB_TOKEN", "secret:github-readonly")
+            .env("PLAIN", "not-a-secret");
+        assert!(!format!("{config:?}").contains("CANARY"));
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        dispatcher.list_tools("github").await.expect("started");
+        dispatcher.shutdown().await;
+
+        let start = mock
+            .requests()
+            .into_iter()
+            .find(|r| r.method == START_METHOD)
+            .expect("the start record");
+        let env = &start.params.expect("params")["env"];
+        assert_eq!(env["GITHUB_TOKEN"], json!(env_digest(TOKEN)));
+        assert_eq!(env["PLAIN"], json!(env_digest("not-a-secret")));
+        assert!(!format!("{dispatcher:?}").contains("CANARY"));
+    }
+
+    /// #16: a missing secret fails the connection, naming the secret and the
+    /// backend, never a value; the process is not started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_a_missing_secret_fails_the_connection_naming_it() {
+        let mock = recording(&[]);
+        let config = ServerConfig::stdio("github", mock.program())
+            .args(mock.args())
+            .env("LINEAR_TOKEN", "secret:linear-token");
+        let dispatcher = Dispatcher::new(vec![config])
+            .expect("valid")
+            .with_secrets(store());
+
+        let error = dispatcher.list_tools("github").await.expect_err("missing");
+        let text = error.to_string();
+
+        assert_eq!(error.code(), "secret_missing");
+        assert_eq!(error.server(), Some("github"));
+        for needle in ["linear-token", "env", "CALLGATE_SECRET_LINEAR_TOKEN"] {
+            assert!(text.contains(needle), "names {needle}: {text}");
+        }
+        assert!(!text.contains("CANARY"), "{text}");
+        assert!(mock.pids().is_empty(), "started without its secret");
+
+        let without_store = Dispatcher::new(vec![
+            ServerConfig::stdio("github", mock.program()).env("T", "secret:github-readonly"),
+        ])
+        .expect("valid");
+        let error = without_store
+            .list_tools("github")
+            .await
+            .expect_err("no store");
+        assert_eq!(error.code(), "secret_missing");
+        assert!(error.to_string().contains("github-readonly"), "{error}");
+    }
+
+    #[test]
+    fn con_001_secret_references_and_auth_are_checked_at_new() {
+        let refused = |config: ServerConfig| {
+            Dispatcher::new(vec![config])
+                .expect_err("refused")
+                .to_string()
+        };
+        let bad_name = refused(ServerConfig::stdio("s", "x").env("T", "secret:GitHub"));
+        assert!(bad_name.contains("a-z0-9"), "{bad_name}");
+        let literal_auth =
+            refused(ServerConfig::http("h", "https://h.example/mcp").auth("ghp-literal"));
+        assert!(literal_auth.contains("secret:<name>"), "{literal_auth}");
+        let stdio_auth = refused(ServerConfig::stdio("s", "x").auth("secret:a-b"));
+        assert!(
+            stdio_auth.contains("`auth` applies to HTTP servers"),
+            "{stdio_auth}"
+        );
+        Dispatcher::new(vec![
+            ServerConfig::http("h", "https://h.example/mcp").auth("secret:shop-token"),
+        ])
+        .expect("an auth reference is valid");
+    }
+
+    /// #16 review: a bearer token never travels in cleartext.
+    #[test]
+    fn con_001_auth_needs_https_except_to_a_loopback_address() {
+        for url in [
+            "http://shop.example.com/mcp",
+            "http://10.0.0.5/mcp",
+            "http://user@shop.example.com:8080/mcp",
+            "http://127.0.0.1.example.com/mcp",
+        ] {
+            let error = Dispatcher::new(vec![
+                ServerConfig::http("shop", url).auth("secret:shop-token"),
+            ])
+            .expect_err(url)
+            .to_string();
+            assert!(error.contains("use `https://`"), "{url}: {error}");
+            assert!(
+                !error.contains("example"),
+                "the message repeats the URL: {error}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:8080/mcp",
+            "http://127.9.9.9/mcp",
+            "http://[::1]:8080/mcp",
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST/mcp",
+            "https://shop.example.com/mcp",
+        ] {
+            Dispatcher::new(vec![
+                ServerConfig::http("shop", url).auth("secret:shop-token"),
+            ])
+            .unwrap_or_else(|error| panic!("{url}: {error}"));
+        }
+        // Without a token there is nothing to protect.
+        Dispatcher::new(vec![ServerConfig::http(
+            "shop",
+            "http://shop.example.com/mcp",
+        )])
+        .expect("plain http without auth");
+    }
+
+    /// #16: an HTTP server's `auth` reference becomes its bearer token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn con_001_an_auth_reference_is_sent_as_the_bearer_token() {
+        let server = callgate_testkit::MockServer::builder("shop").build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher = Dispatcher::new(vec![
+            ServerConfig::http("shop", http.url()).auth("secret:github-readonly"),
+        ])
+        .expect("valid")
+        .with_secrets(store());
+
+        dispatcher.list_tools("shop").await.expect("listed");
+
+        let requests = server.recorder().requests();
+        let authorization = requests
+            .iter()
+            .find_map(|r| r.headers.get("authorization"))
+            .expect("an Authorization header");
+        assert_eq!(authorization, &format!("Bearer {TOKEN}"));
+    }
+}
