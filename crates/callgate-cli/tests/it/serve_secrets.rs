@@ -154,6 +154,10 @@ async fn call(client: &Client, tool: &'static str) -> CallToolResult {
 async fn stop(mut child: Child, client: Client) -> String {
     drop(client);
     let mut stderr = child.stderr.take().expect("stderr");
+    // With its stdin closed, `serve` shuts down and flushes the journal,
+    // whose result records are written after the answer (data.md); a kill
+    // right away could lose them. Kill it only if it does not exit in time.
+    let _ = tokio::time::timeout(LIMIT, child.wait()).await;
     let _ = child.start_kill();
     let mut text = String::new();
     let _ = tokio::time::timeout(LIMIT, stderr.read_to_string(&mut text)).await;
