@@ -1,5 +1,0 @@
----
-source: crates/callgate-cli/tests/it/check.rs
-expression: result.stderr
----
-callgate.toml:5:13: error: `headers` in [server.shop] cannot set `MCP-Protocol-Version`: callgate or the MCP transport sets it

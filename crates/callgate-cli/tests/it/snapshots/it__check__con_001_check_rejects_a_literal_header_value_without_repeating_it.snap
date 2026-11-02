@@ -1,6 +1,0 @@
----
-source: crates/callgate-cli/tests/it/check.rs
-expression: result.stderr
----
-callgate.toml:5:27: error: `headers.X-Api-Key` in [server.shop] must be `secret:<name>`
-  hint: headers carry credentials, so the value lives in the secret store: `callgate secrets set <name>`, then `secret:<name>`
