@@ -16,10 +16,11 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
-    # Monty 1.4 (the worker, EXE-002) encodes snapshots with postcard 1.1, whose
-    # heapless 0.7 uses atomic-polyfill; its author archived it, and no
-    # vulnerability is reported. Needs the architect's approval (#104).
-    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (Monty 1.4, the worker)" },
+    # monty 1.4 (callgate-worker, EXE-002) encodes snapshots with postcard 1.1,
+    # whose heapless 0.7 uses atomic-polyfill; its author archived it, and no
+    # vulnerability is reported. Remove when postcard moves to heapless 0.8 or
+    # monty drops postcard. Needs the architect's approval (#104).
+    { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (monty 1.4, the worker)" },
 ]
 
 [licenses]
@@ -45,12 +46,14 @@ allow = [
     # foldhash (hashbrown's default hasher, via sqlx-core 0.9) is Zlib, a permissive
     # OSI license. Needs the architect's approval (JRN-001, #58).
     "Zlib",
-    # Monty (the Tier 0 interpreter in the worker, EXE-002, ADR-006): minicbor and
-    # minicbor-serde (its snapshot format) are BlueOak-1.0.0, and unicode_names2
-    # (via Monty and the ruff parser it uses) is "(MIT OR Apache-2.0) AND
-    # Unicode-DFS-2016". Both are permissive OSI licenses. Needs the architect's
-    # approval (EXE-002, #104).
+    # minicbor and minicbor-serde, via monty 1.4 (callgate-worker, EXE-002; its
+    # session snapshots), are BlueOak-1.0.0: permissive and OSI approved.
+    # Approved by the architect on #27.
     "BlueOak-1.0.0",
+    # unicode_names2 1.3, via monty 1.4 and via ruff_python_parser 0.0.14 in
+    # ruff_python_codegen (monty's parser), is "(MIT OR Apache-2.0) AND
+    # Unicode-DFS-2016"; the Unicode data license is permissive and OSI approved.
+    # Approved by the architect on #27.
     "Unicode-DFS-2016",
 ]
 confidence-threshold = 0.93
@@ -82,18 +85,19 @@ skip = [
     { crate = "r-efi@5", reason = "via getrandom 0.3 in ahash 0.8 (jsonschema)" },
     { crate = "bit-set@0.8", reason = "fancy-regex 0.19 (jsonschema) uses bit-set 0.8; antlr4rust (cel) uses 0.11" },
     { crate = "bit-vec@0.8", reason = "via bit-set 0.8 in fancy-regex 0.19 (jsonschema)" },
-    # Monty 1.4 (the worker, EXE-002) and the ruff 0.0.14 crates it parses with
-    # pin older releases than the rest of the tree.
-    { crate = "itertools@0.14", reason = "monty 1.4 uses itertools 0.14; ruff_python_* 0.0.14 use 0.15" },
-    { crate = "fancy-regex@0.17", reason = "monty 1.4 uses fancy-regex 0.17; jsonschema 0.60 uses 0.19" },
-    { crate = "strum@0.27", reason = "monty 1.4 uses strum 0.27; jsonschema 0.60 uses 0.28" },
-    { crate = "strum_macros@0.27", reason = "via strum 0.27 in monty 1.4" },
-    { crate = "phf@0.11", reason = "unicode_names2 1.3 (monty, the ruff parser) uses phf 0.11; strum 0.27 uses 0.12" },
-    { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 1.3" },
-    { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 1.3" },
-    { crate = "rand@0.8", reason = "unicode_names2's build script (phf_codegen 0.11) uses rand 0.8; proptest (dev only) uses 0.10" },
-    { crate = "rand_core@0.6", reason = "via rand 0.8 in unicode_names2's build script" },
-    { crate = "getrandom@0.2", reason = "via rand_core 0.6 in unicode_names2's build script" },
+    # monty 1.4 (callgate-worker, EXE-002) and the ruff 0.0.14 crates it parses
+    # with pin older releases than the rest of the tree (approved on #27). Each
+    # entry says when to remove it.
+    { crate = "itertools@0.14", reason = "monty 1.4 uses itertools 0.14, ruff_python_* 0.0.14 use 0.15; remove when monty moves to 0.15" },
+    { crate = "fancy-regex@0.17", reason = "monty 1.4 uses fancy-regex 0.17, jsonschema 0.60 uses 0.19; remove when monty moves to 0.19" },
+    { crate = "strum@0.27", reason = "monty 1.4 (and monty-types, speedate) use strum 0.27, jsonschema 0.60 uses 0.28; remove when monty moves to 0.28" },
+    { crate = "strum_macros@0.27", reason = "via strum 0.27 in monty 1.4; remove with strum@0.27" },
+    { crate = "phf@0.11", reason = "unicode_names2 1.3 (monty, ruff_python_parser) uses phf 0.11, strum 0.27 uses 0.12; remove when unicode_names2 moves to phf 0.12 or later" },
+    { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 1.3; remove with phf@0.11" },
+    { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 1.3; remove with phf@0.11" },
+    { crate = "rand@0.8", reason = "unicode_names2 1.3's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
+    { crate = "rand_core@0.6", reason = "via rand 0.8 in unicode_names2's build script; remove with phf@0.11" },
+    { crate = "getrandom@0.2", reason = "via rand_core 0.6 in unicode_names2's build script; remove with phf@0.11" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
