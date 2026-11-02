@@ -81,7 +81,10 @@ const RESERVED_HEADERS: &[&str] = &[
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
-const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
+const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+/// `output_store_mb` in [execute] (interface.md, "Kept outputs"; decision
+/// on #109): most MiB of outputs kept for all sessions together.
+const OUTPUT_STORE_MB_MAX: i64 = 4096;
 /// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
 /// hard maximum.
 const EXECUTE_LIMITS: &[(&str, i64)] = &[
@@ -538,6 +541,9 @@ pub struct Loaded {
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
     pub execute_limits: ExecuteLimits,
+    /// `output_store_mb` in `[execute]`: most MiB of outputs kept for all
+    /// sessions together; `None` keeps the default, 256.
+    pub output_store_mb: Option<u64>,
     /// `calls_per_run` in `[limits]`: most tool calls one run may make.
     pub calls_per_run: Option<u64>,
     /// `[secrets]`.
@@ -699,6 +705,9 @@ pub fn load_with(
         output_kb: limit("output_kb"),
         recursion: limit("recursion").and_then(|n| u32::try_from(n).ok()),
     };
+    let output_store_mb = table(root, "execute")
+        .and_then(|t| number(t, "output_store_mb"))
+        .and_then(|n| u64::try_from(n).ok());
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
@@ -708,6 +717,7 @@ pub fn load_with(
         expose,
         journal,
         execute_limits,
+        output_store_mb,
         calls_per_run,
         secrets: secrets_settings(bytes),
         uses_secrets,
@@ -1478,6 +1488,14 @@ impl Checker {
             _ => {
                 self.optional_string(table, "tier", "[execute]");
             }
+        }
+        if let Some(value) = table.get("output_store_mb") {
+            self.bounded(
+                value,
+                "`output_store_mb` in [execute]",
+                1,
+                OUTPUT_STORE_MB_MAX,
+            );
         }
         if let Some(limits) = table.get("limits")
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
@@ -2819,6 +2837,26 @@ verdict = "allow"
         }
         let other = "version = 1\n\n[server.call-gate]\ncommand = \"g\"\n";
         assert!(check(Path::new("callgate.toml"), other.as_bytes()).is_ok());
+    }
+
+    /// `output_store_mb` in [execute] (decision on #109): from 1 to 4,096,
+    /// loaded as set, and the default when it is not.
+    #[test]
+    fn exe_004_output_store_mb_is_bounded_and_loads() {
+        let with = |value: &str| format!("version = 1\n\n[execute]\noutput_store_mb = {value}\n");
+        for value in ["0", "4097", "-1", "1.5", "\"256\""] {
+            let found = problems(&with(value));
+            assert!(
+                found
+                    .iter()
+                    .any(|m| m.contains("`output_store_mb` in [execute] must be")),
+                "{value}: {found:?}"
+            );
+        }
+        for (value, mb) in [("1", 1), ("4096", 4096), ("300", 300)] {
+            assert_eq!(loaded(&with(value)).output_store_mb, Some(mb), "{value}");
+        }
+        assert_eq!(loaded_default().output_store_mb, None);
     }
 
     #[test]

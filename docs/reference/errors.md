@@ -117,10 +117,10 @@ limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`mem
 
 ### unknown_handle
 
-A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (more than 64 MiB of outputs) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (its session kept more than 64 MiB of outputs, or all sessions together more than `[execute] output_store_mb`, 256 MiB by default) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
 
 ```text
-unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session, and only for the session that made them. Run the script that printed it again.
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script that printed it again.
 ```
 
 ## Downstream servers
