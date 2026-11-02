@@ -152,6 +152,12 @@ impl LoadedSecrets {
     }
 }
 
+impl callgate_mcp::LineRedactor for LoadedSecrets {
+    fn redact_line(&self, line: &str) -> String {
+        self.text(line)
+    }
+}
+
 impl SecretValues for LoadedSecrets {
     fn redact(&self, value: &Value) -> Value {
         match self.redactor() {

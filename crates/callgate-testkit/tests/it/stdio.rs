@@ -712,6 +712,82 @@ fn args_name_the_scenario_and_the_record() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writes_scenario_lines_to_stderr_then_answers() {
+    let scenario = Scenario::from_json(
+        &json!({
+            "name": "noisy",
+            "tools": [{"name": "talk", "inputSchema": {"type": "object"}}],
+            "responses": {
+                "talk": {"stderr": {
+                    "lines": [
+                        {"text": "hello"},
+                        {"env": {"prefix": "token=", "name": "NOISY_TOKEN"}},
+                        {"env": {"prefix": "missing=", "name": "NOT_SET_ANYWHERE"}},
+                        {"numbered": {"text": "line", "count": 3}}
+                    ],
+                    "then": {"text": "ok"}
+                }}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario");
+    let mock = StdioMock::new(&scenario);
+    let mut command = mock.command();
+    command
+        .env("NOISY_TOKEN", "tok-CANARY-noisy")
+        .env_remove("NOT_SET_ANYWHERE")
+        .stderr(Stdio::piped());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let stderr = child.stderr.take().expect("stderr");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake within the limit")
+    .expect("handshake");
+
+    let result = call(&client, "talk", json!({})).await;
+    assert_eq!(
+        result.content[0].as_text().map(|t| t.text.as_str()),
+        Some("ok")
+    );
+    stop(&mut child, client).await;
+
+    let mut lines = Vec::new();
+    let mut reader = tokio::io::BufReader::new(stderr).lines();
+    while let Some(line) = reader.next_line().await.expect("stderr") {
+        lines.push(line);
+    }
+    let start = lines
+        .iter()
+        .position(|l| l == "hello")
+        .unwrap_or_else(|| panic!("no hello on stderr: {lines:?}"));
+    assert_eq!(
+        lines[start..start + 6],
+        [
+            "hello",
+            "token=tok-CANARY-noisy",
+            "missing=NOT_SET_ANYWHERE is not set",
+            "line 1",
+            "line 2",
+            "line 3",
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn records_every_environment_variable_by_digest_when_asked() {
     let mut scenario = github_scenario();
     scenario.record_all_env = true;
