@@ -9,7 +9,6 @@
 //! MAC key among them, and a marker variable in serve's own environment.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -36,8 +35,11 @@ const MAC_KEY: &str = "Q0FOQVJZLW1hYy1rZXktZm9yLWNyZC0wMDItdGVzdCE=";
 /// A variable in serve's own environment that no worker or server should get.
 const MARKER_NAME: &str = "CALLGATE_TEST_PARENT_MARKER";
 const MARKER: &str = "parent-marker-CANARY-5d1e";
-/// The variables a stdio server gets besides its own `env` (cli.md).
-const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TMPDIR"];
+/// The variables a stdio server gets from serve's environment, when set,
+/// besides its own `env` and `env_inherit` (decision on #114; cli.md).
+const BASE_ENV: [&str; 8] = [
+    "HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER", "LANG", "TMPDIR",
+];
 
 /// Where the secrets come from.
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +194,7 @@ impl Setup {
         hidden
     }
 
-    async fn serve(&self, extra: &[(&str, &Path)]) -> Session {
+    async fn serve(&self, extra: &[(&str, &std::ffi::OsStr)]) -> Session {
         let dir = self.dir.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -468,7 +470,7 @@ async fn crd_002_secrets_never_cross_the_worker_protocol() {
     );
     let log = setup.dir.path().join("protocol.jsonl");
     let session = setup
-        .serve(&[("CALLGATE_TEST_PROTOCOL_LOG", log.as_path())])
+        .serve(&[("CALLGATE_TEST_PROTOCOL_LOG", log.as_os_str())])
         .await;
     let seen = session.ok("r = echo.whoami()\nprint(r)\nr\n").await;
     assert!(seen.contains("[REDACTED:echo-token]"), "{seen}");
@@ -584,10 +586,15 @@ async fn crd_002_a_servers_secret_reaches_only_that_server() {
         ("c-token", "tok-c/CANARY+3"),
         ("d-token", "tok-d/CANARY+4"),
     ];
+    // `a` also passes through one more of serve's variables (`env_inherit`).
+    let server_a = stdio_server("a", &a, "A_TOKEN = \"secret:a-token\"").replacen(
+        "\n\n",
+        "\nenv_inherit = [\"HTTPS_PROXY\"]\n\n",
+        1,
+    );
     let servers = format!(
-        "{}{}[server.c]\nurl = {c_url:?}\nheaders = {{ \"X-Token\" = \"secret:c-token\" }}\n\n\
+        "{server_a}{}[server.c]\nurl = {c_url:?}\nheaders = {{ \"X-Token\" = \"secret:c-token\" }}\n\n\
          [server.d]\nurl = {d_url:?}\nheaders = {{ \"X-Token\" = \"secret:d-token\" }}\n\n",
-        stdio_server("a", &a, "A_TOKEN = \"secret:a-token\""),
         stdio_server("b", &b, "B_TOKEN = \"secret:b-token\""),
     );
     let setup = Setup::new(
@@ -596,27 +603,76 @@ async fn crd_002_a_servers_secret_reaches_only_that_server() {
         &["a.ping", "b.ping", "c.ping", "d.ping"],
         &tokens,
     );
-    let session = setup.serve(&[]).await;
+    // serve's environment: every base variable, and unrelated ones that no
+    // server may get unless it names them in `env_inherit`.
+    let tmp = setup.dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).expect("TMPDIR");
+    let base: Vec<(&str, String)> = vec![
+        ("LOGNAME", "callgate-test-logname".into()),
+        ("SHELL", "/bin/callgate-test-shell".into()),
+        ("TERM", "callgate-test-term".into()),
+        ("USER", "callgate-test-user".into()),
+        ("LANG", "bn_BD.UTF-8".into()),
+        ("TMPDIR", tmp.display().to_string()),
+    ];
+    let unrelated: Vec<(&str, String)> = vec![
+        ("HTTPS_PROXY", "http://proxy.callgate.test:3128".into()),
+        ("NO_PROXY", "localhost".into()),
+        ("EDITOR", "callgate-test-editor".into()),
+        ("AWS_PROFILE", "callgate-test-profile".into()),
+    ];
+    let extra: Vec<(&str, &std::ffi::OsStr)> = base
+        .iter()
+        .chain(&unrelated)
+        .map(|(name, value)| (*name, std::ffi::OsStr::new(value.as_str())))
+        .collect();
+    let session = setup.serve(&extra).await;
     session
-        .ok("a.ping()\nb.ping()\nc.ping()\nd.ping()\nprint('ok')\n")
+        .ok("a.ping()\nb.ping()\nc.ping()\nprint('ok')\nd.ping()\n")
         .await;
     session.stop().await;
 
-    // Stdio: exactly the server's own `env` plus the fixed base set, its own
-    // secret, and no digest of anything else.
+    // Stdio: exactly the eight base variables with serve's values, the
+    // server's own `env` and its `env_inherit`, and no digest of anything else.
+    let mut expected_base: BTreeMap<&str, String> = base
+        .iter()
+        .map(|(name, value)| (*name, env_digest(value)))
+        .collect();
+    expected_base.insert("HOME", env_digest(&setup.dir.path().display().to_string()));
+    expected_base.insert(
+        "PATH",
+        env_digest(&std::env::var("PATH").unwrap_or_default()),
+    );
+    assert_eq!(
+        expected_base.keys().copied().collect::<BTreeSet<_>>(),
+        BASE_ENV.into_iter().collect::<BTreeSet<_>>(),
+        "the test sets every base variable"
+    );
     let digests: BTreeMap<&str, String> = setup
         .hidden()
         .iter()
         .map(|(name, value)| (*name, env_digest(value)))
         .collect();
-    for (mock, own_name, own_secret) in [(&a, "A_TOKEN", "a-token"), (&b, "B_TOKEN", "b-token")] {
+    let inherited = env_digest("http://proxy.callgate.test:3128");
+    for (mock, own_name, own_secret, inherits) in [
+        (&a, "A_TOKEN", "a-token", true),
+        (&b, "B_TOKEN", "b-token", false),
+    ] {
         let env = server_env(mock);
-        let extra: Vec<&String> = env
-            .keys()
-            .filter(|k| k.as_str() != own_name && !BASE_ENV.contains(&k.as_str()))
+        let mut expected: BTreeMap<String, String> = expected_base
+            .iter()
+            .map(|(name, digest)| ((*name).to_owned(), digest.clone()))
             .collect();
-        assert!(extra.is_empty(), "{own_name}'s server got {extra:?}");
-        assert_eq!(env.get(own_name), Some(&digests[own_secret]), "{own_name}");
+        expected.insert(own_name.to_owned(), digests[own_secret].clone());
+        if inherits {
+            expected.insert("HTTPS_PROXY".to_owned(), inherited.clone());
+        }
+        assert_eq!(
+            env.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{own_name}'s server: the variable names"
+        );
+        assert_eq!(env, expected, "{own_name}'s server: the values (digests)");
         let foreign: Vec<&str> = digests
             .iter()
             .filter(|(name, digest)| **name != own_secret && env.values().any(|v| v == *digest))
