@@ -5,6 +5,7 @@ mod check;
 mod conventions;
 mod headers;
 mod init;
+mod isolation;
 mod passthrough;
 mod secrets;
 mod serve;

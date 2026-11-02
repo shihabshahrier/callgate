@@ -642,6 +642,7 @@ name = "callgate-cli"
 version = "0.0.1"
 dependencies = [
  "assert_cmd",
+ "base64 0.23.1",
  "callgate",
  "callgate-journal",
  "callgate-testkit",

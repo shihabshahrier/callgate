@@ -1,0 +1,690 @@
+//! CRD-002: workers start with an empty environment and no secrets; secrets
+//! reach only the downstream server they belong to (acceptance criteria on
+//! #33, and #111 for macOS). The red-team half, reads from inside the
+//! sandbox, is EXE-002's probes; these tests check the same property from
+//! outside, so a confinement bug cannot hide it.
+//!
+//! Each test runs `callgate serve --stdio` in code mode, with test secrets in
+//! one of the three stores (the mock keychain, `env`, `file`), the journal
+//! MAC key among them, and a marker variable in serve's own environment.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use callgate_testkit::model::Answer;
+use callgate_testkit::stdio::{ResponseSpec, Scenario, StdioMock, env_digest};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt;
+use tokio::process::{Child, Command};
+
+use crate::support::callgate_with_stdin;
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// The credential: `/`, `+` and `=` make its base64 and URL encodings differ
+/// from the raw value.
+const TOKEN: &str = "tok/CANARY+iso=0123";
+/// The journal MAC key (data.md, "Redaction"): base64 of 32 bytes.
+const MAC_KEY: &str = "Q0FOQVJZLW1hYy1rZXktZm9yLWNyZC0wMDItdGVzdCE=";
+/// A variable in serve's own environment that no worker or server should get.
+const MARKER_NAME: &str = "CALLGATE_TEST_PARENT_MARKER";
+const MARKER: &str = "parent-marker-CANARY-5d1e";
+/// The variables a stdio server gets besides its own `env` (cli.md).
+const BASE_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TMPDIR"];
+
+/// Where the secrets come from.
+#[derive(Debug, Clone, Copy)]
+enum Store {
+    Keychain,
+    Env,
+    File,
+}
+
+/// Every form of `value` a leak check looks for: as is, base64 (standard
+/// and URL-safe, with and without padding) and URL-encoded.
+fn forms(value: &str) -> Vec<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let bytes = value.as_bytes();
+    let url: String = bytes
+        .iter()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(*b).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect();
+    vec![
+        value.to_owned(),
+        STANDARD.encode(bytes),
+        STANDARD_NO_PAD.encode(bytes),
+        URL_SAFE.encode(bytes),
+        URL_SAFE_NO_PAD.encode(bytes),
+        url,
+    ]
+}
+
+/// The names of the `forms` of the test's secrets and marker found in
+/// `text` (never the text itself, which would print them).
+fn leaks(text: &str, secrets: &[(&str, &str)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, value) in secrets {
+        for (i, form) in forms(value).iter().enumerate() {
+            if text.contains(form.as_str()) {
+                found.push(format!("{name} (form {i})"));
+            }
+        }
+    }
+    found
+}
+
+fn tool(name: &str, description: &str) -> Value {
+    json!({"name": name, "description": description,
+           "inputSchema": {"type": "object", "properties": {}, "required": []}})
+}
+
+/// The `echo-secret` server, recording its whole environment at start, plus
+/// `ping` and a `slow` tool that answers after 5 s.
+fn echo_scenario() -> Scenario {
+    let mut scenario = Scenario::builtin("echo-secret");
+    scenario.record_all_env = true;
+    scenario.tools.push(tool("ping", "Answers pong."));
+    scenario.tools.push(tool("slow", "Answers after 5 s."));
+    scenario
+        .responses
+        .insert("ping".into(), ResponseSpec::Text("pong".into()));
+    scenario.responses.insert(
+        "slow".into(),
+        ResponseSpec::Delayed {
+            delay_ms: 5000,
+            then: Box::new(ResponseSpec::Text("late".into())),
+        },
+    );
+    scenario
+}
+
+fn stdio_server(name: &str, mock: &StdioMock, env: &str) -> String {
+    let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+    format!(
+        "[server.{name}]\ncommand = {:?}\nargs    = [{}]\nenv     = {{ {env} }}\n\n",
+        mock.program().display().to_string(),
+        args.join(", ")
+    )
+}
+
+/// A code-mode config in a temporary directory; `servers` are its server
+/// tables, `secrets` the secrets the store holds.
+struct Setup {
+    dir: tempfile::TempDir,
+    store: Store,
+    secrets: Vec<(&'static str, String)>,
+}
+
+impl Setup {
+    fn new(store: Store, servers: &str, tools: &[&str], secrets: &[(&'static str, &str)]) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut secrets: Vec<(&'static str, String)> =
+            secrets.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
+        secrets.push(("callgate.journal-mac", MAC_KEY.to_owned()));
+        let backend = match store {
+            Store::Keychain => "backend = \"keychain\"\n".to_owned(),
+            Store::Env => "backend = \"env\"\n".to_owned(),
+            Store::File => {
+                let file = dir.path().join("secrets.toml");
+                let body: String = secrets
+                    .iter()
+                    .map(|(name, value)| format!("{name:?} = {value:?}\n"))
+                    .collect();
+                std::fs::write(&file, body).expect("write the secrets file");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                        .expect("mode 600");
+                }
+                format!(
+                    "backend = \"file\"\nfile = {:?}\n",
+                    file.display().to_string()
+                )
+            }
+        };
+        let tools: Vec<String> = tools.iter().map(|t| format!("{t:?}")).collect();
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\n{backend}\n{servers}[[rule]]\nid      = \"all\"\ntools   = [{tools}]\n\
+             verdict = \"allow\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            tools = tools.join(", "),
+        );
+        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        let setup = Setup {
+            dir,
+            store,
+            secrets,
+        };
+        if let Store::Keychain = store {
+            for (name, value) in &setup.secrets {
+                let run = callgate_with_stdin(
+                    setup.dir.path(),
+                    setup.dir.path(),
+                    &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+                    &["secrets", "set", name],
+                    value,
+                );
+                assert_eq!(run.code, Some(0), "secrets set {name}: {}", run.stderr);
+            }
+        }
+        setup
+    }
+
+    /// Every secret and the marker, by name, for leak checks.
+    fn hidden(&self) -> Vec<(&str, &str)> {
+        let mut hidden: Vec<(&str, &str)> =
+            self.secrets.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        hidden.push((MARKER_NAME, MARKER));
+        hidden
+    }
+
+    async fn serve(&self, extra: &[(&str, &Path)]) -> Session {
+        let dir = self.dir.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env(MARKER_NAME, MARKER)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        match self.store {
+            Store::Keychain => {
+                command.env("CALLGATE_TEST_KEYCHAIN", "mock");
+            }
+            Store::Env => {
+                for (name, value) in &self.secrets {
+                    let variable = format!(
+                        "CALLGATE_SECRET_{}",
+                        name.to_ascii_uppercase().replace(['-', '.'], "_")
+                    );
+                    command.env(variable, value);
+                }
+            }
+            Store::File => {}
+        }
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("start callgate serve");
+        let pid = child.id().expect("serve's pid");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        Session { child, client, pid }
+    }
+}
+
+struct Session {
+    child: Child,
+    client: Client,
+    pid: u32,
+}
+
+impl Session {
+    async fn execute(&self, code: &str) -> Answer {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        let answer = tokio::time::timeout(
+            LIMIT,
+            self.client
+                .call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no answer in {LIMIT:?} to {code:?}"));
+        match answer {
+            Ok(result) => Answer::Result(result),
+            Err(rmcp::ServiceError::McpError(error)) => Answer::Rpc(error),
+            Err(error) => panic!("callgate serve failed on {code:?}: {error}"),
+        }
+    }
+
+    /// Runs `code`, which must succeed; returns everything the model read.
+    async fn ok(&self, code: &str) -> String {
+        let answer = self.execute(code).await;
+        assert!(!answer.failed(), "{code:?} failed: {}", answer.text());
+        answer.texts().join("\n")
+    }
+
+    async fn stop(mut self) {
+        drop(self.client);
+        if tokio::time::timeout(LIMIT, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+    }
+}
+
+/// Every `callgate-worker` process below `root`.
+fn workers(root: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .expect("run ps");
+    let mut children: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        children.entry(ppid).or_default().push((pid, comm));
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        for (child, comm) in children.get(&pid).into_iter().flatten() {
+            pending.push(*child);
+            if comm.ends_with("callgate-worker") {
+                found.push(*child);
+            }
+        }
+    }
+    found
+}
+
+/// `ps` output for `pid` with these options, as text (may hold secrets: only
+/// ever passed to [`leaks`] or parsed for names).
+fn ps(pid: u32, options: &[&str]) -> String {
+    let out = std::process::Command::new("ps")
+        .args(options)
+        .args(["-p", &pid.to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The names of the environment variables `ps eww` shows for `pid` (Linux
+/// reads `/proc/<pid>/environ`, macOS `KERN_PROCARGS2`); never their values.
+fn environment_names(pid: u32) -> Vec<String> {
+    ps(pid, &["eww", "-o", "command="])
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|word| {
+            let (name, _) = word.split_once('=')?;
+            (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// The descriptor numbers `pid` has open.
+fn descriptors(pid: u32) -> BTreeSet<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("the worker's descriptors")
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "0-65535", "-F", "f"])
+            .output()
+            .expect("run lsof");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix('f')?.parse().ok())
+            .collect()
+    }
+}
+
+// --- the worker ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_worker_environment_is_empty() {
+    for store in [Store::Keychain, Store::Env, Store::File] {
+        let echo = StdioMock::new(&echo_scenario());
+        let setup = Setup::new(
+            store,
+            &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+            &["echo.whoami", "echo.ping", "echo.slow"],
+            &[("echo-token", TOKEN)],
+        );
+        let session = setup.serve(&[]).await;
+        // A script that loads the secret (its server starts) and starts the
+        // pool; the answer holds only the redaction.
+        let seen = session.ok("print(echo.whoami())\n").await;
+        assert!(seen.contains("[REDACTED:echo-token]"), "{store:?}: {seen}");
+
+        let pids = workers(session.pid);
+        assert!(!pids.is_empty(), "{store:?}: no worker below serve");
+        for pid in pids {
+            let names = environment_names(pid);
+            assert!(
+                names.is_empty(),
+                "{store:?}: worker {pid} has an environment: {names:?}"
+            );
+            let shown = ps(pid, &["eww", "-o", "command="]) + &ps(pid, &["-o", "args="]);
+            let found = leaks(&shown, &setup.hidden());
+            assert!(
+                found.is_empty(),
+                "{store:?}: worker {pid}'s arguments or environment hold {found:?}"
+            );
+        }
+        session.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_worker_has_only_three_descriptors() {
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami", "echo.ping", "echo.slow"],
+        &[("echo-token", TOKEN)],
+    );
+    let session = setup.serve(&[]).await;
+    session.ok("print('warm')\n").await;
+
+    // Right after spawn: the pool's idle workers.
+    let pids = workers(session.pid);
+    assert!(!pids.is_empty(), "no worker below serve");
+    for pid in &pids {
+        assert_eq!(
+            descriptors(*pid),
+            BTreeSet::from([0, 1, 2]),
+            "worker {pid} right after spawn"
+        );
+    }
+
+    // During a run that has made calls: `ping` is done and `slow` is
+    // waiting on the server.
+    let run = session.execute("echo.ping()\necho.slow()\nprint('done')\n");
+    let check = async {
+        let started = Instant::now();
+        while !echo
+            .requests()
+            .iter()
+            .any(|r| r.method == "tools/call" && r.tool.as_deref() == Some("slow"))
+        {
+            assert!(started.elapsed() < LIMIT, "`slow` was never called");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for pid in workers(session.pid) {
+            assert_eq!(
+                descriptors(pid),
+                BTreeSet::from([0, 1, 2]),
+                "worker {pid} during a run with calls"
+            );
+        }
+    };
+    let (answer, ()) = tokio::join!(run, check);
+    assert!(!answer.failed(), "{}", answer.text());
+    session.stop().await;
+}
+
+// --- the protocol ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_secrets_never_cross_the_worker_protocol() {
+    // A test build records every protocol message in both directions
+    // (`CALLGATE_TEST_PROTOCOL_LOG`, test-hooks only): one JSON line per
+    // message, `{"from": "host" | "worker", "message": {...}}`.
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami", "echo.ping", "echo.slow"],
+        &[("echo-token", TOKEN)],
+    );
+    let log = setup.dir.path().join("protocol.jsonl");
+    let session = setup
+        .serve(&[("CALLGATE_TEST_PROTOCOL_LOG", log.as_path())])
+        .await;
+    let seen = session.ok("r = echo.whoami()\nprint(r)\nr\n").await;
+    assert!(seen.contains("[REDACTED:echo-token]"), "{seen}");
+    session.stop().await;
+
+    let text = std::fs::read_to_string(&log).unwrap_or_else(|e| {
+        panic!(
+            "no protocol log at {} ({e}): is it a test-hooks build?",
+            log.display()
+        )
+    });
+    let messages: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    let kinds: BTreeSet<String> = messages
+        .iter()
+        .map(|m| {
+            format!(
+                "{}:{}",
+                m["from"].as_str().unwrap_or("?"),
+                m["message"]["type"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    for expected in [
+        "worker:ready",
+        "host:start",
+        "worker:call",
+        "host:result",
+        "worker:done",
+    ] {
+        assert!(kinds.contains(expected), "no {expected} message: {kinds:?}");
+    }
+    let found = leaks(&text, &setup.hidden());
+    assert!(found.is_empty(), "the worker protocol carried {found:?}");
+    let result = messages
+        .iter()
+        .find(|m| m["from"] == "host" && m["message"]["type"] == "result")
+        .expect("a result message");
+    assert!(
+        result.to_string().contains("[REDACTED:echo-token]"),
+        "the echoed credential did not arrive redacted: {result}"
+    );
+}
+
+// --- the servers -----------------------------------------------------------------------------
+
+/// A testkit server over HTTP, as a process; returns it and its URL.
+async fn http_server(mock: &StdioMock) -> (Child, String) {
+    let mut child = mock
+        .command()
+        .args(["--http", "127.0.0.1:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the HTTP mock");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("the URL line")
+        .expect("read")
+        .expect("a line");
+    let url = first
+        .strip_prefix("listening ")
+        .expect("listening <url>")
+        .to_owned();
+    (child, url)
+}
+
+/// The environment a stdio server recorded at start: name to digest.
+fn server_env(mock: &StdioMock) -> BTreeMap<String, String> {
+    let start = mock
+        .requests()
+        .into_iter()
+        .find(|r| r.method == callgate_testkit::stdio::START_METHOD)
+        .expect("the server started");
+    start.params.expect("params")["env"]
+        .as_object()
+        .expect("env")
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_a_servers_secret_reaches_only_that_server() {
+    let scenario = |name: &str| {
+        let mut scenario = Scenario::builtin("echo-secret");
+        scenario.name = name.to_owned();
+        scenario.record_all_env = true;
+        scenario.tools.push(tool("ping", "Answers pong."));
+        scenario
+            .responses
+            .insert("ping".into(), ResponseSpec::Text("pong".into()));
+        scenario
+    };
+    let (a, b) = (
+        StdioMock::new(&scenario("a")),
+        StdioMock::new(&scenario("b")),
+    );
+    let (c, d) = (
+        StdioMock::new(&scenario("c")),
+        StdioMock::new(&scenario("d")),
+    );
+    let (_c_process, c_url) = http_server(&c).await;
+    let (_d_process, d_url) = http_server(&d).await;
+    let tokens = [
+        ("a-token", "tok-a/CANARY+1"),
+        ("b-token", "tok-b/CANARY+2"),
+        ("c-token", "tok-c/CANARY+3"),
+        ("d-token", "tok-d/CANARY+4"),
+    ];
+    let servers = format!(
+        "{}{}[server.c]\nurl = {c_url:?}\nheaders = {{ \"X-Token\" = \"secret:c-token\" }}\n\n\
+         [server.d]\nurl = {d_url:?}\nheaders = {{ \"X-Token\" = \"secret:d-token\" }}\n\n",
+        stdio_server("a", &a, "A_TOKEN = \"secret:a-token\""),
+        stdio_server("b", &b, "B_TOKEN = \"secret:b-token\""),
+    );
+    let setup = Setup::new(
+        Store::Env,
+        &servers,
+        &["a.ping", "b.ping", "c.ping", "d.ping"],
+        &tokens,
+    );
+    let session = setup.serve(&[]).await;
+    session
+        .ok("a.ping()\nb.ping()\nc.ping()\nd.ping()\nprint('ok')\n")
+        .await;
+    session.stop().await;
+
+    // Stdio: exactly the server's own `env` plus the fixed base set, its own
+    // secret, and no digest of anything else.
+    let digests: BTreeMap<&str, String> = setup
+        .hidden()
+        .iter()
+        .map(|(name, value)| (*name, env_digest(value)))
+        .collect();
+    for (mock, own_name, own_secret) in [(&a, "A_TOKEN", "a-token"), (&b, "B_TOKEN", "b-token")] {
+        let env = server_env(mock);
+        let extra: Vec<&String> = env
+            .keys()
+            .filter(|k| k.as_str() != own_name && !BASE_ENV.contains(&k.as_str()))
+            .collect();
+        assert!(extra.is_empty(), "{own_name}'s server got {extra:?}");
+        assert_eq!(env.get(own_name), Some(&digests[own_secret]), "{own_name}");
+        let foreign: Vec<&str> = digests
+            .iter()
+            .filter(|(name, digest)| **name != own_secret && env.values().any(|v| v == *digest))
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(foreign.is_empty(), "{own_name}'s server got {foreign:?}");
+    }
+
+    // HTTP: the server's own header, and nothing else of the test's.
+    for (mock, own) in [(&c, "c-token"), (&d, "d-token")] {
+        let requests = mock.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.headers.get("x-token").map(String::as_str)
+                    == tokens.iter().find(|(n, _)| *n == own).map(|(_, v)| *v)),
+            "{own}: its header never arrived"
+        );
+        let headers: String = requests
+            .iter()
+            .flat_map(|r| r.headers.values().cloned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let others: Vec<(&str, &str)> = setup
+            .hidden()
+            .into_iter()
+            .filter(|(name, _)| *name != own)
+            .collect();
+        let found = leaks(&headers, &others);
+        assert!(found.is_empty(), "{own}'s server got {found:?} in headers");
+    }
+}
+
+// --- callgate's own environment on macOS (#111) -------------------------------------------
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_macos_serve_environment_holds_no_secret() {
+    // Seatbelt does not mediate KERN_PROCARGS2, so an escaped worker can read
+    // serve's exec-time environment (threat model, macOS residual risk).
+    // serve re-execs once without its `env`-backend secrets, and the secret
+    // still reaches its server.
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::Env,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami", "echo.ping", "echo.slow"],
+        &[("echo-token", TOKEN)],
+    );
+    let session = setup.serve(&[]).await;
+    let seen = session.ok("print(echo.whoami())\n").await;
+    assert!(seen.contains("[REDACTED:echo-token]"), "{seen}");
+    assert_eq!(
+        server_env(&echo).get("ECHO_SECRET"),
+        Some(&env_digest(TOKEN)),
+        "the secret no longer reaches its server"
+    );
+
+    let names = environment_names(session.pid);
+    let secret_names: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with("CALLGATE_SECRET_"))
+        .collect();
+    assert!(
+        secret_names.is_empty(),
+        "serve's exec-time environment still names {secret_names:?}"
+    );
+    let shown = ps(session.pid, &["eww", "-o", "command="]);
+    let found = leaks(&shown, &setup.hidden()[..setup.secrets.len()]);
+    assert!(found.is_empty(), "serve's procargs hold {found:?}");
+    session.stop().await;
+}

@@ -710,3 +710,44 @@ fn args_name_the_scenario_and_the_record() {
     assert_eq!(std::path::Path::new(&args[3]), mock.record_path());
     assert_eq!(mock.program(), mock_server_path());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_every_environment_variable_by_digest_when_asked() {
+    let mut scenario = github_scenario();
+    scenario.record_all_env = true;
+    let mock = StdioMock::new(&scenario);
+    let mut command = mock.command();
+    command
+        .env_clear()
+        .env("ONLY_THIS", "tok-CANARY-all-env")
+        .env("AND_THIS", "plain");
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn");
+    let wait = async {
+        loop {
+            if !mock.requests().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, wait)
+        .await
+        .expect("the start record appears");
+    drop(child);
+
+    let start = &mock.requests()[0];
+    let env = start.params.as_ref().expect("params")["env"]
+        .as_object()
+        .expect("env")
+        .clone();
+    let names: Vec<&str> = env.keys().map(String::as_str).collect();
+    assert_eq!(names, ["AND_THIS", "ONLY_THIS"], "{env:?}");
+    assert_eq!(env["ONLY_THIS"], env_digest("tok-CANARY-all-env"));
+    let log = std::fs::read_to_string(mock.record_path()).expect("record file");
+    assert!(!log.contains("CANARY"), "the record file holds a value");
+}
