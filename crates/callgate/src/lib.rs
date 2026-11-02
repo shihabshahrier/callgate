@@ -1,8 +1,9 @@
 //! callgate: code mode with one gate for every MCP tool call.
 //!
-//! **Pre-alpha.** Version 0.0.1 contains only [`config`]: strict validation of
-//! a `callgate.toml`, the same check `callgate check` runs. The gate, executor,
-//! journal and MCP front end arrive in later releases.
+//! **Pre-alpha.** It contains [`config`], strict validation of a
+//! `callgate.toml` (the same check `callgate check` runs), and [`serve`], the
+//! MCP front end `callgate serve` runs. The gate, executor and journal arrive
+//! in later releases.
 //!
 //! ```
 //! use std::path::Path;
@@ -18,6 +19,13 @@
 #![warn(missing_docs)]
 
 pub mod config;
+
+/// The MCP front end (EXP-001), as `callgate serve` runs it: stdio, or
+/// Streamable HTTP on a loopback address, for 2026-07-28 and 2025-11-25
+/// clients.
+pub mod serve {
+    pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
+}
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {

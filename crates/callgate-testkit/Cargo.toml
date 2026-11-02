@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true
+reqwest.workspace = true
 rmcp = { workspace = true, features = [
     "client",
     "server",

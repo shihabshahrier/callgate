@@ -15,6 +15,17 @@ callgate is an MCP server to its clients and an MCP client to downstream servers
 
 For 2025-era sessions in stateless deployments, the session state is encrypted into the identifier the client holds, so replicas need no shared session store ([overview.md](overview.md#scaling-model)).
 
+`callgate serve` runs the upstream side (EXP-001):
+
+- **stdio** (the default): one client on stdin and stdout. Stdout carries only JSON-RPC messages; everything else goes to stderr. The process exits 0 when the client closes stdin.
+- **`--http <addr>`**: Streamable HTTP at `/mcp`. The first stdout line is `listening <url>`. The server runs until SIGINT or SIGTERM.
+  - The address must be loopback (`127.0.0.1`, `::1`) until callgate authenticates its clients. Any other address is a usage error.
+  - Requests must name a loopback `Host`, which blocks DNS rebinding.
+  - Requests must carry no `Origin` header, so no web page can reach the server; MCP clients outside a browser send none.
+  - 2026-07-28 requests are served statelessly. A request with neither protocol metadata nor a session is refused, not served as an older revision.
+  - 2025-11-25 clients get a session. Today the session lives in the process; replicas for them wait on the encrypted session id above.
+- It finds its config in DX-001's order, and the first found wins: `--config <FILE>`, `CALLGATE_CONFIG`, `./callgate.toml`, then `callgate/callgate.toml` in the user's config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). It refuses to start if `callgate check` would refuse the file.
+
 ### Modes
 
 | Mode | What clients see | Use |
@@ -169,6 +180,26 @@ Each `[server.<name>]` also takes two connection-manager limits (CON-003):
 - `timeout`: a duration from `1s` to `30m`, default `60s`. It bounds each request to the server (starting it, a tool call, a page of `tools/list`, a health check), counted from when the request is sent. Waiting for a concurrency slot does not count.
 - `concurrency`: an integer from 1 to 256, default 8. It is the most requests in flight to that server; more wait their turn and do not fail.
 
+### Server credentials
+
+An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
+
+- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"` is per-user OAuth (CRD-004).
+- **`headers = { "<Name>" = "secret:<name>" }`** sends each header with its secret's value, for servers that take an API key in a header of their own (#17). The rules:
+  - every value is a `secret:` reference: a literal is a config error, because headers are where credentials live;
+  - names are HTTP tokens, compared without case, and each appears once;
+  - `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `MCP-Protocol-Version` and `Origin` are refused, because callgate or the MCP transport sets them, and `Authorization` is refused when `auth` is set;
+  - stdio servers take secrets through `env` instead.
+- **Cleartext:** with `auth` or `headers`, the `url` must be `https://`, or `http://` only to a loopback address (`localhost`, 127.0.0.0/8 or `::1`).
+
+```toml
+[server.search]
+url     = "https://search.example/mcp"
+headers = { "X-Api-Key" = "secret:search-x-api-key" }
+```
+
+`callgate check` applies all of these rules, and the dispatcher applies them again when it is configured.
+
 ### Included files
 
 Labels and rules can live in separate files, for example one generated per downstream server:
@@ -192,7 +223,7 @@ Secrets are referenced as `secret:<name>` and resolved from the configured store
 |---|---|
 | `callgate check [FILE]` | Validate a `callgate.toml` (default `./callgate.toml`) without starting servers or resolving secrets; exit 0 valid, 1 invalid, 2 usage error |
 | `callgate init [--client <name>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
-| `callgate serve [--stdio \| --http <addr>] [--store <url>]` | Run the MCP front end |
+| `callgate serve [--stdio \| --http <addr>] [--store <url>]` | Run the MCP front end ([above](#transports-and-protocol-versions)): stdio by default, or Streamable HTTP on a loopback address |
 | `callgate doctor` | Check sandbox support, server health, policy validity, client wiring |
 | `callgate tools list \| search <q> \| show <tool> \| diff \| accept <tool>` | Inspect and manage the catalog |
 | `callgate policy check \| test <fixtures> \| explain <call.json>` | Validate, test and explain policy |

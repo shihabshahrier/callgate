@@ -1,13 +1,16 @@
 //! The callgate command-line tool.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write as _};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use callgate::config::{self, Diagnostic, SecretsSettings};
+use callgate::config::{self, Diagnostic, SecretsSettings, Summary};
 use callgate::secrets::{Backend, ExposeSecret, SecretName, SecretString};
+use callgate::serve::FrontEnd;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use zeroize::Zeroizing;
 
 /// The file `callgate check` reads when no FILE is given.
 const DEFAULT_CONFIG: &str = "callgate.toml";
@@ -19,6 +22,16 @@ const CHECK_EXIT_STATUS: &str = "\
 Exit status:
   0  the file is a valid config
   1  the file is not a valid config, or cannot be read
+  2  usage error";
+
+const SERVE_EXIT_STATUS: &str = "\
+Config: the first of --config FILE, $CALLGATE_CONFIG, ./callgate.toml and
+callgate/callgate.toml in the user config directory. It refuses to start if
+the file is not a valid config.
+
+Exit status:
+  0  the client closed stdin (--stdio), or the server was stopped (--http)
+  1  the config is not valid, or the server could not start or failed
   2  usage error";
 
 const SECRETS_HELP: &str = "\
@@ -79,6 +92,36 @@ fn cli() -> Command {
                 .after_help(CHECK_EXIT_STATUS),
         )
         .subcommand(
+            Command::new("serve")
+                .about("Run the MCP front end, on stdio (the default) or Streamable HTTP")
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("The config file [default: see below]"),
+                )
+                .arg(
+                    Arg::new("stdio")
+                        .long("stdio")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with("http")
+                        .help("Serve one MCP client on stdin and stdout (the default)"),
+                )
+                .arg(
+                    Arg::new("http")
+                        .long("http")
+                        .value_name("ADDR")
+                        .value_parser(value_parser!(SocketAddr))
+                        .help(
+                            "Serve Streamable HTTP on ADDR, a loopback address such as \
+                             127.0.0.1:8080 (port 0 picks a free one); the first stdout \
+                             line is `listening <url>`",
+                        ),
+                )
+                .after_help(SERVE_EXIT_STATUS),
+        )
+        .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
                 .subcommand_required(true)
@@ -122,6 +165,21 @@ fn main() -> ExitCode {
         Some(("check", args)) => match args.get_one::<PathBuf>("file") {
             Some(file) => check(file, false, output),
             None => check(Path::new(DEFAULT_CONFIG), true, output),
+        },
+        Some(("serve", args)) => match args.get_one::<SocketAddr>("http").copied() {
+            Some(address) if !address.ip().is_loopback() => {
+                eprintln!(
+                    "callgate serve: {}: --http {address} is not a loopback address; use \
+                     127.0.0.1 or ::1 (callgate does not authenticate its clients yet)",
+                    output.label("error")
+                );
+                ExitCode::from(2)
+            }
+            http => serve(
+                args.get_one::<PathBuf>("config").map(PathBuf::as_path),
+                http,
+                output,
+            ),
         },
         Some(("secrets", args)) => secrets(args, output),
         _ => unreachable!("clap requires a known subcommand"),
@@ -257,6 +315,112 @@ fn print_check_json(
             "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
         })
     );
+}
+
+/// Reads and checks the config at `path`; on a problem, reports it on stderr
+/// and returns `None`. `default` says `path` was not given on the command
+/// line; `missing_hint` is the hint when that default file does not exist.
+fn load(path: &Path, default: bool, missing_hint: &str, output: Output) -> Option<Summary> {
+    let name = path.display().to_string();
+    let error = output.label("error");
+    let bytes = match config::read_config(path) {
+        Ok(bytes) => bytes,
+        Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
+            eprintln!("{name}: {error}: there is no {DEFAULT_CONFIG} in the current directory");
+            eprintln!("  {}: {missing_hint}", output.label("hint"));
+            return None;
+        }
+        Err(err) => {
+            eprintln!("{name}: {error}: cannot read the file: {err}");
+            return None;
+        }
+    };
+    match config::check(path, &bytes) {
+        Ok(summary) => {
+            for warning in &summary.warnings {
+                eprint!("{}", render(&name, warning, "warning", output));
+            }
+            Some(summary)
+        }
+        Err(diagnostics) => {
+            eprint!("{}", render_all(&name, &diagnostics, output));
+            None
+        }
+    }
+}
+
+/// `callgate serve [--stdio | --http <ADDR>]`: the MCP front end, on stdio
+/// until the client closes stdin, or on HTTP until a stop signal. Stdout
+/// carries only protocol messages (stdio) or the `listening <url>` line
+/// (HTTP); everything else goes to stderr. Stdout is the protocol's, so
+/// `--json` and `--quiet` leave it alone; `--color` applies to stderr.
+fn serve(config: Option<&Path>, http: Option<SocketAddr>, output: Output) -> ExitCode {
+    let error = output.label("error");
+    let path = match config::discover(config) {
+        Ok((path, _)) => path,
+        Err(looked) => {
+            let looked: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
+            eprintln!(
+                "callgate serve: {error}: no config found; looked for {}",
+                looked.join(" and ")
+            );
+            eprintln!(
+                "  {}: pass `--config <FILE>`, or set CALLGATE_CONFIG",
+                output.label("hint")
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if load(&path, false, "", output).is_none() {
+        return ExitCode::FAILURE;
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("callgate serve: {error}: cannot start the async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // EXP-002 and EXP-003 fill in the tools callgate exposes.
+    let front = FrontEnd::new(Vec::new());
+    let served = runtime.block_on(async move {
+        match http {
+            None => front.serve_stdio().await,
+            Some(address) => {
+                let server = front.serve_http(address).await?;
+                println!("listening {}", server.url());
+                let _ = io::stdout().flush();
+                stop_signal().await;
+                server.shutdown().await
+            }
+        }
+    });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("callgate serve: {error}: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM where there is one.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Why `callgate secrets` failed: a code (the store's, or one of the
@@ -456,7 +620,11 @@ fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> 
             })?;
         return refuse_empty(name, value);
     }
-    let mut bytes = Vec::new();
+    // The buffer holds the limit and one more byte from the start, so it never
+    // grows (growing would free a copy of the value unzeroed), and it is
+    // zeroed when dropped, on every path: too large, not UTF-8, or read.
+    let limit = usize::try_from(MAX_SECRET_BYTES).unwrap_or(usize::MAX);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit.saturating_add(1)));
     stdin
         .lock()
         .take(MAX_SECRET_BYTES + 1)
@@ -471,15 +639,27 @@ fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> 
             "the value for `{name}` on stdin is larger than 64 KiB"
         )));
     }
-    let mut value = String::from_utf8(bytes)
-        .map_err(|_| unreadable(format!("the value for `{name}` on stdin is not UTF-8")))?;
-    if value.ends_with('\n') {
-        value.pop();
-        if value.ends_with('\r') {
-            value.pop();
-        }
-    }
-    refuse_empty(name, SecretString::from(value))
+    let value = secret_from_bytes(name, &bytes)?;
+    refuse_empty(name, value)
+}
+
+/// `bytes` as a secret, without its final newline (`\n` or `\r\n`). The
+/// value is copied out at its exact length, so making the `SecretString`
+/// does not reallocate and leave a copy behind; `bytes` stays the caller's
+/// to zero.
+fn secret_from_bytes(name: &SecretName, bytes: &[u8]) -> Result<SecretString, SecretsFailure> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        SecretsFailure::new(
+            "unreadable_value",
+            format!("the value for `{name}` on stdin is not UTF-8"),
+            1,
+        )
+    })?;
+    let text = match text.strip_suffix('\n') {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => text,
+    };
+    Ok(SecretString::from(text.to_owned()))
 }
 
 fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, SecretsFailure> {
@@ -572,6 +752,27 @@ mod tests {
         assert!(text.contains("c.toml:50:1: error: problem 50\n"), "{text}");
         assert!(!text.contains("problem 51"), "{text}");
         assert!(text.ends_with("c.toml: and 3 more errors\n"), "{text}");
+    }
+
+    /// CRD-001: the value read from stdin loses one final newline, and only
+    /// that; bytes that are not UTF-8 are refused by name, not shown.
+    #[test]
+    fn crd_001_a_piped_value_loses_only_its_final_newline() {
+        let name = SecretName::parse("github-readonly").expect("name");
+        for (piped, value) in [
+            (&b"tok3n\n"[..], "tok3n"),
+            (b"tok3n\r\n", "tok3n"),
+            (b"tok3n\n\n", "tok3n\n"),
+            (b"tok3n", "tok3n"),
+        ] {
+            let Ok(secret) = secret_from_bytes(&name, piped) else {
+                panic!("{value:?} is UTF-8");
+            };
+            assert_eq!(secret.expose_secret(), value);
+        }
+        let failure = secret_from_bytes(&name, b"\xff\xfesecret").expect_err("not UTF-8");
+        assert_eq!(failure.code, "unreadable_value");
+        assert!(!failure.message.contains("secret\""), "{}", failure.message);
     }
 
     #[test]

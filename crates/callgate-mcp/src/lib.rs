@@ -4,13 +4,19 @@
 //! (overview.md, "The central invariant"): a tool call goes out only with
 //! the [`Permit`](callgate_gate::Permit) the gate issued for it, and only if
 //! the call is the one the permit allows.
+//!
+//! [`FrontEnd`] is callgate as an MCP server (EXP-001): over stdio, or over
+//! Streamable HTTP on a loopback address, for 2026-07-28 and 2025-11-25
+//! clients.
 
 mod connection;
 mod dispatcher;
 mod error;
+mod front;
 mod server;
 
 pub use connection::{Health, INHERITED_ENV};
 pub use dispatcher::Dispatcher;
 pub use error::DispatchError;
+pub use front::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};

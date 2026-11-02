@@ -3,7 +3,9 @@
 
 mod check;
 mod conventions;
+mod headers;
 mod secrets;
+mod serve;
 mod smoke;
 mod support;
 mod version;
