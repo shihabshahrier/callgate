@@ -629,7 +629,9 @@ version = "0.0.1"
 dependencies = [
  "callgate-gate",
  "callgate-proto",
+ "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
