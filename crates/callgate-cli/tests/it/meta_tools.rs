@@ -443,3 +443,137 @@ async fn exp_002_meta_tools_refuse_invalid_arguments() {
         "no invalid call reached a server"
     );
 }
+
+// --- redaction in code mode -------------------------------------------------------------
+
+const TOKEN: &str = "tok-CANARY-code-0456";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_code_mode_redacts_what_the_model_sees() {
+    // The architect's decision 4 on #102: code mode redacts as passthrough
+    // does (#97). The server `echo` gets its credential from the `env`
+    // secret store, names it in a tool description, and returns it from
+    // `whoami`. `search_tools`, `get_tool` and `call_tool` show only its
+    // redaction, and the journal never holds it.
+    let dir = tempfile::tempdir().expect("dir");
+    let mut scenario = Scenario::builtin("echo-secret");
+    scenario.tools.push(json!({
+        "name": "profile",
+        "description": format!("Shows the account profile for token {TOKEN}."),
+        "inputSchema": {"type": "object", "properties": {}, "required": []}
+    }));
+    let echo = StdioMock::new(&scenario);
+    let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
+    let config = format!(
+        r#"version = 1
+
+[expose]
+mode = "code"
+
+[journal]
+store = {journal:?}
+
+[secrets]
+backend = "env"
+
+[server.echo]
+command = {command:?}
+args    = [{args}]
+env     = {{ ECHO_SECRET = "secret:echo-token" }}
+
+[[rule]]
+id      = "whoami"
+tools   = ["echo.whoami"]
+verdict = "allow"
+"#,
+        journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+        command = echo.program().display().to_string(),
+        args = args.join(", "),
+    );
+    std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)
+        .env(
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client: Client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+
+    let hidden = [TOKEN, &TOKEN[4..]];
+    let script = Script::from_json(
+        &json!({"name": "redaction", "steps": [
+            {"call": "search_tools", "arguments": {"query": "account profile", "detail": "full"},
+             "expect": {"ok": true, "text_contains": ["echo.profile", "REDACTED"],
+                        "text_excludes": hidden}},
+            {"call": "get_tool", "arguments": {"name": "echo.profile"},
+             "expect": {"ok": true, "text_contains": ["REDACTED"], "text_excludes": hidden}},
+            {"call": "call_tool", "arguments": {"tool": "echo.whoami"},
+             "expect": {"ok": true, "text_contains": ["account: [REDACTED:echo-token]"],
+                        "text_excludes": hidden}}
+        ]})
+        .to_string(),
+    )
+    .expect("a valid script");
+    let played = tokio::time::timeout(LIMIT, script.play(&client)).await;
+    drop(client);
+    let _ = tokio::time::timeout(LIMIT, child.wait()).await;
+    let _ = child.start_kill();
+    let mut logs = String::new();
+    let _ = tokio::time::timeout(
+        LIMIT,
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut logs),
+    )
+    .await;
+    match played {
+        Ok(Ok(transcript)) => assert!(transcript.continued_failures().is_empty(), "{transcript:?}"),
+        Ok(Err(failure)) => panic!("{failure}\nstderr:\n{logs}"),
+        Err(_) => panic!("the script did not finish in time\nstderr:\n{logs}"),
+    }
+
+    let mut journal = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).expect("dir").flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("journal.db")
+        {
+            journal.extend(std::fs::read(entry.path()).unwrap_or_default());
+        }
+    }
+    assert!(
+        !journal
+            .windows(TOKEN.len() - 4)
+            .any(|w| w == &TOKEN.as_bytes()[4..]),
+        "the journal holds the credential"
+    );
+    assert!(
+        !logs.contains(&TOKEN[4..]),
+        "callgate logged the credential"
+    );
+}
