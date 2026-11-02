@@ -20,6 +20,7 @@
 //! # Ok(()) }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -281,9 +282,14 @@ impl MockServerBuilder {
 
     /// Speaks only the 2025-era protocol, like a server written before
     /// 2026-07-28. On the pipe and over stdio, `server/discover` is an unknown
-    /// method (`-32601`). Over HTTP, a POST without a session that is not
-    /// `initialize` gets HTTP 400, as the TypeScript SDK answers it. A client
-    /// that probes with `server/discover` must fall back to `initialize`.
+    /// method (`-32601`) and any other request before `initialize`, except
+    /// `ping`, is an invalid request (`-32600`), so a request carrying
+    /// 2026-07-28 metadata is never served statelessly. Over HTTP, a POST
+    /// without a session that is not `initialize` gets HTTP 400, as the
+    /// TypeScript SDK answers it. In a session, a request that names
+    /// 2026-07-28 is refused: the server supports versions up to 2025-11-25.
+    /// A client that probes with `server/discover` must fall back to
+    /// `initialize`.
     pub fn legacy_only(mut self) -> Self {
         self.legacy_only = true;
         self
@@ -631,6 +637,17 @@ impl ServerHandler for MockServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(self.inner.name.clone(), "0.0.0"))
+    }
+
+    /// A [`legacy_only`](MockServerBuilder::legacy_only) server knows no
+    /// revision after 2025-11-25, so a request in a session that names
+    /// 2026-07-28 is refused.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        if self.inner.legacy_only {
+            Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+        } else {
+            Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
+        }
     }
 
     async fn list_tools(

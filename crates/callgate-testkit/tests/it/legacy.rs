@@ -222,3 +222,125 @@ async fn a_frozen_server_on_the_pipe_answers_nothing() {
         "the call is recorded before the freeze"
     );
 }
+
+/// Raw JSON-RPC over the pipe, for requests no rmcp client would send in
+/// that order.
+struct Raw {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl Raw {
+    fn new(server: &MockServer) -> Self {
+        let (reader, writer) = tokio::io::split(server.serve_pipe());
+        Self {
+            lines: tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(reader)),
+            writer,
+        }
+    }
+
+    async fn notify(&mut self, message: serde_json::Value) {
+        let line = format!("{message}\n");
+        tokio::io::AsyncWriteExt::write_all(&mut self.writer, line.as_bytes())
+            .await
+            .expect("write");
+    }
+
+    /// Sends a request and returns the response.
+    async fn request(&mut self, message: serde_json::Value) -> serde_json::Value {
+        self.notify(message).await;
+        let line = tokio::time::timeout(std::time::Duration::from_secs(10), self.lines.next_line())
+            .await
+            .expect("an answer within 10 s")
+            .expect("read")
+            .expect("a line");
+        serde_json::from_str(&line).expect("JSON")
+    }
+}
+
+/// A `tools/call` with the complete 2026-07-28 request metadata.
+fn stateless_call(id: u64) -> serde_json::Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "get_issue",
+            "arguments": {"owner": "acme", "repo": "api", "issue_number": 7},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "0"}
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_legacy_server_serves_nothing_before_initialize() {
+    // A client that skips the `server/discover` probe (a cached verdict, a
+    // restart) must not be answered as if the server spoke 2026-07-28.
+    let modern = github(false);
+    let answer = Raw::new(&modern).request(stateless_call(1)).await;
+    assert!(
+        answer.get("result").is_some(),
+        "the metadata is complete: a 2026-07-28 server serves it: {answer}"
+    );
+
+    let server = github(true);
+    let mut raw = Raw::new(&server);
+    let ping = raw
+        .request(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+        .await;
+    let call = raw.request(stateless_call(2)).await;
+
+    assert!(ping.get("result").is_some(), "ping is answered: {ping}");
+    assert_eq!(call["error"]["code"], -32600, "{call}");
+    let calls: Vec<_> = server
+        .recorder()
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        matches!(calls[0].outcome, Some(Outcome::Error { code: -32600, .. })),
+        "{:?}",
+        calls[0]
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_server_refuses_2026_07_28_inside_a_session() {
+    let server = github(true);
+    let mut raw = Raw::new(&server);
+    let initialized = raw
+        .request(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "0"}
+            }
+        }))
+        .await;
+    assert_eq!(
+        initialized["result"]["protocolVersion"], "2025-11-25",
+        "{initialized}"
+    );
+    raw.notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+
+    let refused = raw.request(stateless_call(2)).await;
+    let mut plain = stateless_call(3);
+    plain["params"]
+        .as_object_mut()
+        .expect("params")
+        .remove("_meta");
+    let served = raw.request(plain).await;
+
+    assert!(refused.get("error").is_some(), "{refused}");
+    assert!(served.get("result").is_some(), "{served}");
+}

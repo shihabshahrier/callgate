@@ -266,6 +266,28 @@ async fn a_hanging_tool_never_answers() {
     );
 }
 
+/// Runs the mock on scenario `text` with `extra` arguments, and returns its
+/// exit code and stderr.
+fn run_scenario(text: &str, extra: &[&str]) -> (Option<i32>, String) {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("scenario.json");
+    std::fs::write(&path, text).expect("write");
+
+    let output = std::process::Command::new(mock_server_path())
+        .arg("--scenario")
+        .arg(&path)
+        .arg("--record")
+        .arg(dir.path().join("record.jsonl"))
+        .args(extra)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[rstest]
 #[case::unknown_field(r#"{"name": "x", "tools": [], "colour": "blue"}"#, "colour")]
 #[case::response_for_unknown_tool(
@@ -274,27 +296,29 @@ async fn a_hanging_tool_never_answers() {
 )]
 #[case::empty_name(r#"{"name": "", "tools": []}"#, "name")]
 #[case::bad_response(r#"{"name": "x", "tools": [{"name": "t", "inputSchema": {"type": "object"}}], "responses": {"t": {"shout": "x"}}}"#, "shout")]
+#[case::exit_code_zero(
+    r#"{"name": "x", "crash": {"after_calls": 1, "exit_code": 0}}"#,
+    "1 to 255"
+)]
+#[case::exit_code_too_large(
+    r#"{"name": "x", "crash": {"after_calls": 1, "exit_code": 256}}"#,
+    "1 to 255"
+)]
 fn invalid_scenarios_are_usage_errors(#[case] text: &str, #[case] needle: &str) {
-    let dir = std::env::temp_dir().join(format!(
-        "callgate-bad-scenario-{}-{needle}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("dir");
-    let path = dir.join("scenario.json");
-    std::fs::write(&path, text).expect("write");
+    let (code, stderr) = run_scenario(text, &[]);
 
-    let output = std::process::Command::new(mock_server_path())
-        .arg("--scenario")
-        .arg(&path)
-        .arg("--record")
-        .arg(dir.join("record.jsonl"))
-        .output()
-        .expect("run");
-    let _ = std::fs::remove_dir_all(&dir);
-
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains(needle), "{stderr}");
+}
+
+#[rstest]
+#[case::crash(r#"{"name": "x", "crash": {"after_calls": 1, "exit_code": 3}}"#)]
+#[case::freeze(r#"{"name": "x", "freeze_after_calls": 1}"#)]
+fn crash_and_freeze_are_refused_over_http(#[case] text: &str) {
+    let (code, stderr) = run_scenario(text, &["--http", "127.0.0.1:0"]);
+
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("stdio only"), "{stderr}");
 }
 
 #[rstest]
@@ -466,20 +490,168 @@ async fn kill_ends_the_process_at_once() {
 
     let pid = mock.pids()[0];
     assert_eq!(Some(pid), child.id());
-    StdioMock::kill(pid);
+    mock.kill(pid);
     let status = tokio::time::timeout(LIMIT, child.wait())
         .await
-        .expect("exit")
+        .expect("the killed process exits within the limit")
         .expect("wait");
 
     assert!(!status.success(), "{status}");
-    let failed = tokio::time::timeout(
-        LIMIT,
-        client.call_tool(CallToolRequestParams::new("get_issue")),
-    )
+    let quit = tokio::time::timeout(LIMIT, client.waiting())
+        .await
+        .expect("the client notices the closed connection within the limit")
+        .expect("the client task");
+    assert!(
+        matches!(quit, rmcp::service::QuitReason::Closed),
+        "{quit:?}"
+    );
+}
+
+/// The panic message of `f`, which must panic.
+fn panic_message(f: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .expect_err("it should have panicked");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_refuses_a_process_that_is_not_this_mock() {
+    let mock = StdioMock::new(&github_scenario());
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+
+    let message = panic_message(|| mock.kill(other.id()));
+
+    let alive = other.try_wait().expect("try_wait").is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(alive, "kill killed a process that is not the mock");
+    assert!(
+        message.contains("not one of this mock's processes"),
+        "{message}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill_of_a_process_that_has_exited_says_so() {
+    let mock = StdioMock::new(&github_scenario());
+    let (mut child, client) = start(&mock, Revision::V2026_07_28).await;
+    let pid = mock.pids()[0];
+    stop(&mut child, client).await;
+
+    let message = panic_message(|| mock.kill(pid));
+
+    assert!(message.contains("already exited"), "{message}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mock_whose_parent_dies_exits() {
+    // A frozen mock reads nothing, so only its parent's death can end it. The
+    // parent is a shell that starts the mock in the background, with stdin
+    // still open (held by this test), and exits once the mock has started
+    // (its start record is written after it notes its parent).
+    let mut scenario = github_scenario();
+    scenario.freeze_after_calls = Some(0);
+    let mock = StdioMock::new(&scenario);
+    let mut shell = tokio::process::Command::new("sh")
+        .arg("-c")
+        // A background job's stdin is /dev/null unless redirected explicitly.
+        .arg(concat!(
+            r#"exec 3<&0; "$0" "$@" <&3 >/dev/null &"#,
+            r#" while [ ! -s "$RECORD" ]; do sleep 0.05; done; exit 0"#
+        ))
+        .arg(mock_server_path())
+        .args(mock.args())
+        .env("RECORD", mock.record_path())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn sh");
+    let stdin = shell.stdin.take().expect("stdin");
+    let exited = tokio::time::timeout(LIMIT, shell.wait())
+        .await
+        .expect("the shell exits")
+        .expect("wait");
+    assert!(exited.success(), "{exited}");
+
+    let pid = tokio::time::timeout(LIMIT, async {
+        loop {
+            if let Some(&pid) = mock.pids().first() {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await
-    .expect("the client notices");
-    assert!(failed.is_err(), "a killed server answered: {failed:?}");
+    .expect("the mock starts");
+    let gone = tokio::time::timeout(LIMIT, async {
+        loop {
+            // Exited: no such process, or a zombie nobody has reaped yet.
+            let stat = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .output()
+                .expect("ps");
+            let stat = String::from_utf8_lossy(&stat.stdout);
+            if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    drop(stdin);
+
+    assert!(gone.is_ok(), "the orphaned mock {pid} is still running");
+}
+
+/// One line of a record file, as process 7 writes it.
+fn record_line(index: usize, method: &str) -> String {
+    let mut request = callgate_testkit::Request::new(method);
+    request.index = index;
+    json!({"pid": 7, "request": request}).to_string()
+}
+
+#[test]
+fn a_record_file_with_an_unterminated_last_line_reads_without_it() {
+    let mock = StdioMock::new(&github_scenario());
+    let start = record_line(0, START_METHOD);
+    let call = record_line(1, "tools/call");
+    std::fs::write(
+        mock.record_path(),
+        format!("{start}\n{call}\n{{\"pid\": 7, \"requ"),
+    )
+    .expect("write");
+
+    let methods: Vec<String> = mock.requests().into_iter().map(|r| r.method).collect();
+
+    assert_eq!(methods, [START_METHOD, "tools/call"]);
+}
+
+#[test]
+fn a_record_file_with_a_broken_line_is_an_error_not_an_empty_log() {
+    let mock = StdioMock::new(&github_scenario());
+    let start = record_line(0, START_METHOD);
+    std::fs::write(
+        mock.record_path(),
+        format!("{{\"pid\": 7, \"requ{start}\n{start}\n"),
+    )
+    .expect("write");
+
+    let error = callgate_testkit::stdio::read_log(mock.record_path()).expect_err("a broken line");
+    let message = panic_message(|| {
+        mock.requests();
+    });
+
+    assert!(error.to_string().contains("line 1"), "{error}");
+    assert!(message.contains("record file"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
