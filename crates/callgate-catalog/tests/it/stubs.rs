@@ -246,13 +246,24 @@ fn stub_of(tools: &[Tool]) -> Stub {
 
 // --- real-world schemas --------------------------------------------------------
 
-const FIXTURES: &[&str] = &["github", "slack", "google-maps", "brave-search"];
+const FIXTURES: &[&str] = &[
+    "github",
+    "slack",
+    "google-maps",
+    "brave-search",
+    "bikroybuddy",
+    "filesystem",
+    "linear",
+];
 
 #[rstest]
 #[case::github("github")]
 #[case::slack("slack")]
 #[case::google_maps("google-maps")]
 #[case::brave_search("brave-search")]
+#[case::bikroybuddy("bikroybuddy")]
+#[case::filesystem("filesystem")]
+#[case::linear("linear")]
 fn typ_001_real_world_stubs_match_their_snapshots(#[case] server: &str) {
     let stub = python_stub(server, &fixture(server));
 
