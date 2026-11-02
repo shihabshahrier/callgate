@@ -28,7 +28,7 @@ The tier is chosen per run: `tier = "auto"` starts at Tier 0 and escalates when 
 ### Start-up sequence
 
 1. The host spawns the worker with an empty environment, a fresh working directory that it never uses, and only three descriptors: stdin and stdout (protocol pipes) and stderr (logs).
-2. The worker loads everything it needs (interpreter, type stubs arrive later over the pipe) and then **confines itself before reading any input**:
+2. The worker first closes every descriptor above stderr, whatever the host passed. It loads everything it needs (interpreter, type stubs arrive later over the pipe) and then **confines itself before reading any input**:
    - **Linux:** `PR_SET_NO_NEW_PRIVS`; Landlock with all filesystem access handled and nothing allowed (the worker needs no files after start-up); a seccomp allowlist built with `seccompiler` (read, write, memory management, futex, clock, exit; no `socket`, `connect`, `open*`, `execve`, `fork`, `ptrace`, `io_uring`, `AF_ALG` or `AF_VSOCK`); `RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NOFILE`, `RLIMIT_NPROC`.
    - **macOS:** the host launches the worker through `sandbox-exec` with a `(deny default)` Seatbelt profile that allows only what the process needs to run and use its inherited pipes. The pattern and parts of the profile follow Codex's Apache-2.0 `.sbpl` files (with their license notice).
    - **Windows (Phase 5):** a zero-capability AppContainer (LPAC) token plus a Job Object (memory cap, one process, kill on close), via `rappct` and `win32job`. This avoids the administrator setup that Codex and Anthropic's sandbox-runtime need.
@@ -68,6 +68,14 @@ The worker never receives host objects; only JSON values cross the boundary. Too
 - The source position lets the run manager match runtime calls to plan-preview call sites.
 - Time and randomness come from the host (seeded per run), so a replayed run takes the same path.
 
+What the Tier 0 worker binds (EXE-002):
+- **Modules.** The run's `stubs` are the servers' `python_stub` modules, joined. A module starts at its `# server: <name> · …` line and is bound under the server name's identifier (`callgate_proto::python::identifier`, the rule the stubs are written with); its functions are its top-level `def` lines. These names, `import <server>` and `import tools` (`tools.<server>`) are the only names the worker supplies: any other unknown name is a `NameError`, so nothing of an earlier run can be found.
+- **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
+- **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
+- **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. `sleep` returns at once, and `random` is seeded from the run's `seed`. Until `start` carries the run's clock (#104), reading the clock fails with `PermissionError`.
+- **Output.** Printed text goes to the host as `log` chunks of at most 16 KiB, sent before every suspension. `done` and `failed` carry what was printed on stdout, up to 1 MiB; printing more fails the run with a limit error.
+- **Awaiting several calls at once** (`asyncio.gather`, EXE-006) is not supported yet and fails with `NotImplementedError`.
+
 Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
 
 ## Type checking (EXE-005)
@@ -91,9 +99,10 @@ pub trait ToolHost: Send + Sync {
         -> impl Future<Output = ToolOutcome> + Send;
     fn output(&self, stream: Stream, chunk: &str); // already bounded by the executor's output_kb limit
 }
-#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub limits, pub seed, pub clock_start }
+#[non_exhaustive] pub struct RunRequest { pub run_id, pub language, pub code, pub stubs, pub names, pub limits, pub seed } // clock: #104
 #[non_exhaustive] pub enum ToolOutcome { Result(Value), Error(ModelError) }          // Phase 2 adds Suspend
 #[non_exhaustive] pub enum RunOutcome { Done { output, value, stats }, Failed { kind, message, line, partial_output, stats } } // Phase 2 adds Suspended
+pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<u64> } // peak memory only from `done`
 ```
 
 `ToolOutcome` (host side) is distinct from the wire's `callgate_proto::CallOutcome`. The executor maps a `ModelError` to the wire's `CallErrorKind`: codes `denied` and `approval_unavailable` → `denied`; a downstream tool error (`isError`) → `tool_error`; `timeout` → `timeout`; everything else → `tool_error` with the error's rendered message. The worker only ever sees wire kinds.
