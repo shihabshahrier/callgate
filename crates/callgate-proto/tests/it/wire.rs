@@ -2,8 +2,8 @@
 //! in another language (or a later version of ours) must produce exactly this.
 
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, Language, Limits, Position, Stats,
-    Stream, WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, Language, LimitKind, Limits, Position,
+    Stats, Stream, WorkerMessage,
 };
 use serde_json::{Value, json};
 
@@ -107,6 +107,7 @@ fn exe_001_wire_failed() {
         message: "class inheritance is not supported".into(),
         line: Some(12),
         partial_output: "started\n".into(),
+        limit: None,
     };
     assert_eq!(
         worker(&message),
@@ -115,7 +116,8 @@ fn exe_001_wire_failed() {
             "kind": "unsupported_feature",
             "message": "class inheritance is not supported",
             "line": 12,
-            "partial_output": "started\n"
+            "partial_output": "started\n",
+            "limit": null
         })
     );
     let without_line = WorkerMessage::Failed {
@@ -123,8 +125,10 @@ fn exe_001_wire_failed() {
         message: "memory limit".into(),
         line: None,
         partial_output: String::new(),
+        limit: Some(LimitKind::Memory),
     };
     assert_eq!(worker(&without_line)["line"], Value::Null);
+    assert_eq!(worker(&without_line)["limit"], json!("memory"));
 }
 
 #[test]
@@ -142,6 +146,7 @@ fn exe_001_wire_failure_kinds() {
             message: String::new(),
             line: None,
             partial_output: String::new(),
+            limit: None,
         };
         assert_eq!(worker(&message)["kind"], json!(name));
     }
