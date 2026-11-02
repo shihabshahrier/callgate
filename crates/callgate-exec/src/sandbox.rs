@@ -140,7 +140,7 @@ impl Sandbox {
         // one would be looked up.
         let worker = std::path::absolute(&self.worker)
             .map_err(|e| start_error(&format!("{}: {e}", self.worker.display())))?;
-        let mut command = platform_command(&worker)?;
+        let mut command = platform_command(&worker, scratch)?;
         command
             .env_clear()
             .current_dir(scratch)
@@ -152,38 +152,140 @@ impl Sandbox {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn platform_command(worker: &Path) -> Result<Command, ExecError> {
+fn platform_command(worker: &Path, _scratch: &Path) -> Result<Command, ExecError> {
     Ok(Command::new(worker))
 }
 
-/// macOS: `sandbox-exec` with a `(deny default)` profile that lets the
-/// worker load its binary and the system libraries, and use the pipes it
-/// inherits; nothing else (runtime.md). The worker adds its rlimits.
+/// macOS: `sandbox-exec` with the worker's Seatbelt profile
+/// ([`seatbelt_profile`]). The worker adds its rlimits.
 #[cfg(target_os = "macos")]
-fn platform_command(worker: &Path) -> Result<Command, ExecError> {
-    let path = worker
-        .to_str()
-        .filter(|p| !p.contains(['"', '\\', '\n', '\r', '\0']))
-        .ok_or_else(|| {
-            start_error(&format!(
-                "{}: the Seatbelt profile cannot name this path",
-                worker.display()
-            ))
-        })?;
-    let profile = format!(
-        "(version 1)\n\
-         (deny default)\n\
-         (allow process-exec (literal \"{path}\"))\n\
-         (allow file-read* (literal \"{path}\") (subpath \"/usr/lib\") (subpath \"/System\") \
-         (subpath \"/Library/Apple\") (literal \"/dev/null\") (literal \"/dev/urandom\"))\n\
-         (allow file-read-metadata)\n\
-         (allow sysctl-read)\n\
-         (allow process-info* (target self))\n\
-         (allow signal (target self))\n"
-    );
+fn platform_command(worker: &Path, scratch: &Path) -> Result<Command, ExecError> {
+    let profile = seatbelt_profile(worker, scratch)?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
     command.arg("-p").arg(profile).arg(worker);
     Ok(command)
+}
+
+/// Where the worker reads its code: its binary, the system libraries and
+/// the dyld shared cache.
+#[cfg(any(test, target_os = "macos"))]
+const SEATBELT_READ_PATHS: &[&str] = &[
+    "(subpath \"/usr/lib\")",
+    "(subpath \"/System\")",
+    "(subpath \"/Library/Apple\")",
+    "(subpath \"/private/var/db/dyld\")",
+    "(literal \"/dev/urandom\")",
+];
+
+/// The sysctl values the dynamic loader, libSystem, Rust's standard library
+/// and Monty read: the CPU, memory page and OS release. Anything else is
+/// refused, the process tables in particular (`kern.proc.*`, and
+/// `kern.procargs2`, which holds other processes' environments).
+#[cfg(any(test, target_os = "macos"))]
+const SEATBELT_SYSCTLS: &[&str] = &[
+    "hw.activecpu",
+    "hw.byteorder",
+    "hw.cachelinesize",
+    "hw.cachelinesize_compat",
+    "hw.cpu64bit_capable",
+    "hw.cpufamily",
+    "hw.cpusubtype",
+    "hw.cputype",
+    "hw.l1dcachesize",
+    "hw.l1dcachesize_compat",
+    "hw.l1icachesize",
+    "hw.l1icachesize_compat",
+    "hw.l2cachesize",
+    "hw.l2cachesize_compat",
+    "hw.l3cachesize",
+    "hw.l3cachesize_compat",
+    "hw.logicalcpu",
+    "hw.logicalcpu_max",
+    "hw.machine",
+    "hw.memsize",
+    "hw.ncpu",
+    "hw.nperflevels",
+    "hw.pagesize",
+    "hw.pagesize_compat",
+    "hw.physicalcpu",
+    "hw.physicalcpu_max",
+    "hw.tbfrequency",
+    "hw.tbfrequency_compat",
+    "hw.vectorunit",
+    "kern.argmax",
+    "kern.osproductversion",
+    "kern.osrelease",
+    "kern.osrevision",
+    "kern.ostype",
+    "kern.osvariant_status",
+    "kern.osversion",
+    "kern.secure_kernel",
+    "kern.usrstack64",
+    "kern.version",
+    "sysctl.proc_cputype",
+    "sysctl.proc_native",
+    "sysctl.proc_translated",
+];
+
+/// sysctl name prefixes the runtime reads: CPU features and performance
+/// levels.
+#[cfg(any(test, target_os = "macos"))]
+const SEATBELT_SYSCTL_PREFIXES: &[&str] = &["hw.optional.", "hw.perflevel"];
+
+/// The worker's `(deny default)` Seatbelt profile (runtime.md): it may exec
+/// its own binary and read the system's code, see only the metadata of
+/// those paths and of the directories above its binary and its scratch
+/// directory (which path lookups walk), read a fixed list of sysctls, and
+/// use the pipes it inherits. No network, no other files, no processes, no
+/// IPC.
+#[cfg(any(test, target_os = "macos"))]
+fn seatbelt_profile(worker: &Path, scratch: &Path) -> Result<String, ExecError> {
+    let literal = |path: &Path| -> Result<String, ExecError> {
+        path.to_str()
+            .filter(|p| p.starts_with('/') && !p.contains(['"', '\\', '\n', '\r', '\0']))
+            .map(|p| format!("(literal \"{p}\")"))
+            .ok_or_else(|| {
+                start_error(&format!(
+                    "{}: the Seatbelt profile cannot name this path",
+                    path.display()
+                ))
+            })
+    };
+    let binary = literal(worker)?;
+    let scratch_dir = literal(scratch)?;
+    let mut reads = vec![binary.clone(), scratch_dir];
+    reads.extend(SEATBELT_READ_PATHS.iter().map(|p| (*p).to_owned()));
+    let mut metadata = reads.clone();
+    for path in [worker, scratch] {
+        for ancestor in path.ancestors().skip(1) {
+            let ancestor = literal(ancestor)?;
+            if !metadata.contains(&ancestor) {
+                metadata.push(ancestor);
+            }
+        }
+    }
+    let sysctls: Vec<String> = SEATBELT_SYSCTLS
+        .iter()
+        .map(|name| format!("(sysctl-name \"{name}\")"))
+        .chain(
+            SEATBELT_SYSCTL_PREFIXES
+                .iter()
+                .map(|prefix| format!("(sysctl-name-prefix \"{prefix}\")")),
+        )
+        .collect();
+    Ok(format!(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec {binary})\n\
+         (allow file-read* {})\n\
+         (allow file-read-metadata {})\n\
+         (allow sysctl-read {})\n\
+         (allow process-info* (target self))\n\
+         (allow signal (target self))\n",
+        reads.join(" "),
+        metadata.join(" "),
+        sysctls.join(" "),
+    ))
 }
 
 fn start_error(reason: &str) -> ExecError {
@@ -368,4 +470,77 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
         None => return Err(bad("the report has no `errno`".into())),
     };
     Ok(ProbeReport { result, errno })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exe_002_the_seatbelt_profile_allows_only_named_paths_and_sysctls() {
+        let profile = seatbelt_profile(
+            Path::new("/opt/callgate/bin/callgate-worker"),
+            Path::new("/private/var/folders/x/T/callgate-worker-abc"),
+        )
+        .expect("a profile");
+        let lines: Vec<&str> = profile.lines().collect();
+        assert_eq!(lines[1], "(deny default)");
+        // Every allow names what it allows: no bare `(allow sysctl-read)`
+        // or `(allow file-read-metadata)`.
+        for line in &lines[2..] {
+            assert!(line.starts_with("(allow ") && line.contains(" ("), "{line}");
+        }
+        let line = |action: &str| {
+            *lines
+                .iter()
+                .find(|l| l.starts_with(&format!("(allow {action} ")))
+                .unwrap_or_else(|| panic!("no {action} line"))
+        };
+        assert_eq!(
+            line("process-exec"),
+            "(allow process-exec (literal \"/opt/callgate/bin/callgate-worker\"))"
+        );
+        let metadata = line("file-read-metadata");
+        for ancestor in [
+            "/",
+            "/opt",
+            "/opt/callgate",
+            "/opt/callgate/bin",
+            "/private/var/folders/x/T",
+        ] {
+            assert!(
+                metadata.contains(&format!("(literal \"{ancestor}\")")),
+                "{ancestor}"
+            );
+        }
+        assert!(!metadata.contains("/Users"), "{metadata}");
+        assert!(!line("file-read*").contains("(literal \"/\")"));
+        let sysctl = line("sysctl-read");
+        assert!(sysctl.contains("(sysctl-name \"hw.pagesize\")"), "{sysctl}");
+        assert!(!sysctl.contains("kern.proc"), "{sysctl}");
+        assert!(!sysctl.contains("kern.hostname"), "{sysctl}");
+        for forbidden in [
+            "network",
+            "mach-lookup",
+            "file-write",
+            "process-fork",
+            "ipc-",
+        ] {
+            assert!(!profile.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    #[test]
+    fn exe_002_the_seatbelt_profile_refuses_paths_it_cannot_quote() {
+        for bad in [
+            "/tmp/a\"b/callgate-worker",
+            "relative/callgate-worker",
+            "/tmp/a\nb/w",
+        ] {
+            assert!(
+                seatbelt_profile(Path::new(bad), Path::new("/tmp/s")).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }

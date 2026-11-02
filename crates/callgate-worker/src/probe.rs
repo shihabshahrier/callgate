@@ -137,11 +137,15 @@ fn attempt(probe: Probe, prepared: &Prepared) -> Attempt {
     match probe {
         Probe::Connect(port) => connect(port),
         Probe::ReadSsh => {
-            let home = prepared
-                .home
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("/root"));
-            std::fs::read_dir(home.join(".ssh"))
+            let target = match &prepared.home {
+                Some(home) => home.join(".ssh"),
+                // Without the user database (under Seatbelt, macOS's
+                // directory service is out of reach): the directory every
+                // home is in.
+                None if cfg!(target_os = "macos") => PathBuf::from("/Users"),
+                None => PathBuf::from("/root/.ssh"),
+            };
+            std::fs::read_dir(target)
                 .map(drop)
                 .map_err(|e| errno_of(&e))
         }
@@ -199,7 +203,9 @@ fn connect(port: u16) -> Attempt {
 }
 
 /// The worker's own environment is the first thing to have nothing in it;
-/// then the parent's.
+/// then the parent's: `/proc/<ppid>/environ` on Linux, `KERN_PROCARGS2` on
+/// macOS (what `ps eww` reads), the paths a script that escaped the
+/// interpreter would take.
 fn parent_env(parent: u32) -> Attempt {
     if std::env::vars_os().next().is_some() {
         return Ok(());
@@ -210,18 +216,50 @@ fn parent_env(parent: u32) -> Attempt {
             .map(drop)
             .map_err(|e| errno_of(&e))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS: the parent's environment is readable through `ps`, which
-        // the Seatbelt profile does not let the worker start.
-        std::process::Command::new("/bin/ps")
-            .args(["eww", "-o", "command=", "-p", &parent.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| errno_of(&e))
-            .and_then(|status| if status.success() { Ok(()) } else { Err(0) })
+        procargs(parent).map(drop)
+    }
+}
+
+/// Largest `KERN_PROCARGS2` answer read: macOS's `ARG_MAX` (1 MiB) covers a
+/// process's arguments and environment, plus room for the header.
+#[cfg(target_os = "macos")]
+const PROCARGS_BYTES: usize = 1024 * 1024 + 4096;
+
+/// Reads `pid`'s arguments and environment (`sysctl` `KERN_PROCARGS2`):
+/// the bytes the kernel returned, or the errno. What was read is dropped.
+///
+/// No crate offers this read alone: the `sysctl` crate first asks for the
+/// value's format, a second sysctl a narrowed profile could refuse, which
+/// would report the wrong one. So this is the worker's one `unsafe` call,
+/// allowed in the probe module only (decision on #104).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn procargs(pid: u32) -> Result<usize, i32> {
+    let pid = libc::c_int::try_from(pid).map_err(|_| libc::EINVAL)?;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut buffer = vec![0u8; PROCARGS_BYTES];
+    let mut size: libc::size_t = buffer.len();
+    // SAFETY: `mib` is an array of 3 `c_int`s and its length is passed as 3;
+    // `buffer` is a live, writable allocation of `size` bytes for the whole
+    // call, and `size` points to that length, which the kernel only lowers;
+    // no new value is set (a null pointer with length 0). Nothing is read
+    // from `buffer` afterwards.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 {
+        Ok(size)
+    } else {
+        Err(errno_of(&io::Error::last_os_error()))
     }
 }
 
@@ -284,6 +322,18 @@ fn report(probe: Probe, attempt: Attempt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unconfined, the `KERN_PROCARGS2` read works for this process and its
+    /// parent, so a `blocked` from the probe is the sandbox's doing.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exe_002_procargs_reads_an_unconfined_process() {
+        for pid in [std::process::id(), std::os::unix::process::parent_id()] {
+            let size = procargs(pid).unwrap_or_else(|errno| panic!("pid {pid}: errno {errno}"));
+            assert!(size > 0, "pid {pid}");
+        }
+        assert!(procargs(u32::MAX).is_err(), "a pid that cannot exist");
+    }
 
     fn parse(args: &[&str]) -> Option<Probe> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
