@@ -4,7 +4,8 @@
 //! replaced with `[REDACTED:<secret name>]` in what the model gets and in the
 //! journal (CRD-003). The `echo-secret` scenario's `whoami` answers
 //! `account: <ECHO_SECRET>`; an added tool, `login`, fails with a JSON-RPC
-//! error whose message holds the same value.
+//! error whose message holds the same value; another, `inventory`, returns
+//! structured content whose keys hold it.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -21,11 +22,13 @@ use tokio::process::{Child, Command};
 
 const LIMIT: Duration = Duration::from_secs(30);
 const TOKEN: &str = "tok-CANARY-serve-0123";
+const REDACTED: &str = "[REDACTED:echo-token]";
 /// The journal MAC key (data.md, "Redaction"): base64 of 32 bytes.
 const MAC_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
 /// A passthrough config whose server `echo` gets `ECHO_SECRET` from the
-/// `env` secret store, with `echo.whoami` and `echo.login` allowed.
+/// `env` secret store, with `echo.whoami`, `echo.login` and `echo.inventory`
+/// allowed.
 struct Setup {
     dir: tempfile::TempDir,
     echo: StdioMock,
@@ -40,6 +43,22 @@ impl Setup {
             "description": "Log in with the server's own credential.",
             "inputSchema": {"type": "object", "properties": {}, "required": []}
         }));
+        scenario.tools.push(serde_json::json!({
+            "name": "inventory",
+            "description": "Counts by account.",
+            "inputSchema": {"type": "object", "properties": {}, "required": []}
+        }));
+        // Keys that collide once the credential is redacted: the redactor
+        // keeps every entry (decision on #97).
+        scenario.responses.insert(
+            "inventory".into(),
+            ResponseSpec::Json(serde_json::json!({
+                TOKEN: "first",
+                REDACTED: "second",
+                format!("{REDACTED}#2"): "third",
+                "plain": "fourth",
+            })),
+        );
         scenario.responses.insert(
             "login".into(),
             ResponseSpec::ProtocolError {
@@ -68,7 +87,7 @@ env     = {{ ECHO_SECRET = "secret:echo-token" }}
 
 [[rule]]
 id      = "whoami"
-tools   = ["echo.whoami", "echo.login"]
+tools   = ["echo.whoami", "echo.login", "echo.inventory"]
 verdict = "allow"
 "#,
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -272,12 +291,11 @@ async fn journal_entries(dir: &Path) -> Vec<callgate_journal::Entry> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crd_003_a_secret_equal_to_a_result_key_never_empties_the_answer() {
-    // A secret equal to a key of the result's own JSON (`content`). Either
-    // only values are redacted and the model gets the redacted text, or the
-    // result no longer holds together and the model gets `internal_error`;
-    // never the unredacted answer, and never an empty success that silently
-    // dropped the content. The journal stores the redacted value with
-    // `result_mac` either way (data.md, "Redaction").
+    // A secret equal to a key of the result's own JSON (`content`). The
+    // protocol's own keys are never redacted (decision on #97, option 1), so
+    // the model gets the redacted text: never the unredacted answer, and
+    // never an empty success that silently dropped the content. The journal
+    // stores the redacted value with `result_mac` (data.md, "Redaction").
     let setup = Setup::new();
     let (child, client) = setup.serve_with("content").await;
 
@@ -289,11 +307,10 @@ async fn crd_003_a_secret_equal_to_a_result_key_never_empties_the_answer() {
         !model_sees.contains("account: content"),
         "the unredacted answer reached the model: {model_sees}"
     );
-    let error = result.is_error == Some(true) && model_sees.contains("internal_error");
-    let redacted_text = model_sees.contains("account: [REDACTED:echo-token]");
+    assert_ne!(result.is_error, Some(true), "{model_sees}");
     assert!(
-        error || redacted_text,
-        "neither the redacted answer nor an error: {model_sees}"
+        model_sees.contains("account: [REDACTED:echo-token]"),
+        "not the redacted answer: {model_sees}"
     );
     let entries = journal_entries(setup.dir.path()).await;
     let results: Vec<&serde_json::Value> = entries
@@ -312,6 +329,105 @@ async fn crd_003_a_secret_equal_to_a_result_key_never_empties_the_answer() {
     );
     assert!(
         !stderr.contains("account: content"),
+        "callgate logged the unredacted answer:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_redacted_keys_that_collide_keep_every_entry() {
+    // `structuredContent` is the tool's own data, so its keys are redacted
+    // too; when a redacted key meets a sibling of the same name, both stay,
+    // the later one suffixed (`#2`, then `#3`, ...): never drop data
+    // silently (decision on #97).
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+
+    let result = call(&client, "echo__inventory").await;
+    let stderr = stop(child, client).await;
+
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert_ne!(result.is_error, Some(true), "{model_sees}");
+    assert!(
+        !model_sees.contains("CANARY"),
+        "the model got the credential: {model_sees}"
+    );
+    let structured = result
+        .structured_content
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or_else(|| panic!("no structured content: {model_sees}"));
+    let mut keys: Vec<&str> = structured.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            REDACTED,
+            &format!("{REDACTED}#2"),
+            &format!("{REDACTED}#3"),
+            "plain"
+        ],
+        "{model_sees}"
+    );
+    let mut values: Vec<&str> = structured
+        .values()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        ["first", "fourth", "second", "third"],
+        "{model_sees}"
+    );
+    assert_eq!(structured["plain"], "fourth", "{model_sees}");
+    assert!(
+        !contains(&journal_bytes(setup.dir.path()), "CANARY"),
+        "the journal holds the credential"
+    );
+    assert!(!stderr.contains("CANARY"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_a_secret_equal_to_a_schema_keyword_keeps_the_tools_listable() {
+    // In `tools/list`, the schema's own keywords are protocol and never
+    // redacted; names and descriptions are the server's (decision on #97).
+    // A secret equal to `properties` must not break any tool's schema.
+    let setup = Setup::new();
+    let (child, client) = setup.serve_with("properties").await;
+
+    let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+        .await
+        .expect("tools/list in time")
+        .expect("tools/list");
+    let result = whoami(&client).await;
+    let stderr = stop(child, client).await;
+
+    assert!(!tools.is_empty(), "no tools listed");
+    for tool in &tools {
+        let schema = &tool.input_schema;
+        assert_eq!(
+            schema.get("type"),
+            Some(&serde_json::json!("object")),
+            "{}: {schema:?}",
+            tool.name
+        );
+        assert!(
+            schema.contains_key("properties"),
+            "{}: the keyword `properties` was redacted: {schema:?}",
+            tool.name
+        );
+        assert!(
+            !schema.keys().any(|k| k.contains("REDACTED")),
+            "{}: a schema keyword was redacted: {schema:?}",
+            tool.name
+        );
+    }
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert!(
+        model_sees.contains("account: [REDACTED:echo-token]"),
+        "not the redacted answer: {model_sees}"
+    );
+    assert!(
+        !stderr.contains("account: properties"),
         "callgate logged the unredacted answer:\n{stderr}"
     );
 }
