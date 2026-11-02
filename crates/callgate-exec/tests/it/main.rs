@@ -3,4 +3,9 @@
 //! nextest profile as well as in the default run.
 
 mod channel;
+// Tier 0 runs on Linux and macOS until Windows support (Phase 5).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod pool;
 mod redteam;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod support;

@@ -110,6 +110,12 @@ expression: schema
           "additionalProperties": false,
           "description": "The host's first message: run one script.",
           "properties": {
+            "clock_ms": {
+              "description": "The run's clock, frozen for the whole run: Unix milliseconds of\nthe run's start (ADR-008), so runs replay.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "code": {
               "description": "The script.",
               "type": "string"
@@ -155,7 +161,8 @@ expression: schema
             "code",
             "stubs",
             "limits",
-            "seed"
+            "seed",
+            "clock_ms"
           ],
           "type": "object"
         },

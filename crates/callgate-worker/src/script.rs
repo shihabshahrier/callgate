@@ -1,0 +1,623 @@
+//! One script run in Monty (runtime.md, "How tools appear in a script").
+//!
+//! - Each server in the run's stubs is a module the script can name, or
+//!   import (also as `tools.<server>`). Its functions take keyword arguments
+//!   and become `call` messages; the worker waits for each `result`.
+//! - The script has no file system, network, environment or process: every
+//!   such operation Monty hands to the host fails with `PermissionError`, and
+//!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
+//! - Printed text goes to the host as `log` chunks, and is kept for `done` or
+//!   `failed`, up to [`MAX_OUTPUT_BYTES`].
+//! - The clock is frozen at the run's start (`clock_ms`): `time.time()` and
+//!   `datetime.now()` return it throughout, and `sleep` returns at once.
+//! - Nothing survives the run: every `start` compiles and runs in a fresh
+//!   interpreter.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use callgate_proto::python::identifier;
+use callgate_proto::{
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, Limits, Position, Stats, Stream,
+    WorkerMessage,
+};
+use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
+use monty_types::{
+    CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY, MontyException,
+    MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter,
+    PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits, ResourceTracker,
+    SleepMode, memory_limit_with_headroom,
+};
+use serde_json::Map;
+
+use crate::serve::{Fatal, recv, send};
+use crate::value::{to_json, to_monty};
+
+/// Most printed bytes kept for `done` and `failed` (stdout). A script that
+/// prints more fails with a limit error; the host shows the model far less
+/// (EXE-004), so this only bounds the protocol message.
+const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// A `log` is sent when this much is pending, and before every suspension.
+const LOG_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Longest failure message kept, in characters (a message can quote values).
+const MAX_MESSAGE_CHARS: usize = 4000;
+
+/// The script's file name in tracebacks.
+const SCRIPT_NAME: &str = "main.py";
+
+/// The module that holds every server module (`import tools`).
+const TOOLS_MODULE: &str = "tools";
+
+/// Runs one script before the worker confines itself, so whatever Monty
+/// sets up on first use is in place while it still may.
+pub(crate) fn warm_up() {
+    if let Ok(mut run) = MontyRun::new(
+        "x = [n * n for n in range(3)]\nstr(sum(x))".to_owned(),
+        SCRIPT_NAME,
+        Vec::new(),
+        CompileOptions::default(),
+    ) {
+        let _ = run.run_no_limits(Vec::new());
+    }
+}
+
+/// Runs `code` and returns its `done` or `failed`.
+pub(crate) fn run(
+    code: &str,
+    stubs: &str,
+    limits: Limits,
+    seed: u64,
+    clock_ms: u64,
+) -> Result<WorkerMessage, Fatal> {
+    let started = Instant::now();
+    let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
+    // The allocator's ceiling sits above the interpreter's own limit, so a
+    // script normally gets `MemoryError` and the ceiling only catches what
+    // happens between the interpreter's checks.
+    let _ = monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false));
+    let baseline = LIVE_MEMORY.load(Ordering::Relaxed);
+    let mut script = Script {
+        code,
+        modules: Modules::parse(stubs),
+        printer: Printer::default(),
+        calls: 0,
+        suspensions: 0,
+        max_suspensions: limits.suspensions,
+        baseline,
+        peak: 0,
+    };
+
+    let runner = match MontyRun::new(
+        code.to_owned(),
+        SCRIPT_NAME,
+        Vec::new(),
+        CompileOptions::default(),
+    ) {
+        Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
+        Err(exception) => return Ok(script.failed(&exception, true)),
+    };
+    let tracker = ResourceTracker::new(ResourceLimits {
+        max_feed_duration: Some(Duration::from_millis(limits.duration_ms)),
+        max_memory: Some(memory),
+        max_recursion_depth: usize::try_from(limits.recursion_depth).unwrap_or(usize::MAX),
+        max_suspensions: usize::try_from(limits.suspensions).unwrap_or(usize::MAX),
+        ..ResourceLimits::default()
+    });
+    let mut progress = runner.start(
+        Vec::new(),
+        tracker,
+        PrintWriter::Callback(&mut script.printer),
+    );
+    loop {
+        script.sample_memory();
+        let step = match progress {
+            Err(exception) => return Ok(script.failed(&exception, false)),
+            Ok(RunProgress::Complete(value)) => return script.done(&value, started),
+            Ok(step) => step,
+        };
+        script.printer.flush()?;
+        script.suspensions += 1;
+        if script.suspensions > script.max_suspensions {
+            return Ok(script.limit(format!(
+                "the script suspended more than {} times (tool calls and lookups)",
+                script.max_suspensions
+            )));
+        }
+        progress = match step {
+            RunProgress::FunctionCall(call) => script.call(call)?,
+            RunProgress::OsCall(call) => {
+                let result = script.modules.os_call(&call.function_call);
+                call.resume(result, PrintWriter::Callback(&mut script.printer))
+            }
+            RunProgress::NameLookup(lookup) => {
+                let result = script.modules.lookup(&lookup);
+                lookup.resume(result, PrintWriter::Callback(&mut script.printer))
+            }
+            RunProgress::ResolveFutures(futures) => futures.abort(
+                MontyException::new(
+                    ExcType::NotImplementedError,
+                    Some(
+                        "awaiting several tool calls at once is not supported yet; call them one \
+                         after another"
+                            .into(),
+                    ),
+                ),
+                PrintWriter::Callback(&mut script.printer),
+            ),
+            RunProgress::Complete(_) => unreachable!("handled above"),
+        };
+    }
+}
+
+/// The interpreter's clock, sleep and randomness for a run: the clock frozen
+/// at the run's start, no waiting, and `random` seeded by the host, so a
+/// replayed run takes the same path (ADR-008).
+fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
+    let unix_seconds = i64::try_from(clock_ms / 1000).unwrap_or(i64::MAX);
+    let microsecond = u32::try_from(clock_ms % 1000).unwrap_or(0) * 1000;
+    OsPolicy {
+        datetime: DateTimeSource::Fixed {
+            unix_seconds,
+            microsecond,
+        },
+        sleep: SleepMode::Zero,
+        process_time: ProcessTime::Zero,
+        random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
+        ..OsPolicy::default()
+    }
+}
+
+/// The state of one run.
+struct Script<'c> {
+    code: &'c str,
+    modules: Modules,
+    printer: Printer,
+    calls: u32,
+    suspensions: u32,
+    max_suspensions: u32,
+    /// Live allocator bytes when the run started.
+    baseline: usize,
+    /// Most live bytes above `baseline` seen at a suspension or the end.
+    peak: usize,
+}
+
+impl Script<'_> {
+    fn sample_memory(&mut self) {
+        let live = LIVE_MEMORY.load(Ordering::Relaxed);
+        self.peak = self.peak.max(live.saturating_sub(self.baseline));
+    }
+
+    fn stats(&self, started: Instant) -> Stats {
+        Stats {
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            calls: self.calls,
+            peak_memory_bytes: u64::try_from(self.peak).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn done(&mut self, value: &MontyObject, started: Instant) -> Result<WorkerMessage, Fatal> {
+        self.printer.flush()?;
+        Ok(WorkerMessage::Done {
+            output: std::mem::take(&mut self.printer.output),
+            value: to_json(value.as_ref()),
+            stats: self.stats(started),
+        })
+    }
+
+    /// `failed` for an exception the script raised, or that compiling it
+    /// raised (`compiling`).
+    fn failed(&mut self, exception: &MontyException, compiling: bool) -> WorkerMessage {
+        let message = exception.message().unwrap_or_default();
+        let kind = match exception.exc_type() {
+            ExcType::SyntaxError => FailureKind::Syntax,
+            ExcType::NotImplementedError if compiling => FailureKind::UnsupportedFeature,
+            _ if self.printer.limit_hit => FailureKind::Limit,
+            // The interpreter's own limits (monty's `ResourceError`).
+            ExcType::RecursionError => FailureKind::Limit,
+            ExcType::MemoryError if message.starts_with("memory limit exceeded") => {
+                FailureKind::Limit
+            }
+            ExcType::TimeoutError if message.contains("time limit exceeded") => FailureKind::Limit,
+            _ => FailureKind::Runtime,
+        };
+        let _ = self.printer.flush();
+        WorkerMessage::Failed {
+            kind,
+            message: bounded(&exception.summary()),
+            line: exception.traceback().last().map(|frame| frame.start.line),
+            partial_output: std::mem::take(&mut self.printer.output),
+        }
+    }
+
+    fn limit(&mut self, message: String) -> WorkerMessage {
+        let _ = self.printer.flush();
+        WorkerMessage::Failed {
+            kind: FailureKind::Limit,
+            message,
+            line: None,
+            partial_output: std::mem::take(&mut self.printer.output),
+        }
+    }
+
+    /// A call to a server function: one `call`, then the host's `result`.
+    fn call(&mut self, call: FunctionCall) -> Result<Result<RunProgress, MontyException>, Fatal> {
+        let name = call.function_name.clone();
+        let refusal = if !self.modules.is_function(&name) {
+            Some(MontyException::new(
+                ExcType::NameError,
+                Some(format!("`{name}` is not a tool this script may call")),
+            ))
+        } else if call.args.args().len() > 0 {
+            Some(MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() takes keyword arguments only, as its stub shows"
+                )),
+            ))
+        } else {
+            None
+        };
+        if let Some(exception) = refusal {
+            return Ok(call.resume(
+                ExtFunctionResult::Error(exception),
+                PrintWriter::Callback(&mut self.printer),
+            ));
+        }
+        let mut arguments = Map::new();
+        let mut keys_are_strings = true;
+        for (key, value) in call.args.kwargs() {
+            match key.as_str().filter(|_| key.type_name() == "str") {
+                Some(key) => {
+                    arguments.insert(key.to_owned(), to_json(value));
+                }
+                None => keys_are_strings = false,
+            }
+        }
+        if !keys_are_strings {
+            return Ok(call.resume(
+                ExtFunctionResult::Error(MontyException::new(
+                    ExcType::TypeError,
+                    Some(format!("{name}() keywords must be strings")),
+                )),
+                PrintWriter::Callback(&mut self.printer),
+            ));
+        }
+        self.calls += 1;
+        let seq = u64::from(self.calls);
+        send(&WorkerMessage::Call {
+            seq,
+            tool: name,
+            arguments,
+            position: position(self.code, call.position.start),
+        })?;
+        let outcome = match recv()? {
+            Some(HostMessage::Result {
+                seq: answered,
+                outcome,
+            }) if answered == seq => outcome,
+            Some(HostMessage::Result { seq: answered, .. }) => {
+                return Err(Fatal::Protocol(format!(
+                    "a result for call {answered} while call {seq} waits"
+                )));
+            }
+            Some(other) => {
+                return Err(Fatal::Protocol(format!(
+                    "`{}` while call {seq} waits for its result",
+                    other.kind()
+                )));
+            }
+            None => {
+                return Err(Fatal::Protocol(format!(
+                    "the host closed the channel while call {seq} waits"
+                )));
+            }
+        };
+        let result = match outcome {
+            CallOutcome::Value(value) => ExtFunctionResult::Return(to_monty(&value)),
+            CallOutcome::Error { kind, message } => {
+                let exc_type = match kind {
+                    CallErrorKind::Denied | CallErrorKind::ApprovalExpired => {
+                        ExcType::PermissionError
+                    }
+                    CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
+                };
+                ExtFunctionResult::Error(MontyException::new(exc_type, Some(message)))
+            }
+        };
+        Ok(call.resume(result, PrintWriter::Callback(&mut self.printer)))
+    }
+}
+
+/// `message`, cut to [`MAX_MESSAGE_CHARS`].
+fn bounded(message: &str) -> String {
+    if message.chars().count() <= MAX_MESSAGE_CHARS {
+        return message.to_owned();
+    }
+    let mut out: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+    out.push('…');
+    out
+}
+
+/// The line and column (from 1, in characters) of byte `offset` in `code`.
+fn position(code: &str, offset: u32) -> Position {
+    let offset = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(code.len());
+    let offset = (0..=offset)
+        .rev()
+        .find(|at| code.is_char_boundary(*at))
+        .unwrap_or(0);
+    let before = &code[..offset];
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let line = before.matches('\n').count() + 1;
+    let column = before[line_start..].chars().count() + 1;
+    Position {
+        line: u32::try_from(line).unwrap_or(u32::MAX),
+        column: u32::try_from(column).unwrap_or(u32::MAX),
+    }
+}
+
+// --- server modules -------------------------------------------------------------------
+
+/// The server modules a run's stubs declare: for each module name (the
+/// server's identifier), its functions.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Modules {
+    modules: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Modules {
+    /// The modules in `stubs`: each starts at a `# server: <name> · …` line,
+    /// and its functions are its top-level `def <name>(` lines.
+    fn parse(stubs: &str) -> Modules {
+        let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in stubs.lines() {
+            if let Some(header) = line.strip_prefix("# server: ") {
+                let server = header.split(" · ").next().unwrap_or(header).trim();
+                let name = identifier(server);
+                modules.entry(name.clone()).or_default();
+                current = Some(name);
+            } else if let Some(rest) = line.strip_prefix("def ") {
+                let function = rest.split('(').next().unwrap_or("").trim();
+                if let Some(module) = current
+                    .as_ref()
+                    .filter(|_| identifier(function) == function)
+                {
+                    modules
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(function.to_owned());
+                }
+            }
+        }
+        Modules { modules }
+    }
+
+    /// Whether `name` (`module.function`) is a function of a module.
+    fn is_function(&self, name: &str) -> bool {
+        name.split_once('.').is_some_and(|(module, function)| {
+            self.modules
+                .get(module)
+                .is_some_and(|functions| functions.contains(function))
+        })
+    }
+
+    /// The module `name` as an interpreter object.
+    fn module(&self, name: &str) -> Option<MontyObject> {
+        let (index, (_, functions)) = self
+            .modules
+            .iter()
+            .enumerate()
+            .find(|(_, (module, _))| module.as_str() == name)?;
+        Some(MontyObject::module(
+            name,
+            module_id(index + 1),
+            functions.iter().map(|function| {
+                (
+                    MontyObject::string(function.clone()),
+                    MontyObject::function(format!("{name}.{function}"), None),
+                )
+            }),
+        ))
+    }
+
+    /// `tools`: every server module.
+    fn tools(&self) -> MontyObject {
+        MontyObject::module(
+            TOOLS_MODULE,
+            module_id(0),
+            self.modules
+                .keys()
+                .filter_map(|name| Some((MontyObject::string(name.clone()), self.module(name)?))),
+        )
+    }
+
+    /// A name the script reads that is not its own: a server module, or
+    /// undefined (`NameError`).
+    fn lookup(&self, lookup: &NameLookup) -> NameLookupResult {
+        if lookup.object_id().is_some() {
+            return NameLookupResult::Undefined;
+        }
+        self.module(&lookup.name)
+            .map_or(NameLookupResult::Undefined, NameLookupResult::Value)
+    }
+
+    /// What the worker answers for an operation Monty hands to the host.
+    fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
+        match call {
+            OsFunctionCall::Import(name) if name == TOOLS_MODULE => {
+                ExtFunctionResult::Return(self.tools())
+            }
+            OsFunctionCall::Import(name) => match self.module(name) {
+                Some(module) => ExtFunctionResult::Return(module),
+                None => ExtFunctionResult::NotFound(name.clone()),
+            },
+            OsFunctionCall::ImportStubs(names) => {
+                ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
+            }
+            other => {
+                let operation: &'static str = other.into();
+                ExtFunctionResult::Error(MontyException::new(
+                    ExcType::PermissionError,
+                    Some(format!(
+                        "`{operation}` is not available: scripts have no files, network, \
+                         environment or processes. Call tools instead."
+                    )),
+                ))
+            }
+        }
+    }
+}
+
+/// A module's interpreter identity: fixed per run, so runs replay.
+fn module_id(index: usize) -> MontyUuid {
+    MontyUuid::from_u128(0xca11_9a7e_0000_0000_0000_0000_0000_0000 | index as u128)
+}
+
+// --- printed output -------------------------------------------------------------------
+
+/// Collects what the script prints, and sends it to the host as `log`
+/// chunks.
+#[derive(Debug, Default)]
+struct Printer {
+    /// Everything printed on stdout, for `done` and `failed`.
+    output: String,
+    /// Printed and not sent yet, and its stream.
+    pending: String,
+    stream: Option<Stream>,
+    /// The script printed more than [`MAX_OUTPUT_BYTES`].
+    limit_hit: bool,
+    /// A send failed; reported at the next suspension or the end.
+    failed: Option<Fatal>,
+}
+
+impl Printer {
+    fn write(&mut self, stream: Stream, text: &str) -> Result<(), MontyException> {
+        if stream == Stream::Stdout {
+            if self.output.len() + text.len() > MAX_OUTPUT_BYTES {
+                self.limit_hit = true;
+                return Err(MontyException::new(
+                    ExcType::MemoryError,
+                    Some(format!(
+                        "the script printed more than {} KiB",
+                        MAX_OUTPUT_BYTES / 1024
+                    )),
+                ));
+            }
+            self.output.push_str(text);
+        }
+        if self.stream != Some(stream) || self.pending.len() >= LOG_CHUNK_BYTES {
+            self.send_pending();
+            self.stream = Some(stream);
+        }
+        self.pending.push_str(text);
+        Ok(())
+    }
+
+    fn send_pending(&mut self) {
+        let (Some(stream), false) = (self.stream, self.pending.is_empty()) else {
+            return;
+        };
+        let chunk = std::mem::take(&mut self.pending);
+        if self.failed.is_none()
+            && let Err(fatal) = send(&WorkerMessage::Log { stream, chunk })
+        {
+            self.failed = Some(fatal);
+        }
+    }
+
+    /// Sends whatever is pending; reports a send that failed.
+    fn flush(&mut self) -> Result<(), Fatal> {
+        self.send_pending();
+        match self.failed.take() {
+            Some(fatal) => Err(fatal),
+            None => Ok(()),
+        }
+    }
+}
+
+impl PrintWriterCallback for Printer {
+    fn stdout_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
+        self.write(Stream::Stdout, &output)
+    }
+
+    fn stdout_push(&mut self, end: char) -> Result<(), MontyException> {
+        self.write(Stream::Stdout, end.encode_utf8(&mut [0; 4]))
+    }
+
+    fn stderr_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
+        self.write(Stream::Stderr, &output)
+    }
+
+    fn stderr_push(&mut self, end: char) -> Result<(), MontyException> {
+        self.write(Stream::Stderr, end.encode_utf8(&mut [0; 4]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STUBS: &str = "\
+# server: repo · 2 tools
+\"\"\"Server `repo` is `repo` in scripts.\"\"\"
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+def list_issues(*, owner: str, repo: str) -> Any:
+    \"\"\"Lists issues.\"\"\"
+
+
+def get_issue(
+    *,
+    number: int,
+) -> Any: ...
+# server: my-crm · 1 tool
+\"\"\"Server `my-crm` is `my_crm` in scripts.\"\"\"
+
+
+def get_customer(*, id: str) -> Any: ...
+";
+
+    #[test]
+    fn exe_002_stubs_name_the_modules_and_their_functions() {
+        let modules = Modules::parse(STUBS);
+        let names: Vec<(&str, Vec<&str>)> = modules
+            .modules
+            .iter()
+            .map(|(module, functions)| {
+                (
+                    module.as_str(),
+                    functions.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("my_crm", vec!["get_customer"]),
+                ("repo", vec!["get_issue", "list_issues"])
+            ]
+        );
+        assert!(modules.is_function("repo.list_issues"));
+        assert!(modules.is_function("my_crm.get_customer"));
+        assert!(!modules.is_function("repo.get_customer"));
+        assert!(!modules.is_function("os.system"));
+        assert_eq!(Modules::parse(""), Modules::default());
+    }
+
+    #[test]
+    fn exe_002_positions_count_lines_and_characters_from_1() {
+        let code = "a = 1\nb = é(x)\n";
+        assert_eq!(position(code, 0), Position { line: 1, column: 1 });
+        let call = u32::try_from(code.find("é").expect("call")).expect("offset");
+        assert_eq!(position(code, call), Position { line: 2, column: 5 });
+        assert_eq!(position(code, call + 1), Position { line: 2, column: 5 });
+        assert_eq!(position(code, 10_000), Position { line: 3, column: 1 });
+    }
+}

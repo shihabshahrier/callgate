@@ -1,0 +1,876 @@
+//! The Tier 0 worker pool (runtime.md, "Worker pool"): pre-warmed,
+//! confined `callgate-worker` processes, checked out one per run.
+//!
+//! - [`WorkerPool::start`] returns once every worker is ready, so a
+//!   checkout only takes one from the idle list (target p50 under 5 ms).
+//! - A worker goes back to the pool after a run that ended normally. It is
+//!   replaced after [`PoolOptions::max_runs`] runs, a limit violation, a
+//!   crash or a protocol error; the replacement starts in the background.
+//! - Nothing of one run reaches the next: the worker runs each script in a
+//!   fresh interpreter.
+//! - [`WorkerPool::metrics`] gives the size, the busy workers, start
+//!   latency and kills by reason.
+
+use std::collections::VecDeque;
+use std::os::unix::process::ExitStatusExt as _;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use callgate_proto::errors::ErrorCode;
+use callgate_proto::{
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, Stats, Stream,
+    WorkerMessage,
+};
+use tokio::sync::Notify;
+
+use crate::ExecError;
+use crate::executor::{Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome};
+use crate::sandbox::{Sandbox, Worker};
+
+/// Runs a worker serves before it is replaced, by default (runtime.md).
+pub const MAX_RUNS: u32 = 50;
+
+/// How long past a run's wall-time deadline the host waits for the worker
+/// to report a script it stopped itself (the interpreter enforces the same
+/// limit on its own running time) before it kills the worker.
+const REPORT_GRACE: Duration = Duration::from_millis(250);
+
+/// The exit status a worker over its hard memory ceiling ends with
+/// (`monty_types::OOM_EXIT_CODE`).
+const OOM_EXIT_CODE: i32 = 65;
+
+/// How a pool is sized and how long a worker serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PoolOptions {
+    /// Workers kept running (idle, busy or starting).
+    pub size: usize,
+    /// Runs a worker serves before it is replaced.
+    pub max_runs: u32,
+}
+
+impl PoolOptions {
+    /// `size` workers, each serving [`MAX_RUNS`] runs.
+    pub fn new(size: usize) -> Self {
+        Self {
+            size,
+            max_runs: MAX_RUNS,
+        }
+    }
+
+    /// Each worker serves `max_runs` runs (at least 1).
+    #[must_use]
+    pub fn max_runs(mut self, max_runs: u32) -> Self {
+        self.max_runs = max_runs.max(1);
+        self
+    }
+}
+
+/// What a pool is doing and has done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct PoolMetrics {
+    /// Workers the pool keeps.
+    pub size: usize,
+    /// Workers ready for a run.
+    pub idle: usize,
+    /// Workers checked out.
+    pub busy: usize,
+    /// Workers being started.
+    pub starting: usize,
+    /// Workers started, the first ones included.
+    pub started: u64,
+    /// Starts that failed.
+    pub start_failures: u64,
+    /// How long the latest start took, from spawn to `ready`.
+    pub last_start: Duration,
+    /// Workers replaced after serving their runs.
+    pub recycled: u64,
+    /// Workers killed after a run hit a limit.
+    pub killed_limit: u64,
+    /// Workers that crashed, or were found dead while idle.
+    pub killed_crash: u64,
+    /// Workers killed for breaking the protocol.
+    pub killed_protocol: u64,
+}
+
+/// Why a worker may not serve another run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kill {
+    Limit,
+    Crash,
+    Protocol,
+}
+
+/// A pool of confined workers. Implements [`Executor`].
+#[derive(Debug, Clone)]
+pub struct WorkerPool {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    sandbox: Sandbox,
+    options: PoolOptions,
+    state: Mutex<State>,
+    /// Signalled when a worker joins the idle list, or a start fails.
+    returned: Notify,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    idle: VecDeque<Worker>,
+    metrics: PoolMetrics,
+}
+
+impl State {
+    fn live(&self) -> usize {
+        self.idle.len() + self.metrics.busy + self.metrics.starting
+    }
+}
+
+impl Inner {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Starts a worker (counted in `starting` by the caller) and records
+    /// the start.
+    async fn start_worker(&self) -> Result<Worker, ExecError> {
+        let began = Instant::now();
+        let started = self.sandbox.spawn().await;
+        let mut state = self.state();
+        state.metrics.starting -= 1;
+        match &started {
+            Ok(_) => {
+                state.metrics.started += 1;
+                state.metrics.last_start = began.elapsed();
+            }
+            Err(_) => state.metrics.start_failures += 1,
+        }
+        started
+    }
+}
+
+impl WorkerPool {
+    /// Starts `size` workers, each serving [`MAX_RUNS`] runs, and returns
+    /// once every one is ready.
+    ///
+    /// # Errors
+    ///
+    /// `size` is 0, or a worker could not start or confine itself.
+    pub async fn start(sandbox: Sandbox, size: usize) -> Result<Self, ExecError> {
+        Self::start_with(sandbox, PoolOptions::new(size)).await
+    }
+
+    /// [`start`](Self::start) with `options`.
+    ///
+    /// # Errors
+    ///
+    /// `options.size` is 0, or a worker could not start or confine itself.
+    pub async fn start_with(sandbox: Sandbox, options: PoolOptions) -> Result<Self, ExecError> {
+        if options.size == 0 {
+            return Err(ExecError::EmptyPool);
+        }
+        let inner = Arc::new(Inner {
+            sandbox,
+            options,
+            state: Mutex::new(State::default()),
+            returned: Notify::new(),
+        });
+        {
+            let mut state = inner.state();
+            state.metrics.size = options.size;
+            state.metrics.starting = options.size;
+        }
+        let mut starting = tokio::task::JoinSet::new();
+        for _ in 0..options.size {
+            let inner = inner.clone();
+            starting.spawn(async move { inner.start_worker().await });
+        }
+        while let Some(started) = starting.join_next().await {
+            let worker =
+                started.map_err(|e| ExecError::WorkerStart(format!("start task: {e}")))??;
+            inner.state().idle.push_back(worker);
+        }
+        Ok(Self { inner })
+    }
+
+    /// A ready worker, for one run. Dropping it unused returns it to the
+    /// pool.
+    ///
+    /// # Errors
+    ///
+    /// No worker was idle and a new one could not start.
+    pub async fn checkout(&self) -> Result<PooledWorker, ExecError> {
+        loop {
+            let returned = self.inner.returned.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            let start_one = {
+                let mut state = self.inner.state();
+                while let Some(mut worker) = state.idle.pop_front() {
+                    if worker.is_alive() {
+                        state.metrics.busy += 1;
+                        return Ok(PooledWorker::new(&self.inner, worker));
+                    }
+                    // It died while idle; one is started below.
+                    state.metrics.killed_crash += 1;
+                }
+                let start_one = state.live() < self.inner.options.size;
+                if start_one {
+                    state.metrics.starting += 1;
+                }
+                start_one
+            };
+            if start_one {
+                let worker = self.inner.start_worker().await?;
+                self.inner.state().metrics.busy += 1;
+                return Ok(PooledWorker::new(&self.inner, worker));
+            }
+            returned.await;
+        }
+    }
+
+    /// The pool's metrics now.
+    pub fn metrics(&self) -> PoolMetrics {
+        let state = self.inner.state();
+        PoolMetrics {
+            idle: state.idle.len(),
+            ..state.metrics
+        }
+    }
+}
+
+/// A worker checked out of a [`WorkerPool`]. Dropped, it goes back to the
+/// pool, or is replaced if it may not serve another run.
+#[derive(Debug)]
+pub struct PooledWorker {
+    inner: Arc<Inner>,
+    worker: Option<Worker>,
+    /// Why it may not serve another run, if it may not.
+    kill: Option<Kill>,
+}
+
+impl PooledWorker {
+    fn new(inner: &Arc<Inner>, worker: Worker) -> Self {
+        Self {
+            inner: inner.clone(),
+            worker: Some(worker),
+            kill: None,
+        }
+    }
+
+    fn worker(&mut self) -> &mut Worker {
+        self.worker.as_mut().expect("present until drop")
+    }
+
+    /// Marks the worker as not to be used again: it is killed when this is
+    /// dropped.
+    fn discard(&mut self, kill: Kill) {
+        self.kill.get_or_insert(kill);
+    }
+}
+
+impl Drop for PooledWorker {
+    fn drop(&mut self) {
+        let Some(mut worker) = self.worker.take() else {
+            return;
+        };
+        let alive = worker.is_alive();
+        let mut state = self.inner.state();
+        state.metrics.busy -= 1;
+        let kill = self.kill.or((!alive).then_some(Kill::Crash));
+        match kill {
+            None if worker.runs < self.inner.options.max_runs => {
+                state.idle.push_back(worker);
+                drop(state);
+                self.inner.returned.notify_one();
+                return;
+            }
+            None => state.metrics.recycled += 1,
+            Some(Kill::Limit) => state.metrics.killed_limit += 1,
+            Some(Kill::Crash) => state.metrics.killed_crash += 1,
+            Some(Kill::Protocol) => state.metrics.killed_protocol += 1,
+        }
+        // Killed when dropped (`kill_on_drop`); a replacement starts in the
+        // background so the pool stays warm.
+        drop(worker);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        state.metrics.starting += 1;
+        drop(state);
+        let inner = self.inner.clone();
+        runtime.spawn(async move {
+            if let Ok(worker) = inner.start_worker().await {
+                inner.state().idle.push_back(worker);
+            }
+            // On a failed start, a waiting checkout starts one itself and
+            // reports why it cannot.
+            inner.returned.notify_one();
+        });
+    }
+}
+
+impl Executor for WorkerPool {
+    async fn run<H: ToolHost>(
+        &self,
+        request: RunRequest,
+        host: &H,
+    ) -> Result<RunOutcome, ExecError> {
+        let mut pooled = self.checkout().await?;
+        let mut run = Run {
+            request: &request,
+            calls: 0,
+            output: String::new(),
+            started: Instant::now(),
+        };
+        let outcome = run.drive(&mut pooled, host).await;
+        // A worker is replaced after any limit violation (runtime.md); crashes
+        // and protocol errors are marked where they are found.
+        if let RunOutcome::Failed {
+            kind: FailureKind::Limit,
+            ..
+        } = &outcome
+        {
+            pooled.discard(Kill::Limit);
+        }
+        Ok(outcome)
+    }
+}
+
+/// A call's outcome as the worker sees it: a value, or an error of one of
+/// the wire's kinds with the error's rendered text (runtime.md).
+fn wire(outcome: ToolOutcome) -> CallOutcome {
+    match outcome {
+        ToolOutcome::Result(value) => CallOutcome::Value(value),
+        ToolOutcome::Error(error) => {
+            let kind = match error.code() {
+                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                ErrorCode::Timeout => CallErrorKind::Timeout,
+                _ => CallErrorKind::ToolError,
+            };
+            CallOutcome::Error {
+                kind,
+                message: error.text(),
+            }
+        }
+    }
+}
+
+/// One run on one worker.
+struct Run<'r> {
+    request: &'r RunRequest,
+    /// Calls made so far.
+    calls: u32,
+    /// What the script printed on stdout, from its `log` chunks.
+    output: String,
+    started: Instant,
+}
+
+/// Why driving a run stopped before the worker's `done` or `failed`.
+enum Broken {
+    /// The worker's pipes closed or failed: it most likely exited.
+    Exited(String),
+    /// The worker sent something the protocol does not allow.
+    Protocol(String),
+    /// The worker ran past the run's wall time.
+    Timeout,
+}
+
+impl From<ExecError> for Broken {
+    fn from(error: ExecError) -> Self {
+        match error {
+            ExecError::Protocol(_) => Self::Protocol(error.to_string()),
+            other => Self::Exited(other.to_string()),
+        }
+    }
+}
+
+impl Run<'_> {
+    async fn drive<H: ToolHost>(&mut self, pooled: &mut PooledWorker, host: &H) -> RunOutcome {
+        pooled.worker().runs += 1;
+        match self.exchange(pooled.worker(), host).await {
+            Ok(outcome) => outcome,
+            Err(broken) => {
+                pooled.discard(match broken {
+                    Broken::Protocol(_) => Kill::Protocol,
+                    Broken::Exited(_) => Kill::Crash,
+                    Broken::Timeout => Kill::Limit,
+                });
+                self.broken(pooled.worker(), broken).await
+            }
+        }
+    }
+
+    /// Sends the script and serves the worker until it is done.
+    async fn exchange<H: ToolHost>(
+        &mut self,
+        worker: &mut Worker,
+        host: &H,
+    ) -> Result<RunOutcome, Broken> {
+        let request = self.request;
+        let start = HostMessage::Start {
+            protocol: PROTOCOL_VERSION,
+            run_id: request.run_id.clone(),
+            language: request.language,
+            code: request.code.clone(),
+            stubs: request.stubs.clone(),
+            limits: request.limits,
+            seed: request.seed,
+            clock_ms: request.clock_ms,
+        };
+        // Wall time counts everything, the tool calls included (EXE-003);
+        // only waiting for an approval will not (Phase 2 suspends the run).
+        let deadline = tokio::time::Instant::from_std(self.started)
+            + Duration::from_millis(request.limits.duration_ms);
+        let kill_at = deadline + REPORT_GRACE;
+        tokio::time::timeout_at(kill_at, worker.channel.send(&start))
+            .await
+            .map_err(|_| Broken::Timeout)?
+            .map_err(Broken::from)?;
+        loop {
+            let message = tokio::time::timeout_at(kill_at, worker.channel.recv())
+                .await
+                .map_err(|_| Broken::Timeout)?
+                .map_err(Broken::from)?;
+            match message {
+                WorkerMessage::Log { stream, chunk } => {
+                    if stream == Stream::Stdout {
+                        self.output.push_str(&chunk);
+                    }
+                    host.output(stream, &chunk);
+                }
+                WorkerMessage::Call {
+                    seq,
+                    tool,
+                    arguments,
+                    position,
+                } => {
+                    if seq != u64::from(self.calls) + 1 {
+                        return Err(Broken::Protocol(format!(
+                            "call {seq} after call {}",
+                            self.calls
+                        )));
+                    }
+                    let Some(name) = request.names.get(&tool) else {
+                        return Err(Broken::Protocol(format!(
+                            "a call to `{tool}`, which the run's stubs do not offer"
+                        )));
+                    };
+                    self.calls += 1;
+                    let outcome = tokio::time::timeout_at(
+                        deadline,
+                        host.call(seq, name, arguments, position),
+                    )
+                    .await
+                    .map_err(|_| Broken::Timeout)?;
+                    let result = HostMessage::Result {
+                        seq,
+                        outcome: wire(outcome),
+                    };
+                    tokio::time::timeout_at(kill_at, worker.channel.send(&result))
+                        .await
+                        .map_err(|_| Broken::Timeout)?
+                        .map_err(Broken::from)?;
+                }
+                WorkerMessage::Done {
+                    output,
+                    value,
+                    stats,
+                } => {
+                    return Ok(RunOutcome::Done {
+                        output,
+                        value,
+                        stats: self.stats(Some(stats)),
+                    });
+                }
+                WorkerMessage::Failed {
+                    kind,
+                    message,
+                    line,
+                    partial_output,
+                } => {
+                    return Ok(RunOutcome::Failed {
+                        kind,
+                        message,
+                        line,
+                        partial_output,
+                        stats: self.stats(None),
+                    });
+                }
+                other => {
+                    return Err(Broken::Protocol(format!(
+                        "`{}` in the middle of a run",
+                        other.kind()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The outcome of a run whose worker stopped answering as it should.
+    async fn broken(&mut self, worker: &mut Worker, broken: Broken) -> RunOutcome {
+        let (kind, message) = match broken {
+            Broken::Timeout => (
+                FailureKind::Limit,
+                format!(
+                    "the script ran longer than {} ms",
+                    self.request.limits.duration_ms
+                ),
+            ),
+            Broken::Protocol(reason) => (
+                FailureKind::Internal,
+                format!("the worker broke the protocol: {reason}"),
+            ),
+            Broken::Exited(reason) => match worker.exit_status().await {
+                Some(status) if status.code() == Some(OOM_EXIT_CODE) => (
+                    FailureKind::Limit,
+                    format!(
+                        "the script used more than {} bytes of memory",
+                        self.request.limits.memory_bytes
+                    ),
+                ),
+                Some(status) if status.signal() == Some(libc::SIGXCPU) => (
+                    FailureKind::Limit,
+                    "the worker ran out of CPU time".to_owned(),
+                ),
+                Some(status) => (
+                    FailureKind::Internal,
+                    format!(
+                        "the worker stopped ({status}): {reason}; {}",
+                        worker.stderr()
+                    ),
+                ),
+                None => (
+                    FailureKind::Internal,
+                    format!("the worker stopped answering: {reason}"),
+                ),
+            },
+        };
+        RunOutcome::Failed {
+            kind,
+            message,
+            line: None,
+            partial_output: std::mem::take(&mut self.output),
+            stats: self.stats(None),
+        }
+    }
+
+    fn stats(&self, worker: Option<Stats>) -> RunStats {
+        RunStats {
+            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            calls: self.calls,
+            peak_memory_bytes: worker.map(|stats| stats.peak_memory_bytes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use callgate_proto::errors::{ErrorCode, ModelError};
+    use callgate_proto::{Language, Limits, Position};
+    use serde_json::{Map, Value, json};
+
+    use super::*;
+    use crate::executor::DEFAULT_LIMITS;
+
+    /// The `callgate-worker` the nextest setup script `worker` built.
+    fn worker_path() -> PathBuf {
+        if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+            return PathBuf::from(path);
+        }
+        let exe = std::env::current_exe().expect("the test executable");
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| dir.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .expect("callgate-worker is built (cargo nextest run builds it)")
+    }
+
+    async fn pool(size: usize) -> (WorkerPool, tempfile::TempDir) {
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start(sandbox, size).await.expect("the pool");
+        (pool, root)
+    }
+
+    /// A call the host got: its sequence number, tool, arguments and place.
+    type Call = (u64, String, Map<String, Value>, Position);
+
+    /// Answers `repo.list_issues` with two issues and denies anything else.
+    #[derive(Default)]
+    struct Host {
+        calls: Mutex<Vec<Call>>,
+        output: Mutex<String>,
+    }
+
+    impl ToolHost for Host {
+        async fn call(
+            &self,
+            seq: u64,
+            tool: &str,
+            arguments: Map<String, Value>,
+            position: Position,
+        ) -> ToolOutcome {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((seq, tool.to_owned(), arguments, position));
+            if tool == "repo.list-issues" {
+                ToolOutcome::Result(json!({"issues": [1, 2]}))
+            } else {
+                ToolOutcome::Error(ModelError::new(
+                    ErrorCode::Denied,
+                    format!("{tool} is denied."),
+                    "Policy denies it.",
+                    "Ask the user.",
+                ))
+            }
+        }
+
+        fn output(&self, stream: Stream, chunk: &str) {
+            if stream == Stream::Stdout {
+                self.output.lock().expect("output").push_str(chunk);
+            }
+        }
+    }
+
+    const STUBS: &str = "# server: repo · 2 tools\n\
+                         def list_issues(*, owner: str) -> Any: ...\n\
+                         def delete_repo(*, name: str) -> Any: ...\n";
+
+    fn names() -> Vec<(String, String)> {
+        vec![
+            ("repo.list_issues".into(), "repo.list-issues".into()),
+            ("repo.delete_repo".into(), "repo.delete-repo".into()),
+        ]
+    }
+
+    #[tokio::test]
+    async fn exe_002_a_script_calls_tools_by_their_server_names() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let code = "issues = repo.list_issues(owner=\"acme\")\n\
+                    print(len(issues[\"issues\"]))\n\
+                    try:\n    repo.delete_repo(name=\"site\")\n\
+                    except PermissionError as e:\n    print(\"denied\")\n";
+        let request = RunRequest::new("run-1", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Done { output, stats, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "2\ndenied\n");
+        assert_eq!(*host.output.lock().expect("output"), output);
+        assert_eq!(stats.calls, 2);
+        let calls = host.calls.lock().expect("calls").clone();
+        assert_eq!(
+            calls,
+            [
+                (
+                    1,
+                    "repo.list-issues".to_owned(),
+                    json!({"owner": "acme"})
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                    Position {
+                        line: 1,
+                        column: 10
+                    }
+                ),
+                (
+                    2,
+                    "repo.delete-repo".to_owned(),
+                    json!({"name": "site"}).as_object().expect("object").clone(),
+                    Position { line: 4, column: 5 }
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exe_002_the_clock_is_frozen_at_the_runs_start() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let code = "import time\nfrom datetime import datetime, timezone\n\
+                    t = time.time()\ntime.sleep(3)\n\
+                    [t, time.time(), datetime.now(timezone.utc).isoformat()]";
+        let request = RunRequest::new("run-1", Language::Python, code).clock_ms(1_793_606_400_250);
+        let started = Instant::now();
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(started.elapsed() < Duration::from_secs(2), "sleep waited");
+        let RunOutcome::Done { value, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            value,
+            json!([
+                1_793_606_400.25,
+                1_793_606_400.25,
+                "2026-11-02T08:00:00.250000+00:00"
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn exe_002_a_worker_that_hits_a_limit_is_replaced() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let limits = Limits {
+            duration_ms: 200,
+            ..DEFAULT_LIMITS
+        };
+        let request =
+            RunRequest::new("run-1", Language::Python, "while True:\n    pass\n").limits(limits);
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    kind: FailureKind::Limit,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        // The pool still serves runs, on a fresh worker.
+        let request = RunRequest::new("run-2", Language::Python, "1 + 1");
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(&outcome, RunOutcome::Done { value, .. } if *value == json!(2)),
+            "{outcome:?}"
+        );
+    }
+
+    /// Answers every call after 5 s.
+    struct SlowHost;
+
+    impl ToolHost for SlowHost {
+        async fn call(&self, _: u64, _: &str, _: Map<String, Value>, _: Position) -> ToolOutcome {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            ToolOutcome::Result(Value::Null)
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn exe_002_wall_time_counts_the_time_in_tool_calls() {
+        let (pool, _root) = pool(1).await;
+        let limits = Limits {
+            duration_ms: 300,
+            ..DEFAULT_LIMITS
+        };
+        let request = RunRequest::new(
+            "run-1",
+            Language::Python,
+            "print(\"before\")\nrepo.list_issues(owner=\"a\")\nprint(\"after\")",
+        )
+        .tools(STUBS, names())
+        .limits(limits);
+        let started = Instant::now();
+        let outcome = pool.run(request, &SlowHost).await.expect("ran");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        match outcome {
+            RunOutcome::Failed {
+                kind: FailureKind::Limit,
+                partial_output,
+                ..
+            } => assert_eq!(partial_output, "before\n"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(pool.metrics().killed_limit, 1);
+    }
+
+    #[tokio::test]
+    async fn exe_002_a_call_the_run_does_not_map_is_an_internal_failure() {
+        // The stubs offer a function the names table does not map: the
+        // worker's `call` cannot be routed, and the worker is replaced.
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let request = RunRequest::new("run-1", Language::Python, "repo.list_issues(owner=\"a\")")
+            .tools(STUBS, Vec::new());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    kind: FailureKind::Internal,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(host.calls.lock().expect("calls").is_empty());
+        let outcome = pool
+            .run(RunRequest::new("run-2", Language::Python, "2"), &host)
+            .await
+            .expect("ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn exe_002_workers_are_recycled_after_max_runs() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        for run in 0..=MAX_RUNS + 1 {
+            let request = RunRequest::new(format!("run-{run}"), Language::Python, "x = 1\nx");
+            let outcome = pool.run(request, &host).await.expect("ran");
+            assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+        }
+        let metrics = pool.metrics();
+        assert_eq!(metrics.recycled, 1, "{metrics:?}");
+        assert_eq!(metrics.started, 2, "{metrics:?}");
+        assert_eq!((metrics.idle, metrics.busy, metrics.starting), (1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn exe_002_metrics_count_kills_by_reason() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(2).max_runs(3))
+            .await
+            .expect("the pool");
+        let metrics = pool.metrics();
+        assert_eq!((metrics.size, metrics.idle, metrics.started), (2, 2, 2));
+        let host = Host::default();
+        let limited = Limits {
+            recursion_depth: 50,
+            ..DEFAULT_LIMITS
+        };
+        let request = RunRequest::new("run-1", Language::Python, "def f(n): return f(n + 1)\nf(0)")
+            .limits(limited);
+        let outcome = pool.run(request, &host).await.expect("ran");
+        assert!(
+            matches!(
+                &outcome,
+                RunOutcome::Failed {
+                    kind: FailureKind::Limit,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        let request = RunRequest::new("run-2", Language::Python, "repo.list_issues(owner=\"a\")")
+            .tools(STUBS, Vec::new());
+        pool.run(request, &host).await.expect("ran");
+        // Two replacements start in the background; a checkout waits for one.
+        drop(pool.checkout().await.expect("a worker"));
+        let metrics = pool.metrics();
+        assert_eq!(metrics.killed_limit, 1, "{metrics:?}");
+        assert_eq!(metrics.killed_protocol, 1, "{metrics:?}");
+        assert_eq!(metrics.busy, 0, "{metrics:?}");
+        assert!(metrics.last_start > Duration::ZERO, "{metrics:?}");
+    }
+}
