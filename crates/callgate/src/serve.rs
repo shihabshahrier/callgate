@@ -57,6 +57,20 @@ impl fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
+/// The secret values `serve` loads, shared with what writes its logs, so
+/// every log line can be redacted (CRD-003, #103). Clones share one set, which
+/// grows as servers start and their secrets are resolved.
+#[derive(Debug, Clone, Default)]
+pub struct Redaction(Arc<LoadedSecrets>);
+
+impl Redaction {
+    /// `text` with every secret value loaded so far, in any of its encodings,
+    /// replaced by `[REDACTED:<name>]`.
+    pub fn redact(&self, text: &str) -> String {
+        self.0.text(text)
+    }
+}
+
 impl Service {
     /// Opens what `loaded` describes. Call it inside a tokio runtime.
     ///
@@ -66,6 +80,12 @@ impl Service {
     /// the journal database, the dispatcher and the gate. `hybrid` is
     /// refused (EXP-004).
     pub async fn start(loaded: Loaded) -> Result<Service, ServeError> {
+        Self::start_with(loaded, Redaction::default()).await
+    }
+
+    /// [`start`](Self::start), recording every secret value it loads in
+    /// `redaction`, so what logs can redact them too (#103).
+    pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
         let expose = loaded.expose;
         if expose == ExposeMode::Hybrid {
             return Err(ServeError(
@@ -74,7 +94,7 @@ impl Service {
                     .into(),
             ));
         }
-        let (calls, parts) = open(loaded).await?;
+        let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             _ => {
@@ -110,12 +130,12 @@ impl Service {
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
-async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
+async fn open(loaded: Loaded, seen: Redaction) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
     // Every secret value the store hands out joins `secrets_loaded`, so it is
     // redacted from what the model gets and from the journal (CRD-003).
-    let secrets_loaded = Arc::new(LoadedSecrets::default());
+    let secrets_loaded = seen.0;
     let secrets: Option<Arc<dyn SecretStore>> = if redaction {
         let backend = crate::secrets::open(&loaded.secrets).map_err(|error| {
             ServeError(format!(
@@ -163,7 +183,8 @@ async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
     if let Some(store) = secrets {
         dispatcher = dispatcher.with_secrets(store);
     }
-    let dispatcher = Arc::new(dispatcher);
+    // A stdio server's stderr is logged, redacted (#103).
+    let dispatcher = Arc::new(dispatcher.with_stderr_redactor(secrets_loaded.clone()));
     let gate = Gate::new(loaded.policy, journal.clone());
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(

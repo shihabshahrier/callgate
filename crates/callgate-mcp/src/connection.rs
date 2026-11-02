@@ -3,6 +3,8 @@
 //! loop, and checked for health.
 
 use std::ffi::OsString;
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::model::{
@@ -22,6 +24,7 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, unavailable};
 use crate::server::{ServerConfig, Transport};
+use crate::stderr::LineRedactor;
 
 /// The environment variables a stdio server inherits from callgate, when
 /// they are set. Everything else is withheld, so one server never sees
@@ -100,6 +103,14 @@ struct State {
     generation: u64,
 }
 
+/// What starting a server needs: where its `secret:` references resolve,
+/// and what redacts its stderr before it is logged.
+#[derive(Clone, Copy)]
+pub(crate) struct Start<'a> {
+    pub(crate) secrets: Option<&'a dyn SecretStore>,
+    pub(crate) stderr: Option<&'a Arc<dyn LineRedactor>>,
+}
+
 struct Connection {
     client: Client,
     started_at: Instant,
@@ -142,24 +153,18 @@ impl Server {
     }
 
     /// Waits for a concurrency slot, then for the server to be running.
-    pub(crate) async fn lease(
-        &self,
-        secrets: Option<&dyn SecretStore>,
-    ) -> Result<Lease<'_>, DispatchError> {
+    pub(crate) async fn lease(&self, start: Start<'_>) -> Result<Lease<'_>, DispatchError> {
         let slot = self
             .slots
             .acquire()
             .await
             .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
-        let peer = self.peer(secrets).await?;
+        let peer = self.peer(start).await?;
         Ok(Lease { peer, _slot: slot })
     }
 
     /// A handle for requests, starting the server first if it is not running.
-    async fn peer(
-        &self,
-        secrets: Option<&dyn SecretStore>,
-    ) -> Result<Peer<RoleClient>, DispatchError> {
+    async fn peer(&self, start: Start<'_>) -> Result<Peer<RoleClient>, DispatchError> {
         let mut state = self.state.lock().await;
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
@@ -170,6 +175,7 @@ impl Server {
             let lived = closed.started_at.elapsed();
             state.ended(self.is_stdio(), lived);
             state.stopped_because = Some("the connection closed".into());
+            tracing::info!(server = %self.name(), "the server stopped: its connection closed");
             // Its transport is gone; cancelling reaps a stdio child.
             tokio::spawn(closed.client.cancel());
         }
@@ -181,7 +187,7 @@ impl Server {
         // handshake must not hold this caller, or the callers queued behind
         // it on the state lock, for longer.
         let limit = self.config.timeout;
-        let started = match tokio::time::timeout(limit, connect(&self.config, secrets)).await {
+        let started = match tokio::time::timeout(limit, connect(&self.config, start)).await {
             Ok(started) => started,
             Err(_) => Err(DispatchError::new(
                 "timeout",
@@ -199,11 +205,13 @@ impl Server {
                     generation: state.generation,
                 });
                 state.stopped_because = None;
+                tracing::info!(server = %self.name(), "the server started");
                 Ok(peer)
             }
             Err(error) => {
                 state.ended(self.is_stdio(), Duration::ZERO);
                 state.stopped_because = Some(error.to_string());
+                tracing::warn!(server = %self.name(), error = %error, "the server did not start");
                 Err(error)
             }
         }
@@ -263,6 +271,7 @@ impl Server {
         {
             tokio::spawn(connection.client.cancel());
             state.stopped_because = Some(reason.to_owned());
+            tracing::info!(server = %self.name(), reason, "the server stopped");
         }
     }
 
@@ -271,6 +280,7 @@ impl Server {
         let mut state = self.state.lock().await;
         let connection = state.connection.take()?;
         state.stopped_because = Some("callgate shut it down".into());
+        tracing::info!(server = %self.name(), "the server stopped: callgate shut it down");
         Some(connection.client)
     }
 }
@@ -341,10 +351,8 @@ async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
 
 /// Starts `config`'s server and sets up the MCP lifecycle.
 /// `secret:` references are resolved here, in this process only (#16).
-async fn connect(
-    config: &ServerConfig,
-    secrets: Option<&dyn SecretStore>,
-) -> Result<Client, DispatchError> {
+async fn connect(config: &ServerConfig, start: Start<'_>) -> Result<Client, DispatchError> {
+    let Start { secrets, stderr } = start;
     let name = config.name.as_str();
     let started = match &config.transport {
         Transport::Stdio { command, args, env } => {
@@ -365,12 +373,19 @@ async fn connect(
                     }
                 }
             }
-            let transport = TokioChildProcess::new(process).map_err(|error| {
-                unavailable(
-                    name,
-                    format!("could not start `{}`: {error}", command.display()),
-                )
-            })?;
+            // Its stderr is read and logged, redacted and bounded (#103).
+            let (transport, pipe) = TokioChildProcess::builder(process)
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| {
+                    unavailable(
+                        name,
+                        format!("could not start `{}`: {error}", command.display()),
+                    )
+                })?;
+            if let Some(pipe) = pipe {
+                tokio::spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
+            }
             client_config()
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
