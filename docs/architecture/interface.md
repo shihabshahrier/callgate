@@ -59,6 +59,14 @@ Until EXP-004, `callgate serve` refuses to start in `hybrid` mode.
 
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 
+In Phase 1, code mode (EXP-002) works like this:
+- `tools/list` shows exactly these four meta-tools; `resume_run` comes in Phase 2.
+- Each input schema is closed (`additionalProperties: false`). callgate checks the arguments itself, so a mistake comes back as an `invalid_arguments` result, not a protocol error.
+- `search_tools` lists every server the first time it is used.
+- `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.
+- A `call_tool` call is a run of its own with mode `direct` (#36), gated and journaled like a passthrough call. The model gets the tool's result normalized (TYP-003): text as it is, anything else as JSON, and a tool's error as `tool_error`. An unknown tool is refused before the gate and journaled as a rejected call.
+- `execute_code` answers `executor_unavailable` until the script executor (EXE-002) is in the build.
+
 Errors returned to the model say what failed, why, and what to try next (DX-002). Examples:
 
 ```

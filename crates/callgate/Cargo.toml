@@ -23,6 +23,8 @@ callgate-mcp.workspace = true
 callgate-secrets.workspace = true
 # `callgate serve` in passthrough mode (EXP-003): every call goes through the
 # gate, is journaled, and refusals reach the model as DX-002 errors.
+# search_tools, get_tool and call_tool's normalized results (EXP-002).
+callgate-catalog.workspace = true
 callgate-gate.workspace = true
 callgate-journal.workspace = true
 callgate-proto.workspace = true

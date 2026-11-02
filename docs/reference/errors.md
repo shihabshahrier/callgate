@@ -55,12 +55,36 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 ## Tools
 
+### invalid_arguments
+
+A meta-tool's arguments do not match its input schema: an unknown key, a wrong type, a missing required argument or a value out of range.
+
+```text
+invalid_arguments: `search_tools` got arguments it cannot use. `limit` must be an integer from 1 to 50. Call it again with arguments that match its input schema.
+```
+
 ### unknown_tool
 
 No connected server offers a tool by that name.
 
 ```text
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
+```
+
+### tool_error
+
+The tool ran and reported an error (`isError: true`). The reason is the tool's own message, at most 2,000 characters before the 1,024-byte bound.
+
+```text
+tool_error: `repo.list_issues` reported an error. Repository acme/site not found. Check the arguments against the tool's stub (`get_tool`), or try another tool.
+```
+
+### executor_unavailable
+
+callgate cannot run scripts here: this build has no script executor, or the machine has no sandbox for it.
+
+```text
+executor_unavailable: callgate cannot run scripts here. This build has no script executor (EXE-002), so there is no sandbox to run the code in. Make each call with `call_tool` instead.
 ```
 
 ## Downstream servers
