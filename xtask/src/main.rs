@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 mod changelog;
 mod ci;
+mod conformance;
 mod package;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -31,6 +32,9 @@ commands:
                                          in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
+  mcp-conformance                        run the official MCP conformance suite against
+                                         callgate serve (passthrough, in front of the
+                                         everything server) on both protocol revisions
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
@@ -50,6 +54,7 @@ fn main() -> ExitCode {
             changelog::release(&workspace_root(), Some(date))
         }
         ["disk"] => disk(&workspace_root()),
+        ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
         ["version"] => {
             println!("{}", package::VERSION);
