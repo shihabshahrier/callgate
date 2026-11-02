@@ -3,11 +3,12 @@
 //! encodings, become `[REDACTED:<secret name>]` in what reaches the model
 //! (results, errors and tool lists) and in the journal.
 //!
-//! The set grows while callgate runs: a server's `secret:` references are
-//! resolved when it starts, which may be long after `callgate serve` did.
-//! So the secret store the dispatcher resolves through is wrapped
-//! ([`Recording`]): every value it returns joins the set before it is used,
-//! and the redactor is rebuilt.
+//! `callgate serve` loads every secret its config refers to before it
+//! answers anything. The set can still grow while it runs: a server's
+//! `secret:` references are resolved again when it starts, and the store
+//! may hand out a new value. So the secret store the dispatcher resolves
+//! through is wrapped ([`Recording`]): every value it returns joins the set
+//! before it is used, and the redactor is rebuilt.
 //!
 //! What reaches the model is redacted with the MCP schema in mind (decision
 //! on #97): the protocol's own keys, and words from its fixed vocabularies,
