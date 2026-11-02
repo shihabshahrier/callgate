@@ -1,0 +1,228 @@
+//! The redactor (CRD-003; data.md, "Redaction"): every loaded secret value,
+//! and its common encodings, become `[REDACTED:<secret name>]` before text
+//! reaches the model, logs, the journal or disk.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use aho_corasick::{AhoCorasick, MatchKind};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::{Map, Value};
+
+use crate::SecretName;
+
+/// Encoded forms shorter than this are not matched: they would also match
+/// ordinary text. The raw value is always matched, whatever its length.
+const MIN_ENCODED_CHARS: usize = 4;
+
+/// Replaces known secret values in text and JSON.
+#[derive(Clone)]
+pub struct Redactor {
+    inner: Arc<Patterns>,
+}
+
+struct Patterns {
+    /// `None` without any secret.
+    automaton: Option<AhoCorasick>,
+    /// For each pattern, the marker that replaces it.
+    markers: Vec<String>,
+    /// Bytes of the longest pattern, for streaming.
+    longest: usize,
+}
+
+impl fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redactor")
+            .field("patterns", &self.inner.markers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Redactor {
+    /// A redactor for `secrets`. Each value is matched as written,
+    /// JSON-escaped, base64-encoded (standard and URL-safe, padded and not,
+    /// and inside a longer base64 string at each of the three byte
+    /// alignments), and percent-encoded (upper- and lower-case hex, with `%20`
+    /// or `+` for a space). Where matches overlap, the longest wins.
+    pub fn new(secrets: impl IntoIterator<Item = (SecretName, SecretString)>) -> Redactor {
+        // Pattern text to marker; for the same text, the first secret wins.
+        let mut patterns: BTreeMap<String, String> = BTreeMap::new();
+        for (name, value) in secrets {
+            let marker = format!("[REDACTED:{name}]");
+            for form in forms(value.expose_secret()) {
+                patterns.entry(form).or_insert_with(|| marker.clone());
+            }
+        }
+        let longest = patterns.keys().map(String::len).max().unwrap_or(0);
+        let (texts, markers): (Vec<String>, Vec<String>) = patterns.into_iter().unzip();
+        let automaton = (!texts.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&texts)
+                .expect("literal patterns always build")
+        });
+        Redactor {
+            inner: Arc::new(Patterns {
+                automaton,
+                markers,
+                longest,
+            }),
+        }
+    }
+
+    /// `text` with every secret replaced by its marker.
+    pub fn redact(&self, text: &str) -> String {
+        self.redact_until(text, text.len()).0
+    }
+
+    /// `value` with every string, and every object key, redacted. Numbers,
+    /// booleans and `null` are left alone.
+    pub fn redact_json(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.redact(text)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
+            }
+            Value::Object(entries) => Value::Object(
+                entries
+                    .iter()
+                    .map(|(key, v)| (self.redact(key), self.redact_json(v)))
+                    .collect::<Map<_, _>>(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// A redactor for text that arrives in pieces (worker output, a streamed
+    /// result). What it emits joined is exactly [`redact`](Self::redact) of
+    /// all the text, and no emitted piece holds part of a secret.
+    pub fn stream(&self) -> RedactingStream {
+        RedactingStream {
+            redactor: self.clone(),
+            pending: String::new(),
+        }
+    }
+
+    /// The redacted text up to `limit` (extended past any match that starts
+    /// before it), and the byte offset in `text` where that output ends.
+    fn redact_until(&self, text: &str, limit: usize) -> (String, usize) {
+        let Some(automaton) = &self.inner.automaton else {
+            return (text[..limit].to_owned(), limit);
+        };
+        let mut out = String::with_capacity(limit);
+        let mut at = 0;
+        for found in automaton.find_iter(text) {
+            if found.start() >= limit {
+                break;
+            }
+            out.push_str(&text[at..found.start()]);
+            out.push_str(&self.inner.markers[found.pattern().as_usize()]);
+            at = found.end();
+        }
+        let end = limit.max(at);
+        out.push_str(&text[at..end]);
+        (out, end)
+    }
+}
+
+/// See [`Redactor::stream`].
+#[derive(Debug)]
+pub struct RedactingStream {
+    redactor: Redactor,
+    /// Text not emitted yet: it may be the start of a secret.
+    pending: String,
+}
+
+impl RedactingStream {
+    /// Adds `chunk`, and returns what can be emitted now. It holds back at
+    /// most the longest pattern minus one byte (plus a partial character).
+    pub fn push(&mut self, chunk: &str) -> String {
+        self.pending.push_str(chunk);
+        let hold = self.redactor.inner.longest.saturating_sub(1);
+        let mut limit = self.pending.len().saturating_sub(hold);
+        while !self.pending.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        // A match that starts before `limit` is final: every pattern that
+        // could start there is fully inside `pending`.
+        let (out, end) = self.redactor.redact_until(&self.pending, limit);
+        self.pending.drain(..end);
+        out
+    }
+
+    /// Everything still held back, redacted.
+    pub fn finish(self) -> String {
+        self.redactor.redact(&self.pending)
+    }
+}
+
+/// The forms of `value` that are matched.
+fn forms(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_owned()];
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let mut encoded = Vec::new();
+    // JSON-escaped, as the value appears inside a JSON string.
+    if let Ok(quoted) = serde_json::to_string(value) {
+        encoded.push(quoted[1..quoted.len() - 1].to_owned());
+    }
+    // base64, whole.
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        encoded.push(engine.encode(value));
+    }
+    // base64, as part of a longer encoded string at each byte alignment:
+    // only the characters that the value's bytes alone determine.
+    for alphabet in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+        for shift in 0..3 {
+            encoded.push(base64_core(alphabet, value.as_bytes(), shift));
+        }
+    }
+    // Percent-encoding.
+    for upper in [true, false] {
+        for plus in [false, true] {
+            encoded.push(percent_encode(value, upper, plus));
+        }
+    }
+    forms.extend(
+        encoded
+            .into_iter()
+            .filter(|form| form.len() >= MIN_ENCODED_CHARS && form != value),
+    );
+    forms.sort_unstable();
+    forms.dedup();
+    forms
+}
+
+/// The base64 characters of `bytes` placed `shift` bytes into a group of
+/// three, without the leading characters that mix in the bytes before and
+/// the trailing ones that mix in the bytes after.
+fn base64_core(engine: &base64::engine::GeneralPurpose, bytes: &[u8], shift: usize) -> String {
+    let mut shifted = vec![0u8; shift];
+    shifted.extend_from_slice(bytes);
+    let encoded = engine.encode(&shifted);
+    let (groups, rest) = (shifted.len() / 3, shifted.len() % 3);
+    let end = 4 * groups + rest;
+    let start = [0, 2, 3][shift];
+    encoded.get(start..end).unwrap_or_default().to_owned()
+}
+
+/// `value` with every byte but `A-Za-z0-9-._~` as `%XX`, and a space as
+/// `%20` or `+`.
+fn percent_encode(value: &str, upper: bool, plus: bool) -> String {
+    let mut out = String::with_capacity(value.len() * 3);
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' if plus => out.push('+'),
+            _ if upper => out.push_str(&format!("%{byte:02X}")),
+            _ => out.push_str(&format!("%{byte:02x}")),
+        }
+    }
+    out
+}
