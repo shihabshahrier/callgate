@@ -24,7 +24,7 @@ use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
-use crate::script::Scripts;
+use crate::script::{ScriptLimits, Scripts};
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -74,6 +74,7 @@ impl Service {
                     .into(),
             ));
         }
+        let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
         let (calls, parts) = open(loaded).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
@@ -81,7 +82,7 @@ impl Service {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let scripts = Arc::new(Scripts::new(worker_path(), size));
+                let scripts = Arc::new(Scripts::new(worker_path(), size, limits));
                 scripts.warm();
                 Arc::new(CodeMode::new(calls, scripts))
             }

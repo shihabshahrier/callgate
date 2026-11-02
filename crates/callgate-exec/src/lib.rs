@@ -14,10 +14,11 @@ mod pool;
 #[cfg(unix)]
 mod sandbox;
 
+pub use callgate_proto::LimitKind;
 pub use channel::{ExecError, WorkerChannel};
 pub use executor::{
-    DEFAULT_LIMITS, Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation,
-    ViolationKind,
+    DEFAULT_CPU_MS, DEFAULT_LIMITS, DEFAULT_MAX_CALLS, Executor, RunOutcome, RunRequest, RunStats,
+    ToolHost, ToolOutcome, Violation, ViolationKind,
 };
 #[cfg(unix)]
 pub use pool::{MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};

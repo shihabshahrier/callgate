@@ -7,7 +7,7 @@ use std::future::Future;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use callgate_proto::errors::ModelError;
-use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
+use callgate_proto::{FailureKind, Language, LimitKind, Limits, Position, Stream};
 use serde_json::{Map, Value};
 
 use crate::ExecError;
@@ -71,7 +71,19 @@ pub struct RunRequest {
     /// The run's start, Unix milliseconds (ADR-008). The script's clock is
     /// frozen at it; a replay passes the original run's.
     pub clock_ms: u64,
+    /// Most tool calls the run may make (`[limits] calls_per_run`): the
+    /// next ends it with the `tool_calls` limit.
+    pub max_calls: u32,
+    /// CPU time the run may use (`RLIMIT_CPU`, Linux; one-second
+    /// granularity). Elsewhere wall time bounds it.
+    pub cpu_ms: u64,
 }
+
+/// Tool calls per run, by default (runtime.md, "Limits").
+pub const DEFAULT_MAX_CALLS: u32 = 100;
+
+/// CPU time per run, by default (runtime.md, "Limits").
+pub const DEFAULT_CPU_MS: u64 = 30_000;
 
 /// The default limits (runtime.md, "Limits"): 256 MiB of interpreter
 /// memory, a call stack 1,000 deep, 30 s of run time and 1,000 suspensions.
@@ -100,7 +112,23 @@ impl RunRequest {
             limits: DEFAULT_LIMITS,
             seed: 0,
             clock_ms: now,
+            max_calls: DEFAULT_MAX_CALLS,
+            cpu_ms: DEFAULT_CPU_MS,
         }
+    }
+
+    /// Most tool calls the run may make.
+    #[must_use]
+    pub fn max_calls(mut self, max_calls: u32) -> Self {
+        self.max_calls = max_calls;
+        self
+    }
+
+    /// CPU time the run may use, in milliseconds.
+    #[must_use]
+    pub fn cpu_ms(mut self, cpu_ms: u64) -> Self {
+        self.cpu_ms = cpu_ms;
+        self
     }
 
     /// The tools the script may call: their stubs, and for each function in
@@ -177,6 +205,8 @@ pub enum RunOutcome {
         /// How the worker broke the sandbox protocol, when it did (the run
         /// is then `internal`, and the worker killed).
         violation: Option<Violation>,
+        /// The limit the run hit, for `kind: Limit`.
+        limit: Option<LimitKind>,
     },
 }
 

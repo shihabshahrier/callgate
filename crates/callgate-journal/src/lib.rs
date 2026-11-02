@@ -218,6 +218,9 @@ pub enum CallStatus {
     ToolError,
     /// The call did not complete (timeout, transport failure, ...).
     Failed,
+    /// The run ended while the call was in flight (its wall time ran out):
+    /// no result was received, and a late one is never recorded.
+    Abandoned,
 }
 
 impl CallStatus {
@@ -226,6 +229,7 @@ impl CallStatus {
             Self::Ok => "ok",
             Self::ToolError => "tool_error",
             Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -239,6 +243,8 @@ pub struct ResultRecord {
     result: Value,
     labels_added: Vec<String>,
     duration_ms: Option<u64>,
+    /// Why the call was abandoned, for [`CallStatus::Abandoned`].
+    reason: Option<String>,
 }
 
 impl ResultRecord {
@@ -256,6 +262,17 @@ impl ResultRecord {
             result,
             labels_added: Vec::new(),
             duration_ms: None,
+            reason: None,
+        }
+    }
+
+    /// The end of call `sequence` of `run_id`, abandoned in flight for
+    /// `reason` (`run_wall_time`): it has no result, so no size, hash or
+    /// MAC (decision on #107).
+    pub fn abandoned(run_id: impl Into<String>, sequence: u64, reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::new(run_id, sequence, CallStatus::Abandoned, Value::Null)
         }
     }
 
@@ -302,6 +319,7 @@ pub struct RunFinished {
     run_id: String,
     end: RunEnd,
     output_size: Option<u64>,
+    limit: Option<String>,
 }
 
 impl RunFinished {
@@ -311,12 +329,20 @@ impl RunFinished {
             run_id: run_id.into(),
             end,
             output_size: None,
+            limit: None,
         }
     }
 
     /// Bytes of output returned to the model.
     pub fn output_size(mut self, bytes: u64) -> Self {
         self.output_size = Some(bytes);
+        self
+    }
+
+    /// The limit the run hit (`wall_time`, `cpu_time`, `memory`,
+    /// `tool_calls`, `output`, `recursion` or `message_size`; EXE-003).
+    pub fn limit(mut self, limit: impl Into<String>) -> Self {
+        self.limit = Some(limit.into());
         self
     }
 }
@@ -982,6 +1008,16 @@ impl Writer {
                     Some(done),
                 )
             }
+            Body::Result(result) if result.status == CallStatus::Abandoned => {
+                let data = json!({
+                    "sequence": result.sequence,
+                    "status": result.status.as_str(),
+                    "reason": result.reason,
+                    "duration_ms": result.duration_ms,
+                    "at_ms": at_ms,
+                });
+                (EntryKind::Result, data, None)
+            }
             Body::Result(result) => {
                 let canonical = canonical_json(&result.result);
                 let redacted = self
@@ -1019,15 +1055,15 @@ impl Writer {
             }
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
-                (
-                    EntryKind::RunFinished,
-                    json!({
-                        "state": finished.end.as_str(),
-                        "output_size": finished.output_size,
-                        "at_ms": at_ms,
-                    }),
-                    None,
-                )
+                let mut data = json!({
+                    "state": finished.end.as_str(),
+                    "output_size": finished.output_size,
+                    "at_ms": at_ms,
+                });
+                if let (Some(limit), Value::Object(fields)) = (&finished.limit, &mut data) {
+                    fields.insert("limit".into(), json!(limit));
+                }
+                (EntryKind::RunFinished, data, None)
             }
         })
     }

@@ -43,7 +43,10 @@ tracing.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
-# A fake worker's frames, in a temporary directory (script.rs tests).
+# The native fake worker, for the protocol-violation test (script.rs).
+# Path only, no version: cargo strips such dev-dependencies when publishing.
+callgate-testkit = { path = "../callgate-testkit" }
+# A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 

@@ -97,10 +97,10 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. `details` and the second text block are as for `script_error`.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap or the 8 MiB message size). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`.
 
 ```text
-limit_exceeded: The script was stopped at line 1: MemoryError: memory limit exceeded: 104899741 bytes > 67108864 bytes. It hit one of its run's limits, so callgate stopped it. Do less in one script: fewer calls, smaller values, or print only what you need.
+limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
 ## Downstream servers

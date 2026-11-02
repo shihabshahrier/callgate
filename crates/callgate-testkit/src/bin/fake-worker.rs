@@ -10,6 +10,11 @@
 //! - `log-flood`: a script whose code contains `FLOOD` gets 64 `log`
 //!   messages of 8 MiB each (the largest frame), then `done`; any other
 //!   script gets `done` with its own code as the output.
+//! - `unknown-name`, `bad-seq`, `oversized`, `malformed`: every script gets
+//!   one protocol violation, and the worker then waits for the host to end
+//!   it: a `call` for a name no stub offers (`evil`, an ESC sequence and 300
+//!   `x`), a `call` numbered 7 first, a frame header over the protocol's
+//!   limit, or a frame that is not JSON (threat model A3).
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -27,18 +32,27 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|exe| Some(exe.parent()?.file_name()?.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    if mode != "log-flood" {
+    if !MODES.contains(&mode.as_str()) {
         eprintln!("fake-worker: unknown mode {mode:?}");
         return ExitCode::from(2);
     }
-    match serve() {
+    match serve(&mode) {
         Ok(()) => ExitCode::SUCCESS,
         // The host closed the pipe or killed the run: nothing more to say.
         Err(_) => ExitCode::from(1),
     }
 }
 
-fn serve() -> io::Result<()> {
+/// The modes, as directory names.
+const MODES: [&str; 5] = [
+    "log-flood",
+    "unknown-name",
+    "bad-seq",
+    "oversized",
+    "malformed",
+];
+
+fn serve(mode: &str) -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     send(
@@ -50,6 +64,12 @@ fn serve() -> io::Result<()> {
             continue;
         }
         let code = message["code"].as_str().unwrap_or_default().to_owned();
+        if mode != "log-flood" {
+            violate(&mut stdout, mode)?;
+            // The host ends the run; wait until it closes the pipe.
+            while receive(&mut stdin)?.is_some() {}
+            return Ok(());
+        }
         if code.contains("FLOOD") {
             let chunk = "x".repeat(MAX_MESSAGE_BYTES - LOG_OVERHEAD);
             for _ in 0..64 {
@@ -70,6 +90,33 @@ fn serve() -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Breaks the protocol as `mode` says.
+fn violate(out: &mut impl Write, mode: &str) -> io::Result<()> {
+    let call = |seq: u64, tool: String| {
+        json!({
+            "type": "call",
+            "seq": seq,
+            "tool": tool,
+            "arguments": {},
+            "position": {"line": 1, "column": 1}
+        })
+    };
+    match mode {
+        "unknown-name" => send(out, &call(1, format!("evil\u{1b}[31m{}", "x".repeat(300)))),
+        "bad-seq" => send(out, &call(7, "repo.list_issues".to_owned())),
+        "oversized" => {
+            let length = u32::try_from(MAX_MESSAGE_BYTES + 1).map_err(io::Error::other)?;
+            out.write_all(&length.to_be_bytes())?;
+            out.flush()
+        }
+        _ => {
+            out.write_all(&5u32.to_be_bytes())?;
+            out.write_all(b"nope!")?;
+            out.flush()
+        }
+    }
 }
 
 fn send(out: &mut impl Write, message: &Value) -> io::Result<()> {

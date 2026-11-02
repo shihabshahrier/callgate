@@ -438,13 +438,32 @@ impl Calls {
         end
     }
 
+    /// Call `seq` of run `run_id` was in flight when the run ended for
+    /// `reason`: its end, with no result (decision on #107).
+    pub(crate) async fn abandoned(&self, run_id: &str, seq: u64, reason: &str) {
+        self.journal
+            .result(ResultRecord::abandoned(run_id, seq, reason))
+            .await;
+    }
+
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
-        let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
-        let finished =
-            RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX));
-        self.journal.run_finished(finished).await;
+        self.journal
+            .run_finished(finished(run_id, end, answer))
+            .await;
     }
+
+    /// Ends a script's run that failed on `limit` (EXE-003).
+    pub(crate) async fn finish_on_limit(&self, run_id: &str, answer: &CallToolResult, limit: &str) {
+        let record = finished(run_id, RunEnd::Failed, answer).limit(limit);
+        self.journal.run_finished(record).await;
+    }
+}
+
+/// The record that ends run `run_id`, with the size of `answer`.
+fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
+    let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
+    RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
 }
 
 /// A call to make: which run it belongs to and where, and to what.

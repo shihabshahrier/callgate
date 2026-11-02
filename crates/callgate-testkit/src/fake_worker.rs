@@ -36,7 +36,8 @@ pub fn fake_worker_path() -> PathBuf {
 /// Copies the fake worker to `<dir>/<mode>/callgate-worker` and returns that
 /// path. The host starts workers without arguments or environment, so the
 /// directory's name is the mode, and the file's name is the real worker's,
-/// so process listings find it as one. Modes: `log-flood` (see the binary).
+/// so process listings find it as one. Modes: `log-flood`, `unknown-name`,
+/// `bad-seq`, `oversized`, `malformed` (see the binary).
 pub fn install(mode: &str, dir: &Path) -> PathBuf {
     let home = dir.join(mode);
     std::fs::create_dir_all(&home).expect("the fake worker's directory");

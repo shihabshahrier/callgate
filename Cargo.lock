@@ -612,6 +612,7 @@ dependencies = [
  "callgate-policy",
  "callgate-proto",
  "callgate-secrets",
+ "callgate-testkit",
  "getrandom 0.4.3",
  "rmcp",
  "serde_json",
