@@ -917,16 +917,13 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
-                } else if text == "passthrough" {
-                    self.passthrough_names(root);
-                }
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                );
             }
             if let Some(direct) = table.get("direct") {
                 self.tool_patterns(direct, "`direct` in [expose]");
@@ -1036,28 +1033,6 @@ impl Checker {
 
     // --- sections ------------------------------------------------------------------
 
-    /// In passthrough mode a client calls `<server>__<tool>`, and callgate
-    /// splits the name at the first `__`: a server name with `__` in it would
-    /// route its tools to another server.
-    fn passthrough_names(&mut self, root: &DeTable<'_>) {
-        let Some(servers) = root.get("server").and_then(|v| v.get_ref().as_table()) else {
-            return;
-        };
-        for (name, _) in servers.iter() {
-            if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
-                self.error(
-                    Some(name.span()),
-                    format!(
-                        "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
-                         mode uses between the server and the tool",
-                        name.get_ref()
-                    ),
-                    Some("rename the server, for example with a single `_` or a `-`".into()),
-                );
-            }
-        }
-    }
-
     fn servers(&mut self, value: &Value<'_>) -> usize {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
@@ -1069,6 +1044,19 @@ impl Checker {
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
+                );
+            } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
+                // Passthrough names tools `<server>__<tool>` and splits at the
+                // first `__`; refused in every mode, so that switching the
+                // mode never changes what a config means (#74).
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
+                         mode uses between the server and the tool",
+                        name.get_ref()
+                    ),
+                    Some("rename the server, for example with a single `_` or a `-`".into()),
                 );
             }
             let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
@@ -2536,18 +2524,24 @@ verdict = "allow"
         loaded("version = 1\n\n[server.a]\ncommand = \"a\"\n")
     }
 
+    /// In every mode, so that switching to passthrough never changes what a
+    /// config means (#74).
     #[test]
-    fn exp_003_passthrough_refuses_server_names_with_double_underscores() {
-        let text =
-            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[server.a__b]\ncommand = \"x\"\n";
-        let found = problems(text);
-        assert!(
-            found.iter().any(|m| m.contains("`a__b` contains `__`")),
-            "{found:?}"
-        );
-        // Other modes have no such names, so they keep the name.
-        let code = "version = 1\n\n[server.a__b]\ncommand = \"x\"\n";
-        assert!(check(Path::new("callgate.toml"), code.as_bytes()).is_ok());
+    fn exp_003_server_names_with_double_underscores_are_refused_in_every_mode() {
+        for mode in [
+            "",
+            "[expose]\nmode = \"passthrough\"\n\n",
+            "[expose]\nmode = \"code\"\n\n",
+        ] {
+            let text = format!("version = 1\n\n{mode}[server.a__b]\ncommand = \"x\"\n");
+            let found = problems(&text);
+            assert!(
+                found.iter().any(|m| m.contains("`a__b` contains `__`")),
+                "{mode:?}: {found:?}"
+            );
+        }
+        let single = "version = 1\n\n[server.a_b]\ncommand = \"x\"\n";
+        assert!(check(Path::new("callgate.toml"), single.as_bytes()).is_ok());
     }
 
     #[test]

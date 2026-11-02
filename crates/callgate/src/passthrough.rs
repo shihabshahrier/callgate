@@ -5,7 +5,8 @@
 //! the gate decides (and journals its decision), and only an allowed call
 //! goes to the dispatcher, with the gate's permit. A refusal reaches the
 //! model as a DX-002 error. A name that is no listed tool is refused before
-//! the gate: there is no call to decide on.
+//! the gate, since there is no call to decide on, and the attempt is
+//! journaled as a run with a rejected call (#74).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -16,7 +17,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
-    CallRecord, CallStatus, Journal, ResultRecord, RunEnd, RunFinished, RunRecord,
+    CallRecord, CallStatus, Journal, RejectedCall, ResultRecord, RunEnd, RunFinished, RunRecord,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, Surface, error_result};
 use callgate_policy::Caller;
@@ -103,6 +104,37 @@ impl Passthrough {
         Ok(tools.iter().any(|listed| listed.name == tool))
     }
 
+    /// Starts the run of one passthrough call.
+    async fn start(&self, from: &CallContext) -> String {
+        let run_id = self.run_ids.next();
+        let mut run = RunRecord::without_script(&run_id).mode("passthrough");
+        if let Some(client) = from.client() {
+            run = run.client(client);
+        }
+        self.journal.run_started(run).await;
+        run_id
+    }
+
+    /// A call refused before the gate, because its name is no tool that is
+    /// offered (or the tool could not be looked up): nothing is decided or
+    /// dispatched, but the attempt is journaled as a run with a rejected
+    /// call (#74; threat model A3, probing for tools).
+    async fn reject(
+        &self,
+        name: &str,
+        arguments: Value,
+        error: &ModelError,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let run_id = self.start(from).await;
+        let call = RejectedCall::new(&run_id, SEQUENCE, name, arguments, error.code().as_str())
+            .caller(Caller::Direct);
+        self.journal.rejected(call).await;
+        let answer = error_result(error);
+        self.finish(&run_id, RunEnd::Rejected, &answer).await;
+        answer
+    }
+
     /// One passthrough call, as a run of its own.
     async fn run(
         &self,
@@ -112,13 +144,8 @@ impl Passthrough {
         arguments: Value,
         from: &CallContext,
     ) -> CallToolResult {
-        let run_id = self.run_ids.next();
+        let run_id = self.start(from).await;
         let namespaced = format!("{server}.{tool}");
-        let mut run = RunRecord::without_script(&run_id).mode("passthrough");
-        if let Some(client) = from.client() {
-            run = run.client(client);
-        }
-        self.journal.run_started(run).await;
         // The call record goes first: it admits the gate's decision.
         self.journal
             .call(CallRecord::new(
@@ -246,35 +273,36 @@ impl Surface for Passthrough {
         from: &CallContext,
     ) -> Result<CallToolResult, ErrorData> {
         let name = request.name.as_ref();
+        let arguments = Value::Object(request.arguments.clone().unwrap_or_default());
         let Some((server, tool)) = name
             .split_once(SEPARATOR)
             .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
         else {
-            return Ok(error_result(&unknown_tool(
+            let error = unknown_tool(
                 name,
                 "Passthrough tool names have the form `<server>__<tool>`.",
-            )));
+            );
+            return Ok(self.reject(name, arguments, &error, from).await);
         };
         if !self.servers.iter().any(|known| known == server) {
-            return Ok(error_result(&unknown_tool(
-                name,
-                &format!("No server is named `{server}`."),
-            )));
+            let error = unknown_tool(name, &format!("No server is named `{server}`."));
+            return Ok(self.reject(name, arguments, &error, from).await);
         }
         match self.offers(server, tool).await {
             Ok(true) => {}
             Ok(false) => {
-                return Ok(error_result(&unknown_tool(
+                let error = unknown_tool(
                     name,
                     &format!("Server `{server}` does not list a tool `{tool}`."),
-                )));
+                );
+                return Ok(self.reject(name, arguments, &error, from).await);
             }
             Err(error) => {
                 tracing::warn!(server = %server, error = %error, "passthrough: cannot list tools");
-                return Ok(error_result(&dispatch_error(name, &error)));
+                let error = dispatch_error(name, &error);
+                return Ok(self.reject(name, arguments, &error, from).await);
             }
         }
-        let arguments = Value::Object(request.arguments.unwrap_or_default());
         Ok(self.run(name, server, tool, arguments, from).await)
     }
 }
