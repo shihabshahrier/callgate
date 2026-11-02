@@ -17,6 +17,12 @@ on:
   # the workflow on that branch by hand. No schedule; macOS and Windows run only
   # when dispatched.
   workflow_dispatch:
+    inputs:
+      platforms:
+        description: "linux (the box runner, free) or all (adds GitHub-hosted macOS and Windows, which use Actions minutes)"
+        type: choice
+        options: [linux, all]
+        default: linux
 
 permissions: {}
 
@@ -68,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(inputs.platforms == 'all' && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON('["self-hosted", "letx-devbox"]') || matrix.os }}
     timeout-minutes: 30
     permissions:
