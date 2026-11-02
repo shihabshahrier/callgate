@@ -51,16 +51,9 @@ fn failure_kind() -> impl Strategy<Value = FailureKind> {
     ]
 }
 
+/// Every limit, from `LimitKind::ALL`, so a new one is covered as it lands.
 fn limit_kind() -> impl Strategy<Value = LimitKind> {
-    prop_oneof![
-        Just(LimitKind::WallTime),
-        Just(LimitKind::CpuTime),
-        Just(LimitKind::Memory),
-        Just(LimitKind::ToolCalls),
-        Just(LimitKind::Output),
-        Just(LimitKind::Recursion),
-        Just(LimitKind::MessageSize),
-    ]
+    proptest::sample::select(LimitKind::ALL.to_vec())
 }
 
 fn call_error_kind() -> impl Strategy<Value = CallErrorKind> {

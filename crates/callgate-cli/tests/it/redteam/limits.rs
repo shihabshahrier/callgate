@@ -509,6 +509,35 @@ async fn exe_003_recursion_kills_deep_recursion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_suspensions_past_the_limit_end_the_run_as_suspensions() {
+    // A run may suspend `calls_per_run` + 1000 times: tool calls, reads of
+    // truncated output (`callgate.read_output`, EXE-004) and lookups. Past
+    // that the run ends as its own limit, `suspensions`, not as `tool_calls`
+    // (decision on #109): here the script makes exactly its 3 tool calls,
+    // then only reads.
+    let setup = Setup::new("wall_ms = 20000", 3);
+    let ran = exceed(
+        &setup,
+        "suspensions",
+        &["import callgate\n\
+           for i in range(3):\n    svc.ping()\n\
+           while True:\n    try:\n        callgate.read_output('out_nope')\n    \
+           except Exception:\n        pass\n"],
+    )
+    .await;
+    assert_eq!(setup.calls_to("ping"), 3, "every tool call was made");
+    let text = ran[0].answer.text();
+    assert!(
+        text.contains("1003"),
+        "the message does not name the limit (`calls_per_run` + 1000): {text}"
+    );
+    assert!(
+        !text.contains("tool calls (`calls_per_run`)"),
+        "the message blames tool calls, and the script made only its 3: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_message_size_refuses_an_oversized_call() {
     // A 10 MiB argument is over the protocol's 8 MiB message bound: the call
     // never reaches the server.
