@@ -315,7 +315,8 @@ class Reporter:
         """Posts a comment on the tracking issue, or an issue when `title` is
         given (returning its number). Prints instead in a dry run."""
         if self.dry_run:
-            print(f"--- would post {'an issue: ' + title if title else 'on #' + str(self.issue)}")
+            where = f"on #{self.issue}" if self.issue else "on the tracking issue"
+            print(f"--- would post {'an issue: ' + title if title else where}")
             print(body)
             return 0
         with tempfile.NamedTemporaryFile("w", dir=self.state, prefix="body-", suffix=".md", delete=False) as file:
