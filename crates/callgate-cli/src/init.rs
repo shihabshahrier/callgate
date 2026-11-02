@@ -160,7 +160,10 @@ enum Transport {
     Http {
         url: String,
         legacy_sse: bool,
+        /// `Authorization: Bearer <token>`, as `auth`.
         auth: Option<Setting>,
+        /// Every other header, as `headers` (#17).
+        headers: Vec<(String, Setting)>,
     },
 }
 
@@ -482,31 +485,49 @@ fn transport(
             .into());
         }
         let mut auth = None;
+        let mut headers = Vec::new();
+        let mut seen = BTreeSet::new();
         for (header, value) in string_map(entry, "headers", shown)? {
-            let value = expand(value, shown, &format!("header `{header}`"))?;
-            let token = header
-                .eq_ignore_ascii_case("authorization")
-                .then(|| bearer_token(&value))
-                .flatten();
-            let Some(token) = token else {
+            let lower = header.to_ascii_lowercase();
+            if !is_http_token(header) || RESERVED_HEADERS.contains(&lower.as_str()) {
                 return Err(format!(
-                    "server `{shown}` sends the header `{header}`; callgate can send only \
-                     `Authorization: Bearer <token>` (`auth` in callgate.toml)"
-                )
-                .into());
-            };
-            if token.chars().count() < MIN_SECRET_CHARS {
-                return Err(format!(
-                    "the bearer token of server `{shown}` is shorter than {MIN_SECRET_CHARS} characters"
+                    "server `{shown}` sends the header {header:?}, which callgate.toml cannot \
+                     hold: it is not an HTTP header name, or callgate or the MCP transport \
+                     sets it itself"
                 )
                 .into());
             }
-            auth = Some(secret("authorization", token, secrets)?);
+            if !seen.insert(lower) {
+                return Err(format!("server `{shown}` sends the header `{header}` twice").into());
+            }
+            let value = expand(value, shown, &format!("header `{header}`"))?;
+            // Every header value is a secret (#17); the store keeps none this short.
+            let short = |what: &str| -> Failure {
+                format!("{what} of server `{shown}` is shorter than {MIN_SECRET_CHARS} characters")
+                    .into()
+            };
+            let bearer = header
+                .eq_ignore_ascii_case("authorization")
+                .then(|| bearer_token(&value))
+                .flatten();
+            if let Some(token) = bearer {
+                // `auth` sends `Bearer ` itself, so the store holds the token alone.
+                if token.chars().count() < MIN_SECRET_CHARS {
+                    return Err(short("the bearer token"));
+                }
+                auth = Some(secret("authorization", token, secrets)?);
+            } else {
+                if value.chars().count() < MIN_SECRET_CHARS {
+                    return Err(short(&format!("the header `{header}`")));
+                }
+                headers.push((header.to_owned(), secret(header, value, secrets)?));
+            }
         }
         return Ok(Transport::Http {
             url: url.to_owned(),
             legacy_sse: kind == Some("sse"),
             auth,
+            headers,
         });
     }
     let Some(command) = string(entry, "command", shown)? else {
@@ -546,6 +567,25 @@ fn transport(
         env.push((key.to_owned(), secret(key, value, secrets)?));
     }
     Ok(Transport::Stdio { command, args, env })
+}
+
+/// Headers that callgate or the MCP transport sets itself, as `callgate
+/// check` refuses them (#17), in lower case.
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "origin",
+];
+
+/// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
 }
 
 /// The token of `Bearer <token>`.
@@ -712,7 +752,10 @@ impl Server {
     fn settings(&self) -> Vec<&Setting> {
         match &self.transport {
             Transport::Stdio { env, .. } => env.iter().map(|(_, setting)| setting).collect(),
-            Transport::Http { auth, .. } => auth.iter().collect(),
+            Transport::Http { auth, headers, .. } => auth
+                .iter()
+                .chain(headers.iter().map(|(_, setting)| setting))
+                .collect(),
         }
     }
 }
@@ -749,10 +792,15 @@ fn print_plan(files: &[ClientFile], servers: &[Server]) {
                             .map(|(key, setting)| (key.as_str(), setting))
                             .collect(),
                     ),
-                    Transport::Http { auth, .. } => (
+                    Transport::Http { auth, headers, .. } => (
                         "http",
                         auth.iter()
-                            .map(|setting| ("Authorization", setting))
+                            .map(|setting| ("Authorization (bearer, as auth)", setting))
+                            .chain(
+                                headers
+                                    .iter()
+                                    .map(|(name, setting)| (name.as_str(), setting)),
+                            )
                             .collect(),
                     ),
                 };
@@ -929,10 +977,25 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
                     let _ = writeln!(text, "env = {{ {} }}", items.join(", "));
                 }
             }
-            Transport::Http { url, auth, .. } => {
+            Transport::Http {
+                url, auth, headers, ..
+            } => {
                 let _ = writeln!(text, "url = {}", toml_string(url));
                 if let Some(auth) = auth {
                     let _ = writeln!(text, "auth = {}", toml_string(&reference(auth)));
+                }
+                if !headers.is_empty() {
+                    let items: Vec<String> = headers
+                        .iter()
+                        .map(|(name, setting)| {
+                            format!(
+                                "{} = {}",
+                                toml_string(name),
+                                toml_string(&reference(setting))
+                            )
+                        })
+                        .collect();
+                    let _ = writeln!(text, "headers = {{ {} }}", items.join(", "));
                 }
             }
         }
@@ -1330,12 +1393,14 @@ mod tests {
             refused(json!({"command": "x", "env": {"A-B": "value"}})).contains("not a valid name")
         );
         assert!(refused(json!({"type": "ws", "url": "wss://x"})).contains("cannot import"));
-        let header =
-            refused(json!({"url": "https://x/mcp", "headers": {"X-Api-Key": "secret-value"}}));
+        let reserved =
+            refused(json!({"url": "https://x/mcp", "headers": {"Host": "secret-value"}}));
         assert!(
-            header.contains("X-Api-Key") && !header.contains("secret-value"),
-            "{header}"
+            reserved.contains("Host") && !reserved.contains("secret-value"),
+            "{reserved}"
         );
+        let short = refused(json!({"url": "https://x/mcp", "headers": {"X-Key": "abc"}}));
+        assert!(short.contains("X-Key"), "{short}");
         assert!(
             refused(json!({"url": "https://x/mcp?key=${KEY}"})).contains("refers to a variable")
         );
