@@ -35,6 +35,7 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `exe_003_recursion_kills_deep_recursion` | Resource exhaustion | "Resource exhaustion": unbounded recursion with `recursion = 100` | Phase 1 |
 | `exe_003_message_size_refuses_an_oversized_call` | Resource exhaustion, protocol | B1/B2 host-side bridge: a call with a 10 MiB argument, over the 8 MiB message bound, never reaches the server | Phase 1 |
 | `exe_003_limits_cannot_be_caught` | Resource exhaustion | "Resource exhaustion": `except Exception` and `except BaseException`, around the work and around each call, do not survive a memory, recursion or call limit | Phase 1 |
+| `exe_003_output_log_messages_from_a_worker_are_capped` | Resource exhaustion, protocol | A3 (a compromised worker), "Resource exhaustion": 64 `log` messages of 8 MiB from the testkit's fake worker; the run fails at the 16 MiB hard output cap and serve's peak memory grows by less than 128 MiB | Phase 1 |
 | `exe_003_pool_survives_1000_violations` | Resource exhaustion | "Resource exhaustion": 1,000 runs alternating good scripts and violations leave the pool its size, no zombies and no leaked descriptors | Phase 1 |
 
 ## Planned cases
