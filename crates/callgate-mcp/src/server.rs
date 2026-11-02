@@ -16,9 +16,9 @@ pub struct ServerConfig {
     pub(crate) transport: Transport,
     pub(crate) timeout: Duration,
     pub(crate) concurrency: usize,
-    /// `args` or `env` given for an HTTP server, or `auth` for a stdio one,
-    /// where they mean nothing; [`Dispatcher::new`](crate::Dispatcher::new)
-    /// refuses the config.
+    /// `args` or `env` given for an HTTP server, or `auth` or `headers` for
+    /// a stdio one, where they mean nothing;
+    /// [`Dispatcher::new`](crate::Dispatcher::new) refuses the config.
     pub(crate) misplaced_setting: Option<&'static str>,
 }
 
@@ -33,6 +33,9 @@ pub(crate) enum Transport {
         url: String,
         /// `secret:<name>` of the bearer token sent on every request.
         auth: Option<String>,
+        /// Header names and the `secret:<name>` of each value, sent on every
+        /// request (#17).
+        headers: Vec<(String, String)>,
     },
 }
 
@@ -59,6 +62,7 @@ impl ServerConfig {
             transport: Transport::Http {
                 url: url.into(),
                 auth: None,
+                headers: Vec::new(),
             },
             timeout: DEFAULT_TIMEOUT,
             concurrency: DEFAULT_CONCURRENCY,
@@ -94,6 +98,19 @@ impl ServerConfig {
         match &mut self.transport {
             Transport::Http { auth, .. } => *auth = Some(reference.into()),
             Transport::Stdio { .. } => self.misplaced_setting = Some("auth"),
+        }
+        self
+    }
+
+    /// A header an HTTP server gets on every request, its value as
+    /// `secret:<name>`: resolved from the secret store when the connection
+    /// opens (`[server.<name>] headers`, #17). The name is an HTTP token,
+    /// compared without case; see [`Dispatcher::new`](crate::Dispatcher::new)
+    /// for the names it refuses.
+    pub fn header(mut self, name: impl Into<String>, reference: impl Into<String>) -> Self {
+        match &mut self.transport {
+            Transport::Http { headers, .. } => headers.push((name.into(), reference.into())),
+            Transport::Stdio { .. } => self.misplaced_setting = Some("headers"),
         }
         self
     }

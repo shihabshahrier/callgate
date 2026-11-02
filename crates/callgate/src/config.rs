@@ -59,12 +59,22 @@ const SERVER_KEYS: &[&str] = &[
     "env",
     "url",
     "auth",
+    "headers",
     "trust_annotations",
     "timeout",
     "concurrency",
 ];
 /// Bounds of `[server.<name>] concurrency` (CON-003, #18).
 const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
+/// Headers that callgate or the MCP transport sets itself (#17), in lower case.
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "origin",
+];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
@@ -1113,7 +1123,47 @@ impl Checker {
                 self.env(env, &ctx);
             }
             if let Some(auth) = table.get("auth") {
-                self.auth(auth, &ctx);
+                if command.is_some() {
+                    // The dispatcher refuses it too (#31: what passes check connects).
+                    self.error(
+                        Some(auth.span()),
+                        format!("`auth` in {ctx} applies to HTTP servers"),
+                        Some("give a stdio server its secrets through `env`".into()),
+                    );
+                } else {
+                    self.auth(auth, &ctx);
+                }
+            }
+            if let Some(headers) = table.get("headers") {
+                if command.is_some() {
+                    self.error(
+                        Some(headers.span()),
+                        format!("`headers` in {ctx} applies to HTTP servers"),
+                        Some("give a stdio server its secrets through `env`".into()),
+                    );
+                } else {
+                    self.headers(headers, &ctx, table.get("auth").is_some());
+                }
+            }
+            if let Some((url, _)) = &url
+                && cleartext_to_another_host(url)
+            {
+                for key in ["auth", "headers"] {
+                    if let Some(value) = table.get(key) {
+                        self.error(
+                            Some(value.span()),
+                            format!(
+                                "`{key}` in {ctx} sends a credential, and `url` is `http://` to \
+                                 a host that is not loopback"
+                            ),
+                            Some(
+                                "use `https://`, or `http://` only to a loopback address \
+                                 (`localhost`, 127.0.0.0/8 or `::1`)"
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
             }
             if let Some(trust) = table.get("trust_annotations")
                 && !matches!(trust.get_ref(), DeValue::Boolean(_))
@@ -1168,6 +1218,73 @@ impl Checker {
     /// A `secret:<name>` reference is checked for form only, never resolved.
     /// A `secret:<name>` reference, checked with the secret store's own
     /// name rule (`SecretName::parse`).
+    /// `headers` of an HTTP server (#17): HTTP-token names, compared without
+    /// case, each `secret:<name>`; none that callgate or the protocol sets,
+    /// and no `Authorization` next to `auth`. Values are never repeated.
+    fn headers(&mut self, value: &Value<'_>, ctx: &str, has_auth: bool) {
+        let what = format!("`headers` in {ctx}");
+        let Some(headers) = self.table(value, &what) else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in headers.iter() {
+            let header = name.get_ref();
+            let lower = header.to_ascii_lowercase();
+            if !is_http_token(header) {
+                self.error(
+                    Some(name.span()),
+                    format!("`{header}` in {what} is not an HTTP header name"),
+                    Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            if RESERVED_HEADERS.contains(&lower.as_str()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} cannot set `{header}`: callgate or the MCP transport sets it"),
+                    None,
+                );
+                continue;
+            }
+            if lower == "authorization" && has_auth {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{header}`, which `auth` already sets"),
+                    Some(
+                        "keep one of them: `auth = \"secret:<name>\"` sends a bearer token".into(),
+                    ),
+                );
+                continue;
+            }
+            if !seen.insert(lower.clone()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{lower}` twice (header names are compared without case)"),
+                    None,
+                );
+                continue;
+            }
+            let item = format!("`headers.{header}` in {ctx}");
+            let Some(text) = self.string(value, &item) else {
+                continue;
+            };
+            if text.starts_with("secret:") {
+                self.secret_reference(text, value.span(), &item);
+            } else {
+                // Not repeated: a header value is most likely a credential.
+                self.error(
+                    Some(value.span()),
+                    format!("{item} must be `secret:<name>`"),
+                    Some(
+                        "headers carry credentials, so the value lives in the secret store: \
+                         `callgate secrets set <name>`, then `secret:<name>`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
         if let Some(name) = text.strip_prefix("secret:")
             && let Err(error) = SecretName::parse(name)
@@ -1879,6 +1996,34 @@ fn is_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+/// Whether `url` is `http://` to a host other than `localhost`, 127.0.0.0/8
+/// or `::1`, so a credential sent there would cross the network unencrypted.
+/// The dispatcher refuses the same URLs for `auth` and `headers`.
+fn cleartext_to_another_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    !loopback
 }
 
 fn is_env_name(name: &str) -> bool {

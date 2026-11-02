@@ -193,6 +193,26 @@ Each `[server.<name>]` also takes two connection-manager limits (CON-003):
 - `timeout`: a duration from `1s` to `30m`, default `60s`. It bounds each request to the server (starting it, a tool call, a page of `tools/list`, a health check), counted from when the request is sent. Waiting for a concurrency slot does not count.
 - `concurrency`: an integer from 1 to 256, default 8. It is the most requests in flight to that server; more wait their turn and do not fail.
 
+### Server credentials
+
+An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
+
+- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"` is per-user OAuth (CRD-004).
+- **`headers = { "<Name>" = "secret:<name>" }`** sends each header with its secret's value, for servers that take an API key in a header of their own (#17). The rules:
+  - every value is a `secret:` reference: a literal is a config error, because headers are where credentials live;
+  - names are HTTP tokens, compared without case, and each appears once;
+  - `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `MCP-Protocol-Version` and `Origin` are refused, because callgate or the MCP transport sets them, and `Authorization` is refused when `auth` is set;
+  - stdio servers take secrets through `env` instead.
+- **Cleartext:** with `auth` or `headers`, the `url` must be `https://`, or `http://` only to a loopback address (`localhost`, 127.0.0.0/8 or `::1`).
+
+```toml
+[server.search]
+url     = "https://search.example/mcp"
+headers = { "X-Api-Key" = "secret:search-x-api-key" }
+```
+
+`callgate check` applies all of these rules, and the dispatcher applies them again when it is configured.
+
 ### Included files
 
 Labels and rules can live in separate files, for example one generated per downstream server:
