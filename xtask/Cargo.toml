@@ -9,8 +9,19 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+# `reconcile`: the journal's decisions, read through its own API, and the
+# gate's own args_hash (docs/plan/phase-1-gate.md, "Reconciliation").
+callgate-gate.workspace = true
+callgate-journal.workspace = true
 fs4.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+callgate-policy.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
