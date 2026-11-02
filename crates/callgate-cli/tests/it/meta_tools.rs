@@ -411,3 +411,35 @@ fn exp_002_the_test_config_is_valid() {
 
     crate::support::assert_valid(&result, "callgate.toml");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exp_002_meta_tools_refuse_invalid_arguments() {
+    // Arguments come from the model: each meta-tool checks them against its
+    // schema and bounds, and says what was wrong (DX-002 `invalid_arguments`).
+    let setup = Setup::new();
+    let long_query = "issues ".repeat(200);
+
+    play(
+        &setup,
+        json!({"name": "invalid", "steps": [
+            {"call": "search_tools", "arguments": {"query": long_query},
+             "expect": {"error_code": "invalid_arguments", "text_contains": ["query"]}},
+            {"call": "search_tools", "arguments": {"query": "issues", "detail": "everything"},
+             "expect": {"error_code": "invalid_arguments", "text_contains": ["detail"]}},
+            {"call": "search_tools", "arguments": {"query": "issues", "limit": 500},
+             "expect": {"ok": true}},
+            {"call": "get_tool", "arguments": {},
+             "expect": {"error_code": "invalid_arguments", "text_contains": ["name"]}},
+            {"call": "call_tool", "arguments": {"arguments": {}},
+             "expect": {"error_code": "invalid_arguments", "text_contains": ["tool"]}},
+            {"call": "execute_code", "arguments": {"code": 42},
+             "expect": {"error_code": "invalid_arguments", "text_contains": ["code"]}}
+        ]}),
+    )
+    .await;
+
+    assert!(
+        setup.repo_calls().is_empty(),
+        "no invalid call reached a server"
+    );
+}
