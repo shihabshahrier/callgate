@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequestMethod,
+    ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -207,10 +209,55 @@ impl FrontEnd {
     }
 }
 
+/// The front end answers what it declares (EXP-001; the MCP conformance
+/// suite, #19): tools. It forwards no prompts or resources in Phase 1
+/// (#16), so their methods are not found, as for any capability a server
+/// does not declare.
 impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
+    /// callgate sends a client no log messages, and forwards no downstream
+    /// server's in Phase 1, so no level has anything to filter. It does not
+    /// declare `logging`, which only a server that sends log messages must,
+    /// and which SEP-2577 deprecates (2026-07-28 removes it). Its own logs go
+    /// to its stderr (#103).
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        _request: rmcp::model::SetLevelRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        Ok(())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Err(ErrorData::method_not_found::<ListPromptsRequestMethod>())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Err(ErrorData::method_not_found::<ListResourcesRequestMethod>())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Err(ErrorData::method_not_found::<
+            ListResourceTemplatesRequestMethod,
+        >())
     }
 
     async fn list_tools(
@@ -311,6 +358,76 @@ mod tests {
             .nth(1)
             .and_then(|code| code.parse().ok())
             .expect("an HTTP status line")
+    }
+
+    /// #19: a 2025-11-25 client's `logging/setLevel` is accepted, and the
+    /// capabilities callgate does not declare (prompts, resources) answer
+    /// -32601, as the conformance suite requires.
+    #[tokio::test]
+    async fn exp_001_undeclared_capabilities_are_not_found_and_set_level_is_accepted() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(server_end);
+        let server = tokio::spawn(async move {
+            if let Ok(running) = FrontEnd::default().serve((read, write)).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(client_end);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut send = async |line: &str| {
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("send");
+        };
+        send(INITIALIZE).await;
+        let initialized = lines.next_line().await.expect("read").expect("a line");
+        let initialized: serde_json::Value = serde_json::from_str(&initialized).expect("JSON");
+        assert!(
+            initialized["result"]["capabilities"]["tools"].is_object(),
+            "{initialized}"
+        );
+        for undeclared in ["logging", "prompts", "resources"] {
+            assert!(
+                initialized["result"]["capabilities"][undeclared].is_null(),
+                "{undeclared} declared: {initialized}"
+            );
+        }
+        send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        send(r#"{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"info"}}"#)
+            .await;
+        for (id, method) in [
+            (3, "prompts/list"),
+            (4, "resources/list"),
+            (5, "resources/templates/list"),
+        ] {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}"}}"#
+            ))
+            .await;
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        while answers.len() < 4 {
+            let line = lines.next_line().await.expect("read").expect("a line");
+            let answer: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            if let Some(id) = answer["id"].as_u64() {
+                answers.insert(id, answer);
+            }
+        }
+        assert_eq!(
+            answers[&2]["result"],
+            serde_json::json!({}),
+            "{:?}",
+            answers[&2]
+        );
+        for id in [3, 4, 5] {
+            assert_eq!(answers[&id]["error"]["code"], -32601, "{:?}", answers[&id]);
+        }
+        drop(send);
+        drop(lines);
+        server.abort();
     }
 
     #[tokio::test]

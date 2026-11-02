@@ -12,3 +12,9 @@
 - `callgate serve --http` binds loopback addresses only, refuses requests for any host but
   a loopback one (DNS rebinding), and refuses requests that carry an `Origin` header, so no
   web page can reach it.
+
+### Fixed
+
+- `callgate serve` answers `prompts/list`, `resources/list` and `resources/templates/list`
+  with -32601 (method not found), as it declares neither capability, and accepts
+  `logging/setLevel` from 2025-11-25 clients (MCP conformance).
