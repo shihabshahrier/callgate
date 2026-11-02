@@ -108,7 +108,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 
 **Acceptance criteria**
 
-- EXE-001: The protocol has a versioned schema; a property test round-trips every message type; a fuzz target runs the host-side parser in CI nightly.
+- EXE-001: The protocol has a versioned schema; a property test round-trips every message type; a fuzz target runs the host-side parser nightly on the box schedule (#83).
 - EXE-002: Inside a worker, attempts to open a socket, read `~/.ssh`, read the parent's environment, write outside the scratch directory, fork, or `ptrace` all fail (red-team suite, Linux and macOS). Pool checkout p50 < 5 ms.
 - EXE-003: Each limit has a test that exceeds it and asserts a typed error and a killed worker; the pool replaces killed workers.
 - EXE-004: A script that reads a 5 MB result and prints its length returns only the length; the 5 MB never reaches the model.
