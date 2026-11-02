@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod changelog;
+mod ci;
 mod package;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -19,6 +20,9 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  ci [--base <rev>]                      run every check .github/workflows/ci.yml runs on a
+                                         pull request (base: origin/main) and print a report
+                                         headed by the commit, to post on the pull request
   changelog --check [--base <rev>]       validate the changelog.d/ fragments; with --base,
                                          also fail when crates/ changed since <rev> and no
                                          fragment was added
@@ -37,6 +41,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
+        ["ci", "--base", base] => ci::run(&workspace_root(), base),
         ["changelog", "--check"] => changelog::check(&workspace_root(), None),
         ["changelog", "--check", "--base", base] => changelog::check(&workspace_root(), Some(base)),
         ["changelog", "--release"] => changelog::release(&workspace_root(), None),

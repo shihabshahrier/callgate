@@ -1,0 +1,755 @@
+//! `cargo xtask ci [--base <rev>]`: the checks `.github/workflows/ci.yml`
+//! runs on a pull request, run on this machine. While GitHub Actions is
+//! unavailable, a pull request shows this command's report, headed by the
+//! commit it ran on, as its green check.
+//!
+//! Each step runs the command `ci.yml` runs, with two local equivalents:
+//! zizmor through `uvx` (offline unless a GitHub token is set, and without
+//! the GitHub annotation format), and the changelog checks through this
+//! xtask binary itself. Each step stops at its job's `timeout-minutes`, and
+//! runs without the environment variables that would make it differ from CI
+//! ([`changes_results`]).
+
+use std::fs::File;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Lines of a failing step's output that the report shows.
+const TAIL_LINES: usize = 40;
+
+/// The base a pull request is checked against when `--base` is not given.
+pub const DEFAULT_BASE: &str = "origin/main";
+
+/// A base fetched longer ago than this gets a warning in the report.
+const STALE_FETCH: Duration = Duration::from_secs(60 * 60);
+
+/// One check.
+struct Step {
+    /// The `ci.yml` job (and step) it stands for.
+    name: &'static str,
+    /// What runs, as `ci.yml` writes it.
+    display: String,
+    /// The job's `timeout-minutes`.
+    timeout: Duration,
+    run: Run,
+}
+
+enum Run {
+    /// A command, in the workspace root or a directory below it.
+    Command {
+        program: String,
+        args: Vec<String>,
+        dir: Option<&'static str>,
+        env: Vec<(&'static str, &'static str)>,
+    },
+    /// `ci.yml`'s shell check that no pending snapshot is committed.
+    NoPendingSnapshots,
+}
+
+/// How a step ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Passed,
+    Failed,
+    TimedOut,
+}
+
+const fn minutes(n: u64) -> Duration {
+    Duration::from_secs(n * 60)
+}
+
+/// The checks, in `ci.yml`'s job order, each with its job's timeout. `base`
+/// and `head` are the revisions the DCO and changelog checks compare;
+/// `xtask` runs this binary.
+fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) -> Vec<Step> {
+    let command =
+        |name, timeout, program: &str, args: &[&str], dir, env: &[(&'static str, &'static str)]| {
+            let display = std::iter::once(program)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Step {
+                name,
+                display,
+                timeout,
+                run: Run::Command {
+                    program: program.to_owned(),
+                    args: args.iter().map(|a| (*a).to_owned()).collect(),
+                    dir,
+                    env: env.to_vec(),
+                },
+            }
+        };
+    // The changelog checks run this binary, shown as `cargo xtask`.
+    let xtask_step = |name, args: &[&str]| {
+        let mut step = command(name, minutes(15), xtask, args, None, &[]);
+        step.display = format!("cargo xtask {}", args.join(" "));
+        step
+    };
+    let mut steps = vec![
+        Step {
+            name: "test: no pending snapshots committed",
+            display: "git ls-files '*.snap.new' '*.pending-snap'".into(),
+            timeout: minutes(30),
+            run: Run::NoPendingSnapshots,
+        },
+        command(
+            "fmt",
+            minutes(10),
+            "cargo",
+            &["fmt", "--all", "--check"],
+            None,
+            &[],
+        ),
+        command(
+            "clippy",
+            minutes(30),
+            "cargo",
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            None,
+            &[],
+        ),
+        // `CI` makes insta behave as on CI (it never writes snapshot files);
+        // `RUST_BACKTRACE` is set as `ci.yml` sets it.
+        command(
+            "test: tests, doctests and snapshots",
+            minutes(30),
+            "cargo",
+            &[
+                "insta",
+                "test",
+                "--workspace",
+                "--test-runner",
+                "nextest",
+                "--check",
+                "--unreferenced=reject",
+            ],
+            None,
+            &[
+                ("NEXTEST_PROFILE", "ci"),
+                ("CI", "true"),
+                ("RUST_BACKTRACE", "1"),
+            ],
+        ),
+        command(
+            "cargo-deny",
+            minutes(10),
+            "cargo",
+            &["deny", "--locked", "check"],
+            None,
+            &[],
+        ),
+    ];
+    if bench {
+        steps.push(command(
+            "bench: harness tests",
+            minutes(10),
+            "uv",
+            &["run", "--locked", "pytest", "-q"],
+            Some("bench"),
+            &[],
+        ));
+        steps.push(command(
+            "bench: lint the harness",
+            minutes(10),
+            "uvx",
+            &["ruff@0.14.0", "check", "bench"],
+            None,
+            &[],
+        ));
+    }
+    let mut zizmor = vec!["zizmor==1.31.1", ".github/"];
+    if !zizmor_online {
+        zizmor.push("--offline");
+    }
+    steps.push(command("zizmor", minutes(10), "uvx", &zizmor, None, &[]));
+    steps.push(command(
+        "dco: lint the DCO check",
+        minutes(5),
+        "shellcheck",
+        &[".github/scripts/*.sh"],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the DCO check",
+        minutes(5),
+        ".github/scripts/dco-check.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: every commit has a matching Signed-off-by",
+        minutes(5),
+        ".github/scripts/dco-check.sh",
+        &[base, head],
+        None,
+        &[],
+    ));
+    steps.push(xtask_step(
+        "changelog: every fragment is well formed",
+        &["changelog", "--check"],
+    ));
+    steps.push(xtask_step(
+        "changelog: a change to crates/ adds a fragment",
+        &["changelog", "--check", "--base", base],
+    ));
+    steps
+}
+
+/// Whether an environment variable changes what a check does in a way CI
+/// would not: insta's and nextest's settings (the test step sets the nextest
+/// profile itself), callgate's own (the test kit reads them), and extra
+/// compiler flags (`--cap-lints` would hide clippy's warnings).
+fn changes_results(name: &str) -> bool {
+    ["INSTA_", "NEXTEST_", "CALLGATE_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || matches!(
+            name,
+            "RUSTFLAGS"
+                | "RUSTDOCFLAGS"
+                | "CARGO_BUILD_RUSTFLAGS"
+                | "CARGO_BUILD_RUSTDOCFLAGS"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "CARGO_ENCODED_RUSTDOCFLAGS"
+        )
+        || (name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS"))
+}
+
+/// `cargo xtask ci [--base <rev>]`.
+pub fn run(root: &Path, base: &str) -> ExitCode {
+    let Some(base_sha) = git(
+        root,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    ) else {
+        eprintln!("error: `{base}` is not a revision (fetch it first: `git fetch origin`)");
+        return ExitCode::from(2);
+    };
+    let head = git(root, &["rev-parse", "HEAD"]).unwrap_or_else(|| "HEAD".into());
+    // Untracked files count: cargo finds a new test file or a changelog
+    // fragment without it being committed.
+    let dirty = git(root, &["status", "--porcelain"]).is_some_and(|status| !status.is_empty());
+    let xtask = std::env::current_exe()
+        .map(|exe| exe.display().to_string())
+        .unwrap_or_else(|_| "cargo xtask".into());
+    let zizmor_online =
+        std::env::var_os("GH_TOKEN").is_some() || std::env::var_os("GITHUB_TOKEN").is_some();
+    let steps = steps(
+        &base_sha,
+        &head,
+        &xtask,
+        root.join("bench/uv.lock").is_file(),
+        zizmor_online,
+    );
+    let mut removed: Vec<String> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| changes_results(name))
+        .collect();
+    removed.sort();
+    let logs = root.join("target/xtask-ci");
+    if let Err(error) = std::fs::create_dir_all(&logs) {
+        eprintln!("error: cannot create {}: {error}", logs.display());
+        return ExitCode::FAILURE;
+    }
+
+    println!(
+        "cargo xtask ci at {head}{}",
+        if dirty {
+            " (UNCOMMITTED CHANGES: this report does not stand for the commit)"
+        } else {
+            " (clean tree)"
+        }
+    );
+    println!("base {base} = {base_sha}{}", base_age(root, &base_sha));
+    if let Some(rustc) = stdout(Command::new("rustc").arg("--version").current_dir(root)) {
+        println!("{rustc}");
+    }
+    if removed.is_empty() {
+        println!("environment: nothing that changes the checks");
+    } else {
+        println!(
+            "environment: removed {}, as CI does not set them",
+            removed.join(", ")
+        );
+    }
+    let started = Instant::now();
+    let mut failed = Vec::new();
+    for (index, step) in steps.iter().enumerate() {
+        let began = Instant::now();
+        let log = logs.join(format!("{:02}.log", index + 1));
+        let (outcome, output) = execute(root, step, &removed, &log);
+        let seconds = began.elapsed().as_secs_f64();
+        let verdict = match outcome {
+            Outcome::Passed => "ok  ".to_owned(),
+            Outcome::Failed => "FAIL".to_owned(),
+            Outcome::TimedOut => {
+                format!("FAIL (timed out after {} min)", step.timeout.as_secs() / 60)
+            }
+        };
+        println!("{verdict} {} ({seconds:.1} s): {}", step.name, step.display);
+        // nextest's count of tests run, passed and skipped.
+        for line in output
+            .lines()
+            .filter(|l| l.trim_start().starts_with("Summary ["))
+        {
+            println!("       {}", line.trim());
+        }
+        if outcome != Outcome::Passed {
+            for line in tail(&output, TAIL_LINES) {
+                println!("       {line}");
+            }
+            failed.push(step.name);
+        }
+    }
+    let total = started.elapsed().as_secs_f64();
+    println!("full output of each step: {}", logs.display());
+    if failed.is_empty() {
+        println!("all {} checks passed in {total:.0} s", steps.len());
+        if dirty {
+            println!("but the tree has uncommitted changes: commit them and run again");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
+    } else {
+        println!(
+            "{} of {} checks failed in {total:.0} s: {}",
+            failed.len(),
+            steps.len(),
+            failed.join(", ")
+        );
+        ExitCode::FAILURE
+    }
+}
+
+/// When the base was committed and last fetched, so an old `origin/main`
+/// shows in the report.
+fn base_age(root: &Path, base_sha: &str) -> String {
+    let committed = git(root, &["show", "-s", "--format=%cI", base_sha]).unwrap_or_default();
+    let fetched = git(root, &["rev-parse", "--git-path", "FETCH_HEAD"])
+        .map(|path| root.join(path))
+        .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
+        .and_then(|time| SystemTime::now().duration_since(time).ok());
+    let fetched = match fetched {
+        Some(age) if age > STALE_FETCH => format!(
+            "; fetched {} ago, run `git fetch origin` for a current base",
+            describe(age)
+        ),
+        Some(age) => format!("; fetched {} ago", describe(age)),
+        None => "; never fetched".to_owned(),
+    };
+    format!(" (committed {committed}{fetched})")
+}
+
+/// `age` in whole minutes, or hours past two hours.
+fn describe(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    if minutes < 120 {
+        format!("{minutes} min")
+    } else {
+        format!("{} h", minutes / 60)
+    }
+}
+
+/// Runs `step` for at most its timeout, without the `removed` variables, its
+/// output going to `log`; how it ended, and the output (stdout and stderr, as
+/// they were written).
+fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome, String) {
+    let (program, args, dir, env) = match &step.run {
+        Run::NoPendingSnapshots => {
+            return match git(root, &["ls-files", "*.snap.new", "*.pending-snap"]) {
+                Some(pending) if pending.is_empty() => (Outcome::Passed, String::new()),
+                Some(pending) => (
+                    Outcome::Failed,
+                    format!(
+                        "pending snapshots are committed; review them with `cargo insta review`:\n{pending}"
+                    ),
+                ),
+                None => (Outcome::Failed, "cannot run git ls-files".into()),
+            };
+        }
+        Run::Command {
+            program,
+            args,
+            dir,
+            env,
+        } => (program, args, dir, env),
+    };
+    let mut command = Command::new(program);
+    command
+        .args(expand(root, args))
+        .current_dir(dir.map_or_else(|| root.to_path_buf(), |dir| root.join(dir)));
+    for name in removed {
+        command.env_remove(name);
+    }
+    command.envs(env.iter().copied());
+    match run_bounded(&mut command, step.timeout, log) {
+        Ok((outcome, output)) => (outcome, output),
+        Err(error) => (Outcome::Failed, format!("cannot run `{program}`: {error}")),
+    }
+}
+
+/// Runs `command` with its output in `log`, stopping it and every process
+/// it started once `timeout` has passed.
+fn run_bounded(
+    command: &mut Command,
+    timeout: Duration,
+    log: &Path,
+) -> std::io::Result<(Outcome, String)> {
+    let file = File::create(log)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .spawn()?;
+    let deadline = Instant::now() + timeout;
+    let outcome = loop {
+        if let Some(status) = child.try_wait()? {
+            break if status.success() {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            };
+        }
+        if Instant::now() >= deadline {
+            kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            break Outcome::TimedOut;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let output = String::from_utf8_lossy(&std::fs::read(log)?).into_owned();
+    Ok((outcome, output))
+}
+
+/// Stops `pid` and its descendants, then kills them all. Each process is
+/// stopped before its children are listed, so none can start another
+/// process in between.
+#[cfg(unix)]
+fn kill_tree(pid: u32) {
+    let mut tree = vec![pid];
+    let mut next = 0;
+    while next < tree.len() {
+        let parent = tree[next].to_string();
+        let _ = Command::new("kill").args(["-STOP", &parent]).status();
+        if let Some(children) = stdout(Command::new("pgrep").args(["-P", &parent])) {
+            tree.extend(
+                children
+                    .lines()
+                    .filter_map(|line| line.trim().parse::<u32>().ok()),
+            );
+        }
+        next += 1;
+    }
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .args(tree.iter().map(u32::to_string))
+        .status();
+}
+
+/// Elsewhere only the step's own process is killed.
+#[cfg(not(unix))]
+fn kill_tree(_pid: u32) {}
+
+/// `args` with a `<dir>/*.sh` pattern expanded to the files it matches, as
+/// the shell in `ci.yml` does; other arguments as they are.
+fn expand(root: &Path, args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let Some(dir) = arg.strip_suffix("/*.sh") else {
+            out.push(arg.clone());
+            continue;
+        };
+        let mut matches: Vec<String> = std::fs::read_dir(root.join(dir))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".sh"))
+            .map(|name| format!("{dir}/{name}"))
+            .collect();
+        matches.sort();
+        out.extend(matches);
+    }
+    out
+}
+
+/// The trimmed stdout of `git args` in `root`, or `None` when it fails.
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    stdout(Command::new("git").arg("-C").arg(root).args(args))
+}
+
+/// The trimmed stdout of `command`, or `None` when it fails.
+fn stdout(command: &mut Command) -> Option<String> {
+    let output = command.output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// The last `n` lines of `text`.
+fn tail(text: &str, n: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ci.yml` commands that only set up a GitHub runner; this machine has
+    /// what they install (`rust-toolchain.toml` picks the toolchain).
+    const RUNNER_SETUP: &[&str] = &["rustup toolchain install"];
+
+    /// The shell block of `ci.yml`'s pending-snapshot step, which
+    /// `Run::NoPendingSnapshots` stands for. A change to it fails the drift
+    /// test until the xtask follows.
+    const PENDING_SNAPSHOT_BLOCK: &str = r#"pending=$(git ls-files '*.snap.new' '*.pending-snap')
+if [ -n "$pending" ]; then
+echo "::error::pending snapshots are committed; review them with 'cargo insta review':"
+echo "$pending"
+exit 1
+fi"#;
+
+    /// A command a `ci.yml` step runs, with its job and the job's timeout.
+    #[derive(Debug)]
+    struct CiCommand {
+        job: String,
+        timeout: Duration,
+        command: String,
+    }
+
+    /// Every command the jobs of `ci.yml` run: one-line `run:` values, and
+    /// each line of a `run: |` block (the pending-snapshot block as one
+    /// command). The event's revisions read `<base>` and `<head>`.
+    fn ci_yml_commands() -> Vec<CiCommand> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+        let text = std::fs::read_to_string(path).expect("read ci.yml");
+        let mut commands = Vec::new();
+        let mut in_jobs = false;
+        let mut job = String::new();
+        // GitHub's default when a job sets none.
+        let mut timeout = minutes(360);
+        let mut block: Option<(usize, Vec<String>)> = None;
+        let mut push = |job: &str, timeout, lines: Vec<String>| {
+            let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+            let commands_of_block = if lines.join("\n") == PENDING_SNAPSHOT_BLOCK {
+                vec!["git ls-files '*.snap.new' '*.pending-snap'".to_owned()]
+            } else {
+                lines
+            };
+            for command in commands_of_block {
+                commands.push(CiCommand {
+                    job: job.to_owned(),
+                    timeout,
+                    command: command
+                        .replace("\"$BASE_SHA\"", "<base>")
+                        .replace("\"$HEAD_SHA\"", "<head>"),
+                });
+            }
+        };
+        for line in text.lines() {
+            let indent = line.len() - line.trim_start().len();
+            let trimmed = line.trim();
+            if let Some((block_indent, lines)) = &mut block {
+                if trimmed.is_empty() || indent > *block_indent {
+                    lines.push(trimmed.to_owned());
+                    continue;
+                }
+                let (_, lines) = block.take().expect("in a block");
+                push(&job, timeout, lines);
+            }
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if indent == 0 {
+                in_jobs = trimmed == "jobs:";
+                continue;
+            }
+            if !in_jobs {
+                continue;
+            }
+            if indent == 2 && trimmed.ends_with(':') {
+                job = trimmed.trim_end_matches(':').to_owned();
+                timeout = minutes(360);
+            } else if let (4, Some(value)) = (indent, trimmed.strip_prefix("timeout-minutes:")) {
+                timeout = minutes(value.trim().parse().expect("timeout-minutes is a number"));
+            } else if let Some(value) = trimmed
+                .strip_prefix("- run:")
+                .or_else(|| trimmed.strip_prefix("run:"))
+            {
+                let value = value.trim();
+                if value == "|" {
+                    block = Some((indent, Vec::new()));
+                } else {
+                    push(&job, timeout, vec![value.to_owned()]);
+                }
+            }
+        }
+        if let Some((_, lines)) = block {
+            push(&job, timeout, lines);
+        }
+        commands
+    }
+
+    /// How this machine runs a `ci.yml` command: zizmor through `uvx`, with
+    /// the default output instead of GitHub's annotation format.
+    fn local_equivalent(command: &str) -> String {
+        command
+            .replace("pipx run zizmor", "uvx zizmor")
+            .replace(" --format=github", "")
+    }
+
+    #[test]
+    fn ci_runs_every_command_that_ci_yml_runs_with_its_jobs_timeout() {
+        let steps = steps("<base>", "<head>", "xtask", true, true);
+        let commands = ci_yml_commands();
+        assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
+        for ci in &commands {
+            if RUNNER_SETUP.contains(&ci.command.as_str()) {
+                continue;
+            }
+            let local = local_equivalent(&ci.command);
+            let Some(step) = steps.iter().find(|s| s.display == local) else {
+                panic!(
+                    "ci.yml job `{}` runs `{}`, which `cargo xtask ci` does not run. Add a step \
+                     for it, or add it to RUNNER_SETUP if it only sets up a GitHub runner.",
+                    ci.job, ci.command
+                );
+            };
+            assert_eq!(
+                step.timeout, ci.timeout,
+                "`{}` times out after its job `{}`'s timeout-minutes",
+                step.display, ci.job
+            );
+        }
+        for step in &steps {
+            assert!(
+                commands
+                    .iter()
+                    .any(|ci| local_equivalent(&ci.command) == step.display),
+                "`cargo xtask ci` runs `{}`, which ci.yml does not",
+                step.display
+            );
+        }
+    }
+
+    #[test]
+    fn zizmor_runs_offline_without_a_token_and_bench_only_with_its_lock() {
+        let steps = steps("b", "h", "x", false, false);
+        let zizmor = steps.iter().find(|s| s.name == "zizmor").expect("zizmor");
+        assert!(zizmor.display.ends_with("--offline"), "{}", zizmor.display);
+        assert!(!steps.iter().any(|s| s.name.starts_with("bench")));
+    }
+
+    #[test]
+    fn variables_that_change_results_are_removed_and_others_kept() {
+        for name in [
+            "INSTA_FORCE_PASS",
+            "INSTA_UPDATE",
+            "NEXTEST_RETRIES",
+            "NEXTEST_PROFILE",
+            "CALLGATE_MOCK_SERVER",
+            "CALLGATE_TEST_KEYCHAIN",
+            "RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+        ] {
+            assert!(changes_results(name), "{name} should be removed");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "RUSTC_WRAPPER",
+            "GH_TOKEN",
+            "CI",
+        ] {
+            assert!(!changes_results(name), "{name} should be kept");
+        }
+    }
+
+    #[test]
+    fn shell_globs_expand_like_the_shell() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let expanded = expand(&root, &[".github/scripts/*.sh".to_owned(), "-x".to_owned()]);
+        assert!(
+            expanded.contains(&".github/scripts/dco-check.sh".to_owned()),
+            "{expanded:?}"
+        );
+        assert_eq!(expanded.last().map(String::as_str), Some("-x"));
+    }
+
+    #[test]
+    fn a_step_reports_its_output_and_exit_status() {
+        let dir = std::env::temp_dir().join(format!("xtask-ci-test-{}-ok", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("step.log");
+        let (outcome, output) = run_bounded(
+            Command::new("sh").args(["-c", "echo out; echo err >&2; exit 3"]),
+            Duration::from_secs(30),
+            &log,
+        )
+        .expect("runs");
+        assert_eq!(outcome, Outcome::Failed);
+        assert_eq!(output, "out\nerr\n");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_past_its_timeout_is_stopped_with_everything_it_started() {
+        let dir = std::env::temp_dir().join(format!("xtask-ci-test-{}-hang", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let log = dir.join("step.log");
+        let started = Instant::now();
+        // A grandchild that would outlive its parent, as a hung test binary
+        // outlives a killed cargo.
+        let (outcome, output) = run_bounded(
+            Command::new("sh").args(["-c", "sh -c 'sleep 60' & echo $!; wait"]),
+            Duration::from_millis(500),
+            &log,
+        )
+        .expect("runs");
+        assert_eq!(outcome, Outcome::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        let grandchild = output.trim();
+        // Killed, it may stay a zombie until whoever adopted it reaps it.
+        let alive = || {
+            let state = stdout(Command::new("ps").args(["-o", "stat=", "-p", grandchild]));
+            state.is_some_and(|state| !state.starts_with('Z'))
+        };
+        let gone_by = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "process {grandchild} survived the timeout");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ages_read_in_minutes_then_hours() {
+        assert_eq!(describe(Duration::from_secs(5 * 60 + 59)), "5 min");
+        assert_eq!(describe(minutes(119)), "119 min");
+        assert_eq!(describe(minutes(150)), "2 h");
+    }
+}

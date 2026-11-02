@@ -125,6 +125,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ## Commands
 
 ```sh
+cargo xtask ci                                # every check ci.yml runs on a pull request (base origin/main)
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
 cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
 cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
@@ -135,3 +136,13 @@ cargo xtask fuzz <target> --time 300          # one fuzz target
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
+
+`cargo xtask ci [--base <rev>]` runs the `ci` workflow's pull-request checks on this machine, in its job order: no committed pending snapshots, fmt, clippy, `cargo insta test` with the nextest `ci` profile (tests, doctests and snapshots), cargo-deny, the bench harness tests and lint, zizmor, the DCO script's lint and tests and the DCO check of `<rev>..HEAD`, and both changelog checks. It runs every step even after one fails. For each step it prints `ok` or `FAIL`, the command and the time, and for a failing step the end of its output. The full output of each step is in `target/xtask-ci/`. It exits non-zero if any step failed or the tree has uncommitted or untracked changes.
+
+The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. To keep the report equal to what CI would say:
+
+- **Commands.** A unit test in `xtask/src/ci.rs` reads `.github/workflows/ci.yml`. It fails if the workflow runs a command the xtask does not run, or the other way round. The only exceptions are the commands on its short list that only set up a GitHub runner (`rustup toolchain install`).
+- **Timeouts.** Each step stops at its job's `timeout-minutes` and is reported as `FAIL (timed out after N min)`. The step's whole process tree is stopped. The nextest `ci` profile also kills a single test after 5 minutes, naming it.
+- **Environment.** Each step runs without the variables that would change its result and that CI does not set: `INSTA_*`, `NEXTEST_*`, `CALLGATE_*` and extra compiler flags (`RUSTFLAGS`, `RUSTDOCFLAGS`, `CARGO_BUILD_RUSTFLAGS` and the like). The header lists the names it removed.
+- **Base.** The default base is `origin/main`. The header shows when the base was committed and last fetched, and warns when the fetch is over an hour old. Run `git fetch origin` first. For a stacked pull request, pass its base branch (`--base origin/<base branch>`), so the DCO and changelog checks cover only that pull request's commits.
+- **zizmor** runs offline unless `GH_TOKEN` or `GITHUB_TOKEN` is set. The online audits CI runs, such as impostor commits and known-vulnerable action versions, then do not run, and the report shows `--offline`.
