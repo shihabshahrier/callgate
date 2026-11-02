@@ -2,7 +2,7 @@
 //! and its common encodings, become `[REDACTED:<secret name>]` before text
 //! reaches the model, logs, the journal or disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -79,19 +79,20 @@ impl Redactor {
     }
 
     /// `value` with every string, and every object key, redacted. Numbers,
-    /// booleans and `null` are left alone.
+    /// booleans and `null` are left alone. Keys that meet once redacted are
+    /// all kept ([`distinct_keys`]).
     pub fn redact_json(&self, value: &Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.redact(text)),
             Value::Array(items) => {
                 Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
             }
-            Value::Object(entries) => Value::Object(
+            Value::Object(entries) => Value::Object(distinct_keys(
                 entries
                     .iter()
-                    .map(|(key, v)| (self.redact(key), self.redact_json(v)))
-                    .collect::<Map<_, _>>(),
-            ),
+                    .map(|(key, v)| (key.clone(), self.redact(key), self.redact_json(v)))
+                    .collect(),
+            )),
             other => other.clone(),
         }
     }
@@ -197,6 +198,34 @@ fn forms(value: &str) -> Vec<String> {
     forms
 }
 
+/// An object of `entries`, each an original key, that key as it is shown,
+/// and its value. A key shown as it was keeps its name. A key that redaction
+/// changed and that now meets a sibling's name is suffixed with the first
+/// free `#2`, `#3`, …, so no entry is ever lost (decision on #97). The
+/// result does not depend on the order of `entries`.
+pub fn distinct_keys(entries: Vec<(String, String, Value)>) -> Map<String, Value> {
+    let mut taken: HashSet<String> = entries
+        .iter()
+        .filter(|(original, shown, _)| original == shown)
+        .map(|(_, shown, _)| shown.clone())
+        .collect();
+    let mut out = Map::new();
+    for (original, shown, value) in entries {
+        if original == shown {
+            out.insert(shown, value);
+            continue;
+        }
+        let mut key = shown.clone();
+        let mut n = 1;
+        while !taken.insert(key.clone()) {
+            n += 1;
+            key = format!("{shown}#{n}");
+        }
+        out.insert(key, value);
+    }
+    out
+}
+
 /// The base64 characters of `bytes` placed `shift` bytes into a group of
 /// three, without the leading characters that mix in the bytes before and
 /// the trailing ones that mix in the bytes after.
@@ -225,4 +254,40 @@ fn percent_encode(value: &str, upper: bool, plus: bool) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn entry(original: &str, shown: &str, value: &str) -> (String, String, Value) {
+        (original.into(), shown.into(), json!(value))
+    }
+
+    #[test]
+    fn crd_003_redacted_keys_that_meet_a_sibling_are_suffixed_in_any_order() {
+        let mark = "[REDACTED:t]";
+        let entries = vec![
+            entry("tok-1", mark, "first"),
+            entry(mark, mark, "second"),
+            entry(&format!("{mark}#2"), &format!("{mark}#2"), "third"),
+            entry("tok-1-again", mark, "fourth"),
+        ];
+        let expected = json!({
+            mark: "second",
+            format!("{mark}#2"): "third",
+            format!("{mark}#3"): "first",
+            format!("{mark}#4"): "fourth",
+        });
+        assert_eq!(Value::Object(distinct_keys(entries.clone())), expected);
+
+        let mut reversed = entries;
+        reversed.reverse();
+        let out = distinct_keys(reversed);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert_eq!(out[mark], json!("second"));
+        assert_eq!(out[&format!("{mark}#2")], json!("third"));
+    }
 }

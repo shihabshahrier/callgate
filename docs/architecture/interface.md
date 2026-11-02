@@ -78,7 +78,7 @@ Tools are addressed as `server.tool`. In scripts, server and tool names are turn
 Generated from `inputSchema` and, when present, `outputSchema` (TYP-001, TYP-002). Observed types (TYP-004) are marked as such.
 
 ```python
-# server: github · 14 tools · tools.lock 9c1e…
+# server: github · 14 tools
 class PullRequest(TypedDict):          # from outputSchema
     number: int
     html_url: str
@@ -97,6 +97,27 @@ def get_issue(*, owner: str, repo: str, issue_number: int) -> Issue:
     """Get an issue.  labels: untrusted"""
 ```
 
+The generator is `callgate_catalog::python_stub(server, tools)` for a server's module and `python_tool_stub(server, tool)` for one tool (`get_tool`). The header carries no `tools.lock` hash until CON-004 pins tools. The mapping (agreed on #37):
+
+| Schema | Python |
+|---|---|
+| tool | `def <ident>(*, <params>) -> <Return>:`, keyword-only; the docstring is the description's first paragraph (at most 500 characters), the `server.tool` it calls, renamed names, and each parameter's description (at most 200 characters) |
+| parameter order | `required` ones in `required`'s order, then optional ones by name |
+| optional parameter | `name: T \| None = None`; a scalar `default` becomes the default (`limit: int = 10`) |
+| `string`, `integer`, `number`, `boolean`, `null` | `str`, `int`, `float`, `bool`, `None` (`format` is ignored) |
+| `array` of T, or without `items` | `list[T]`, `list[Any]` |
+| object with `properties` | a `TypedDict` named from its `title`, else `<Tool><Param>` (nested: `<Class><Field>`, array items `<Class>Item`); optional keys are `NotRequired[...]`. Keys that are not identifiers use the functional form `X = TypedDict("X", {...})`. A `false` property is left out. `oneOf` or `anyOf` next to `properties` narrow the object and are not unions. An identical class is defined once |
+| object with only `additionalProperties: T`, or no properties | `dict[str, T]`, `dict[str, Any]` |
+| `enum`, `const` | `Literal[...]` of strings, integers and booleans (`null` adds `None`); more than 50 values, or other values, give the base type |
+| `type: [T, "null"]`, `anyOf`, `oneOf` | unions, `None` last; the first object member takes the class name, the next ones `<Name>2`, `<Name>3`, … |
+| `allOf` | its objects merged into one class; otherwise `Any` |
+| `$ref` to `#/$defs/X` (or `#/definitions/X`) | the class `X` (a recursive reference is a quoted forward reference); any other `$ref` is `Any` and is never fetched (ADR-012) |
+| `not`, anything else, nesting deeper than 16 | `Any` |
+| names | parameter, tool and server names become identifiers: ASCII letters, digits and `_`, keywords get `_` (`from` → `from_`, `pull-request` → `pull_request`); a name that already is one keeps it, the others get `_2`, `_3`, … on a collision; the docstring shows each renaming. Class names are generated from `title` or the hint, never copied |
+| return type (TYP-002) | the `outputSchema` mapped like any schema, its root class named from `title`, else `<Tool>Result` (a nullable object gives `<Tool>Result \| None`, an array `list[<Tool>ResultItem]`); without one, `Any` |
+
+Descriptions and titles are untrusted (tool poisoning): they appear only inside docstrings, after control, bidi, zero-width and other format characters are removed, and with every backslash and quote escaped, so nothing in them can close the docstring. String literals and defaults are escaped Python strings, at most 100 characters.
+
 Tool functions are called like ordinary functions inside scripts. Parallel calls use `asyncio.gather` (EXE-006); the exact form follows the interpreter's host-function API ([runtime.md](runtime.md)). TypeScript `.d.ts` stubs follow the same rules when the JavaScript tier lands (EXE-009).
 
 ### Result normalization (TYP-003)
@@ -113,7 +134,21 @@ Tool functions are called like ordinary functions inside scripts. Parallel calls
 
 ### Search (DIS-001)
 
-BM25 over tool name, server name, description and parameter names, with a small boost for exact name matches. Built in memory when the catalog changes; `search_tools` over 5,000 tools stays under 5 ms p99.
+BM25 over tool name, server name, description and parameter names, with exact name matches first. Built in memory when the catalog changes; `search_tools` over 5,000 tools stays under 5 ms p99. `callgate_catalog::Catalog::new(tools)` builds the index, and `Catalog::search(query, servers, limit)` returns `server.tool` names with their scores. The ranking is pinned (#23):
+
+- **Tokens:** each run of ASCII letters and digits, split at case changes (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`, `server`) and between letters and digits (`v2` → `v`, `2`), lowercased. No stemming and no stop words, so `account` does not find `accounts`.
+- **Document:** a tool's name tokens count three times, its parameter-name tokens twice, and its server-name and description tokens once.
+- **Score:** BM25 with k1 = 1.2, b = 0.75 and idf = ln((N − df + 0.5) / (df + 0.5) + 1).
+- **Exact match:** a query that is a tool's `server.tool` or tool name (trimmed, without regard to case) puts that tool first.
+- **Results:** tools that score above 0, or match exactly, best first, with ties by `server.tool`. `servers` keeps only those servers' tools. At most 50 results; the meta-tool's default `limit` is 10 (EXP-002).
+
+`Catalog::describe(tools, detail)` writes the hits at a `Detail` (DIS-002), in the order given, leaving out names that are no tool:
+
+- **`name`:** `server.tool`, one per line.
+- **`signature`:** one line of Python per tool, the stub's own signature, then `...` and a comment: `def get_issue(*, owner: str, repo: str, issue_number: int) -> Issue: ...  # github.get_issue — Get an issue.` The comment is `server.tool` and the first sentence of the description (at most 160 characters), on one line and cleaned like a docstring. 20 lines fit in 1,000 tokens.
+- **`full`:** each tool's `get_tool` stub.
+
+`Catalog::get_tool("server.tool")` (DIS-003) is the tool's stub, `python_tool_stub`; `None` when there is no such tool. The name splits at its first dot: server names have none, tool names may.
 
 ### Pinning (CON-004)
 

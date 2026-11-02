@@ -8,6 +8,13 @@
 //! So the secret store the dispatcher resolves through is wrapped
 //! ([`Recording`]): every value it returns joins the set before it is used,
 //! and the redactor is rebuilt.
+//!
+//! What reaches the model is redacted with the MCP schema in mind (decision
+//! on #97): the protocol's own keys, and words from its fixed vocabularies,
+//! are never redacted, so a secret equal to `content` or `properties` cannot
+//! empty an answer or break a schema. Everything a server supplied is
+//! redacted, keys included, and keys that meet once redacted are all kept
+//! ([`distinct_keys`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -19,9 +26,10 @@ use callgate_mcp::error_result;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_secrets::{
     ExposeSecret, Redactor, SecretError, SecretName, SecretStore, SecretString, UserId,
+    distinct_keys,
 };
 use rmcp::model::{CallToolResult, Tool};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The secret values loaded so far, and a redactor for them.
 pub(crate) struct LoadedSecrets {
@@ -96,7 +104,7 @@ impl LoadedSecrets {
         };
         let redacted = serde_json::to_value(&result)
             .ok()
-            .map(|value| redactor.redact_json(&value))
+            .map(|value| walk(&redactor, &CALL_RESULT, &value))
             .and_then(|value| serde_json::from_value(value).ok());
         redacted.unwrap_or_else(|| {
             error_result(&ModelError::new(
@@ -108,8 +116,9 @@ impl LoadedSecrets {
         })
     }
 
-    /// `tools` as the model may see them: their descriptions and schemas
-    /// redacted. A tool that no longer parses once redacted is left out.
+    /// `tools` as the model may see them: their names, descriptions and
+    /// schemas redacted, the schemas' keywords kept. A tool that no longer
+    /// parses once redacted is left out.
     pub(crate) fn tools(&self, tools: Vec<Tool>) -> Vec<Tool> {
         let Some(redactor) = self.redactor() else {
             return tools;
@@ -118,7 +127,7 @@ impl LoadedSecrets {
             .into_iter()
             .filter_map(|tool| {
                 let value = serde_json::to_value(&tool).ok()?;
-                serde_json::from_value(redactor.redact_json(&value)).ok()
+                serde_json::from_value(walk(&redactor, &TOOL, &value)).ok()
             })
             .collect()
     }
@@ -131,6 +140,249 @@ impl SecretValues for LoadedSecrets {
             None => value.clone(),
         }
     }
+}
+
+// --- the protocol's parts of an answer ------------------------------------------------
+
+/// How a part of an MCP answer is redacted.
+enum Shape {
+    /// Supplied by the server: every key and string redacted.
+    Data,
+    /// A protocol object: these keys are the protocol's, each with a value
+    /// of the shape given. Any other key, and its value, is data.
+    Object(&'static [(&'static str, Shape)]),
+    /// An object whose keys the server chose (redacted), each with a value
+    /// of this shape.
+    Named(&'static Shape),
+    /// A list of values of this shape.
+    List(&'static Shape),
+    /// A word from a fixed vocabulary, or a list of them: kept if it is one
+    /// of these, else data.
+    Word(&'static [&'static str]),
+    /// A JSON Schema: its keywords are the protocol's, the names and values
+    /// in it the server's.
+    Schema,
+}
+
+use Shape::{Data, List, Named, Object, Schema, Word};
+
+/// `CallToolResult` (MCP 2025-11-25, and the `resultType` of multi-round-trip
+/// requests).
+const CALL_RESULT: Shape = Object(&[
+    ("resultType", Word(&["complete", "input_required", "task"])),
+    ("content", List(&CONTENT_BLOCK)),
+    ("structuredContent", Data),
+    ("isError", Data),
+    ("_meta", Data),
+]);
+
+/// A content block: text, image, audio, an embedded resource, or a resource
+/// link.
+const CONTENT_BLOCK: Shape = Object(&[
+    (
+        "type",
+        Word(&["text", "image", "audio", "resource", "resource_link"]),
+    ),
+    ("text", Data),
+    ("data", Data),
+    ("mimeType", Data),
+    ("resource", RESOURCE_CONTENTS),
+    ("uri", Data),
+    ("name", Data),
+    ("title", Data),
+    ("description", Data),
+    ("size", Data),
+    ("icons", List(&ICON)),
+    ("annotations", ANNOTATIONS),
+    ("_meta", Data),
+]);
+
+/// An embedded resource's contents, as text or a blob.
+const RESOURCE_CONTENTS: Shape = Object(&[
+    ("uri", Data),
+    ("mimeType", Data),
+    ("text", Data),
+    ("blob", Data),
+    ("_meta", Data),
+]);
+
+const ANNOTATIONS: Shape = Object(&[
+    ("audience", Word(&["user", "assistant"])),
+    ("priority", Data),
+    ("lastModified", Data),
+]);
+
+const ICON: Shape = Object(&[
+    ("src", Data),
+    ("mimeType", Data),
+    ("sizes", Data),
+    ("theme", Word(&["light", "dark"])),
+]);
+
+/// A tool, as `tools/list` gives it.
+const TOOL: Shape = Object(&[
+    ("name", Data),
+    ("title", Data),
+    ("description", Data),
+    ("inputSchema", Schema),
+    ("outputSchema", Schema),
+    ("annotations", TOOL_ANNOTATIONS),
+    ("icons", List(&ICON)),
+    ("_meta", Data),
+]);
+
+const TOOL_ANNOTATIONS: Shape = Object(&[
+    ("title", Data),
+    ("readOnlyHint", Data),
+    ("destructiveHint", Data),
+    ("idempotentHint", Data),
+    ("openWorldHint", Data),
+]);
+
+/// JSON Schema keywords (2020-12, and draft 7's) whose value is a schema.
+const SCHEMA_KEYWORDS: &[&str] = &[
+    "items",
+    "additionalItems",
+    "additionalProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "propertyNames",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+/// Keywords whose value is a list of schemas.
+const SCHEMA_LIST_KEYWORDS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+
+/// Keywords whose value maps names the server chose to schemas.
+const SCHEMA_NAMED_KEYWORDS: &[&str] = &[
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
+/// The other keywords: the keyword stays, its value is the server's.
+const SCHEMA_DATA_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$ref",
+    "$anchor",
+    "$dynamicRef",
+    "$dynamicAnchor",
+    "$vocabulary",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "enum",
+    "const",
+    "required",
+    "dependentRequired",
+    "dependencies",
+    "format",
+    "pattern",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "contentEncoding",
+    "contentMediaType",
+];
+
+/// The shape of the value of the schema keyword `key`, or `None` when `key`
+/// is not a keyword.
+fn schema_keyword(key: &str) -> Option<&'static Shape> {
+    const JSON_TYPES: Shape = Word(&[
+        "null", "boolean", "object", "array", "number", "string", "integer",
+    ]);
+    const SCHEMAS: Shape = List(&Schema);
+    const NAMED_SCHEMAS: Shape = Named(&Schema);
+    if key == "type" {
+        Some(&JSON_TYPES)
+    } else if SCHEMA_KEYWORDS.contains(&key) {
+        Some(&Schema)
+    } else if SCHEMA_LIST_KEYWORDS.contains(&key) {
+        Some(&SCHEMAS)
+    } else if SCHEMA_NAMED_KEYWORDS.contains(&key) {
+        Some(&NAMED_SCHEMAS)
+    } else if SCHEMA_DATA_KEYWORDS.contains(&key) {
+        Some(&Data)
+    } else {
+        None
+    }
+}
+
+/// `value`, of `shape`, redacted. A value that is not of its shape is data.
+fn walk(redactor: &Redactor, shape: &'static Shape, value: &Value) -> Value {
+    match (shape, value) {
+        (Object(fields), Value::Object(map)) => object(redactor, map, |key| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, field)| field)
+        }),
+        (Schema, Value::Object(map)) => object(redactor, map, schema_keyword),
+        // `items` as a list of schemas (draft 7).
+        (Schema, Value::Array(items)) | (List(_), Value::Array(items)) => {
+            let item = if let List(item) = shape {
+                item
+            } else {
+                &Schema
+            };
+            Value::Array(items.iter().map(|v| walk(redactor, item, v)).collect())
+        }
+        (Named(item), Value::Object(map)) => Value::Object(distinct_keys(
+            map.iter()
+                .map(|(key, v)| (key.clone(), redactor.redact(key), walk(redactor, item, v)))
+                .collect(),
+        )),
+        (Word(words), Value::String(word)) if words.contains(&word.as_str()) => value.clone(),
+        (Word(_), Value::Array(items)) => {
+            Value::Array(items.iter().map(|v| walk(redactor, shape, v)).collect())
+        }
+        _ => redactor.redact_json(value),
+    }
+}
+
+/// `map` with the keys `protocol` knows kept, each value walked as the shape
+/// it gives, and every other key and value redacted as data.
+fn object(
+    redactor: &Redactor,
+    map: &Map<String, Value>,
+    protocol: impl Fn(&str) -> Option<&'static Shape>,
+) -> Value {
+    Value::Object(distinct_keys(
+        map.iter()
+            .map(|(key, value)| match protocol(key) {
+                Some(shape) => (key.clone(), key.clone(), walk(redactor, shape, value)),
+                None => (
+                    key.clone(),
+                    redactor.redact(key),
+                    redactor.redact_json(value),
+                ),
+            })
+            .collect(),
+    ))
 }
 
 /// A secret store that adds every value it hands out to a
@@ -218,6 +470,143 @@ mod tests {
         assert_eq!(
             listed[0].description.as_deref(),
             Some("Uses [REDACTED:echo-token].")
+        );
+    }
+
+    /// Loaded secrets holding `value` as `echo-token`.
+    async fn loaded_with(value: &str) -> Arc<LoadedSecrets> {
+        let loaded = Arc::new(LoadedSecrets::default());
+        let store = Recording::new(
+            Arc::new(EnvStore::from_vars([(
+                "CALLGATE_SECRET_ECHO_TOKEN".to_owned(),
+                value.to_owned(),
+            )])),
+            loaded.clone(),
+        );
+        let name = SecretName::parse("echo-token").expect("name");
+        store.get(&name, None).await.expect("the secret");
+        loaded
+    }
+
+    /// The protocol's keys and words stay whatever the secret is; what the
+    /// server supplied is redacted, keys included (decision on #97).
+    #[tokio::test]
+    async fn crd_003_protocol_keys_and_words_are_never_redacted() {
+        for secret in [
+            "content",
+            "text",
+            "type",
+            "isError",
+            "structuredContent",
+            "resultType",
+            "complete",
+        ] {
+            let loaded = loaded_with(secret).await;
+            let mut answer =
+                CallToolResult::success(vec![ContentBlock::text(format!("account: {secret}"))]);
+            answer.structured_content = Some(serde_json::json!({secret: secret, "n": 1}));
+            let shown = serde_json::to_value(loaded.result(answer)).expect("json");
+            assert_eq!(
+                shown,
+                serde_json::json!({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": "account: [REDACTED:echo-token]"}],
+                    "structuredContent": {"[REDACTED:echo-token]": "[REDACTED:echo-token]", "n": 1},
+                    "isError": false,
+                }),
+                "secret {secret:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crd_003_schema_keywords_stay_and_property_names_are_redacted() {
+        let loaded = loaded_with("properties").await;
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "find",
+            "description": "Searches properties.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "properties": {"type": "string", "description": "Which properties."},
+                    "[REDACTED:echo-token]": {"type": ["integer", "null"]},
+                    "items": {"type": "array", "items": {"$ref": "#/$defs/properties"}}
+                },
+                "required": ["properties"],
+                "$defs": {"properties": {"type": "object", "additionalProperties": false}}
+            }
+        }))
+        .expect("tool");
+        let listed = loaded.tools(vec![tool]);
+        assert_eq!(listed.len(), 1);
+        let mark = "[REDACTED:echo-token]";
+        assert_eq!(
+            Value::Object((*listed[0].input_schema).clone()),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    mark: {"type": ["integer", "null"]},
+                    format!("{mark}#2"): {"type": "string", "description": format!("Which {mark}.")},
+                    "items": {"type": "array", "items": {"$ref": format!("#/$defs/{mark}")}}
+                },
+                "required": [mark],
+                "$defs": {mark: {"type": "object", "additionalProperties": false}}
+            })
+        );
+        assert_eq!(
+            listed[0].description.as_deref(),
+            Some("Searches [REDACTED:echo-token].")
+        );
+    }
+
+    /// A vocabulary field keeps its value only if the protocol defines that
+    /// value for it (decision on #97). A block `type`, a schema `type` or an
+    /// `audience` that holds the secret is the server's, and is redacted. (A
+    /// typed answer cannot hold such a block; one that no longer parses once
+    /// redacted becomes an error, never the unredacted answer.)
+    #[tokio::test]
+    async fn crd_003_a_vocabulary_field_holding_the_secret_is_redacted() {
+        let mark = "[REDACTED:echo-token]";
+        let loaded = loaded_with("text-CANARY").await;
+        let redactor = loaded.redactor().expect("a redactor");
+
+        // A block whose `type` is the secret.
+        let value = walk(
+            &redactor,
+            &CALL_RESULT,
+            &serde_json::json!({"content": [
+                {"type": "text-CANARY", "text": "x"},
+                {"type": "text", "text": "y", "annotations": {"audience": ["text-CANARY", "user"]}}
+            ]}),
+        );
+        assert_eq!(value["content"][0]["type"], mark);
+        assert_eq!(value["content"][1]["type"], "text");
+        assert_eq!(
+            value["content"][1]["annotations"]["audience"],
+            serde_json::json!([mark, "user"])
+        );
+        assert!(!value.to_string().contains("CANARY"), "{value}");
+
+        // Defined words stay: an ordinary answer passes through whole.
+        let answer: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "isError": false
+        }))
+        .expect("answer");
+        let shown = serde_json::to_value(loaded.result(answer.clone())).expect("json");
+        assert_eq!(shown, serde_json::to_value(&answer).expect("json"));
+
+        // A schema whose `type` is the secret.
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "find",
+            "inputSchema": {"type": "object", "properties": {"q": {"type": "text-CANARY"}}}
+        }))
+        .expect("tool");
+        let listed = loaded.tools(vec![tool]);
+        let schema = Value::Object((*listed[0].input_schema).clone());
+        assert_eq!(
+            schema,
+            serde_json::json!({"type": "object", "properties": {"q": {"type": mark}}})
         );
     }
 }
