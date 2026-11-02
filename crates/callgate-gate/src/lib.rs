@@ -176,7 +176,8 @@ pub struct Decision {
     pub policy_hash: PolicyHash,
 }
 
-/// Proof that the gate allowed one exact call, and recorded the decision.
+/// Proof that the gate allowed one exact call (its tool and its arguments),
+/// and recorded the decision.
 ///
 /// Not `Clone`, not `Default`, and with no public constructor: the only way to
 /// get one is an [`Outcome::Allowed`] from [`Gate::check`].
@@ -184,6 +185,7 @@ pub struct Decision {
 pub struct Permit {
     decision: DecisionId,
     run: String,
+    tool: String,
     args_hash: ArgsHash,
 }
 
@@ -196,6 +198,12 @@ impl Permit {
     /// The run the call belongs to.
     pub fn run_id(&self) -> &str {
         &self.run
+    }
+
+    /// The namespaced tool (`<server>.<tool>`) the call was allowed for. The
+    /// dispatcher refuses a permit for any other tool (#30).
+    pub fn tool(&self) -> &str {
+        &self.tool
     }
 
     /// The hash of the arguments the call was allowed with.
@@ -357,9 +365,35 @@ impl Gate {
             Verdict::Allow => Outcome::Allowed(Permit {
                 decision: decision.id,
                 run: decision.run_id,
+                tool: decision.tool,
                 args_hash: decision.args_hash,
             }),
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use callgate_policy::Rule;
+
+    /// #30: a permit names the namespaced tool it was issued for, next to the
+    /// arguments' hash, so the dispatcher can refuse any other tool.
+    #[tokio::test]
+    async fn gat_001_permit_is_bound_to_the_tool() {
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, Arc::new(MemoryDecisionLog::new()));
+        let call = Call::new("github.get_issue", json!({"owner": "acme"}));
+
+        let Outcome::Allowed(permit) = gate.check(&call, &RunState::new("run_1")).await else {
+            panic!("an allow-all policy allows the call");
+        };
+
+        assert_eq!(permit.tool(), "github.get_issue");
+        assert_eq!(permit.args_hash(), &args_hash(call.args()));
+        assert_eq!(permit.run_id(), "run_1");
     }
 }

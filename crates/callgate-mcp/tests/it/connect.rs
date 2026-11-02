@@ -1,0 +1,324 @@
+//! CON-001: connect to stdio and Streamable HTTP servers of both protocol
+//! generations (2026-07-28 stateless, 2025-era sessions): `tools/list` and
+//! `tools/call` succeed, and a 2025-era session is created, reused and
+//! recreated after it expires.
+//!
+//! The dispatcher probes with `server/discover` and falls back to
+//! `initialize` (data.md, "Downstream connections"; proposal on #16 for
+//! stdio). A `legacy_only` mock refuses `server/discover` as a server written
+//! before 2026-07-28 does, so the fallback is exercised.
+
+use callgate_mcp::{Dispatcher, ServerConfig};
+use callgate_testkit::{Outcome, Request};
+use rstest::rstest;
+
+use crate::support::{
+    call, github_mock, github_process, issue, issue_args, permit, stdio_config, within,
+};
+
+/// The revision a request was served under, and whether the connection was
+/// opened with `initialize` (2025-era) or `server/discover` (2026-07-28).
+fn assert_generation(requests: &[Request], legacy: bool) {
+    let calls: Vec<&Request> = requests
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .collect();
+    assert!(
+        !calls.is_empty(),
+        "no tools/call reached the server: {requests:#?}"
+    );
+    let expected = if legacy { "2025-11-25" } else { "2026-07-28" };
+    for call in &calls {
+        assert_eq!(call.protocol.as_deref(), Some(expected), "{call:?}");
+    }
+    let initialized = requests.iter().any(|r| r.method == "initialize");
+    assert_eq!(
+        initialized, legacy,
+        "initialize sent: {initialized}\n{requests:#?}"
+    );
+    if !legacy {
+        let discover = requests
+            .iter()
+            .find(|r| r.method == "server/discover")
+            .expect("a 2026-07-28 connection starts with server/discover");
+        assert_eq!(discover.outcome, Some(Outcome::Result));
+    }
+}
+
+async fn list_and_call(dispatcher: &Dispatcher) {
+    let tools = within(dispatcher.list_tools("github"))
+        .await
+        .expect("tools/list");
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names, ["get_issue", "create_issue"]);
+
+    let call = call("github.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let result = within(dispatcher.call(permit, call))
+        .await
+        .expect("tools/call");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(result.structured_content, Some(issue()));
+}
+
+#[rstest]
+#[case::stateless_2026(false)]
+#[case::session_2025(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_stdio_lists_and_calls_tools(#[case] legacy: bool) {
+    let mock = github_process(legacy);
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    list_and_call(&dispatcher).await;
+    within(dispatcher.shutdown()).await;
+
+    let requests = mock.requests();
+    assert_generation(&requests, legacy);
+    let recorded = requests
+        .iter()
+        .find(|r| r.method == "tools/call")
+        .expect("the call");
+    assert_eq!(recorded.tool.as_deref(), Some("get_issue"));
+    assert_eq!(recorded.arguments, Some(issue_args()));
+}
+
+#[rstest]
+#[case::stateless_2026(false)]
+#[case::session_2025(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_http_lists_and_calls_tools(#[case] legacy: bool) {
+    let server = github_mock(legacy);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+
+    list_and_call(&dispatcher).await;
+
+    let requests = server.recorder().requests();
+    assert_generation(&requests, legacy);
+    server
+        .recorder()
+        .assert_called_once_with("get_issue", issue_args());
+    if legacy {
+        let call = requests
+            .iter()
+            .find(|r| r.method == "tools/call")
+            .expect("the call");
+        assert!(call.headers.contains_key("mcp-session-id"), "{call:?}");
+    }
+}
+
+/// The session id each `tools/call` carried, in order.
+fn call_sessions(requests: &[Request]) -> Vec<Option<String>> {
+    requests
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .map(|r| r.headers.get("mcp-session-id").cloned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_http_session_is_created_reused_and_recreated_after_expiry() {
+    let server = github_mock(true);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let get_issue = || call("github.get_issue", issue_args());
+
+    for _ in 0..2 {
+        let call = get_issue();
+        let permit = permit(&call).await;
+        within(dispatcher.call(permit, call))
+            .await
+            .expect("call before expiry");
+    }
+    let before = server.recorder().requests();
+    assert_eq!(
+        before.iter().filter(|r| r.method == "initialize").count(),
+        1,
+        "one session"
+    );
+    let sessions = call_sessions(&before);
+    assert!(sessions[0].is_some(), "{before:#?}");
+    assert_eq!(
+        sessions[0], sessions[1],
+        "the second call reuses the session"
+    );
+
+    assert_eq!(http.expire_sessions().await, 1);
+    let call = get_issue();
+    let permit = permit(&call).await;
+    let result = within(dispatcher.call(permit, call))
+        .await
+        .expect("call after expiry");
+    assert_eq!(result.structured_content, Some(issue()));
+
+    let after = server.recorder().requests();
+    assert_eq!(
+        after.iter().filter(|r| r.method == "initialize").count(),
+        2,
+        "a new session"
+    );
+    let calls: Vec<&Request> = after.iter().filter(|r| r.method == "tools/call").collect();
+    let last = calls.last().expect("calls");
+    assert_eq!(last.outcome, Some(Outcome::Result));
+    assert_ne!(
+        last.headers.get("mcp-session-id"),
+        sessions[0].as_ref(),
+        "the last call went out on the new session"
+    );
+    // The expired session refused the first attempt (HTTP 404), so the server
+    // processed the call once: exactly one successful call after expiry.
+    let answered_after_expiry = calls[2..]
+        .iter()
+        .filter(|c| c.outcome == Some(Outcome::Result))
+        .count();
+    assert_eq!(answered_after_expiry, 1, "{calls:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_tool_error_is_a_result_not_a_dispatch_error() {
+    let server = github_mock(false);
+    server.set_response(
+        "get_issue",
+        callgate_testkit::Response::tool_error("rate limited"),
+    );
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+
+    let call = call("github.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let result = within(dispatcher.call(permit, call))
+        .await
+        .expect("a result");
+
+    assert_eq!(result.is_error, Some(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_protocol_error_is_a_dispatch_error_naming_the_server() {
+    let server = github_mock(false);
+    server.set_response(
+        "get_issue",
+        callgate_testkit::Response::protocol_error(
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "bad owner",
+        ),
+    );
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+
+    let call = call("github.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let error = within(dispatcher.call(permit, call))
+        .await
+        .expect_err("a JSON-RPC error");
+
+    assert_eq!(error.code(), "protocol_error");
+    assert_eq!(error.server(), Some("github"));
+    assert!(error.to_string().contains("github"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_arguments_reach_the_server_exactly() {
+    let server = github_mock(false);
+    let http = server.serve_http().await.expect("serve");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("github", http.url())]).expect("a valid config");
+    let args: serde_json::Value = serde_json::from_str(
+        r#"{"owner": "ácme   \"q\"", "repo": "api", "issue_number": 123456789012345678901234567890,
+            "labels": ["bug", {"nested": [1.5, -0.25, null, true]}]}"#,
+    )
+    .expect("json");
+
+    let call = call("github.get_issue", args.clone());
+    let permit = permit(&call).await;
+    within(dispatcher.call(permit, call))
+        .await
+        .expect("tools/call");
+
+    let calls = server.recorder().calls_to("get_issue");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].to_string(),
+        args.to_string(),
+        "the arguments changed on the way"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_unknown_server_is_an_error() {
+    let mock = github_process(false);
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)]).expect("a valid config");
+
+    let listed = within(dispatcher.list_tools("gitlab"))
+        .await
+        .expect_err("no such server");
+    let call = call("gitlab.get_issue", issue_args());
+    let permit = permit(&call).await;
+    let called = within(dispatcher.call(permit, call))
+        .await
+        .expect_err("no such server");
+
+    assert_eq!(listed.code(), "unknown_server");
+    assert_eq!(called.code(), "unknown_server");
+    assert_eq!(called.server(), Some("gitlab"));
+    assert!(
+        mock.requests().is_empty(),
+        "the github process was started for a gitlab call"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_a_command_that_cannot_start_is_server_unavailable() {
+    let missing = std::env::temp_dir().join("callgate-no-such-server-binary");
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::stdio("broken", missing)]).expect("a valid config");
+
+    let error = within(dispatcher.list_tools("broken"))
+        .await
+        .expect_err("spawn fails");
+
+    assert_eq!(error.code(), "server_unavailable");
+    assert_eq!(error.server(), Some("broken"));
+    assert!(error.to_string().contains("broken"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_an_unreachable_http_server_is_server_unavailable() {
+    // A port that was free a moment ago: nothing listens on it.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    drop(listener);
+    let dispatcher =
+        Dispatcher::new(vec![ServerConfig::http("offline", url)]).expect("a valid config");
+
+    let error = within(dispatcher.list_tools("offline"))
+        .await
+        .expect_err("connection refused");
+
+    assert_eq!(error.code(), "server_unavailable");
+    assert_eq!(error.server(), Some("offline"));
+}
+
+#[test]
+fn con_001_duplicate_server_names_are_refused() {
+    let result = Dispatcher::new(vec![
+        ServerConfig::http("github", "http://127.0.0.1:1/mcp"),
+        ServerConfig::http("github", "http://127.0.0.1:2/mcp"),
+    ]);
+
+    let Err(error) = result else {
+        panic!("two servers named github were accepted");
+    };
+    assert!(error.to_string().contains("github"), "{error}");
+}
+
+#[test]
+fn con_001_the_dispatcher_and_its_errors_are_send_and_sync() {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<Dispatcher>();
+    is_send_sync::<callgate_mcp::DispatchError>();
+}

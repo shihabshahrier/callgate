@@ -23,6 +23,7 @@ The box is `letx-devbox` (EC2 `m8i.2xlarge`, ap-south-1, Ubuntu 24.04, 8 vCPU, 3
 - Repositories live in `~/github`. callgate's main checkout is `~/github/callgate`; agents work in worktrees under `~/github/callgate-wt/`.
 - Rust: rustup toolchain in `~/.cargo` (installed 2026-11-01, Rust 1.99.1).
 - The box also runs other projects (for example tmux sessions `film-a`, `film-b`, `music`). callgate sessions never touch them, and nobody runs `box down` while those are working without asking the owner.
+- Nightly checks: `callgate-nightly.timer` runs the red-team suite and every fuzz target on `main` at 02:41 UTC as `ghrunner`, which holds no GitHub credential. A unit running as `ubuntu` then posts a summary on the pinned tracking issue (#85) and opens an issue for each new crash ([testing.md](testing.md#box-nightly)). A crash issue is a bug in `main`: fix it before new work in that area.
 - Disk: 500 GB root volume (grown from 200 GB on 2026-11-01; about 319 GB free after the resize). Build-cache rules are in [testing.md](testing.md#build-hygiene-on-the-box).
 
 ### Session layout
@@ -93,7 +94,7 @@ The two box sessions run as a pipeline: while the builder implements feature N, 
 A pull request is done when:
 
 - Every acceptance criterion of its requirement IDs is covered by a test that failed before the change and passes after it.
-- CI is green: format, lint with warnings as errors, all test layers, dependency checks, performance budgets.
+- CI is green: format, lint with warnings as errors, all test layers, dependency checks, performance budgets. While GitHub Actions cannot run (see [testing.md](testing.md#ci-pipelines)), the evidence is a passing `cargo xtask ci` report for the pull request's head commit, posted on the pull request.
 - Snapshot changes are intentional and explained in the description.
 - User-facing behaviour is documented; architecture docs updated if the design changed.
 - Security-relevant changes cite the threat they address or update [threat-model.md](../security/threat-model.md).
