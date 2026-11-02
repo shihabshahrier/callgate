@@ -5,12 +5,15 @@
 //!   2026-07-28 stateless), over an in-process pipe or Streamable HTTP.
 //! - [`Recorder`]: the request log, with assertions such as
 //!   [`Recorder::assert_called_once_with`] and [`Recorder::assert_never_called`].
+//! - [`stdio`]: the same server as a child process (`mock-mcp-server`), for code
+//!   that starts its own servers over stdio or connects over HTTP.
 
 #![warn(missing_docs)]
 
 mod capture;
 mod mock;
 mod recorder;
+pub mod stdio;
 
 pub use mock::{
     Client, HttpServer, MockServer, MockServerBuilder, MockTool, Response, Revision, connect_http,
