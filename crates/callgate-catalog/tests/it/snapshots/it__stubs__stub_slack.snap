@@ -1,0 +1,103 @@
+---
+source: crates/callgate-catalog/tests/it/stubs.rs
+expression: stub
+---
+# server: slack · 8 tools
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+def slack_list_channels(*, cursor: str | None = None, limit: float = 100) -> Any:
+    """List public or pre-defined channels in the workspace with pagination
+
+    Calls `slack.slack_list_channels`.
+
+    Parameters:
+        cursor: Pagination cursor for next page of results
+        limit: Maximum number of channels to return (default 100, max 200)
+    """
+    ...
+
+
+def slack_post_message(*, channel_id: str, text: str) -> Any:
+    """Post a new message to a Slack channel
+
+    Calls `slack.slack_post_message`.
+
+    Parameters:
+        channel_id: The ID of the channel to post to
+        text: The message text to post
+    """
+    ...
+
+
+def slack_reply_to_thread(*, channel_id: str, thread_ts: str, text: str) -> Any:
+    """Reply to a specific message thread in Slack
+
+    Calls `slack.slack_reply_to_thread`.
+
+    Parameters:
+        channel_id: The ID of the channel containing the thread
+        thread_ts: The timestamp of the parent message in the format '1234567890.123456'. Timestamps in the format without the period can be converted by adding the period such that 6 numbers come after it.
+        text: The reply text
+    """
+    ...
+
+
+def slack_add_reaction(*, channel_id: str, timestamp: str, reaction: str) -> Any:
+    """Add a reaction emoji to a message
+
+    Calls `slack.slack_add_reaction`.
+
+    Parameters:
+        channel_id: The ID of the channel containing the message
+        timestamp: The timestamp of the message to react to
+        reaction: The name of the emoji reaction (without ::)
+    """
+    ...
+
+
+def slack_get_channel_history(*, channel_id: str, limit: float = 10) -> Any:
+    """Get recent messages from a channel
+
+    Calls `slack.slack_get_channel_history`.
+
+    Parameters:
+        channel_id: The ID of the channel
+        limit: Number of messages to retrieve (default 10)
+    """
+    ...
+
+
+def slack_get_thread_replies(*, channel_id: str, thread_ts: str) -> Any:
+    """Get all replies in a message thread
+
+    Calls `slack.slack_get_thread_replies`.
+
+    Parameters:
+        channel_id: The ID of the channel containing the thread
+        thread_ts: The timestamp of the parent message in the format '1234567890.123456'. Timestamps in the format without the period can be converted by adding the period such that 6 numbers come after it.
+    """
+    ...
+
+
+def slack_get_users(*, cursor: str | None = None, limit: float = 100) -> Any:
+    """Get a list of all users in the workspace with their basic profile information
+
+    Calls `slack.slack_get_users`.
+
+    Parameters:
+        cursor: Pagination cursor for next page of results
+        limit: Maximum number of users to return (default 100, max 200)
+    """
+    ...
+
+
+def slack_get_user_profile(*, user_id: str) -> Any:
+    """Get detailed profile information for a specific user
+
+    Calls `slack.slack_get_user_profile`.
+
+    Parameters:
+        user_id: The ID of the user
+    """
+    ...

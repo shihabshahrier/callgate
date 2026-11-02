@@ -1,0 +1,1071 @@
+//! Python stubs from tool schemas (TYP-001, TYP-002; interface.md, "Script
+//! stubs"; the mapping table and the rules for untrusted text are agreed on
+//! #37).
+//!
+//! A server's stub is one module: a `# server:` header, the `typing`
+//! imports, a `TypedDict` per object schema with properties, and one
+//! keyword-only function per tool, whose return type comes from its
+//! `outputSchema`.
+//!
+//! Everything in a schema is untrusted (tool poisoning): names become
+//! generated identifiers, never copied; descriptions appear only inside
+//! docstrings, cleaned of control, bidi and zero-width characters, cut, and
+//! escaped so they cannot close the docstring; literal values are escaped
+//! Python strings. Nesting deeper than [`MAX_DEPTH`] becomes `Any`, and only
+//! local `$ref`s (`#/$defs/<name>`) are followed, never remote ones
+//! (ADR-012).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use rmcp::model::Tool;
+use serde_json::{Map, Value};
+
+/// Deepest schema nesting turned into types; anything deeper is `Any`.
+pub const MAX_DEPTH: usize = 16;
+
+/// Longest description kept in a function's or class's docstring, in
+/// characters.
+const MAX_DOC_CHARS: usize = 500;
+
+/// Longest parameter description kept, in characters.
+const MAX_PARAM_DOC_CHARS: usize = 200;
+
+/// Most `enum` values written as a `Literal`; more give the base type.
+const MAX_LITERALS: usize = 50;
+
+/// Longest string written as a literal value or default, in characters.
+const MAX_LITERAL_CHARS: usize = 100;
+
+/// Longest generated identifier, in characters.
+const MAX_IDENTIFIER_CHARS: usize = 64;
+
+/// A signature longer than this goes one parameter per line.
+const MAX_LINE: usize = 88;
+
+/// What every stub imports, so no class or function may take these names.
+const IMPORTS: &[&str] = &["Any", "Literal", "NotRequired", "TypedDict"];
+
+/// Python's keywords (soft keywords such as `type` and `match` are valid
+/// names).
+const KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+/// The stub of `server`'s module: every tool in `tools`, in order.
+pub fn python_stub(server: &str, tools: &[Tool]) -> String {
+    let mut module = Module::default();
+    for name in IMPORTS {
+        module.taken.insert((*name).to_owned());
+    }
+    let names = claim_all(
+        tools.iter().map(|tool| tool.name.as_ref()),
+        &mut module.taken,
+    );
+    let functions: Vec<String> = tools
+        .iter()
+        .zip(&names)
+        .map(|(tool, name)| module.function(server, tool, name))
+        .collect();
+
+    let count = tools.len();
+    let mut out = format!(
+        "# server: {} · {count} tool{}\n",
+        comment_text(server),
+        if count == 1 { "" } else { "s" }
+    );
+    let module_name = identifier(server);
+    if module_name != server {
+        out.push_str(&format!(
+            "\"\"\"{}\"\"\"\n",
+            docstring_body(
+                &format!("Server `{server}` is `{module_name}` in scripts."),
+                ""
+            )
+        ));
+    }
+    out.push_str("from typing import Any, Literal, NotRequired, TypedDict\n");
+    for class in &module.classes {
+        out.push_str("\n\n");
+        out.push_str(&class.render());
+    }
+    for function in functions {
+        out.push_str("\n\n");
+        out.push_str(&function);
+    }
+    out
+}
+
+/// The stub of one tool, for `get_tool`: the module of `server` with only
+/// `tool` in it.
+pub fn python_tool_stub(server: &str, tool: &Tool) -> String {
+    python_stub(server, std::slice::from_ref(tool))
+}
+
+// --- types ---------------------------------------------------------------------------
+
+/// A Python type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ty {
+    Any,
+    None,
+    /// A builtin or a class defined in the stub.
+    Name(String),
+    /// A class not defined yet at this point (a recursive reference).
+    Forward(String),
+    List(Box<Ty>),
+    Dict(Box<Ty>),
+    /// `Literal[...]`, each value as Python source.
+    Literal(Vec<String>),
+    Union(Vec<Ty>),
+}
+
+impl Ty {
+    fn name(name: &str) -> Ty {
+        Ty::Name(name.to_owned())
+    }
+
+    /// The union of `parts`: nested unions flattened, duplicates dropped,
+    /// `None` last, and `Any` if any part is `Any`.
+    fn union(parts: impl IntoIterator<Item = Ty>) -> Ty {
+        let mut members = Vec::new();
+        let mut none = false;
+        for part in parts {
+            let flat = match part {
+                Ty::Union(inner) => inner,
+                other => vec![other],
+            };
+            for member in flat {
+                match member {
+                    Ty::Any => return Ty::Any,
+                    Ty::None => none = true,
+                    other if !members.contains(&other) => members.push(other),
+                    _ => {}
+                }
+            }
+        }
+        if none {
+            members.push(Ty::None);
+        }
+        match members.len() {
+            0 => Ty::Any,
+            1 => members.remove(0),
+            _ => Ty::Union(members),
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Ty::Any => "Any".to_owned(),
+            Ty::None => "None".to_owned(),
+            Ty::Name(name) => name.clone(),
+            Ty::Forward(name) => format!("\"{name}\""),
+            Ty::List(item) => format!("list[{}]", item.render()),
+            Ty::Dict(value) => format!("dict[str, {}]", value.render()),
+            Ty::Literal(values) => format!("Literal[{}]", values.join(", ")),
+            Ty::Union(members) => members
+                .iter()
+                .map(Ty::render)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        }
+    }
+}
+
+// --- the module ------------------------------------------------------------------------
+
+/// A `TypedDict` of the stub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Class {
+    name: String,
+    doc: Option<String>,
+    /// Each key, its type and whether it is required, by key.
+    fields: Vec<(String, Ty, bool)>,
+}
+
+impl Class {
+    /// Class syntax when every key is an identifier, else the functional
+    /// form, which keeps any key (and has no docstring).
+    fn render(&self) -> String {
+        let field_type = |ty: &Ty, required: bool| {
+            if required {
+                ty.render()
+            } else {
+                format!("NotRequired[{}]", ty.render())
+            }
+        };
+        if self.fields.iter().all(|(key, _, _)| is_identifier(key)) {
+            let mut out = format!("class {}(TypedDict):\n", self.name);
+            if let Some(doc) = &self.doc {
+                out.push_str(&format!(
+                    "    \"\"\"{}\"\"\"\n",
+                    docstring_body(doc, "    ")
+                ));
+            }
+            for (key, ty, required) in &self.fields {
+                out.push_str(&format!("    {key}: {}\n", field_type(ty, *required)));
+            }
+            out
+        } else {
+            let fields: Vec<String> = self
+                .fields
+                .iter()
+                .map(|(key, ty, required)| {
+                    format!("{}: {}", python_string(key), field_type(ty, *required))
+                })
+                .collect();
+            format!(
+                "{} = TypedDict(\"{}\", {{{}}})\n",
+                self.name,
+                self.name,
+                fields.join(", ")
+            )
+        }
+    }
+
+    /// What makes two classes the same apart from their names.
+    fn shape(&self) -> (Option<String>, Vec<(String, Ty, bool)>) {
+        (self.doc.clone(), self.fields.clone())
+    }
+}
+
+/// The stub being built.
+#[derive(Default)]
+struct Module {
+    /// Classes in the order they are defined: each after the classes it
+    /// uses, except for recursive references.
+    classes: Vec<Class>,
+    /// Module-level names in use: imports, functions and classes.
+    taken: HashSet<String>,
+}
+
+/// Where a schema's local `$ref`s point: its root's `$defs` (or
+/// `definitions`), and what each has become so far.
+struct Root<'a> {
+    defs: Option<&'a Map<String, Value>>,
+    resolved: HashMap<String, Def>,
+}
+
+/// A `$defs` entry being turned into a type.
+#[derive(Clone)]
+enum Def {
+    /// Its class is being built under this name.
+    Building(String),
+    /// It is not an object, and is being turned into a type.
+    Inlining,
+    Done(Ty),
+}
+
+impl<'a> Root<'a> {
+    fn of(schema: &'a Value) -> Root<'a> {
+        let defs = schema
+            .get("$defs")
+            .or_else(|| schema.get("definitions"))
+            .and_then(Value::as_object);
+        Root {
+            defs,
+            resolved: HashMap::new(),
+        }
+    }
+}
+
+impl Module {
+    /// The stub of one tool, named `name`.
+    fn function(&mut self, server: &str, tool: &Tool, name: &str) -> String {
+        let input = Value::Object((*tool.input_schema).clone());
+        let mut root = Root::of(&input);
+        let tool_class = pascal(name).unwrap_or_else(|| "Tool".to_owned());
+        let (properties, required) = self.object_parts(&input, &mut root);
+
+        // Required parameters in `required`'s order, then the others by name.
+        let mut order: Vec<String> = Vec::new();
+        for key in &required {
+            if !order.contains(key) {
+                order.push(key.clone());
+            }
+        }
+        let mut optional: Vec<&String> = properties
+            .keys()
+            .filter(|key| !required.contains(key))
+            .collect();
+        optional.sort();
+        order.extend(optional.into_iter().cloned());
+
+        let mut taken = HashSet::new();
+        let identifiers = claim_all(order.iter().map(String::as_str), &mut taken);
+        let mut params = Vec::new();
+        let mut param_docs = Vec::new();
+        for (key, ident) in order.iter().zip(&identifiers) {
+            let schema = properties.get(key).cloned().unwrap_or(Value::Bool(true));
+            let hint = format!(
+                "{tool_class}{}",
+                pascal(key).unwrap_or_else(|| "Param".to_owned())
+            );
+            let ty = self.ty(&schema, &mut root, &hint, 1);
+            let param = if required.contains(key) {
+                format!("{ident}: {}", ty.render())
+            } else {
+                match schema.get("default").and_then(python_literal) {
+                    Some(default) => format!("{ident}: {} = {default}", ty.render()),
+                    None => format!("{ident}: {} = None", Ty::union([ty, Ty::None]).render()),
+                }
+            };
+            params.push(param);
+            let description = schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|text| cut(&clean(first_paragraph(text)), MAX_PARAM_DOC_CHARS));
+            let renamed = ident != key;
+            if renamed || description.as_ref().is_some_and(|d| !d.is_empty()) {
+                let mut line = ident.clone();
+                if renamed {
+                    line.push_str(&format!(" (`{}`)", clean(key)));
+                }
+                if let Some(description) = description.filter(|d| !d.is_empty()) {
+                    line.push_str(": ");
+                    line.push_str(&description);
+                }
+                param_docs.push(line);
+            }
+        }
+
+        let returns = match &tool.output_schema {
+            None => Ty::Any,
+            Some(output) => {
+                let output = Value::Object((**output).clone());
+                let mut root = Root::of(&output);
+                self.ty(&output, &mut root, &format!("{tool_class}Result"), 0)
+            }
+        };
+
+        let mut doc = tool
+            .description
+            .as_deref()
+            .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "No description.".to_owned());
+        doc.push_str(&format!(
+            "\n\nCalls `{}.{}`.",
+            clean(server),
+            clean(&tool.name)
+        ));
+        if name != tool.name.as_ref() {
+            doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
+        }
+        if !param_docs.is_empty() {
+            doc.push_str("\n\nParameters:");
+            for line in &param_docs {
+                doc.push_str("\n    ");
+                doc.push_str(line);
+            }
+        }
+
+        let returns = returns.render();
+        let one_line = if params.is_empty() {
+            format!("def {name}() -> {returns}:")
+        } else {
+            format!("def {name}(*, {}) -> {returns}:", params.join(", "))
+        };
+        let signature = if one_line.chars().count() <= MAX_LINE {
+            one_line
+        } else {
+            let mut lines = format!("def {name}(\n    *,\n");
+            for param in &params {
+                lines.push_str(&format!("    {param},\n"));
+            }
+            lines.push_str(&format!(") -> {returns}:"));
+            lines
+        };
+        format!(
+            "{signature}\n    \"\"\"{}\"\"\"\n    ...\n",
+            docstring_body(&doc, "    ")
+        )
+    }
+
+    /// The type of `schema`, at `depth`. `hint` names a class made for it
+    /// when the schema has no `title`.
+    fn ty(&mut self, schema: &Value, root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
+        if depth > MAX_DEPTH {
+            return Ty::Any;
+        }
+        let Some(object) = schema.as_object() else {
+            // `true`, `false` and anything that is not a schema.
+            return Ty::Any;
+        };
+        if let Some(reference) = object.get("$ref") {
+            return match reference.as_str().and_then(local_def) {
+                Some(key) => self.def(&key, root, depth),
+                None => Ty::Any,
+            };
+        }
+        if let Some(value) = object.get("const") {
+            return literal(std::slice::from_ref(value)).unwrap_or_else(|| {
+                let mut base = object.clone();
+                base.remove("const");
+                self.ty(&Value::Object(base), root, hint, depth)
+            });
+        }
+        if let Some(values) = object.get("enum").and_then(Value::as_array) {
+            if values.len() <= MAX_LITERALS
+                && let Some(ty) = literal(values)
+            {
+                return ty;
+            }
+            let mut base = object.clone();
+            base.remove("enum");
+            if !base.contains_key("type") {
+                if values.iter().all(Value::is_string) {
+                    return Ty::name("str");
+                }
+                return Ty::Any;
+            }
+            return self.ty(&Value::Object(base), root, hint, depth);
+        }
+        if let Some(Value::Array(types)) = object.get("type") {
+            let parts: Vec<Ty> = types
+                .iter()
+                .map(|kind| {
+                    let mut single = object.clone();
+                    single.insert("type".into(), kind.clone());
+                    self.ty(&Value::Object(single), root, hint, depth)
+                })
+                .collect();
+            return Ty::union(parts);
+        }
+        let kind = object.get("type").map(|kind| kind.as_str());
+        let has_properties = object
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| !properties.is_empty());
+        let union = ["anyOf", "oneOf"]
+            .into_iter()
+            .find_map(|key| object.get(key).and_then(Value::as_array));
+        // An object with properties is a class, whatever `oneOf` or `anyOf`
+        // narrows it to.
+        if has_properties && matches!(kind, None | Some(Some("object"))) {
+            return self.object(schema, root, hint, depth);
+        }
+        if let Some(members) = union {
+            return self.union(members, root, hint, depth);
+        }
+        if let Some(members) = object.get("allOf").and_then(Value::as_array) {
+            if let [only] = members.as_slice() {
+                return self.ty(only, root, hint, depth + 1);
+            }
+            let (properties, required) = self.object_parts(schema, root);
+            return if properties.is_empty() {
+                Ty::Any
+            } else {
+                self.class(schema, properties, required, root, hint, depth)
+            };
+        }
+        match kind {
+            Some(Some("string")) => Ty::name("str"),
+            Some(Some("integer")) => Ty::name("int"),
+            Some(Some("number")) => Ty::name("float"),
+            Some(Some("boolean")) => Ty::name("bool"),
+            Some(Some("null")) => Ty::None,
+            Some(Some("array")) => self.array(object, root, hint, depth),
+            Some(Some("object")) => self.object(schema, root, hint, depth),
+            Some(_) => Ty::Any,
+            None if object.contains_key("items") => self.array(object, root, hint, depth),
+            None => Ty::Any,
+        }
+    }
+
+    /// The union of `anyOf` or `oneOf` members. The first object member's
+    /// class takes `hint`, the next ones `<hint>2`, `<hint>3`, …
+    fn union(&mut self, members: &[Value], root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
+        if members.is_empty() {
+            return Ty::Any;
+        }
+        let mut objects = 0;
+        let mut parts = Vec::new();
+        for member in members {
+            let object_like = member.get("properties").is_some()
+                || member.get("type").and_then(Value::as_str) == Some("object");
+            let member_hint = if object_like {
+                objects += 1;
+                if objects == 1 {
+                    hint.to_owned()
+                } else {
+                    format!("{hint}{objects}")
+                }
+            } else {
+                hint.to_owned()
+            };
+            parts.push(self.ty(member, root, &member_hint, depth + 1));
+        }
+        Ty::union(parts)
+    }
+
+    fn array(
+        &mut self,
+        object: &Map<String, Value>,
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Ty {
+        let item = match object.get("items") {
+            Some(items) if items.is_object() => {
+                self.ty(items, root, &format!("{hint}Item"), depth + 1)
+            }
+            _ => Ty::Any,
+        };
+        Ty::List(Box::new(item))
+    }
+
+    /// An object schema: a class when it has properties, else a `dict`.
+    fn object(&mut self, schema: &Value, root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
+        let (properties, required) = self.object_parts(schema, root);
+        if !properties.is_empty() {
+            return self.class(schema, properties, required, root, hint, depth);
+        }
+        let value = match schema.get("additionalProperties") {
+            Some(values) if values.is_object() => {
+                self.ty(values, root, &format!("{hint}Value"), depth + 1)
+            }
+            _ => Ty::Any,
+        };
+        Ty::Dict(Box::new(value))
+    }
+
+    /// The properties and required keys of an object schema, merging
+    /// `allOf` members and following local `$ref`s to objects.
+    fn object_parts(
+        &mut self,
+        schema: &Value,
+        root: &mut Root<'_>,
+    ) -> (BTreeMap<String, Value>, Vec<String>) {
+        let mut properties = BTreeMap::new();
+        let mut required = Vec::new();
+        self.collect_parts(schema, root, &mut properties, &mut required, 0);
+        (properties, required)
+    }
+
+    fn collect_parts(
+        &mut self,
+        schema: &Value,
+        root: &mut Root<'_>,
+        properties: &mut BTreeMap<String, Value>,
+        required: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(object) = schema.as_object() else {
+            return;
+        };
+        if let Some(key) = object
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(local_def)
+            && let Some(def) = root.defs.and_then(|defs| defs.get(&key)).cloned()
+        {
+            self.collect_parts(&def, root, properties, required, depth + 1);
+        }
+        if let Some(members) = object.get("allOf").and_then(Value::as_array) {
+            for member in members {
+                self.collect_parts(member, root, properties, required, depth + 1);
+            }
+        }
+        if let Some(own) = object.get("properties").and_then(Value::as_object) {
+            // A `false` property may not be there at all: no field for it.
+            for (key, value) in own {
+                if *value != Value::Bool(false) {
+                    properties
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+        if let Some(keys) = object.get("required").and_then(Value::as_array) {
+            for key in keys.iter().filter_map(Value::as_str) {
+                if !required.iter().any(|known| known == key) {
+                    required.push(key.to_owned());
+                }
+            }
+        }
+    }
+
+    /// The class for an object schema with `properties`. Its name comes from
+    /// the schema's `title`, else `hint`; an identical class already in the
+    /// stub is used instead of a copy.
+    fn class(
+        &mut self,
+        schema: &Value,
+        properties: BTreeMap<String, Value>,
+        required: Vec<String>,
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Ty {
+        let fields = self.fields(&properties, &required, root, hint, depth);
+        let doc = class_doc(schema);
+        let base = schema
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(pascal)
+            .unwrap_or_else(|| hint.to_owned());
+        let shape = (doc.clone(), fields.clone());
+        let name = self.class_name(&base, &shape);
+        if !self.classes.iter().any(|class| class.name == name) {
+            self.classes.push(Class {
+                name: name.clone(),
+                doc,
+                fields,
+            });
+        }
+        Ty::Name(name)
+    }
+
+    fn fields(
+        &mut self,
+        properties: &BTreeMap<String, Value>,
+        required: &[String],
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Vec<(String, Ty, bool)> {
+        properties
+            .iter()
+            .map(|(key, value)| {
+                let field_hint = format!(
+                    "{hint}{}",
+                    pascal(key).unwrap_or_else(|| "Field".to_owned())
+                );
+                let ty = self.ty(value, root, &field_hint, depth + 1);
+                (key.clone(), ty, required.contains(key))
+            })
+            .collect()
+    }
+
+    /// `base`, or `base_2`, `base_3`, … : the first that is free, or names
+    /// a class with this shape already.
+    fn class_name(
+        &mut self,
+        base: &str,
+        shape: &(Option<String>, Vec<(String, Ty, bool)>),
+    ) -> String {
+        for n in 1.. {
+            let candidate = if n == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}_{n}")
+            };
+            match self.classes.iter().find(|class| class.name == candidate) {
+                Some(class) if class.shape() == *shape => return candidate,
+                Some(_) => continue,
+                None if self.taken.contains(&candidate) => continue,
+                None => {
+                    self.taken.insert(candidate.clone());
+                    return candidate;
+                }
+            }
+        }
+        unreachable!("some suffix is free")
+    }
+
+    /// The type of `$defs` entry `key`.
+    fn def(&mut self, key: &str, root: &mut Root<'_>, depth: usize) -> Ty {
+        match root.resolved.get(key) {
+            Some(Def::Done(ty)) => return ty.clone(),
+            Some(Def::Building(name)) => return Ty::Forward(name.clone()),
+            Some(Def::Inlining) => return Ty::Any,
+            None => {}
+        }
+        let Some(schema) = root.defs.and_then(|defs| defs.get(key)).cloned() else {
+            return Ty::Any;
+        };
+        let (properties, required) = self.object_parts(&schema, root);
+        let ty = if properties.is_empty() {
+            root.resolved.insert(key.to_owned(), Def::Inlining);
+            let hint = pascal(key).unwrap_or_else(|| "Def".to_owned());
+            self.ty(&schema, root, &hint, depth)
+        } else {
+            // Named before its fields are built, so a recursive reference
+            // can name it.
+            let base = schema
+                .get("title")
+                .and_then(Value::as_str)
+                .and_then(pascal)
+                .or_else(|| pascal(key))
+                .unwrap_or_else(|| "Def".to_owned());
+            let name = self.reserve(&base);
+            root.resolved
+                .insert(key.to_owned(), Def::Building(name.clone()));
+            let fields = self.fields(&properties, &required, root, &name, depth);
+            self.classes.push(Class {
+                name: name.clone(),
+                doc: class_doc(&schema),
+                fields,
+            });
+            Ty::Name(name)
+        };
+        root.resolved.insert(key.to_owned(), Def::Done(ty.clone()));
+        ty
+    }
+
+    /// A free module-level name from `base`, now taken.
+    fn reserve(&mut self, base: &str) -> String {
+        for n in 1.. {
+            let candidate = if n == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}_{n}")
+            };
+            if self.taken.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+        unreachable!("some suffix is free")
+    }
+}
+
+/// The class docstring of an object schema: its description, else nothing.
+fn class_doc(schema: &Value) -> Option<String> {
+    schema
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
+        .filter(|text| !text.is_empty())
+}
+
+/// The `$defs` key a `$ref` names, when it is local (`#/$defs/<key>` or
+/// `#/definitions/<key>`), with JSON-pointer escapes undone.
+fn local_def(reference: &str) -> Option<String> {
+    let key = reference
+        .strip_prefix("#/$defs/")
+        .or_else(|| reference.strip_prefix("#/definitions/"))?;
+    if key.is_empty() || key.contains('/') {
+        return None;
+    }
+    Some(key.replace("~1", "/").replace("~0", "~"))
+}
+
+/// `Literal[...]` of `values` (strings, integers and booleans; `null` adds
+/// `None`), or `None` when a value cannot be one.
+fn literal(values: &[Value]) -> Option<Ty> {
+    let mut parts = Vec::new();
+    let mut none = false;
+    for value in values {
+        match value {
+            Value::Null => none = true,
+            Value::Bool(_) => parts.push(python_literal(value)?),
+            Value::String(_) => parts.push(python_literal(value)?),
+            Value::Number(number) if is_integer(&number.to_string()) => {
+                parts.push(number.to_string());
+            }
+            _ => return None,
+        }
+    }
+    let mut members = Vec::new();
+    if !parts.is_empty() {
+        let mut unique: Vec<String> = Vec::new();
+        for part in parts {
+            if !unique.contains(&part) {
+                unique.push(part);
+            }
+        }
+        members.push(Ty::Literal(unique));
+    }
+    if none {
+        members.push(Ty::None);
+    }
+    if members.is_empty() {
+        return None;
+    }
+    Some(Ty::union(members))
+}
+
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A scalar JSON value as Python source, or `None` for anything else (and
+/// strings longer than [`MAX_LITERAL_CHARS`]).
+fn python_literal(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => Some("None".to_owned()),
+        Value::Bool(true) => Some("True".to_owned()),
+        Value::Bool(false) => Some("False".to_owned()),
+        Value::Number(number) => {
+            let text = number.to_string();
+            // JSON numbers are valid Python numbers.
+            text.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+                .then_some(text)
+        }
+        Value::String(text) if text.chars().count() <= MAX_LITERAL_CHARS => {
+            Some(python_string(text))
+        }
+        _ => None,
+    }
+}
+
+/// `text` as a double-quoted Python string. Control, bidi and zero-width
+/// characters are escaped, never written as they are.
+fn python_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || is_invisible(c) => {
+                let code = u32::from(c);
+                if code < 0x1_0000 {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// --- names -----------------------------------------------------------------------------
+
+/// A Python identifier for `name`: ASCII letters, digits and `_` (anything
+/// else becomes `_`), not starting with a digit, at most 64 characters, and
+/// not a keyword (`from` → `from_`).
+fn identifier(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_IDENTIFIER_CHARS)
+        .collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    if KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    out
+}
+
+/// Whether `name` can be written as it is: an identifier that is no
+/// keyword.
+fn is_identifier(name: &str) -> bool {
+    identifier(name) == name
+}
+
+/// Identifiers for `names`, unique among themselves and `taken` (which they
+/// join). Names that are already identifiers keep them; the others are
+/// mapped, and a collision gets `_2`, `_3`, …
+fn claim_all<'n>(names: impl Iterator<Item = &'n str>, taken: &mut HashSet<String>) -> Vec<String> {
+    let names: Vec<&str> = names.collect();
+    let mut out: Vec<Option<String>> = vec![None; names.len()];
+    for (index, name) in names.iter().enumerate() {
+        if is_identifier(name) && taken.insert((*name).to_owned()) {
+            out[index] = Some((*name).to_owned());
+        }
+    }
+    for (index, name) in names.iter().enumerate() {
+        if out[index].is_some() {
+            continue;
+        }
+        let base = identifier(name);
+        let mut n = 1;
+        let claimed = loop {
+            let candidate = if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}_{n}")
+            };
+            if taken.insert(candidate.clone()) {
+                break candidate;
+            }
+            n += 1;
+        };
+        out[index] = Some(claimed);
+    }
+    out.into_iter().flatten().collect()
+}
+
+/// A class name from `text`: its ASCII letters and digits, each word
+/// capitalized (`pull request` → `PullRequest`), or `None` when it has none.
+fn pascal(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, 'T');
+    }
+    out.truncate(MAX_IDENTIFIER_CHARS);
+    if KEYWORDS.contains(&out.as_str()) {
+        out.push('_');
+    }
+    Some(out)
+}
+
+// --- untrusted text --------------------------------------------------------------------
+
+/// Characters that are invisible or reorder text: bidi controls, zero-width
+/// characters, other format characters and line or paragraph separators.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// `text` without control characters (but newlines; tabs become spaces) and
+/// invisible ones, its lines trimmed at the end.
+fn clean(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() || is_invisible(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    kept.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// The text up to its first blank line.
+fn first_paragraph(text: &str) -> &str {
+    let mut end = text.len();
+    let mut seen_text = false;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let blank = line.chars().all(char::is_whitespace);
+        if blank && seen_text {
+            end = at;
+            break;
+        }
+        seen_text |= !blank;
+        at += line.len();
+    }
+    &text[..end]
+}
+
+/// `text` cut at `max` characters, ending with `…` when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// `text` (already cleaned) as the inside of a `"""` docstring: every
+/// backslash and quote escaped, so nothing can close the string or escape
+/// from it, and lines after the first indented by `indent`.
+fn docstring_body(text: &str, indent: &str) -> String {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut out = String::new();
+    for (n, line) in escaped.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(indent);
+            }
+        }
+        out.push_str(line);
+    }
+    if text.contains('\n') {
+        out.push('\n');
+        out.push_str(indent);
+    }
+    out
+}
+
+/// `text` for a `#` comment: one line, without control or invisible
+/// characters.
+fn comment_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .filter(|c| !c.is_control() && !is_invisible(*c))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typ_001_identifiers_are_python_names() {
+        assert_eq!(identifier("from"), "from_");
+        assert_eq!(identifier("pull-request"), "pull_request");
+        assert_eq!(identifier("1st"), "_1st");
+        assert_eq!(identifier(""), "_");
+        assert_eq!(identifier("type"), "type", "a soft keyword is a name");
+        assert_eq!(identifier("é"), "_");
+        assert_eq!(pascal("pull request"), Some("PullRequest".to_owned()));
+        assert_eq!(
+            pascal("Evil\"\"\" ; import os #"),
+            Some("EvilImportOs".to_owned())
+        );
+        assert_eq!(pascal("None"), Some("None_".to_owned()));
+        assert_eq!(pascal("***"), None);
+    }
+
+    #[test]
+    fn typ_001_names_that_are_identifiers_keep_them() {
+        let mut taken = HashSet::new();
+        let claimed = claim_all(["get-issue", "get_issue", "class"].into_iter(), &mut taken);
+        assert_eq!(claimed, ["get_issue_2", "get_issue", "class_"]);
+    }
+
+    #[test]
+    fn typ_001_strings_escape_what_could_break_out() {
+        assert_eq!(
+            python_string("a\"b\\c\n\u{202E}\u{0}"),
+            "\"a\\\"b\\\\c\\n\\u202e\\u0000\""
+        );
+        assert_eq!(docstring_body("say \"\"\" \\", ""), r#"say \"\"\" \\"#);
+        assert_eq!(first_paragraph("one\ntwo\n\n three"), "one\ntwo\n");
+        assert_eq!(cut("abcdef", 4), "abc…");
+    }
+}
