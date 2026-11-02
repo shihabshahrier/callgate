@@ -164,8 +164,10 @@ impl FrontEnd {
 
     /// Serves Streamable HTTP at `address`, which must be a loopback address
     /// (`127.0.0.1`, `::1`), until [`HttpFrontEnd::shutdown`]. Requests must
-    /// name a loopback host and carry no `Origin` header, so neither a
-    /// DNS-rebinding page nor any other web page can reach it.
+    /// name a loopback host, and a request with an `Origin` header must come
+    /// from callgate's own loopback origin on the port it bound
+    /// ([`own_origins`]), so neither a DNS-rebinding page nor any other web
+    /// page can reach it (decision on #19).
     pub async fn serve_http(self, address: SocketAddr) -> Result<HttpFrontEnd, FrontEndError> {
         if !address.ip().is_loopback() {
             return Err(FrontEndError(format!(
@@ -173,6 +175,12 @@ impl FrontEnd {
                  only, until it authenticates its clients"
             )));
         }
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| FrontEndError(format!("cannot listen on {address}: {error}")))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|error| FrontEndError(format!("cannot read the bound address: {error}")))?;
         let cancel = CancellationToken::new();
         let front = self;
         let service: StreamableHttpService<FrontEnd, LocalSessionManager> =
@@ -184,17 +192,15 @@ impl FrontEnd {
                     // A request with neither protocol metadata nor a session
                     // is refused, not served as an old revision.
                     .with_stateless_protocol_metadata_required(true)
-                    // The Host allowlist stays rmcp's loopback default.
+                    // The Host allowlist stays rmcp's loopback default. An
+                    // `Origin` must match one of these by scheme, host and
+                    // port (RFC 6454); a request without one is no
+                    // browser's and passes.
+                    .with_allowed_origins(own_origins(bound.port()))
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
         let router = axum::Router::new().nest_service(HTTP_PATH, service);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| FrontEndError(format!("cannot listen on {address}: {error}")))?;
-        let bound = listener
-            .local_addr()
-            .map_err(|error| FrontEndError(format!("cannot read the bound address: {error}")))?;
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -311,6 +317,18 @@ impl HttpFrontEnd {
             Err(error) => Err(FrontEndError(format!("HTTP server task: {error}"))),
         }
     }
+}
+
+/// The origins of a page served from callgate's own loopback address on
+/// `port`: the only origins `serve --http` accepts (decision on #19, the MCP
+/// transport's guidance against DNS rebinding). Each names its port, so a
+/// page on another local port is refused too.
+fn own_origins(port: u16) -> [String; 3] {
+    [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ]
 }
 
 /// The front end could not start or stopped with an error.

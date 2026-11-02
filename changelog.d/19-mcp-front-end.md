@@ -10,8 +10,9 @@
 ### Security
 
 - `callgate serve --http` binds loopback addresses only, refuses requests for any host but
-  a loopback one (DNS rebinding), and refuses requests that carry an `Origin` header, so no
-  web page can reach it.
+  a loopback one (DNS rebinding), and refuses requests whose `Origin` is not its own loopback
+  origin on the port it bound (`http://127.0.0.1:<port>`, `http://localhost:<port>` or
+  `http://[::1]:<port>`), so no other web page can reach it.
 
 ### Fixed
 
