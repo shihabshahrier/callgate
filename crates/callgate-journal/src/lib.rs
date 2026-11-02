@@ -386,10 +386,20 @@ fn key_input(run_id: &str, sequence: u64, tool: &str, args_hash: &ArgsHash) -> S
 
 // --- configuration ------------------------------------------------------------------
 
+/// The secret values loaded right now, and their encodings (CRD-003): what
+/// the journal must never store. The set can grow while callgate runs, as
+/// servers start and their secrets are resolved.
+pub trait SecretValues: Send + Sync {
+    /// `value` with every string, and every object key, that holds a loaded
+    /// secret redacted.
+    fn redact(&self, value: &Value) -> Value;
+}
+
 /// How the journal redacts and queues.
 #[derive(Clone, Default)]
 pub struct JournalConfig {
     redact: Vec<Vec<String>>,
+    values: Option<Arc<dyn SecretValues>>,
     mac_key: Option<[u8; 32]>,
     queue_capacity: Option<usize>,
     write_timeout: Option<Duration>,
@@ -399,6 +409,7 @@ impl fmt::Debug for JournalConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JournalConfig")
             .field("redact", &self.redact)
+            .field("values", &self.values.as_ref().map(|_| "<set>"))
             // The key itself is never shown.
             .field("mac_key", &self.mac_key.map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
@@ -419,6 +430,15 @@ impl JournalConfig {
                 Some(rest.split('.').map(str::to_owned).collect())
             })
             .collect();
+        self
+    }
+
+    /// The loaded secret values (CRD-003). A call whose arguments hold one is
+    /// stored with them redacted, and with MACs instead of plain hashes, as a
+    /// call with a redacted path is; a result that holds one is stored with
+    /// `result_mac` instead of `result_hash`.
+    pub fn secret_values(mut self, values: Arc<dyn SecretValues>) -> Self {
+        self.values = Some(values);
         self
     }
 
@@ -954,19 +974,38 @@ impl Writer {
             }
             Body::Result(result) => {
                 let canonical = canonical_json(&result.result);
-                (
-                    EntryKind::Result,
-                    json!({
-                        "sequence": result.sequence,
-                        "status": result.status.as_str(),
-                        "result_hash": hex_sha256(canonical.as_bytes()),
-                        "size": canonical.len(),
-                        "labels_added": result.labels_added,
-                        "duration_ms": result.duration_ms,
-                        "at_ms": at_ms,
-                    }),
-                    None,
-                )
+                let redacted = self
+                    .config
+                    .values
+                    .as_ref()
+                    .is_some_and(|values| values.redact(&result.result) != result.result);
+                let mut data = json!({
+                    "sequence": result.sequence,
+                    "status": result.status.as_str(),
+                    "size": canonical.len(),
+                    "labels_added": result.labels_added,
+                    "duration_ms": result.duration_ms,
+                    "at_ms": at_ms,
+                });
+                if let Value::Object(fields) = &mut data {
+                    if redacted {
+                        // A plain hash of a result with a secret in it could be
+                        // checked against guesses; a keyed MAC cannot.
+                        fields.insert("redacted".into(), json!(true));
+                        if let Some(key) = self.config.mac_key {
+                            fields.insert(
+                                "result_mac".into(),
+                                json!(mac(&key, canonical.as_bytes())),
+                            );
+                        }
+                    } else {
+                        fields.insert(
+                            "result_hash".into(),
+                            json!(hex_sha256(canonical.as_bytes())),
+                        );
+                    }
+                }
+                (EntryKind::Result, data, None)
             }
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
@@ -997,9 +1036,21 @@ impl Writer {
         Some(args)
     }
 
+    /// `arguments` with the configured paths and the loaded secret values
+    /// redacted, and whether anything was.
+    fn redact_arguments(&self, arguments: &Value) -> (Value, bool) {
+        let (by_path, mut redacted) = redact(arguments, &self.config.redact);
+        let shown = match &self.config.values {
+            Some(values) => values.redact(&by_path),
+            None => by_path.clone(),
+        };
+        redacted |= shown != by_path;
+        (shown, redacted)
+    }
+
     fn call_data(&mut self, call: &CallRecord, at_ms: u64) -> Value {
         let hash = args_hash(&call.arguments);
-        let (arguments, redacted) = redact(&call.arguments, &self.config.redact);
+        let (arguments, redacted) = self.redact_arguments(&call.arguments);
         let mut data = Map::new();
         data.insert("sequence".into(), json!(call.sequence));
         data.insert("tool".into(), json!(call.tool));
@@ -1043,11 +1094,17 @@ impl Writer {
     fn rejected_data(&self, call: &RejectedCall, at_ms: u64) -> Value {
         let mut data = Map::new();
         data.insert("sequence".into(), json!(call.sequence));
-        data.insert("tool".into(), json!(call.tool));
+        // The name is the client's, so it may hold a secret too.
+        let tool = json!(call.tool);
+        let tool = match &self.config.values {
+            Some(values) => values.redact(&tool),
+            None => tool,
+        };
+        data.insert("tool".into(), tool);
         data.insert("caller".into(), json!(call.caller.as_str()));
         data.insert("status".into(), json!("rejected"));
         data.insert("code".into(), json!(call.code));
-        let (_, redacted) = redact(&call.arguments, &self.config.redact);
+        let (_, redacted) = self.redact_arguments(&call.arguments);
         if redacted {
             data.insert("redacted".into(), json!(true));
             let args_mac = self
@@ -1178,6 +1235,98 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Stands in for the secrets redactor: `ghp-secret` becomes a marker.
+    struct Canary;
+
+    impl SecretValues for Canary {
+        fn redact(&self, value: &Value) -> Value {
+            match value {
+                Value::String(text) => Value::String(text.replace("ghp-secret", "[REDACTED:gh]")),
+                Value::Array(items) => Value::Array(items.iter().map(|v| self.redact(v)).collect()),
+                Value::Object(map) => Value::Object(
+                    map.iter()
+                        .map(|(k, v)| {
+                            (
+                                self.redact(&json!(k))
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                                self.redact(v),
+                            )
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            }
+        }
+    }
+
+    /// CRD-003: a loaded secret in a call's arguments is stored redacted,
+    /// with MACs instead of plain hashes, as a redacted path is; a result
+    /// that holds one gets `result_mac`, not `result_hash`.
+    #[tokio::test]
+    async fn jrn_001_loaded_secret_values_are_redacted_in_calls_and_results() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        ));
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"note": "token ghp-secret here"});
+        journal
+            .call(CallRecord::new("run_1", 1, "notes.add", args.clone()))
+            .await;
+        let outcome = gate
+            .check(
+                &Call::new("notes.add", args.clone()),
+                &RunState::new("run_1"),
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Allowed(_)), "{outcome:?}");
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                1,
+                CallStatus::Ok,
+                json!({"echo": "ghp-secret"}),
+            ))
+            .await;
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                2,
+                CallStatus::Ok,
+                json!({"echo": "plain"}),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert!(
+            !format!("{entries:?}").contains("ghp-secret"),
+            "{entries:?}"
+        );
+        let call = &entries[0].data;
+        assert_eq!(call["redacted"], true);
+        assert_eq!(call["arguments"]["note"], "token [REDACTED:gh] here");
+        assert!(
+            call.get("args_hash").is_none() && call.get("args_mac").is_some(),
+            "{call}"
+        );
+        let secret_result = &entries[2].data;
+        assert_eq!(secret_result["redacted"], true);
+        assert!(
+            secret_result.get("result_hash").is_none(),
+            "{secret_result}"
+        );
+        assert!(secret_result.get("result_mac").is_some(), "{secret_result}");
+        let plain_result = &entries[3].data;
+        assert!(plain_result.get("result_hash").is_some(), "{plain_result}");
+        assert!(plain_result.get("redacted").is_none(), "{plain_result}");
     }
 
     /// A call refused before the gate is a `call` entry with status

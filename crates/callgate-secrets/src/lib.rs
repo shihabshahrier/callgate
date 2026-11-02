@@ -18,7 +18,7 @@ pub use error::SecretError;
 pub use file::FileStore;
 pub use keychain::{KEYCHAIN_SERVICE, KeychainStore};
 pub use name::{SecretName, UserId};
-pub use redact::{RedactingStream, Redactor};
+pub use redact::{RedactingStream, Redactor, distinct_keys};
 pub use secrecy::{ExposeSecret, SecretString};
 
 use async_trait::async_trait;

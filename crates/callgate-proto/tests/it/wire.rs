@@ -162,6 +162,7 @@ fn exe_001_wire_start() {
             suspensions: 1000,
         },
         seed: 42,
+        clock_ms: 1_793_606_400_000,
     };
     assert_eq!(
         host(&message),
@@ -178,7 +179,8 @@ fn exe_001_wire_start() {
                 "duration_ms": 30_000,
                 "suspensions": 1000
             },
-            "seed": 42
+            "seed": 42,
+            "clock_ms": 1_793_606_400_000_u64
         })
     );
 }

@@ -24,6 +24,7 @@ pub mod config;
 pub mod serve;
 
 mod passthrough;
+mod redaction;
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
