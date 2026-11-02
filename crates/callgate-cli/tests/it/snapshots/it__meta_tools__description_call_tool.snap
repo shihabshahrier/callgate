@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: tool.description.as_deref().unwrap_or_default()
+---
+Call one tool and get its result. Use it for a single call. For loops, filtering, joining results or more than two calls, write a script with `execute_code` instead: only what it prints comes back. Every call is checked against the user's policy, and a refused call says why.

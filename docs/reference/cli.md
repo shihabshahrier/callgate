@@ -63,6 +63,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 - `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin.
 - `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address (`127.0.0.1` or `::1`; port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
 - **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`), so `--json` and `--quiet` change nothing. `--color` applies to the messages on stderr.
+- **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with the first script, one per CPU. If they cannot start, `execute_code` answers `executor_unavailable` and the reason goes to stderr.
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
 ## `callgate secrets`

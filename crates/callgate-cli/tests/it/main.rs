@@ -5,6 +5,7 @@ mod check;
 mod conventions;
 mod headers;
 mod init;
+mod meta_tools;
 mod passthrough;
 mod schema;
 mod secrets;

@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 
 use callgate_proto::errors::ErrorCode;
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, Stats, Stream,
-    WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, ProtocolError, Stats,
+    Stream, WorkerMessage,
 };
 use tokio::sync::Notify;
 
 use crate::ExecError;
-use crate::executor::{Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome};
+use crate::executor::{
+    Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
+};
 use crate::sandbox::{Sandbox, Worker};
 
 /// Runs a worker serves before it is replaced, by default (runtime.md).
@@ -376,17 +378,31 @@ enum Broken {
     /// The worker's pipes closed or failed: it most likely exited.
     Exited(String),
     /// The worker sent something the protocol does not allow.
-    Protocol(String),
+    Protocol(Violation, String),
     /// The worker ran past the run's wall time.
     Timeout,
 }
 
 impl From<ExecError> for Broken {
     fn from(error: ExecError) -> Self {
-        match error {
-            ExecError::Protocol(_) => Self::Protocol(error.to_string()),
+        match &error {
+            ExecError::Protocol(ProtocolError::TooLarge { .. }) => {
+                Self::Protocol(violation(ViolationKind::Oversized), error.to_string())
+            }
+            ExecError::Protocol(_) => {
+                Self::Protocol(violation(ViolationKind::Malformed), error.to_string())
+            }
             other => Self::Exited(other.to_string()),
         }
+    }
+}
+
+/// A violation of `kind` that is not about one call.
+fn violation(kind: ViolationKind) -> Violation {
+    Violation {
+        kind,
+        seq: None,
+        name: None,
     }
 }
 
@@ -397,7 +413,7 @@ impl Run<'_> {
             Ok(outcome) => outcome,
             Err(broken) => {
                 pooled.discard(match broken {
-                    Broken::Protocol(_) => Kill::Protocol,
+                    Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
                     Broken::Timeout => Kill::Limit,
                 });
@@ -451,15 +467,24 @@ impl Run<'_> {
                     position,
                 } => {
                     if seq != u64::from(self.calls) + 1 {
-                        return Err(Broken::Protocol(format!(
-                            "call {seq} after call {}",
-                            self.calls
-                        )));
+                        return Err(Broken::Protocol(
+                            Violation {
+                                kind: ViolationKind::BadSeq,
+                                seq: Some(seq),
+                                name: Some(tool),
+                            },
+                            format!("call {seq} after call {}", self.calls),
+                        ));
                     }
                     let Some(name) = request.names.get(&tool) else {
-                        return Err(Broken::Protocol(format!(
-                            "a call to `{tool}`, which the run's stubs do not offer"
-                        )));
+                        return Err(Broken::Protocol(
+                            Violation {
+                                kind: ViolationKind::UnknownName,
+                                seq: Some(seq),
+                                name: Some(tool),
+                            },
+                            "a call to a name the run's stubs do not offer".to_owned(),
+                        ));
                     };
                     self.calls += 1;
                     let outcome = tokio::time::timeout_at(
@@ -500,13 +525,14 @@ impl Run<'_> {
                         line,
                         partial_output,
                         stats: self.stats(None),
+                        violation: None,
                     });
                 }
                 other => {
-                    return Err(Broken::Protocol(format!(
-                        "`{}` in the middle of a run",
-                        other.kind()
-                    )));
+                    return Err(Broken::Protocol(
+                        violation(ViolationKind::Malformed),
+                        format!("`{}` in the middle of a run", other.kind()),
+                    ));
                 }
             }
         }
@@ -514,6 +540,7 @@ impl Run<'_> {
 
     /// The outcome of a run whose worker stopped answering as it should.
     async fn broken(&mut self, worker: &mut Worker, broken: Broken) -> RunOutcome {
+        let mut violation = None;
         let (kind, message) = match broken {
             Broken::Timeout => (
                 FailureKind::Limit,
@@ -522,10 +549,13 @@ impl Run<'_> {
                     self.request.limits.duration_ms
                 ),
             ),
-            Broken::Protocol(reason) => (
-                FailureKind::Internal,
-                format!("the worker broke the protocol: {reason}"),
-            ),
+            Broken::Protocol(broke, reason) => {
+                violation = Some(broke);
+                (
+                    FailureKind::Internal,
+                    format!("the worker broke the protocol: {reason}"),
+                )
+            }
             Broken::Exited(reason) => match worker.exit_status().await {
                 Some(status) if status.code() == Some(OOM_EXIT_CODE) => (
                     FailureKind::Limit,
@@ -557,6 +587,7 @@ impl Run<'_> {
             line: None,
             partial_output: std::mem::take(&mut self.output),
             stats: self.stats(None),
+            violation,
         }
     }
 

@@ -2058,3 +2058,65 @@ fn crd_001_secrets_list_on_env_shows_variable_names_and_no_values() {
         }
     }
 }
+
+#[test]
+fn exp_002_check_refuses_servers_whose_script_names_collide() {
+    // Scripts call `<server>.<tool>` with the server's Python identifier
+    // (`callgate_proto::python::identifier`: `-` becomes `_`, a leading digit
+    // gets `_`, a keyword gets a trailing `_`, at most 64 characters). Two
+    // servers with one identifier would leave one of them out of scripts, so
+    // `check` refuses the config, in every mode, as it refuses `__` (decision
+    // on #102).
+    let long = "s".repeat(64);
+    let pairs = [
+        ("a-b".to_owned(), "a_b".to_owned()),
+        ("from".to_owned(), "from_".to_owned()),
+        ("1x".to_owned(), "_1x".to_owned()),
+        (format!("{long}x"), format!("{long}y")),
+    ];
+    let mut wrong = Vec::new();
+    for (first, second) in &pairs {
+        for mode in [
+            "",
+            "[expose]\nmode = \"passthrough\"\n\n",
+            "[expose]\nmode = \"code\"\n\n",
+        ] {
+            let text = format!(
+                "version = 1\n\n{mode}[server.{first}]\ncommand = \"x\"\n\n[server.{second}]\ncommand = \"x\"\n"
+            );
+            let line_of = |name: &str| {
+                let header = format!("[server.{name}]");
+                u32::try_from(text.lines().position(|l| l == header).expect("header") + 1)
+                    .expect("fits")
+            };
+            let result = check_text(&text);
+            let reported = result.code == Some(1)
+                && result.stdout.is_empty()
+                && (names_position(&result.stderr, "callgate.toml", line_of(second))
+                    || names_position(&result.stderr, "callgate.toml", line_of(first)))
+                && result.stderr.contains(first.as_str())
+                && result.stderr.contains(second.as_str());
+            if !reported {
+                wrong.push(format!(
+                    "{first} and {second} with {mode:?}: exit {:?}\n{}",
+                    result.code, result.stderr
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+
+    // Names that stay apart are fine.
+    for (first, second) in [("a-b", "ab"), ("from", "frm"), ("a_b", "a_c")] {
+        let text = format!(
+            "version = 1\n\n[server.{first}]\ncommand = \"x\"\n\n[server.{second}]\ncommand = \"x\"\n"
+        );
+        let result = check_text(&text);
+        assert_eq!(
+            result.code,
+            Some(0),
+            "{first} and {second}:\n{}",
+            result.stderr
+        );
+    }
+}

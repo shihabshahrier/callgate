@@ -1,0 +1,29 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: schema
+---
+{
+  "additionalProperties": false,
+  "properties": {
+    "code": {
+      "description": "The Python script.",
+      "type": "string"
+    },
+    "conversation_id": {
+      "description": "The conversation this run belongs to, if the client tracks one.",
+      "type": "string"
+    },
+    "language": {
+      "default": "python",
+      "description": "The script's language.",
+      "enum": [
+        "python"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "code"
+  ],
+  "type": "object"
+}
