@@ -89,6 +89,9 @@ ruff_python_ast = "=0.0.14"
 ruff_python_parser = "=0.0.14"
 ruff_text_size = "=0.0.14"
 tempfile = "3.27.0"
+# OpenAI's o200k_base, only to check that 20 `signature` lines fit in 1,000
+# tokens (DIS-002, #23); the product never depends on a tokenizer.
+tiktoken-rs = "0.12.1"
 trybuild = "1.0.122"
 
 [workspace.lints.rust]

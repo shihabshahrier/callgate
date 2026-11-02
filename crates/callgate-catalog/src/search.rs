@@ -24,6 +24,8 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
+use crate::stubs::{python_signature, python_tool_stub};
+
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
 
@@ -35,6 +37,31 @@ const B: f64 = 0.75;
 /// How often each field's tokens count in a tool's document.
 const NAME_WEIGHT: usize = 3;
 const PARAMETER_WEIGHT: usize = 2;
+
+/// How much `search_tools` and [`Catalog::describe`] say about each tool
+/// (DIS-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// `server.tool`, one per line.
+    Name,
+    /// One line of Python per tool: its stub's signature and a comment with
+    /// `server.tool` and the first sentence of its description.
+    Signature,
+    /// Each tool's whole stub, as [`Catalog::get_tool`] gives it.
+    Full,
+}
+
+impl Detail {
+    /// `name`, `signature` or `full`, as the meta-tool's `detail` argument.
+    pub fn parse(text: &str) -> Option<Detail> {
+        match text {
+            "name" => Some(Detail::Name),
+            "signature" => Some(Detail::Signature),
+            "full" => Some(Detail::Full),
+            _ => None,
+        }
+    }
+}
 
 /// One search result.
 #[derive(Debug, Clone, PartialEq)]
@@ -172,12 +199,39 @@ impl Catalog {
             .collect()
     }
 
-    /// The indexed tool `server.tool`, when there is one.
+    /// The indexed tool `server.tool`, when there is one. The name splits
+    /// at its first dot: server names have none, tool names may.
     pub fn tool(&self, full: &str) -> Option<(&str, &Tool)> {
+        let (server, tool) = full.split_once('.')?;
         self.entries
             .iter()
-            .find(|entry| entry.full == full)
+            .find(|entry| entry.server == server && entry.tool.name == tool)
             .map(|entry| (entry.server.as_str(), &entry.tool))
+    }
+
+    /// `tools` (as `server.tool`), in the order given, at `detail`. Names
+    /// that are no tool are left out.
+    pub fn describe(&self, tools: &[&str], detail: Detail) -> String {
+        let found = tools.iter().filter_map(|full| self.tool(full));
+        match detail {
+            Detail::Name => found
+                .map(|(server, tool)| format!("{server}.{}\n", tool.name))
+                .collect(),
+            Detail::Signature => found
+                .map(|(server, tool)| format!("{}\n", python_signature(server, tool)))
+                .collect(),
+            Detail::Full => found
+                .map(|(server, tool)| python_tool_stub(server, tool))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        }
+    }
+
+    /// The stub of the tool `server.tool` (DIS-003): its TYP-001 stub, or
+    /// `None` when there is no such tool.
+    pub fn get_tool(&self, full: &str) -> Option<String> {
+        self.tool(full)
+            .map(|(server, tool)| python_tool_stub(server, tool))
     }
 }
 
