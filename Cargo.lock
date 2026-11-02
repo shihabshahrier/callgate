@@ -560,6 +560,7 @@ version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "callgate",
+ "callgate-journal",
  "callgate-testkit",
  "clap",
  "insta",
@@ -568,8 +569,10 @@ dependencies = [
  "rstest",
  "serde_json",
  "sha2 0.11.1",
+ "sqlx",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -624,6 +627,7 @@ dependencies = [
  "callgate-secrets",
  "callgate-testkit",
  "futures-util",
+ "http",
  "rmcp",
  "rstest",
  "serde_json",

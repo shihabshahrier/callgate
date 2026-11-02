@@ -35,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
+use callgate_policy::Caller;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -146,6 +147,58 @@ impl CallRecord {
     }
 }
 
+/// Longest tool name a [`RejectedCall`] keeps, in characters.
+const MAX_REJECTED_TOOL_CHARS: usize = 256;
+
+/// A tool call refused before the gate, because it names no tool that is
+/// offered (`unknown_tool`) or the tool could not be looked up (#74). It
+/// admits no decision: nothing was decided and nothing dispatched. Its
+/// arguments are not stored, only their hash, or their MAC when redaction
+/// applies. Probing for tools is an attack signal (threat model A3), so the
+/// attempt is still recorded.
+#[derive(Debug, Clone)]
+pub struct RejectedCall {
+    run_id: String,
+    sequence: u64,
+    tool: String,
+    caller: Caller,
+    code: String,
+    arguments: Value,
+}
+
+impl RejectedCall {
+    /// Call number `sequence` of `run_id`, to `tool` as the client named it,
+    /// refused with `code`. The name is the client's: control characters
+    /// are dropped and it is cut at 256 characters, ending with `…`.
+    pub fn new(
+        run_id: impl Into<String>,
+        sequence: u64,
+        tool: &str,
+        arguments: Value,
+        code: impl Into<String>,
+    ) -> Self {
+        let mut kept: String = tool.chars().filter(|c| !c.is_control()).collect();
+        if kept.chars().count() > MAX_REJECTED_TOOL_CHARS {
+            kept = kept.chars().take(MAX_REJECTED_TOOL_CHARS - 1).collect();
+            kept.push('…');
+        }
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            tool: kept,
+            caller: Caller::Direct,
+            code: code.into(),
+            arguments,
+        }
+    }
+
+    /// Who made the call (default: [`Caller::Direct`]).
+    pub fn caller(mut self, caller: Caller) -> Self {
+        self.caller = caller;
+        self
+    }
+}
+
 /// How a call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStatus {
@@ -218,6 +271,8 @@ pub enum RunEnd {
     Failed,
     /// The run was denied (for example its plan).
     Denied,
+    /// The run's only call was refused before the gate ([`RejectedCall`]).
+    Rejected,
 }
 
 impl RunEnd {
@@ -226,6 +281,7 @@ impl RunEnd {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Denied => "denied",
+            Self::Rejected => "rejected",
         }
     }
 }
@@ -475,6 +531,7 @@ enum Item {
 enum Body {
     RunStarted(RunRecord),
     Call(CallRecord),
+    Rejected(RejectedCall),
     Result(ResultRecord),
     RunFinished(RunFinished),
     Decision(Box<Decision>, Stored),
@@ -538,6 +595,13 @@ impl Journal {
     pub async fn call(&self, call: CallRecord) {
         let run_id = call.run_id.clone();
         self.enqueue(run_id, Body::Call(call)).await;
+    }
+
+    /// Records a call refused before the gate. Does not wait for the store;
+    /// waits only while the queue is full.
+    pub async fn rejected(&self, call: RejectedCall) {
+        let run_id = call.run_id.clone();
+        self.enqueue(run_id, Body::Rejected(call)).await;
     }
 
     /// Records a call's result. Does not wait for the store; waits only
@@ -871,6 +935,7 @@ impl Writer {
                 (EntryKind::RunStarted, data, None)
             }
             Body::Call(call) => (EntryKind::Call, self.call_data(&call, at_ms), None),
+            Body::Rejected(call) => (EntryKind::Call, self.rejected_data(&call, at_ms), None),
             Body::Decision(decision, done) => {
                 let Some(args) = self.take_call(run_id, &decision) else {
                     let message = format!(
@@ -967,6 +1032,35 @@ impl Writer {
                     &call.tool,
                     &hash
                 )),
+            );
+        }
+        data.insert("at_ms".into(), json!(at_ms));
+        Value::Object(data)
+    }
+
+    /// The data of a call refused before the gate: no arguments, and the
+    /// hash (or, when redaction applies, the MAC) the call record would have.
+    fn rejected_data(&self, call: &RejectedCall, at_ms: u64) -> Value {
+        let mut data = Map::new();
+        data.insert("sequence".into(), json!(call.sequence));
+        data.insert("tool".into(), json!(call.tool));
+        data.insert("caller".into(), json!(call.caller.as_str()));
+        data.insert("status".into(), json!("rejected"));
+        data.insert("code".into(), json!(call.code));
+        let (_, redacted) = redact(&call.arguments, &self.config.redact);
+        if redacted {
+            data.insert("redacted".into(), json!(true));
+            let args_mac = self
+                .config
+                .mac_key
+                .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes()));
+            if args_mac.is_some() {
+                data.insert("args_mac".into(), json!(args_mac));
+            }
+        } else {
+            data.insert(
+                "args_hash".into(),
+                json!(args_hash(&call.arguments).to_string()),
             );
         }
         data.insert("at_ms".into(), json!(at_ms));
@@ -1084,6 +1178,56 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// A call refused before the gate is a `call` entry with status
+    /// `rejected` and its code, the name as requested (bounded, without
+    /// control characters) and the caller, and only the arguments' hash. It
+    /// admits no decision.
+    #[tokio::test]
+    async fn jrn_001_a_rejected_call_keeps_the_name_and_hash_but_not_the_arguments() {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let args = json!({"owner": "acme", "token": "ghp-not-for-the-journal"});
+        let name = format!("repo__drop\u{1b}[31m{}", "x".repeat(400));
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                1,
+                &name,
+                args.clone(),
+                "unknown_tool",
+            ))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Rejected))
+            .await;
+        journal.flush().await.expect("flush");
+
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert_eq!(entries[0].kind, EntryKind::Call);
+        let call = &entries[0].data;
+        assert_eq!(call["status"], "rejected");
+        assert_eq!(call["code"], "unknown_tool");
+        assert_eq!(call["caller"], "direct");
+        assert_eq!(call["args_hash"], args_hash(&args).to_string());
+        assert!(call.get("arguments").is_none(), "{call}");
+        assert!(!format!("{entries:?}").contains("ghp-not-for-the-journal"));
+        let tool = call["tool"].as_str().expect("tool");
+        assert!(tool.starts_with("repo__drop[31m"), "{tool}");
+        assert_eq!(tool.chars().count(), MAX_REJECTED_TOOL_CHARS);
+        assert!(tool.ends_with('…'));
+        assert_eq!(entries[1].data["state"], "rejected");
+
+        // No decision may follow it.
+        let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let outcome = gate
+            .check(&Call::new(tool, args.clone()), &RunState::new("run_1"))
+            .await;
+        assert!(matches!(outcome, Outcome::Denied(_)), "{outcome:?}");
     }
 
     /// A run without a script (one passthrough call, #36) records its mode,

@@ -1,13 +1,14 @@
 //! EXP-003: passthrough mode. `callgate serve` exposes each downstream tool
-//! unchanged, namespaced `server__tool` (interface.md), plus `search_tools`,
-//! and still gates every call. Plan and questions on #21. Checking that every
-//! call leaves a decision record waits on how runs are read (#36).
+//! unchanged, namespaced `server__tool` (interface.md), and still gates every
+//! call. Plan and questions on #21. `search_tools` joins the listing with
+//! DIS-001, whose tests require it there.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use callgate_journal::{Entry, EntryKind, SqliteStore, Store, verify_chain};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
@@ -160,7 +161,7 @@ fn tool_schema(scenario: &Scenario, name: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exp_003_tools_list_shows_every_downstream_tool_namespaced_plus_search_tools() {
+async fn exp_003_tools_list_shows_every_downstream_tool_namespaced() {
     let setup = Setup::new();
     let (_child, client) = setup.serve().await;
 
@@ -177,12 +178,17 @@ async fn exp_003_tools_list_shows_every_downstream_tool_namespaced_plus_search_t
         "crm__get_customer",
         "crm__update_customer",
         "crm__list_customers",
-        "search_tools",
     ]
     .into_iter()
     .map(String::from)
     .collect();
-    assert_eq!(names, expected);
+    // `search_tools` may be listed too (DIS-001); nothing else may.
+    let downstream: BTreeSet<String> = names
+        .iter()
+        .filter(|name| *name != "search_tools")
+        .cloned()
+        .collect();
+    assert_eq!(downstream, expected);
     let repo = Scenario::builtin("repo");
     let listed = tools
         .iter()
@@ -348,20 +354,34 @@ fn exp_003_the_test_config_is_valid() {
     crate::support::assert_valid(&result, "callgate.toml");
 }
 
-/// `callgate runs <args> --json` in the setup's directory, parsed.
-fn runs_json(setup: &Setup, args: &[&str]) -> Value {
-    let mut all = vec!["runs"];
-    all.extend_from_slice(args);
-    all.push("--json");
-    let result = crate::support::callgate(setup.dir.path(), &all);
-    assert_eq!(
-        result.code,
-        Some(0),
-        "callgate {}: {}",
-        all.join(" "),
-        result.stderr
-    );
-    serde_json::from_str(&result.stdout).unwrap_or_else(|e| panic!("{e}: {}", result.stdout))
+/// Every run in the setup's journal, read through the journal API: each
+/// run's entries from `SqliteStore::entries`, with its hash chain checked.
+/// The run ids come from one query, because the journal API reads a run by
+/// id; JRN-002's `callgate runs list` will cover listing them.
+async fn journal_runs(setup: &Setup) -> Vec<Vec<Entry>> {
+    let path = setup.dir.path().join("journal.db");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .read_only(true),
+        )
+        .await
+        .expect("open the journal read-only");
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT run_id FROM journal_entries ORDER BY run_id")
+            .fetch_all(&pool)
+            .await
+            .expect("the run ids");
+    pool.close().await;
+    let store = SqliteStore::open(&path).await.expect("the journal store");
+    let mut runs = Vec::new();
+    for id in ids {
+        let entries = store.entries(&id).await.expect("a run's entries");
+        verify_chain(&entries).unwrap_or_else(|error| panic!("run {id}: {error}"));
+        runs.push(entries);
+    }
+    runs
 }
 
 /// data.md "Canonical arguments" for arguments with ASCII keys and only
@@ -393,45 +413,24 @@ async fn exp_003_every_call_produces_exactly_one_decision_record() {
     drop(client);
     let _ = tokio::time::timeout(LIMIT, child.wait()).await;
 
-    let list = runs_json(&setup, &["list"]);
-    let runs = list["runs"].as_array().expect("runs");
-    assert_eq!(runs.len(), 3, "one run per passthrough call: {list}");
-    let expected_keys: BTreeSet<&str> = [
-        "id",
-        "started_at",
-        "client",
-        "conversation_id",
-        "mode",
-        "status",
-        "calls",
-        "denials",
-        "duration_ms",
-    ]
-    .into_iter()
-    .collect();
+    let runs = journal_runs(&setup).await;
+    assert_eq!(runs.len(), 3, "one run per passthrough call: {runs:#?}");
     let mut decisions = Vec::new();
-    for run in runs {
-        let keys: BTreeSet<&str> = run
-            .as_object()
-            .expect("object")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(keys, expected_keys, "{run}");
-        assert_eq!(run["mode"], "passthrough", "{run}");
-        assert_eq!(run["calls"], 1, "{run}");
-        let id = run["id"].as_str().expect("an id");
-        let shown = runs_json(&setup, &["show", id]);
-        let calls = shown["calls"].as_array().expect("calls");
-        assert_eq!(calls.len(), 1, "{shown}");
-        let call = &calls[0];
+    for entries in &runs {
+        let of = |kind: EntryKind| -> Vec<&Entry> {
+            entries.iter().filter(|e| e.kind == kind).collect()
+        };
+        let started = of(EntryKind::RunStarted);
+        assert_eq!(started.len(), 1, "{entries:#?}");
+        assert_eq!(started[0].data["mode"], "passthrough", "{entries:#?}");
+        assert_eq!(of(EntryKind::RunFinished).len(), 1, "{entries:#?}");
+        let decided = of(EntryKind::Decision);
+        assert_eq!(decided.len(), 1, "one decision per run: {entries:#?}");
+        let data = &decided[0].data;
         decisions.push((
-            call["tool"].as_str().expect("tool").to_owned(),
-            call["decision"]["verdict"]
-                .as_str()
-                .expect("verdict")
-                .to_owned(),
-            call["args_hash"].as_str().unwrap_or_default().to_owned(),
+            data["tool"].as_str().expect("tool").to_owned(),
+            data["verdict"].as_str().expect("verdict").to_owned(),
+            data["args_hash"].as_str().unwrap_or_default().to_owned(),
         ));
     }
     decisions.sort();

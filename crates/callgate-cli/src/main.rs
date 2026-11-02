@@ -10,6 +10,7 @@ use callgate::config::{self, Diagnostic, SecretsSettings, Summary};
 use callgate::secrets::{Backend, ExposeSecret, SecretName, SecretString};
 use callgate::serve::Service;
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use zeroize::Zeroizing;
 
 /// The file `callgate check` reads when no FILE is given.
 const DEFAULT_CONFIG: &str = "callgate.toml";
@@ -498,7 +499,11 @@ fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> 
             })?;
         return refuse_empty(name, value);
     }
-    let mut bytes = Vec::new();
+    // The buffer holds the limit and one more byte from the start, so it never
+    // grows (growing would free a copy of the value unzeroed), and it is
+    // zeroed when dropped, on every path: too large, not UTF-8, or read.
+    let limit = usize::try_from(MAX_SECRET_BYTES).unwrap_or(usize::MAX);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(limit.saturating_add(1)));
     stdin
         .lock()
         .take(MAX_SECRET_BYTES + 1)
@@ -513,15 +518,27 @@ fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> 
             "the value for `{name}` on stdin is larger than 64 KiB"
         )));
     }
-    let mut value = String::from_utf8(bytes)
-        .map_err(|_| unreadable(format!("the value for `{name}` on stdin is not UTF-8")))?;
-    if value.ends_with('\n') {
-        value.pop();
-        if value.ends_with('\r') {
-            value.pop();
-        }
-    }
-    refuse_empty(name, SecretString::from(value))
+    let value = secret_from_bytes(name, &bytes)?;
+    refuse_empty(name, value)
+}
+
+/// `bytes` as a secret, without its final newline (`\n` or `\r\n`). The
+/// value is copied out at its exact length, so making the `SecretString`
+/// does not reallocate and leave a copy behind; `bytes` stays the caller's
+/// to zero.
+fn secret_from_bytes(name: &SecretName, bytes: &[u8]) -> Result<SecretString, SecretsFailure> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        SecretsFailure::new(
+            "unreadable_value",
+            format!("the value for `{name}` on stdin is not UTF-8"),
+            1,
+        )
+    })?;
+    let text = match text.strip_suffix('\n') {
+        Some(line) => line.strip_suffix('\r').unwrap_or(line),
+        None => text,
+    };
+    Ok(SecretString::from(text.to_owned()))
 }
 
 fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, SecretsFailure> {
@@ -607,6 +624,27 @@ mod tests {
         assert!(text.contains("c.toml:50:1: error: problem 50\n"), "{text}");
         assert!(!text.contains("problem 51"), "{text}");
         assert!(text.ends_with("c.toml: and 3 more errors\n"), "{text}");
+    }
+
+    /// CRD-001: the value read from stdin loses one final newline, and only
+    /// that; bytes that are not UTF-8 are refused by name, not shown.
+    #[test]
+    fn crd_001_a_piped_value_loses_only_its_final_newline() {
+        let name = SecretName::parse("github-readonly").expect("name");
+        for (piped, value) in [
+            (&b"tok3n\n"[..], "tok3n"),
+            (b"tok3n\r\n", "tok3n"),
+            (b"tok3n\n\n", "tok3n\n"),
+            (b"tok3n", "tok3n"),
+        ] {
+            let Ok(secret) = secret_from_bytes(&name, piped) else {
+                panic!("{value:?} is UTF-8");
+            };
+            assert_eq!(secret.expose_secret(), value);
+        }
+        let failure = secret_from_bytes(&name, b"\xff\xfesecret").expect_err("not UTF-8");
+        assert_eq!(failure.code, "unreadable_value");
+        assert!(!failure.message.contains("secret\""), "{}", failure.message);
     }
 
     #[test]

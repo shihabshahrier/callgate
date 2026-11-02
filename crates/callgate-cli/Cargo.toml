@@ -23,6 +23,8 @@ callgate.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true
+# `secrets set` zeroes the buffer it read a value into.
+zeroize.workspace = true
 # `secrets list --json`.
 serde_json.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
@@ -38,6 +40,9 @@ callgate-testkit = { path = "../callgate-testkit" }
 # #32). Only test builds get it: a release build has no dev-dependencies.
 callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
+# EXP-003's decision records, read from the journal `callgate serve` wrote.
+callgate-journal.workspace = true
+sqlx.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 rstest.workspace = true
 serde_json.workspace = true

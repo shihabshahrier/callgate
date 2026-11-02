@@ -119,7 +119,7 @@ Steps:
 | Windows x86_64 | `windows-2025` | $0.010/min |
 | musl targets | cargo-zigbuild or musllinux containers on Linux runners | — |
 
-Standard runners are free for public repositories. While the repository is private, macOS and Windows run only when the `ci` workflow is dispatched by hand ([testing.md](testing.md#ci-pipelines)); the dev box runs the heavy suites for free (beyond its hourly cost).
+Standard runners are free for public repositories. While the repository is private, macOS and Windows run only when the `ci` workflow is dispatched by hand with `platforms: all` ([testing.md](testing.md#ci-pipelines)); the dev box runs the heavy suites for free (beyond its hourly cost).
 
 ## Security response (TRU-006)
 

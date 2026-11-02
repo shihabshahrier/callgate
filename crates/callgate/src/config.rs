@@ -59,12 +59,22 @@ const SERVER_KEYS: &[&str] = &[
     "env",
     "url",
     "auth",
+    "headers",
     "trust_annotations",
     "timeout",
     "concurrency",
 ];
 /// Bounds of `[server.<name>] concurrency` (CON-003, #18).
 const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
+/// Headers that callgate or the MCP transport sets itself (#17), in lower case.
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "origin",
+];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
@@ -555,6 +565,14 @@ pub fn load_with(
                     uses_secrets |= auth.starts_with("secret:");
                     server = server.auth(auth);
                 }
+                if let Some(headers) = table(entry, "headers") {
+                    for (header, value) in headers.iter() {
+                        if let Some(value) = value.get_ref().as_str() {
+                            uses_secrets |= value.starts_with("secret:");
+                            server = server.header(header.get_ref().to_string(), value);
+                        }
+                    }
+                }
                 server
             } else {
                 continue;
@@ -899,16 +917,13 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
-                } else if text == "passthrough" {
-                    self.passthrough_names(root);
-                }
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                );
             }
             if let Some(direct) = table.get("direct") {
                 self.tool_patterns(direct, "`direct` in [expose]");
@@ -1018,28 +1033,6 @@ impl Checker {
 
     // --- sections ------------------------------------------------------------------
 
-    /// In passthrough mode a client calls `<server>__<tool>`, and callgate
-    /// splits the name at the first `__`: a server name with `__` in it would
-    /// route its tools to another server.
-    fn passthrough_names(&mut self, root: &DeTable<'_>) {
-        let Some(servers) = root.get("server").and_then(|v| v.get_ref().as_table()) else {
-            return;
-        };
-        for (name, _) in servers.iter() {
-            if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
-                self.error(
-                    Some(name.span()),
-                    format!(
-                        "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
-                         mode uses between the server and the tool",
-                        name.get_ref()
-                    ),
-                    Some("rename the server, for example with a single `_` or a `-`".into()),
-                );
-            }
-        }
-    }
-
     fn servers(&mut self, value: &Value<'_>) -> usize {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
@@ -1051,6 +1044,19 @@ impl Checker {
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
+                );
+            } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
+                // Passthrough names tools `<server>__<tool>` and splits at the
+                // first `__`; refused in every mode, so that switching the
+                // mode never changes what a config means (#74).
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` contains `{PASSTHROUGH_SEPARATOR}`, which passthrough \
+                         mode uses between the server and the tool",
+                        name.get_ref()
+                    ),
+                    Some("rename the server, for example with a single `_` or a `-`".into()),
                 );
             }
             let Some(table) = self.table(server, &format!("`server.{}`", name.get_ref())) else {
@@ -1113,7 +1119,47 @@ impl Checker {
                 self.env(env, &ctx);
             }
             if let Some(auth) = table.get("auth") {
-                self.auth(auth, &ctx);
+                if command.is_some() {
+                    // The dispatcher refuses it too (#31: what passes check connects).
+                    self.error(
+                        Some(auth.span()),
+                        format!("`auth` in {ctx} applies to HTTP servers"),
+                        Some("give a stdio server its secrets through `env`".into()),
+                    );
+                } else {
+                    self.auth(auth, &ctx);
+                }
+            }
+            if let Some(headers) = table.get("headers") {
+                if command.is_some() {
+                    self.error(
+                        Some(headers.span()),
+                        format!("`headers` in {ctx} applies to HTTP servers"),
+                        Some("give a stdio server its secrets through `env`".into()),
+                    );
+                } else {
+                    self.headers(headers, &ctx, table.get("auth").is_some());
+                }
+            }
+            if let Some((url, _)) = &url
+                && cleartext_to_another_host(url)
+            {
+                for key in ["auth", "headers"] {
+                    if let Some(value) = table.get(key) {
+                        self.error(
+                            Some(value.span()),
+                            format!(
+                                "`{key}` in {ctx} sends a credential, and `url` is `http://` to \
+                                 a host that is not loopback"
+                            ),
+                            Some(
+                                "use `https://`, or `http://` only to a loopback address \
+                                 (`localhost`, 127.0.0.0/8 or `::1`)"
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
             }
             if let Some(trust) = table.get("trust_annotations")
                 && !matches!(trust.get_ref(), DeValue::Boolean(_))
@@ -1168,6 +1214,73 @@ impl Checker {
     /// A `secret:<name>` reference is checked for form only, never resolved.
     /// A `secret:<name>` reference, checked with the secret store's own
     /// name rule (`SecretName::parse`).
+    /// `headers` of an HTTP server (#17): HTTP-token names, compared without
+    /// case, each `secret:<name>`; none that callgate or the protocol sets,
+    /// and no `Authorization` next to `auth`. Values are never repeated.
+    fn headers(&mut self, value: &Value<'_>, ctx: &str, has_auth: bool) {
+        let what = format!("`headers` in {ctx}");
+        let Some(headers) = self.table(value, &what) else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in headers.iter() {
+            let header = name.get_ref();
+            let lower = header.to_ascii_lowercase();
+            if !is_http_token(header) {
+                self.error(
+                    Some(name.span()),
+                    format!("`{header}` in {what} is not an HTTP header name"),
+                    Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            if RESERVED_HEADERS.contains(&lower.as_str()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} cannot set `{header}`: callgate or the MCP transport sets it"),
+                    None,
+                );
+                continue;
+            }
+            if lower == "authorization" && has_auth {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{header}`, which `auth` already sets"),
+                    Some(
+                        "keep one of them: `auth = \"secret:<name>\"` sends a bearer token".into(),
+                    ),
+                );
+                continue;
+            }
+            if !seen.insert(lower.clone()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{lower}` twice (header names are compared without case)"),
+                    None,
+                );
+                continue;
+            }
+            let item = format!("`headers.{header}` in {ctx}");
+            let Some(text) = self.string(value, &item) else {
+                continue;
+            };
+            if text.starts_with("secret:") {
+                self.secret_reference(text, value.span(), &item);
+            } else {
+                // Not repeated: a header value is most likely a credential.
+                self.error(
+                    Some(value.span()),
+                    format!("{item} must be `secret:<name>`"),
+                    Some(
+                        "headers carry credentials, so the value lives in the secret store: \
+                         `callgate secrets set <name>`, then `secret:<name>`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
         if let Some(name) = text.strip_prefix("secret:")
             && let Err(error) = SecretName::parse(name)
@@ -1881,6 +1994,34 @@ fn is_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
 }
 
+/// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+/// Whether `url` is `http://` to a host other than `localhost`, 127.0.0.0/8
+/// or `::1`, so a credential sent there would cross the network unencrypted.
+/// The dispatcher refuses the same URLs for `auth` and `headers`.
+fn cleartext_to_another_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    !loopback
+}
+
 fn is_env_name(name: &str) -> bool {
     name.chars()
         .next()
@@ -2331,6 +2472,7 @@ concurrency = 3
 
 [server.crm]
 url = "https://crm.example.com/mcp"
+headers = { X-Api-Key = "secret:crm-key" }
 
 [[rule]]
 id = "read"
@@ -2349,6 +2491,9 @@ verdict = "allow"
             .timeout(Duration::from_secs(90))
             .concurrency(3);
         assert_eq!(format!("{:?}", loaded.servers[0]), format!("{expected:?}"));
+        let crm = ServerConfig::http("crm", "https://crm.example.com/mcp")
+            .header("X-Api-Key", "secret:crm-key");
+        assert_eq!(format!("{:?}", loaded.servers[1]), format!("{crm:?}"));
         assert!(loaded.uses_secrets);
         assert_eq!(
             loaded.journal,
@@ -2368,24 +2513,35 @@ verdict = "allow"
         let plain = loaded_default();
         assert_eq!(plain.expose, ExposeMode::Code);
         assert!(!plain.uses_secrets);
+        let headers = self::loaded(
+            "version = 1\n\n[server.crm]\nurl = \"https://crm.example.com/mcp\"\n\
+             headers = { X-Api-Key = \"secret:crm-key\" }\n",
+        );
+        assert!(headers.uses_secrets, "a header is a secret reference");
     }
 
     fn loaded_default() -> Loaded {
         loaded("version = 1\n\n[server.a]\ncommand = \"a\"\n")
     }
 
+    /// In every mode, so that switching to passthrough never changes what a
+    /// config means (#74).
     #[test]
-    fn exp_003_passthrough_refuses_server_names_with_double_underscores() {
-        let text =
-            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[server.a__b]\ncommand = \"x\"\n";
-        let found = problems(text);
-        assert!(
-            found.iter().any(|m| m.contains("`a__b` contains `__`")),
-            "{found:?}"
-        );
-        // Other modes have no such names, so they keep the name.
-        let code = "version = 1\n\n[server.a__b]\ncommand = \"x\"\n";
-        assert!(check(Path::new("callgate.toml"), code.as_bytes()).is_ok());
+    fn exp_003_server_names_with_double_underscores_are_refused_in_every_mode() {
+        for mode in [
+            "",
+            "[expose]\nmode = \"passthrough\"\n\n",
+            "[expose]\nmode = \"code\"\n\n",
+        ] {
+            let text = format!("version = 1\n\n{mode}[server.a__b]\ncommand = \"x\"\n");
+            let found = problems(&text);
+            assert!(
+                found.iter().any(|m| m.contains("`a__b` contains `__`")),
+                "{mode:?}: {found:?}"
+            );
+        }
+        let single = "version = 1\n\n[server.a_b]\ncommand = \"x\"\n";
+        assert!(check(Path::new("callgate.toml"), single.as_bytes()).is_ok());
     }
 
     #[test]

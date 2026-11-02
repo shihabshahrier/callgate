@@ -39,8 +39,8 @@ Until EXP-004, `callgate serve` refuses to start in `hybrid` mode.
 ### Passthrough mode (EXP-003)
 
 - **Listing.** `tools/list` asks every server at once and returns their tools in config order, each named `<server>__<tool>`, with its description, schemas and annotations unchanged. A server that cannot be listed is left out of that answer and logged, so one broken server does not hide the others. A downstream tool whose name is not 1 to 128 characters of letters, digits, `_`, `-` and `.`, or repeats an earlier name of the same server, is left out.
-- **Routing.** A call's name is split at the first `__`: `repo__release__notes` is the tool `release__notes` on the server `repo`. In passthrough mode a server name therefore may not contain `__`; `callgate check` refuses it.
-- **Unknown tools.** A name with no `__`, an unknown server, or a tool the server does not list (callgate lists the server again before it decides this) is refused with `unknown_tool`. Such a name is not a call, so nothing is decided or journaled, and no server receives it.
+- **Routing.** A call's name is split at the first `__`: `repo__release__notes` is the tool `release__notes` on the server `repo`. A server name therefore may not contain `__`. `callgate check` refuses one in every mode, so that switching the mode never changes what a config means.
+- **Unknown tools.** A name with no `__`, an unknown server, or a tool the server does not list (callgate lists the server again before it decides this) is refused with `unknown_tool`, before the gate: no server receives it and nothing is decided. A call whose server cannot be listed is refused the same way, with the server's error. The attempt is still journaled, as a run whose one call is `rejected` ([data.md](data.md#what-is-recorded)), because probing for tools is an attack signal (threat model A3).
 - **Calls.** Every other call is a run of its own, with `mode: passthrough` and the client's `clientInfo.name` (#36). In order: callgate journals the run and the call, the gate decides (caller `direct`) and journals its decision, and only an allowed call is dispatched, with its permit. The tool's result goes back unchanged. A call without `arguments` is a call with `{}`.
 - **Refusals** reach the model as DX-002 errors ([errors.md](../reference/errors.md)):
   - `denied` names the rule that decided and its `reason`, and no other part of the policy;
@@ -192,6 +192,26 @@ otlp_endpoint = ""          # off unless set
 Each `[server.<name>]` also takes two connection-manager limits (CON-003):
 - `timeout`: a duration from `1s` to `30m`, default `60s`. It bounds each request to the server (starting it, a tool call, a page of `tools/list`, a health check), counted from when the request is sent. Waiting for a concurrency slot does not count.
 - `concurrency`: an integer from 1 to 256, default 8. It is the most requests in flight to that server; more wait their turn and do not fail.
+
+### Server credentials
+
+An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
+
+- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"` is per-user OAuth (CRD-004).
+- **`headers = { "<Name>" = "secret:<name>" }`** sends each header with its secret's value, for servers that take an API key in a header of their own (#17). The rules:
+  - every value is a `secret:` reference: a literal is a config error, because headers are where credentials live;
+  - names are HTTP tokens, compared without case, and each appears once;
+  - `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `MCP-Protocol-Version` and `Origin` are refused, because callgate or the MCP transport sets them, and `Authorization` is refused when `auth` is set;
+  - stdio servers take secrets through `env` instead.
+- **Cleartext:** with `auth` or `headers`, the `url` must be `https://`, or `http://` only to a loopback address (`localhost`, 127.0.0.0/8 or `::1`).
+
+```toml
+[server.search]
+url     = "https://search.example/mcp"
+headers = { "X-Api-Key" = "secret:search-x-api-key" }
+```
+
+`callgate check` applies all of these rules, and the dispatcher applies them again when it is configured.
 
 ### Included files
 
