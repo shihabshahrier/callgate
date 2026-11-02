@@ -4,7 +4,10 @@
   its user and local scopes, and `.mcp.json`) and Cursor (`~/.cursor/mcp.json` and
   `.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate with
   one `serve --stdio` entry. `--dry-run` shows the servers, secrets and files first;
-  `--client` limits it to one client; `--undo` restores the client files byte for byte.
+  `--client` limits it to one client. Only the `mcpServers` sections change, by
+  compare-and-swap, so what a client writes elsewhere in its file meanwhile is kept.
+  `--undo` puts the original servers back and leaves the rest of the file as it is now; it
+  refuses, changing nothing, when the servers changed since `init`.
   Server names keep letters, digits, `_` and `-`, with no `__` (a run of `_` becomes one).
 
 ### Security

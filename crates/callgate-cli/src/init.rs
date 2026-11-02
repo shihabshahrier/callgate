@@ -1,8 +1,10 @@
 //! `callgate init` (CON-002, #17): imports the MCP servers that Claude Code
 //! and Cursor are configured with into a new `callgate.toml`, moves the
 //! literal secrets in their configs into the secret store, and rewires each
-//! client config to one callgate entry, after a private backup that
-//! `callgate init --undo` restores byte for byte.
+//! client config to one callgate entry, after a private backup. Only the
+//! `mcpServers` sections change, by compare-and-swap, so what a client
+//! writes to the rest of its file meanwhile is kept; `callgate init --undo`
+//! puts the original sections back the same way.
 //!
 //! Client configs are untrusted input: each file is read with a size limit
 //! and parsed strictly, and every server entry is checked before anything is
@@ -13,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +26,7 @@ use callgate::secrets::{
     env_var_name,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::block_on;
 
@@ -98,6 +102,7 @@ impl Store {
 }
 
 /// Why `init` stopped; printed as `callgate init: error: …`, exit 1.
+#[derive(Debug)]
 struct Failure(String);
 
 impl<T: Into<String>> From<T> for Failure {
@@ -217,6 +222,16 @@ fn candidates(client: Client, home: &Path, project: &Path) -> Vec<(PathBuf, Vec<
 
 /// The client file at `path`, or `None` when it does not exist.
 fn read_client_file(path: &Path) -> Result<Option<(Vec<u8>, Value)>, Failure> {
+    let Some(bytes) = read_bytes(path)? else {
+        return Ok(None);
+    };
+    let json = parse_json(path, &bytes)?;
+    Ok(Some((bytes, json)))
+}
+
+/// The regular file at `path`, at most [`MAX_CLIENT_FILE`] bytes, or `None`
+/// when it does not exist.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
     let shown = path.display();
     let file = match File::open(path) {
         Ok(file) => file,
@@ -236,15 +251,20 @@ fn read_client_file(path: &Path) -> Result<Option<(Vec<u8>, Value)>, Failure> {
     if bytes.len() as u64 > MAX_CLIENT_FILE {
         return Err(format!("{shown} is larger than 64 MiB").into());
     }
-    // The parser's message names a line and column, never a value.
-    let json = serde_json::from_slice(&bytes).map_err(|error| {
-        format!(
-            "{shown} is not valid JSON (line {}, column {})",
+    Ok(Some(bytes))
+}
+
+/// `bytes`, the file at `path`, as JSON. The parser's message names a line
+/// and column, never a value.
+fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value, Failure> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        Failure(format!(
+            "{} is not valid JSON (line {}, column {})",
+            path.display(),
             error.line(),
             error.column()
-        )
-    })?;
-    Ok(Some((bytes, json)))
+        ))
+    })
 }
 
 /// The object at `keys` inside `json`.
@@ -667,7 +687,7 @@ fn import(options: &Options) -> Result<(), Failure> {
     let project = std::env::current_dir()
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
     let Clients {
-        mut files,
+        files,
         servers,
         looked_at,
     } = read_clients(options, &home, &project)?;
@@ -750,7 +770,7 @@ fn import(options: &Options) -> Result<(), Failure> {
             secret_names(&secrets)
         );
     }
-    rewire(&mut files)
+    rewire(&files)
 }
 
 impl Server {
@@ -1037,46 +1057,72 @@ fn toml_string(value: &str) -> String {
 
 // --- rewiring, backups and undo ------------------------------------------------------
 
-/// One file `init` changed: where its backup is and the mode it had.
+/// How often an edit of a client file is tried when the file changed between
+/// reading it and replacing it (another program writes it meanwhile).
+const ATTEMPTS: usize = 5;
+
+/// One `mcpServers` section of a client file: its path of object keys, and
+/// the hash of the value `init` wrote there.
+struct Section {
+    keys: Vec<String>,
+    written: String,
+}
+
+/// One file `init` changed: where its backup is, and its sections.
 struct Changed {
     file: PathBuf,
     backup: PathBuf,
-    mode: u32,
+    sections: Vec<Section>,
 }
 
 /// Backs up every client file, records the backups for `--undo`, then points
-/// each imported `mcpServers` object at callgate.
-fn rewire(files: &mut [ClientFile]) -> Result<(), Failure> {
+/// each imported `mcpServers` section at callgate.
+fn rewire(files: &[ClientFile]) -> Result<(), Failure> {
+    rewire_with(files, &mut || {})
+}
+
+/// [`rewire`], running `between` after each edit is computed and before the
+/// file is compared and replaced: where another program's write would land.
+fn rewire_with(files: &[ClientFile], between: &mut dyn FnMut()) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot find this callgate binary: {error}"))?;
+    let entry = json!({
+        "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
+    });
+    let written = section_hash(&entry);
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
-    for file in files.iter() {
+    for file in files {
         let backup = backup_path(&file.path, &stamp);
         write_new(&backup, &file.bytes, Some(0o600))
             .map_err(|error| format!("cannot write the backup {}: {error}", backup.display()))?;
         changed.push(Changed {
             file: file.path.clone(),
             backup,
-            mode: mode_of(&file.path),
+            sections: file
+                .places
+                .iter()
+                .map(|(keys, _)| Section {
+                    keys: keys.clone(),
+                    written: written.clone(),
+                })
+                .collect(),
         });
     }
     save_undo(&changed)?;
-    for file in files.iter_mut() {
-        let entry = json!({
-            "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
-        });
-        for (keys, _) in &file.places {
-            set_at(&mut file.json, keys, entry.clone());
-        }
-        let mut bytes = serde_json::to_vec_pretty(&file.json).map_err(|error| error.to_string())?;
-        bytes.push(b'\n');
-        let target = fs::canonicalize(&file.path).unwrap_or_else(|_| file.path.clone());
-        replace(&target, &bytes, mode_of(&file.path)).map_err(|error| {
-            format!(
-                "cannot rewrite {}: {error}; `callgate init --undo` restores every file changed so far",
-                file.path.display()
-            )
+    for file in files {
+        // The sections must still hold what was imported; anything else in
+        // the file may have changed, and is kept.
+        let imported: Vec<(Vec<String>, String)> = file
+            .places
+            .iter()
+            .filter_map(|(keys, _)| Some((keys.clone(), section_hash(value_at(&file.json, keys)?))))
+            .collect();
+        rewire_file(&file.path, &imported, &entry, between).map_err(|failure| {
+            Failure(format!(
+                "{}; `callgate init --undo` restores every file changed so far",
+                failure.0
+            ))
         })?;
     }
     for change in &changed {
@@ -1088,18 +1134,323 @@ fn rewire(files: &mut [ClientFile]) -> Result<(), Failure> {
     }
     println!(
         "Each backup is the original file, with any literal tokens or secrets it held, so it is \
-         readable only by you (mode 600). `callgate init --undo` restores the files and deletes \
-         the backups; delete them yourself once you no longer need them."
+         readable only by you (mode 600). `callgate init --undo` puts the original servers back \
+         and deletes the backups; delete them yourself once you no longer need them."
     );
     Ok(())
 }
 
-fn set_at(json: &mut Value, keys: &[String], value: Value) {
-    let mut target = json;
-    for key in keys {
-        target = &mut target[key.as_str()];
+/// Points the sections of the file at `path` at `entry`, if they still hold
+/// the `imported` values (by hash).
+fn rewire_file(
+    path: &Path,
+    imported: &[(Vec<String>, String)],
+    entry: &Value,
+    between: &mut dyn FnMut(),
+) -> Result<(), Failure> {
+    let shown = path.display();
+    swap(
+        path,
+        |bytes| {
+            edit_sections(path, bytes, imported, |_, text, span| {
+                Ok(render_section(text, span, entry))
+            })
+            .map_err(|error| match error {
+                Edit::Changed => Failure(format!(
+                    "the servers in {shown} changed while callgate init ran, so it was not \
+                     rewired; run `callgate init --undo`, then `callgate init` again"
+                )),
+                Edit::Failed(failure) => failure,
+            })
+        },
+        between,
+    )
+}
+
+/// Replaces the file at `path` (a symlink's target) with `edit` applied to
+/// its content, if it is unchanged, byte for byte, just before the
+/// replacement; otherwise `edit` runs again on the fresh content,
+/// [`ATTEMPTS`] times in all. `between` runs after each edit (a test hook).
+fn swap(
+    path: &Path,
+    mut edit: impl FnMut(&[u8]) -> Result<Vec<u8>, Failure>,
+    between: &mut dyn FnMut(),
+) -> Result<(), Failure> {
+    let shown = path.display();
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    for _ in 0..ATTEMPTS {
+        let read = read_bytes(&target)?.ok_or_else(|| format!("{shown} no longer exists"))?;
+        let edited = edit(&read)?;
+        between();
+        let now = read_bytes(&target)?.ok_or_else(|| format!("{shown} no longer exists"))?;
+        if now != read {
+            continue;
+        }
+        return replace(&target, &edited, mode_of(&target))
+            .map_err(|error| format!("cannot rewrite {shown}: {error}").into());
     }
-    *target = value;
+    Err(format!(
+        "{shown} kept changing while callgate wrote it ({ATTEMPTS} tries), so it was left as it \
+         is; try again"
+    )
+    .into())
+}
+
+/// Why [`edit_sections`] did not edit.
+enum Edit {
+    /// A section no longer has the expected value.
+    Changed,
+    Failed(Failure),
+}
+
+impl From<Failure> for Edit {
+    fn from(failure: Failure) -> Self {
+        Edit::Failed(failure)
+    }
+}
+
+/// `bytes` (the client file at `path`) with the value of each section in
+/// `expected` replaced by `with(index, text, span)`, if each still has its
+/// expected hash. Every byte outside those values stays as it is.
+fn edit_sections(
+    path: &Path,
+    bytes: &[u8],
+    expected: &[(Vec<String>, String)],
+    with: impl Fn(usize, &str, &Range<usize>) -> Result<String, Failure>,
+) -> Result<Vec<u8>, Edit> {
+    let shown = path.display();
+    let json = parse_json(path, bytes)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| Failure(format!("{shown} is not UTF-8")))?;
+    let mut edits = Vec::new();
+    for (index, (keys, hash)) in expected.iter().enumerate() {
+        if value_at(&json, keys).map(section_hash).as_ref() != Some(hash) {
+            return Err(Edit::Changed);
+        }
+        let span = value_span(text, keys)
+            .ok_or_else(|| Failure(format!("cannot find `{}` in {shown}", keys.join("."))))?;
+        let new = with(index, text, &span)?;
+        edits.push((span, new));
+    }
+    Ok(splice(text, edits).into_bytes())
+}
+
+/// `text` with each range replaced; the ranges do not overlap.
+fn splice(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = text.to_owned();
+    for (range, new) in edits {
+        out.replace_range(range, &new);
+    }
+    out
+}
+
+/// `value` as JSON to put at `span` of `text`: on one line where the old
+/// value was on one line, otherwise pretty-printed with the old value's
+/// indentation, so the file keeps its layout.
+fn render_section(text: &str, span: &Range<usize>, value: &Value) -> String {
+    let old = &text[span.clone()];
+    if !old.contains('\n') {
+        return value.to_string();
+    }
+    let leading = |line: &str| -> String {
+        line.chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect()
+    };
+    let line_start = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
+    let indent = leading(&text[line_start..span.start]);
+    let unit = old
+        .lines()
+        .nth(1)
+        .map(leading)
+        .and_then(|inner| inner.strip_prefix(indent.as_str()).map(str::to_owned))
+        .filter(|unit| !unit.is_empty())
+        .unwrap_or_else(|| "  ".to_owned());
+    let pretty = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let lines: Vec<String> = pretty
+        .lines()
+        .enumerate()
+        .map(|(n, line)| {
+            // serde_json indents by two spaces per level, and a line never
+            // starts inside a string.
+            let rest = line.trim_start_matches(' ');
+            let depth = (line.len() - rest.len()) / 2;
+            let outer = if n == 0 { "" } else { indent.as_str() };
+            format!("{outer}{}{rest}", unit.repeat(depth))
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// The value at `keys` inside `json`.
+fn value_at<'a>(json: &'a Value, keys: &[String]) -> Option<&'a Value> {
+    keys.iter().try_fold(json, |value, key| value.get(key))
+}
+
+/// Lowercase hex SHA-256 of `value` as compact JSON with object keys sorted,
+/// so a client that writes the same servers in another layout or key order
+/// gives the same hash.
+fn section_hash(value: &Value) -> String {
+    fn canonical(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                out.push('{');
+                for (n, (key, item)) in entries.into_iter().enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    canonical(item, out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (n, item) in items.iter().enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut text = String::new();
+    canonical(value, &mut text);
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The byte range of the value at `keys` (object keys from the top) in
+/// `text`, which is valid JSON. Of keys that repeat, the last counts, as it
+/// does for the parser.
+fn value_span(text: &str, keys: &[String]) -> Option<Range<usize>> {
+    Scanner { text, at: 0 }.find(keys)
+}
+
+/// Walks valid JSON text without building values.
+struct Scanner<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl Scanner<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn whitespace(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Skips the string that starts here.
+    fn string(&mut self) -> Option<()> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.at += 1;
+        loop {
+            match self.peek()? {
+                b'\\' => self.at += 2,
+                b'"' => {
+                    self.at += 1;
+                    return Some(());
+                }
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    /// Skips the value that starts here, after whitespace, and returns its
+    /// range.
+    fn value(&mut self) -> Option<Range<usize>> {
+        self.whitespace();
+        let start = self.at;
+        match self.peek()? {
+            b'"' => self.string()?,
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                loop {
+                    match self.peek()? {
+                        b'"' => {
+                            self.string()?;
+                            continue;
+                        }
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.checked_sub(1)?;
+                            if depth == 0 {
+                                self.at += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.at += 1;
+                }
+            }
+            _ => {
+                while !matches!(
+                    self.peek(),
+                    None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                ) {
+                    self.at += 1;
+                }
+            }
+        }
+        Some(start..self.at)
+    }
+
+    /// The range of the value at `keys`, from here.
+    fn find(&mut self, keys: &[String]) -> Option<Range<usize>> {
+        let Some((first, rest)) = keys.split_first() else {
+            return self.value();
+        };
+        self.whitespace();
+        if self.peek()? != b'{' {
+            return None;
+        }
+        self.at += 1;
+        let mut found = None;
+        loop {
+            self.whitespace();
+            match self.peek()? {
+                b'}' => return found,
+                b',' => {
+                    self.at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let key_start = self.at;
+            self.string()?;
+            let key: String = serde_json::from_str(&self.text[key_start..self.at]).ok()?;
+            self.whitespace();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.at += 1;
+            if key == *first {
+                found = Scanner {
+                    text: self.text,
+                    at: self.at,
+                }
+                .find(rest);
+            }
+            self.value()?;
+        }
+    }
 }
 
 fn backup_path(file: &Path, stamp: &str) -> PathBuf {
@@ -1212,11 +1563,15 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
             json!({
                 "file": change.file.display().to_string(),
                 "backup": change.backup.display().to_string(),
-                "mode": change.mode,
+                "sections": change
+                    .sections
+                    .iter()
+                    .map(|section| json!({"keys": section.keys, "written": section.written}))
+                    .collect::<Vec<_>>(),
             })
         })
         .collect();
-    let mut bytes = serde_json::to_vec_pretty(&json!({"version": 1, "files": files}))
+    let mut bytes = serde_json::to_vec_pretty(&json!({"version": 2, "files": files}))
         .map_err(|e| e.to_string())?;
     bytes.push(b'\n');
     let dir = record.parent().unwrap_or(Path::new("."));
@@ -1225,9 +1580,18 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
         .map_err(|error| format!("cannot write {}: {error}", record.display()).into())
 }
 
-/// `callgate init --undo`: restores each file the last import changed from
-/// its backup, then deletes the backups and the record. `callgate.toml` stays.
+/// `callgate init --undo`: puts the original servers back into each file
+/// the last import changed, from its backup, and leaves the rest of the file
+/// as it is now. It first checks that every section still holds what `init`
+/// wrote; if one does not (the user or another tool changed the servers),
+/// it changes nothing. Each backup is deleted once its file is restored.
+/// `callgate.toml` stays.
 fn undo() -> Result<(), Failure> {
+    undo_with(&mut || {})
+}
+
+/// [`undo`], with [`swap`]'s test hook.
+fn undo_with(between: &mut dyn FnMut()) -> Result<(), Failure> {
     let record = undo_record().ok_or("no user data directory is known")?;
     let text = match fs::read(&record) {
         Ok(bytes) if bytes.len() <= 1024 * 1024 => bytes,
@@ -1241,39 +1605,138 @@ fn undo() -> Result<(), Failure> {
     };
     let changed = parse_undo(&text)
         .ok_or_else(|| format!("{} is not a record `callgate init` wrote", record.display()))?;
-    let mut failed = Vec::new();
+
+    // Check every file before changing any.
+    let mut plans = Vec::new();
+    let mut refused = Vec::new();
     for change in &changed {
-        let restored = fs::read(&change.backup).and_then(|bytes| {
-            let target = fs::canonicalize(&change.file).unwrap_or_else(|_| change.file.clone());
-            replace(&target, &bytes, change.mode)
-        });
-        match restored {
-            Ok(()) => {
-                let _ = fs::remove_file(&change.backup);
-                println!(
-                    "restored: {} (from {})",
-                    change.file.display(),
-                    change.backup.display()
-                );
-            }
-            Err(error) => failed.push(format!(
-                "{} from {}: {error}",
+        match plan_undo(change)? {
+            Some(plan) => plans.push((change, plan)),
+            None => refused.push(format!(
+                "{} (its original is in {})",
                 change.file.display(),
                 change.backup.display()
             )),
         }
     }
+    if !refused.is_empty() {
+        return Err(format!(
+            "the servers in {} changed since callgate init (by you or another tool), so \
+             nothing was restored; copy the servers you want from the backup by hand",
+            refused.join(", ")
+        )
+        .into());
+    }
+
+    let mut failed = Vec::new();
+    for (change, plan) in plans {
+        let restored = match plan {
+            Undo::AlreadyOriginal => Ok(()),
+            Undo::Restore(originals) => restore(change, &originals, between),
+        };
+        match restored {
+            Ok(()) => {
+                let _ = fs::remove_file(&change.backup);
+                println!(
+                    "restored: {} (the servers from {})",
+                    change.file.display(),
+                    change.backup.display()
+                );
+            }
+            Err(failure) => failed.push(failure.0),
+        }
+    }
     if !failed.is_empty() {
-        return Err(format!("could not restore {}", failed.join("; ")).into());
+        return Err(format!("could not restore everything: {}", failed.join("; ")).into());
     }
     let _ = fs::remove_file(&record);
-    println!("callgate.toml is left as it is.");
+    println!("Everything else in those files is left as it is now, and so is callgate.toml.");
     Ok(())
+}
+
+/// Puts `originals`, the exact text of each original section, back into
+/// `change`'s file, if its sections still hold what `init` wrote.
+fn restore(
+    change: &Changed,
+    originals: &[String],
+    between: &mut dyn FnMut(),
+) -> Result<(), Failure> {
+    let expected: Vec<(Vec<String>, String)> = change
+        .sections
+        .iter()
+        .map(|section| (section.keys.clone(), section.written.clone()))
+        .collect();
+    swap(
+        &change.file,
+        |bytes| {
+            edit_sections(&change.file, bytes, &expected, |index, _, _| {
+                Ok(originals[index].clone())
+            })
+            .map_err(|error| match error {
+                Edit::Changed => Failure(format!(
+                    "the servers in {} changed while callgate init --undo ran, so it was not \
+                     restored; its original is in {}",
+                    change.file.display(),
+                    change.backup.display()
+                )),
+                Edit::Failed(failure) => failure,
+            })
+        },
+        between,
+    )
+}
+
+/// What `--undo` does to one file.
+enum Undo {
+    /// The sections already hold the original servers: `init` stopped before
+    /// it rewrote this file.
+    AlreadyOriginal,
+    /// The sections hold what `init` wrote; put back each original value, as
+    /// its exact text from the backup, in the order of the sections.
+    Restore(Vec<String>),
+}
+
+/// What `--undo` would do to `change`'s file, or `None` when its servers
+/// changed since `init` and it must not be touched.
+fn plan_undo(change: &Changed) -> Result<Option<Undo>, Failure> {
+    let backup = read_bytes(&change.backup)?
+        .ok_or_else(|| format!("the backup {} is missing", change.backup.display()))?;
+    let backup_json = parse_json(&change.backup, &backup)?;
+    let backup_text = std::str::from_utf8(&backup)
+        .map_err(|_| format!("{} is not UTF-8", change.backup.display()))?;
+    let target = fs::canonicalize(&change.file).unwrap_or_else(|_| change.file.clone());
+    let Some(current) = read_bytes(&target)? else {
+        return Ok(None);
+    };
+    let current = parse_json(&change.file, &current)?;
+    let mut originals = Vec::new();
+    let (mut written, mut original) = (true, true);
+    for section in &change.sections {
+        let now = value_at(&current, &section.keys).map(section_hash);
+        let before = value_at(&backup_json, &section.keys).map(section_hash);
+        written &= now.as_ref() == Some(&section.written);
+        original &= now.is_some() && now == before;
+        let span = value_span(backup_text, &section.keys).ok_or_else(|| {
+            format!(
+                "cannot find `{}` in the backup {}",
+                section.keys.join("."),
+                change.backup.display()
+            )
+        })?;
+        originals.push(backup_text[span].to_owned());
+    }
+    Ok(if written {
+        Some(Undo::Restore(originals))
+    } else if original {
+        Some(Undo::AlreadyOriginal)
+    } else {
+        None
+    })
 }
 
 fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
     let record: Value = serde_json::from_slice(bytes).ok()?;
-    if record.get("version")? != &json!(1) {
+    if record.get("version")? != &json!(2) {
         return None;
     }
     record
@@ -1281,10 +1744,26 @@ fn parse_undo(bytes: &[u8]) -> Option<Vec<Changed>> {
         .as_array()?
         .iter()
         .map(|entry| {
+            let sections = entry
+                .get("sections")?
+                .as_array()?
+                .iter()
+                .map(|section| {
+                    Some(Section {
+                        keys: section
+                            .get("keys")?
+                            .as_array()?
+                            .iter()
+                            .map(|key| key.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()?,
+                        written: section.get("written")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
             Some(Changed {
                 file: PathBuf::from(entry.get("file")?.as_str()?),
                 backup: PathBuf::from(entry.get("backup")?.as_str()?),
-                mode: u32::try_from(entry.get("mode")?.as_u64()?).ok()? & 0o7777,
+                sections,
             })
         })
         .collect()
@@ -1425,13 +1904,242 @@ mod tests {
         assert!(matches!(&env[1].1, Setting::Secret { name, .. } if name.as_str() == "s-token"));
     }
 
+    fn keys(path: &[&str]) -> Vec<String> {
+        path.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    /// A client file in a fresh directory, and its sections' paths.
+    fn client(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(".claude.json");
+        fs::write(&path, text).expect("write");
+        (dir, path)
+    }
+
+    const CLIENT: &str = r#"{
+    "numStartups": 3,
+    "mcpServers": {
+        "notes": {"command": "notes-mcp", "env": {"TOKEN": "tok3n-value"}}
+    },
+    "projects": {
+        "/p": {"allowedTools": [], "mcpServers": {"db": {"command": "db-mcp"}}}
+    },
+    "zeta": "last"
+}
+"#;
+
+    fn entry() -> Value {
+        json!({"callgate": {"command": "/bin/callgate", "args": ["serve", "--stdio"]}})
+    }
+
+    fn sections_of(text: &str) -> Vec<(Vec<String>, String)> {
+        let json: Value = serde_json::from_str(text).expect("json");
+        [
+            keys(&["mcpServers"]),
+            keys(&["projects", "/p", "mcpServers"]),
+        ]
+        .into_iter()
+        .map(|path| {
+            let hash = section_hash(value_at(&json, &path).expect("section"));
+            (path, hash)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn con_002_the_scanner_finds_a_value_by_its_keys() {
+        let text = r#" { "a" : {"x\"}": "}{", "b": [1, {"c": 2}]}, "a": {"b": true} } "#;
+        // The last of a repeated key counts, as for the parser.
+        let span = value_span(text, &keys(&["a", "b"])).expect("found");
+        assert_eq!(&text[span], "true");
+        let span = value_span(text, &keys(&["a"])).expect("found");
+        assert_eq!(&text[span], r#"{"b": true}"#);
+        assert_eq!(value_span(text, &keys(&["a", "b", "c"])), None);
+        assert_eq!(value_span(text, &keys(&["missing"])), None);
+        let escaped = r#"{"mcpServers": 1}"#;
+        let span = value_span(escaped, &keys(&["mcpServers"])).expect("escaped key");
+        assert_eq!(&escaped[span], "1");
+    }
+
+    /// Only the sections change; every other byte, the key order and the
+    /// layout stay, and the new section is indented like the old one.
+    #[test]
+    fn con_002_a_rewrite_changes_only_the_server_sections() {
+        let path = Path::new("/c.json");
+        let edited = edit_sections(
+            path,
+            CLIENT.as_bytes(),
+            &sections_of(CLIENT),
+            |_, text, span| Ok(render_section(text, span, &entry())),
+        )
+        .ok()
+        .expect("edited");
+        let edited = String::from_utf8(edited).expect("UTF-8");
+        let expected = r#"{
+    "numStartups": 3,
+    "mcpServers": {
+        "callgate": {
+            "args": [
+                "serve",
+                "--stdio"
+            ],
+            "command": "/bin/callgate"
+        }
+    },
+    "projects": {
+        "/p": {"allowedTools": [], "mcpServers": {"callgate":{"args":["serve","--stdio"],"command":"/bin/callgate"}}}
+    },
+    "zeta": "last"
+}
+"#;
+        assert_eq!(edited, expected);
+        let json: Value = serde_json::from_str(&edited).expect("still JSON");
+        assert_eq!(json["mcpServers"], entry());
+        assert_eq!(json["numStartups"], 3);
+    }
+
+    /// The other program writes between the edit and the replacement: the
+    /// edit is redone on its content, so its change is kept.
+    #[test]
+    fn con_002_a_concurrent_write_elsewhere_in_the_file_is_kept() {
+        let (_dir, path) = client(CLIENT);
+        let imported = sections_of(CLIENT);
+        let mut writes = 0;
+        let mut client_writes = || {
+            if writes == 0 {
+                let text = fs::read_to_string(&path).expect("read");
+                fs::write(
+                    &path,
+                    text.replace("\"numStartups\": 3", "\"numStartups\": 4"),
+                )
+                .expect("write");
+            }
+            writes += 1;
+        };
+
+        rewire_file(&path, &imported, &entry(), &mut client_writes).expect("rewired");
+
+        assert_eq!(writes, 2, "the edit ran again on the fresh content");
+        let json: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        assert_eq!(json["numStartups"], 4, "the client's write was lost");
+        assert_eq!(json["mcpServers"], entry());
+        assert_eq!(json["projects"]["/p"]["mcpServers"], entry());
+    }
+
+    /// The other program changes the servers themselves: the import no
+    /// longer matches, so the file is left as that program wrote it.
+    #[test]
+    fn con_002_a_concurrent_change_to_the_servers_stops_the_rewrite() {
+        let (_dir, path) = client(CLIENT);
+        let imported = sections_of(CLIENT);
+        let changed = CLIENT.replace("db-mcp", "db-mcp-2");
+        let mut client_writes = || fs::write(&path, &changed).expect("write");
+
+        let failure = rewire_file(&path, &imported, &entry(), &mut client_writes)
+            .expect_err("the servers changed");
+
+        assert!(
+            failure.0.contains("changed while callgate init ran"),
+            "{}",
+            failure.0
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), changed);
+    }
+
+    #[test]
+    fn con_002_a_file_that_keeps_changing_is_left_alone() {
+        let (_dir, path) = client(CLIENT);
+        let imported = sections_of(CLIENT);
+        let mut n = 0;
+        let mut client_writes = || {
+            n += 1;
+            let text = CLIENT.replace("\"zeta\": \"last\"", &format!("\"zeta\": \"{n}\""));
+            fs::write(&path, text).expect("write");
+        };
+
+        let failure =
+            rewire_file(&path, &imported, &entry(), &mut client_writes).expect_err("never settles");
+
+        assert_eq!(n, ATTEMPTS);
+        assert!(failure.0.contains("kept changing"), "{}", failure.0);
+        let json: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        assert_ne!(json["mcpServers"], entry(), "it was rewired anyway");
+    }
+
+    /// `init`, then the client writes elsewhere in the file: undo puts the
+    /// original servers back, byte for byte, and keeps the client's write.
+    #[test]
+    fn con_002_undo_restores_the_servers_and_keeps_later_changes() {
+        let (dir, path) = client(CLIENT);
+        let backup = dir.path().join("backup.json");
+        fs::write(&backup, CLIENT).expect("backup");
+        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        let later = fs::read_to_string(&path)
+            .expect("read")
+            .replace("\"numStartups\": 3", "\"numStartups\": 9");
+        fs::write(&path, &later).expect("the client writes");
+        let change = Changed {
+            file: path.clone(),
+            backup,
+            sections: sections_of(CLIENT)
+                .into_iter()
+                .map(|(keys, _)| Section {
+                    keys,
+                    written: section_hash(&entry()),
+                })
+                .collect(),
+        };
+
+        let Some(Undo::Restore(originals)) = plan_undo(&change).expect("plan") else {
+            panic!("the sections hold what init wrote");
+        };
+        restore(&change, &originals, &mut || {}).expect("restored");
+
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            CLIENT.replace("\"numStartups\": 3", "\"numStartups\": 9")
+        );
+    }
+
+    #[test]
+    fn con_002_undo_refuses_when_the_servers_changed_since_init() {
+        let (dir, path) = client(CLIENT);
+        let backup = dir.path().join("backup.json");
+        fs::write(&backup, CLIENT).expect("backup");
+        rewire_file(&path, &sections_of(CLIENT), &entry(), &mut || {}).expect("rewired");
+        let edited =
+            fs::read_to_string(&path)
+                .expect("read")
+                .replacen("\"callgate\"", "\"mine\"", 1);
+        fs::write(&path, &edited).expect("the user edits the servers");
+        let change = Changed {
+            file: path.clone(),
+            backup,
+            sections: sections_of(CLIENT)
+                .into_iter()
+                .map(|(keys, _)| Section {
+                    keys,
+                    written: section_hash(&entry()),
+                })
+                .collect(),
+        };
+
+        assert!(plan_undo(&change).expect("plan").is_none());
+        assert_eq!(fs::read_to_string(&path).expect("read"), edited);
+    }
+
     #[test]
     fn con_002_the_undo_record_round_trips() {
-        let text = br#"{"version": 1, "files": [{"file": "/a", "backup": "/a.bak", "mode": 420}]}"#;
+        let text = br#"{"version": 2, "files": [{"file": "/a", "backup": "/a.bak",
+            "sections": [{"keys": ["projects", "/p", "mcpServers"], "written": "ab12"}]}]}"#;
         let changed = parse_undo(text).expect("valid");
         assert_eq!(changed[0].file, PathBuf::from("/a"));
-        assert_eq!(changed[0].mode, 0o644);
-        assert!(parse_undo(br#"{"version": 2, "files": []}"#).is_none());
+        assert_eq!(
+            changed[0].sections[0].keys,
+            ["projects", "/p", "mcpServers"]
+        );
+        assert_eq!(changed[0].sections[0].written, "ab12");
+        assert!(parse_undo(br#"{"version": 1, "files": []}"#).is_none());
         assert!(parse_undo(b"not json").is_none());
     }
 }

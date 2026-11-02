@@ -27,6 +27,8 @@ rpassword.workspace = true
 zeroize.workspace = true
 # `secrets list --json`.
 serde_json.workspace = true
+# `init --undo` checks the servers it wrote by their hash.
+sha2.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }

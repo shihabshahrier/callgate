@@ -28,10 +28,16 @@ token in its Authorization header, becomes a secret named <server>-<key> in the
 client file changes, it is copied to <file>.callgate-<time>.bak, readable only
 by you because it holds the original's tokens.
 
+Only the mcpServers sections of a client file change, so what the client writes
+elsewhere in it meanwhile is kept. --undo puts the original servers back from the
+backups and leaves the rest of each file as it is now; if the servers changed
+since init, it changes nothing and names the backup.
+
 Exit status:
   0  imported (with --dry-run: nothing changed; with --undo: restored)
   1  nothing to import, the config exists, a secret is missing from the env or
-     file store, or a file could not be changed (and nothing else was)
+     file store, a file could not be changed (and nothing else was), or (with
+     --undo) the servers changed since init
   2  usage error";
 
 const CHECK_EXIT_STATUS: &str = "\
@@ -98,7 +104,7 @@ fn cli() -> Command {
                         .long("undo")
                         .action(ArgAction::SetTrue)
                         .conflicts_with_all(["dry-run", "client", "secrets", "config"])
-                        .help("Restore the client files the last init changed, from their backups"),
+                        .help("Put back the servers the last init replaced, from its backups"),
                 )
                 .arg(
                     Arg::new("client")
