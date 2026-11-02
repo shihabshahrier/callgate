@@ -1037,6 +1037,7 @@ impl Checker {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
         };
+        self.script_names(servers);
         for (name, server) in servers.iter() {
             let ctx = format!("[server.{}]", name.get_ref());
             if !is_name(name.get_ref()) {
@@ -1323,6 +1324,37 @@ impl Checker {
             for key in EXECUTE_LIMITS_KEYS {
                 if let Some(v) = limits.get(*key) {
                     self.count(v, &format!("`{key}` in [execute.limits]"), 1);
+                }
+            }
+        }
+    }
+
+    /// Scripts name each server by its Python identifier (interface.md,
+    /// "Naming"), so two servers with the same identifier (`a-b` and `a_b`)
+    /// are refused in every mode, as `__` is: one could not be called. The
+    /// later one, in file order, is reported, naming both.
+    fn script_names(&mut self, servers: &DeTable<'_>) {
+        let mut names: Vec<_> = servers
+            .iter()
+            .map(|(name, _)| name)
+            .filter(|name| is_name(name.get_ref()))
+            .collect();
+        names.sort_by_key(|name| name.span().start);
+        let mut seen: HashMap<String, String> = HashMap::new();
+        for name in names {
+            let identifier = callgate_proto::python::identifier(name.get_ref());
+            match seen.get(&identifier) {
+                Some(first) => self.error(
+                    Some(name.span()),
+                    format!(
+                        "servers `{first}` and `{}` are both `{identifier}` in scripts, so one \
+                         of them could not be called",
+                        name.get_ref()
+                    ),
+                    Some("rename one of them".into()),
+                ),
+                None => {
+                    seen.insert(identifier, name.get_ref().to_string());
                 }
             }
         }
