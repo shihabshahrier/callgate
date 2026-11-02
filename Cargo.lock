@@ -440,6 +440,7 @@ dependencies = [
  "callgate-policy",
  "callgate-secrets",
  "callgate-testkit",
+ "http",
  "rmcp",
  "rstest",
  "serde_json",

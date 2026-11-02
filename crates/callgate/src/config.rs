@@ -821,7 +821,16 @@ impl Checker {
                 self.env(env, &ctx);
             }
             if let Some(auth) = table.get("auth") {
-                self.auth(auth, &ctx);
+                if command.is_some() {
+                    // The dispatcher refuses it too (#31: what passes check connects).
+                    self.error(
+                        Some(auth.span()),
+                        format!("`auth` in {ctx} applies to HTTP servers"),
+                        Some("give a stdio server its secrets through `env`".into()),
+                    );
+                } else {
+                    self.auth(auth, &ctx);
+                }
             }
             if let Some(headers) = table.get("headers") {
                 if command.is_some() {

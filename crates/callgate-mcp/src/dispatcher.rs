@@ -289,8 +289,16 @@ async fn connect(
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
-        Transport::Http { url, auth } => {
+        Transport::Http { url, auth, headers } => {
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            for (header, reference) in headers {
+                let reference = reference.strip_prefix(SECRET_PREFIX).unwrap_or(reference);
+                let value = resolve(name, reference, secrets).await?;
+                transport_config.custom_headers.insert(
+                    header_name(name, header)?,
+                    header_value(name, header, reference, &value)?,
+                );
+            }
             if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
                 let token = resolve(name, reference, secrets).await?;
                 // reqwest drops `Authorization` when a redirect goes to another
@@ -350,7 +358,7 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         ));
     }
     if let Some(setting) = config.misplaced_setting {
-        let applies = if setting == "auth" {
+        let applies = if matches!(setting, "auth" | "headers") {
             "HTTP servers, and this is a stdio server (give it the secret through `env`)"
         } else {
             "stdio servers, and this is an HTTP server"
@@ -365,7 +373,8 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
             .iter()
             .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
             .collect::<Vec<_>>(),
-        Transport::Http { url, auth } => {
+        Transport::Http { url, auth, headers } => {
+            check_headers(name, headers, auth.is_some())?;
             if let Some(auth) = auth
                 && !auth.starts_with(SECRET_PREFIX)
             {
@@ -382,7 +391,15 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
                      loopback address",
                 ));
             }
+            if !headers.is_empty() && cleartext_to_another_host(url) {
+                return Err(invalid_config(
+                    name,
+                    "`headers` sends secrets; use `https://`, or `http://` only to a loopback \
+                     address",
+                ));
+            }
             auth.iter()
+                .chain(headers.iter().map(|(_, reference)| reference))
                 .filter_map(|a| a.strip_prefix(SECRET_PREFIX))
                 .collect()
         }
@@ -409,6 +426,97 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         }
         _ => Ok(()),
     }
+}
+
+/// Headers that callgate or the MCP transport sets itself (#17), in lower case.
+const RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "origin",
+];
+
+/// An HTTP server's `headers` (#17): HTTP-token names, compared without
+/// case and given once; none that callgate or the transport sets; no
+/// `Authorization` next to `auth`; each value a `secret:` reference. No
+/// message repeats a value.
+fn check_headers(
+    server: &str,
+    headers: &[(String, String)],
+    has_auth: bool,
+) -> Result<(), DispatchError> {
+    let mut seen = Vec::new();
+    for (header, reference) in headers {
+        let lower = header.to_ascii_lowercase();
+        if !is_http_token(header) {
+            return Err(invalid_config(
+                server,
+                format!("{header:?} is not an HTTP header name"),
+            ));
+        }
+        if RESERVED_HEADERS.contains(&lower.as_str()) {
+            return Err(invalid_config(
+                server,
+                format!("`headers` cannot set `{header}`: callgate or the MCP transport sets it"),
+            ));
+        }
+        if lower == "authorization" && has_auth {
+            return Err(invalid_config(
+                server,
+                format!("`headers` sets `{header}`, which `auth` already sets"),
+            ));
+        }
+        if seen.contains(&lower) {
+            return Err(invalid_config(
+                server,
+                format!("`headers` sets `{lower}` twice (header names are compared without case)"),
+            ));
+        }
+        if !reference.starts_with(SECRET_PREFIX) {
+            return Err(invalid_config(
+                server,
+                format!("the header `{header}` takes `secret:<name>` (its value is a secret)"),
+            ));
+        }
+        seen.push(lower);
+    }
+    Ok(())
+}
+
+/// An HTTP header name: a non-empty token (RFC 9110, section 5.6.2).
+fn is_http_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+}
+
+fn header_name(server: &str, header: &str) -> Result<http::HeaderName, DispatchError> {
+    http::HeaderName::from_bytes(header.as_bytes())
+        .map_err(|_| invalid_config(server, format!("{header:?} is not an HTTP header name")))
+}
+
+/// The resolved secret as a header value, marked sensitive so it is never
+/// shown in logs or `Debug`.
+fn header_value(
+    server: &str,
+    header: &str,
+    reference: &str,
+    value: &SecretString,
+) -> Result<http::HeaderValue, DispatchError> {
+    let mut value = http::HeaderValue::from_str(value.expose_secret()).map_err(|_| {
+        invalid_config(
+            server,
+            format!(
+                "the value of `secret:{reference}` cannot be sent as the header `{header}`: it \
+                 holds a character HTTP headers do not allow, such as a line break"
+            ),
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
 
 /// Whether `url` is `http://` to a host other than `localhost`, 127.0.0.0/8
