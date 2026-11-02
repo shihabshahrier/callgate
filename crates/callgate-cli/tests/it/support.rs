@@ -49,18 +49,42 @@ pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
 /// [`run`] with its own time limit.
 pub fn run_within(command: &mut assert_cmd::Command, cwd: &Path, limit: Duration) -> Run {
     let home = tempfile::tempdir().expect("create a temporary home directory");
-    let output = command
+    run_with_env(command, cwd, home.path(), &[], limit)
+}
+
+/// `callgate <args>` with `home` as the home directory and `env` set on top
+/// of the clean environment (for example `CALLGATE_CONFIG`).
+pub fn callgate_with_env(cwd: &Path, home: &Path, env: &[(&str, &str)], args: &[&str]) -> Run {
+    run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+        home,
+        env,
+        TIMEOUT,
+    )
+}
+
+/// [`run_within`] with a given home directory and extra variables.
+pub fn run_with_env(
+    command: &mut assert_cmd::Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    limit: Duration,
+) -> Run {
+    command
         .current_dir(cwd)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("XDG_CONFIG_HOME", home.path().join(".config"))
-        .env("XDG_DATA_HOME", home.path().join(".local/share"))
-        .timeout(limit)
-        .output()
-        .expect("start the process");
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"));
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.timeout(limit).output().expect("start the process");
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
         for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
@@ -99,6 +123,52 @@ pub fn assert_valid(run: &Run, file: &str) {
         run.stdout
     );
     assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
+}
+
+/// A valid config whose rules use taint or labels (#31): exit code 0, the
+/// `ok` line on stdout, and on stderr exactly one fail-closed warning per
+/// `(file, line)` in `warnings`, each at its condition's position, and
+/// nothing else (no error).
+#[track_caller]
+pub fn assert_valid_with_warnings(run: &Run, file: &str, warnings: &[(&str, u32)]) {
+    assert_no_panic(run);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected exit code 0 (valid config); stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains(file),
+        "a valid config prints a line naming {file} on stdout; stdout:\n{}",
+        run.stdout
+    );
+    assert!(
+        !run.stderr.contains("error"),
+        "a valid config has no errors:\n{}",
+        run.stderr
+    );
+    let warning_lines: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|l| l.contains(": warning:"))
+        .collect();
+    assert_eq!(
+        warning_lines.len(),
+        warnings.len(),
+        "expected {} warnings:\n{}",
+        warnings.len(),
+        run.stderr
+    );
+    for (warned_file, line) in warnings {
+        assert!(
+            warning_lines
+                .iter()
+                .any(|l| names_position(l, warned_file, *line) && l.contains("fail-closed")),
+            "no fail-closed warning at {warned_file}:{line}:\n{}",
+            run.stderr
+        );
+    }
 }
 
 /// An invalid config: exit code 1, nothing on stdout, and stderr names the file

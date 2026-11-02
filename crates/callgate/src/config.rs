@@ -13,6 +13,8 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
 
@@ -43,7 +45,11 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "approvals",
     "journal",
     "telemetry",
+    "secrets",
 ];
+const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
+pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_annotations"];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
@@ -124,6 +130,9 @@ pub struct Summary {
     pub servers: usize,
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
+    /// Problems that do not make the config invalid, such as a rule whose
+    /// condition evaluates fail-closed until taint and labels arrive.
+    pub warnings: Vec<Diagnostic>,
 }
 
 /// A 1-based line and column (in characters) in the config file.
@@ -226,6 +235,51 @@ fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<P
     }
 }
 
+/// The `[secrets]` section (CRD-001, #32), with its defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretsSettings {
+    /// `keychain` (the default), `env` or `file` ([`SECRET_BACKENDS`]).
+    pub backend: String,
+    /// The `file` backend's file: `file`, with a leading `~/` meaning the
+    /// home directory, or `callgate/secrets.toml` in the user config
+    /// directory.
+    pub file: Option<PathBuf>,
+}
+
+/// The `[secrets]` settings of `bytes`, a config [`check`] accepted. Missing
+/// keys take their defaults.
+pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
+    let env = |name: &str| std::env::var_os(name);
+    let table = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| DeTable::parse(text).ok());
+    let section = table
+        .as_ref()
+        .and_then(|root| root.get_ref().get("secrets"))
+        .and_then(|value| value.get_ref().as_table());
+    let text = |key: &str| {
+        section
+            .and_then(|s| s.get(key))
+            .and_then(|v| v.get_ref().as_str())
+            .map(str::to_owned)
+    };
+    let home = env("HOME")
+        .or_else(|| env("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let file = match text("file") {
+        Some(path) => match (path.strip_prefix("~/"), &home) {
+            (Some(rest), Some(home)) => Some(home.join(rest)),
+            _ => Some(PathBuf::from(path)),
+        },
+        None => user_config_dir(&env).map(|dir| dir.join("callgate").join("secrets.toml")),
+    };
+    SecretsSettings {
+        backend: text("backend").unwrap_or_else(|| "keychain".to_owned()),
+        file,
+    }
+}
+
 /// Reads at most [`MAX_CONFIG_BYTES`] + 1 bytes of the regular file `path`.
 ///
 /// Anything else is refused before it is opened: opening a named pipe that
@@ -296,7 +350,12 @@ pub fn check_with(
         checker.enter(text, Some((*path).clone()), *order);
         summary.rules += checker.included_file(table.get_ref());
     }
-    checker.finish().map(|()| summary)
+    checker.policy();
+    let warnings = checker.take_warnings();
+    checker.finish().map(|()| Summary {
+        warnings,
+        ..summary
+    })
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -375,6 +434,10 @@ struct Checker {
     label_kinds: HashMap<String, (&'static str, Option<PathBuf>, String)>,
     /// Each tool pattern given labels by an entry without `when`, and where.
     operator_labels: HashMap<String, String>,
+    /// Every complete `[[rule]]`, across files, for the gate's compiler.
+    policy_rules: Vec<Rule>,
+    /// Warnings, by file order like the errors.
+    warnings: Vec<(usize, Diagnostic)>,
 }
 
 impl Checker {
@@ -388,6 +451,8 @@ impl Checker {
             rule_ids: HashMap::new(),
             label_kinds: HashMap::new(),
             operator_labels: HashMap::new(),
+            policy_rules: Vec::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -413,6 +478,13 @@ impl Checker {
     }
 
     /// The diagnostics in file order, then by position.
+    /// The warnings, ordered by file and position.
+    fn take_warnings(&mut self) -> Vec<Diagnostic> {
+        let mut warnings = std::mem::take(&mut self.warnings);
+        warnings.sort_by_key(|(order, d)| (*order, d.position.map(|p| (p.line, p.column))));
+        warnings.into_iter().map(|(_, d)| d).collect()
+    }
+
     fn finish(self) -> Result<(), Vec<Diagnostic>> {
         if self.diagnostics.is_empty() {
             return Ok(());
@@ -559,6 +631,7 @@ impl Checker {
         let mut summary = Summary {
             servers: 0,
             rules: 0,
+            warnings: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
             summary.servers = self.servers(servers);
@@ -643,6 +716,22 @@ impl Checker {
         {
             self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
             self.optional_string(table, "otlp_endpoint", "[telemetry]");
+        }
+        if let Some(value) = root.get("secrets")
+            && let Some(table) = self.table(value, "`secrets`")
+        {
+            self.unknown_keys(table, "in [secrets]", SECRETS_KEYS);
+            if let Some(backend) = table.get("backend")
+                && let Some(text) = self.string(backend, "`backend` in [secrets]")
+                && !SECRET_BACKENDS.contains(&text)
+            {
+                self.error(
+                    Some(backend.span()),
+                    format!("unknown secrets backend `{text}` in [secrets]"),
+                    Some(format!("`backend` is one of {}", list(SECRET_BACKENDS))),
+                );
+            }
+            self.optional_string(table, "file", "[secrets]");
         }
         summary
     }
@@ -768,14 +857,16 @@ impl Checker {
     }
 
     /// A `secret:<name>` reference is checked for form only, never resolved.
+    /// A `secret:<name>` reference, checked with the secret store's own
+    /// name rule (`SecretName::parse`).
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
         if let Some(name) = text.strip_prefix("secret:")
-            && !is_secret_name(name)
+            && let Err(error) = SecretName::parse(name)
         {
             self.error(
                 Some(span),
-                format!("{what}: invalid secret reference `{text}`"),
-                Some("write `secret:<name>`; names use letters, digits, `_`, `-` and `.`".into()),
+                format!("{what}: invalid secret reference `{text}`: {error}"),
+                Some("write `secret:<name>`, for example `secret:github-readonly`".into()),
             );
         }
     }
@@ -1068,8 +1159,10 @@ impl Checker {
                 None => format!("[[rule]] number {number}"),
             };
             self.unknown_keys(table, &format!("in {ctx}"), RULE_KEYS);
+            let errors_before = self.diagnostics.len();
 
-            match self.optional_string(table, "id", &ctx) {
+            let id = self.optional_string(table, "id", &ctx);
+            match id.clone() {
                 None if !table.contains_key("id") => self.error(
                     Some(rule.span()),
                     format!("{ctx} has no `id`"),
@@ -1108,37 +1201,119 @@ impl Checker {
                 }
                 self.tool_patterns(tools, &what);
             }
-            if let Some((when, span)) = self.optional_string(table, "when", &ctx)
-                && when.trim().is_empty()
-            {
-                self.error(
-                    Some(span),
-                    format!("`when` in {ctx} is empty"),
-                    Some("leave `when` out to match every call".into()),
-                );
+            let when = self.optional_string(table, "when", &ctx);
+            if let Some((when, span)) = &when {
+                if when.trim().is_empty() {
+                    self.error(
+                        Some(span.clone()),
+                        format!("`when` in {ctx} is empty"),
+                        Some("leave `when` out to match every call".into()),
+                    );
+                } else {
+                    // The gate's own compiler (#31): CEL syntax, variables,
+                    // functions, `matches()` patterns.
+                    match Policy::new(vec![Rule::new("check", Verdict::Allow).when(when)]) {
+                        Err(error) => {
+                            self.error(
+                                Some(span.clone()),
+                                format!("{ctx}: {}", error.message),
+                                None,
+                            );
+                        }
+                        Ok(policy) => {
+                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
+                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            }
+                        }
+                    }
+                }
             }
-            self.optional_string(table, "reason", &ctx);
+            let reason = self.optional_string(table, "reason", &ctx);
+            let mut verdict = None;
             match table.get("verdict") {
                 None => self.error(
                     Some(rule.span()),
                     format!("{ctx} has no `verdict`"),
                     Some(format!("add a `verdict`: one of {}", list(VERDICTS))),
                 ),
-                Some(verdict) => {
+                Some(value) => {
                     let what = format!("`verdict` in {ctx}");
-                    if let Some(text) = self.string(verdict, &what)
-                        && !VERDICTS.contains(&text)
-                    {
-                        self.error(
-                            Some(verdict.span()),
-                            format!("unknown verdict `{text}` in {ctx}"),
-                            Some(format!("`verdict` is one of {}", list(VERDICTS))),
-                        );
+                    if let Some(text) = self.string(value, &what) {
+                        verdict = parse_verdict(text);
+                        if verdict.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown verdict `{text}` in {ctx}"),
+                                Some(format!("`verdict` is one of {}", list(VERDICTS))),
+                            );
+                        }
                     }
                 }
             }
+            // A rule with no problem so far goes to the gate's compiler
+            // with the others, once every file is read.
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(verdict)) = (id, verdict)
+            {
+                let mut rule = Rule::new(id, verdict);
+                if let Some(tools) = table.get("tools").and_then(|t| t.get_ref().as_array()) {
+                    rule = rule.tools(tools.iter().filter_map(|t| t.get_ref().as_str()));
+                }
+                if let Some((when, _)) = when {
+                    rule = rule.when(when);
+                }
+                if let Some((reason, _)) = reason {
+                    rule = rule.reason(reason);
+                }
+                self.policy_rules.push(rule);
+            }
         }
         rules.len()
+    }
+
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
+        let what = match (needs.taint, needs.labels) {
+            (true, true) => {
+                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
+            }
+            (true, false) => "taint (`run.seen`, `conv.seen`)",
+            _ => "labels (`tool.sources`, `tool.sinks`)",
+        };
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} uses {what}, which callgate does not track until taint and approvals \
+                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+            ),
+            hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Compiles every rule together with the gate's `Policy::new`, so a
+    /// config `check` accepts is one the gate loads (#31). Each rule already
+    /// compiled on its own; this catches anything only the whole set shows.
+    fn policy(&mut self) {
+        if !self.diagnostics.is_empty() {
+            return;
+        }
+        if let Err(error) = Policy::new(std::mem::take(&mut self.policy_rules)) {
+            let at = self
+                .rule_ids
+                .get(&error.rule)
+                .map(|at| format!(" (at {at})"))
+                .unwrap_or_default();
+            let diagnostic = Diagnostic {
+                file: None,
+                position: None,
+                message: format!("the gate cannot load the policy{at}: {error}"),
+                hint: None,
+            };
+            self.push(0, diagnostic);
+        }
     }
 
     // --- values --------------------------------------------------------------------
@@ -1366,36 +1541,6 @@ impl Checker {
 const TOOL_PATTERN_HINT: &str = "a tool pattern is `*` or `<server>.<tool>`, using letters, \
      digits, `_` and `-` (and `.` in the tool part), with `*` as the only wildcard";
 
-/// `*`, or `<server>.<tool>` where `*` is the only wildcard.
-fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
-    if pattern.is_empty() {
-        return Err("the pattern is empty");
-    }
-    if pattern == "*" {
-        return Ok(());
-    }
-    let Some((server, tool)) = pattern.split_once('.') else {
-        return Err("expected `<server>.<tool>`");
-    };
-    let part = |s: &str, extra: char| {
-        s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '*') || c == extra)
-    };
-    if server.is_empty() {
-        return Err("the server part is empty");
-    }
-    if tool.is_empty() {
-        return Err("the tool part is empty");
-    }
-    if !part(server, '*') {
-        return Err("the server part may use only letters, digits, `_`, `-` and `*`");
-    }
-    if !part(tool, '.') {
-        return Err("the tool part may use only letters, digits, `_`, `-`, `.` and `*`");
-    }
-    Ok(())
-}
-
 fn pattern_message(pattern: &str, place: &str, why: &str) -> String {
     if pattern.is_empty() {
         format!("empty tool pattern {place}")
@@ -1425,13 +1570,6 @@ fn is_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn is_secret_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// `<digits><unit>` with unit `ms`, `s`, `m`, `h` or `d`.
@@ -1465,6 +1603,16 @@ fn duration_ms(text: &str, millis: bool) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// `allow`, `ask` or `deny` ([`VERDICTS`]).
+fn parse_verdict(text: &str) -> Option<Verdict> {
+    match text {
+        "allow" => Some(Verdict::Allow),
+        "ask" => Some(Verdict::Ask),
+        "deny" => Some(Verdict::Deny),
+        _ => None,
+    }
 }
 
 fn integer(value: &toml::de::DeInteger<'_>) -> Option<i64> {
@@ -1594,6 +1742,126 @@ mod tests {
                 ConfigSource::UserDirectory
             ))
         );
+    }
+
+    /// Whether the gate loads the `[[rule]]` entries of `text` as a policy:
+    /// read naively (every field as written), then `Policy::new`.
+    fn gate_loads(text: &str) -> bool {
+        let Ok(root) = DeTable::parse(text) else {
+            return false;
+        };
+        let Some(entries) = root.get_ref().get("rule") else {
+            return Policy::new(Vec::new()).is_ok();
+        };
+        let Some(entries) = entries.get_ref().as_array() else {
+            return false;
+        };
+        let mut rules = Vec::new();
+        for entry in entries {
+            let Some(table) = entry.get_ref().as_table() else {
+                return false;
+            };
+            let text = |key: &str| table.get(key).and_then(|v| v.get_ref().as_str());
+            let (Some(id), Some(verdict)) = (text("id"), text("verdict").and_then(parse_verdict))
+            else {
+                return false;
+            };
+            let mut rule = Rule::new(id, verdict);
+            if let Some(tools) = table.get("tools") {
+                let Some(tools) = tools.get_ref().as_array() else {
+                    return false;
+                };
+                let Some(tools) = tools
+                    .iter()
+                    .map(|t| t.get_ref().as_str())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                rule = rule.tools(tools);
+            }
+            if let Some(when) = text("when") {
+                rule = rule.when(when);
+            }
+            rules.push(rule);
+        }
+        Policy::new(rules).is_ok()
+    }
+
+    fn check_accepts(text: &str) -> bool {
+        check(Path::new("callgate.toml"), text.as_bytes()).is_ok()
+    }
+
+    /// #31: one validator. For every `callgate check` fixture, a config that
+    /// `check` accepts loads in the gate, and a policy the gate refuses is
+    /// refused by `check`.
+    #[test]
+    fn gat_002_check_and_the_gate_agree_on_every_fixture() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../callgate-cli/tests/fixtures/check");
+        let mut seen = 0;
+        for kind in ["valid", "invalid"] {
+            for entry in fs::read_dir(fixtures.join(kind)).expect("the fixtures directory") {
+                let path = entry.expect("an entry").path();
+                if path.extension().is_none_or(|e| e != "toml") {
+                    continue;
+                }
+                let text = fs::read_to_string(&path).expect("a UTF-8 fixture");
+                let (checked, loaded) = (check_accepts(&text), gate_loads(&text));
+                assert!(
+                    !checked || loaded,
+                    "check accepts {path:?}, the gate refuses it"
+                );
+                assert!(
+                    loaded || !checked,
+                    "the gate refuses {path:?}, check accepts it"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 20, "only {seen} fixtures found");
+    }
+
+    /// #31: a config that differs only in one rule is accepted by `check`
+    /// exactly when the gate loads that rule.
+    #[test]
+    fn gat_002_check_accepts_exactly_the_rules_the_gate_loads() {
+        let config = |tools: &str, when: &str| {
+            format!(
+                "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [{tools}]\nwhen = '{when}'\nverdict = \"allow\"\n"
+            )
+        };
+        let conditions = [
+            "args.owner == \"acme\"",
+            "tool.sinks.size() == 0",
+            "\"public\" in tool.sinks && caller == \"code\"",
+            "run.calls < 10",
+            "args.url.matches(\"^https://[a-z.]+/\")",
+            "matches(args.url, \"^https://\")",
+            "now() > 0",
+            "args.list.exists(x, x == 1)",
+            "unknown.field == 1",
+            "args.url.matches(args.pattern)",
+            "args.url.matches(\"(\")",
+            "run.seen(\"untrusted\")",
+            "args.owner ==",
+        ];
+        for when in conditions {
+            let text = config("\"github.*\"", when);
+            assert_eq!(check_accepts(&text), gate_loads(&text), "when = {when}");
+        }
+        for tools in [
+            "\"*\"",
+            "\"github.*\"",
+            "\"*.delete_*\"",
+            "\"github.[x\"",
+            "\"x.\"",
+            "\".x\"",
+            "\"github\"",
+        ] {
+            let text = config(tools, "true");
+            assert_eq!(check_accepts(&text), gate_loads(&text), "tools = [{tools}]");
+        }
     }
 
     #[test]

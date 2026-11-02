@@ -18,6 +18,9 @@ allow = [
     # unicode-ident (via proc-macro2, so every proc-macro crate) is
     # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
     "Unicode-3.0",
+    # borrow-or-share (via fluent-uri and referencing, in jsonschema) is MIT-0, the
+    # MIT licence without its attribution clause: permissive and OSI approved.
+    "MIT-0",
     # foldhash (hashbrown's default hasher, via sqlx-core 0.9) is Zlib, a permissive
     # OSI license. Needs the architect's approval (JRN-001, #58).
     "Zlib",
@@ -45,6 +48,12 @@ skip = [
     { crate = "cpufeatures@0.2", reason = "via sha2 0.10 in sqlx-core 0.9" },
     { crate = "base64@0.22", reason = "sqlx-core 0.9 uses base64 0.22; callgate uses 0.23" },
     { crate = "hashbrown@0.16", reason = "sqlx-core 0.9 and hashlink 0.11 use hashbrown 0.16; the rest of the tree uses 0.17" },
+    # jsonschema 0.60 (ADR-012, TYP-003) requires ahash and fancy-regex even with
+    # its default features off; callgate uses its linear-time `regex` engine.
+    { crate = "getrandom@0.3", reason = "ahash 0.8 (jsonschema) uses getrandom 0.3; rand 0.10 (proptest, dev only) uses 0.4" },
+    { crate = "r-efi@5", reason = "via getrandom 0.3 in ahash 0.8 (jsonschema)" },
+    { crate = "bit-set@0.8", reason = "fancy-regex 0.19 (jsonschema) uses bit-set 0.8; antlr4rust (cel) uses 0.11" },
+    { crate = "bit-vec@0.8", reason = "via bit-set 0.8 in fancy-regex 0.19 (jsonschema)" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.

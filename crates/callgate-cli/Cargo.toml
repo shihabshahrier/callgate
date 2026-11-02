@@ -21,7 +21,10 @@ doc = false
 [dependencies]
 callgate.workspace = true
 clap.workspace = true
-# The runtime for `callgate serve`, and its stop signals.
+# `secrets list --json`.
+serde_json.workspace = true
+# The runtime for `callgate serve` and its stop signals; the secret stores'
+# async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 
 [dev-dependencies]

@@ -243,6 +243,11 @@ async fn exp_001_stdio_keeps_stdout_for_protocol_messages() {
 
 /// Sends one raw HTTP/1.1 request and returns the status code.
 async fn raw_status(url: &str, host: &str, body: &str) -> u16 {
+    raw_status_with(url, host, "", body).await
+}
+
+/// [`raw_status`] with extra header lines (each ending in `\r\n`).
+async fn raw_status_with(url: &str, host: &str, extra_headers: &str, body: &str) -> u16 {
     let address = url["http://".len()..]
         .split('/')
         .next()
@@ -258,7 +263,7 @@ async fn raw_status(url: &str, host: &str, body: &str) -> u16 {
         .await
         .expect("connect");
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n\
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\n{extra_headers}Content-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -321,4 +326,69 @@ async fn exp_001_replicas_serve_one_2026_client_interchangeably() {
         "both replicas served requests: {counts:?}"
     );
     assert_eq!(negotiated(&client), "2026-07-28");
+}
+
+/// #19 (architect): `--http` binds loopback addresses only until client
+/// authentication exists; anything else is a usage error naming the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exp_001_http_binds_only_to_loopback() {
+    for address in ["0.0.0.0:0", "[::]:0", "192.0.2.10:0"] {
+        let dir = config_dir(CONFIG);
+        let child = serve_command(dir.path(), &["--http", address])
+            .spawn()
+            .expect("start callgate serve");
+        let output = tokio::time::timeout(LIMIT, child.wait_with_output())
+            .await
+            .expect("a usage error ends the process")
+            .expect("wait");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{address}: {stderr}");
+        assert!(
+            stderr.contains("loopback"),
+            "{address}: the reason is not given: {stderr}"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{address}: it announced an address"
+        );
+    }
+}
+
+/// #19 (architect): a request with an `Origin` header is refused, on top
+/// of the Host check (a browser page on any site could otherwise call the
+/// local server).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exp_001_http_refuses_requests_with_an_origin_header() {
+    let serve = HttpServe::start(CONFIG).await;
+    let host = serve.base()["http://".len()..].to_owned();
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    let plain = raw_status(&serve.url, &host, initialize).await;
+    let mut refused = Vec::new();
+    for origin in [
+        "http://localhost:3000",
+        "https://attacker.example",
+        "null",
+        &serve.base(),
+    ] {
+        let status = raw_status_with(
+            &serve.url,
+            &host,
+            &format!("Origin: {origin}\r\n"),
+            initialize,
+        )
+        .await;
+        if !(400..500).contains(&status) {
+            refused.push(format!("{origin}: {status}"));
+        }
+    }
+
+    assert!(
+        (200..300).contains(&plain),
+        "a request without Origin was refused: {plain}"
+    );
+    assert!(
+        refused.is_empty(),
+        "requests with an Origin header were served: {refused:?}"
+    );
 }
