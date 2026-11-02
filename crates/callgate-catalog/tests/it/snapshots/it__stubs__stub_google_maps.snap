@@ -1,0 +1,117 @@
+---
+source: crates/callgate-catalog/tests/it/stubs.rs
+expression: stub
+---
+# server: google-maps · 7 tools
+"""Server `google-maps` is `google_maps` in scripts."""
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class MapsSearchPlacesLocation(TypedDict):
+    """Optional center point for the search"""
+    latitude: NotRequired[float]
+    longitude: NotRequired[float]
+
+
+class MapsElevationLocationsItem(TypedDict):
+    latitude: float
+    longitude: float
+
+
+def maps_geocode(*, address: str) -> Any:
+    """Convert an address into geographic coordinates
+
+    Calls `google-maps.maps_geocode`.
+
+    Parameters:
+        address: The address to geocode
+    """
+    ...
+
+
+def maps_reverse_geocode(*, latitude: float, longitude: float) -> Any:
+    """Convert coordinates into an address
+
+    Calls `google-maps.maps_reverse_geocode`.
+
+    Parameters:
+        latitude: Latitude coordinate
+        longitude: Longitude coordinate
+    """
+    ...
+
+
+def maps_search_places(
+    *,
+    query: str,
+    location: MapsSearchPlacesLocation | None = None,
+    radius: float | None = None,
+) -> Any:
+    """Search for places using Google Places API
+
+    Calls `google-maps.maps_search_places`.
+
+    Parameters:
+        query: Search query
+        location: Optional center point for the search
+        radius: Search radius in meters (max 50000)
+    """
+    ...
+
+
+def maps_place_details(*, place_id: str) -> Any:
+    """Get detailed information about a specific place
+
+    Calls `google-maps.maps_place_details`.
+
+    Parameters:
+        place_id: The place ID to get details for
+    """
+    ...
+
+
+def maps_distance_matrix(
+    *,
+    origins: list[str],
+    destinations: list[str],
+    mode: Literal["driving", "walking", "bicycling", "transit"] | None = None,
+) -> Any:
+    """Calculate travel distance and time for multiple origins and destinations
+
+    Calls `google-maps.maps_distance_matrix`.
+
+    Parameters:
+        origins: Array of origin addresses or coordinates
+        destinations: Array of destination addresses or coordinates
+        mode: Travel mode (driving, walking, bicycling, transit)
+    """
+    ...
+
+
+def maps_elevation(*, locations: list[MapsElevationLocationsItem]) -> Any:
+    """Get elevation data for locations on the earth
+
+    Calls `google-maps.maps_elevation`.
+
+    Parameters:
+        locations: Array of locations to get elevation for
+    """
+    ...
+
+
+def maps_directions(
+    *,
+    origin: str,
+    destination: str,
+    mode: Literal["driving", "walking", "bicycling", "transit"] | None = None,
+) -> Any:
+    """Get directions between two points
+
+    Calls `google-maps.maps_directions`.
+
+    Parameters:
+        origin: Starting point address or coordinates
+        destination: Ending point address or coordinates
+        mode: Travel mode (driving, walking, bicycling, transit)
+    """
+    ...
