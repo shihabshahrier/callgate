@@ -71,7 +71,7 @@ failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limite
 
 ### Naming
 
-Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output.
+Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output. Scripts keep `callgate` (callgate's own functions, such as `callgate.read_output`) and `tools` (every server, `tools.<server>`) for themselves, so `callgate check` refuses a server with either name.
 
 ### Script stubs (Python)
 
