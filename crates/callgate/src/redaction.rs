@@ -559,24 +559,54 @@ mod tests {
         );
     }
 
-    /// A word outside the protocol's vocabulary is the server's: redacted,
-    /// and an answer that then no longer parses becomes an error.
+    /// A vocabulary field keeps its value only if the protocol defines that
+    /// value for it (decision on #97). A block `type`, a schema `type` or an
+    /// `audience` that holds the secret is the server's, and is redacted. (A
+    /// typed answer cannot hold such a block; one that no longer parses once
+    /// redacted becomes an error, never the unredacted answer.)
     #[tokio::test]
-    async fn crd_003_a_protocol_word_holding_a_secret_fails_closed() {
+    async fn crd_003_a_vocabulary_field_holding_the_secret_is_redacted() {
+        let mark = "[REDACTED:echo-token]";
         let loaded = loaded_with("text-CANARY").await;
+        let redactor = loaded.redactor().expect("a redactor");
+
+        // A block whose `type` is the secret.
+        let value = walk(
+            &redactor,
+            &CALL_RESULT,
+            &serde_json::json!({"content": [
+                {"type": "text-CANARY", "text": "x"},
+                {"type": "text", "text": "y", "annotations": {"audience": ["text-CANARY", "user"]}}
+            ]}),
+        );
+        assert_eq!(value["content"][0]["type"], mark);
+        assert_eq!(value["content"][1]["type"], "text");
+        assert_eq!(
+            value["content"][1]["annotations"]["audience"],
+            serde_json::json!([mark, "user"])
+        );
+        assert!(!value.to_string().contains("CANARY"), "{value}");
+
+        // Defined words stay: an ordinary answer passes through whole.
         let answer: CallToolResult = serde_json::from_value(serde_json::json!({
-            "content": [{"type": "text", "text": "ok", "annotations": {"audience": ["user"]}}],
+            "content": [{"type": "text", "text": "ok"}],
             "isError": false
         }))
         .expect("answer");
         let shown = serde_json::to_value(loaded.result(answer.clone())).expect("json");
         assert_eq!(shown, serde_json::to_value(&answer).expect("json"));
 
-        let value = walk(
-            &loaded.redactor().expect("a redactor"),
-            &CALL_RESULT,
-            &serde_json::json!({"content": [{"type": "text-CANARY", "text": "x"}]}),
+        // A schema whose `type` is the secret.
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "find",
+            "inputSchema": {"type": "object", "properties": {"q": {"type": "text-CANARY"}}}
+        }))
+        .expect("tool");
+        let listed = loaded.tools(vec![tool]);
+        let schema = Value::Object((*listed[0].input_schema).clone());
+        assert_eq!(
+            schema,
+            serde_json::json!({"type": "object", "properties": {"q": {"type": mark}}})
         );
-        assert_eq!(value["content"][0]["type"], "[REDACTED:echo-token]");
     }
 }
