@@ -66,23 +66,56 @@ const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct RunRecord {
     run_id: String,
-    language: String,
+    language: Option<String>,
     user: Option<String>,
+    mode: Option<String>,
+    client: Option<String>,
+    conversation: Option<String>,
 }
 
 impl RunRecord {
     /// Run `run_id`, executing `language`.
     pub fn new(run_id: impl Into<String>, language: impl Into<String>) -> Self {
         Self {
+            language: Some(language.into()),
+            ..Self::without_script(run_id)
+        }
+    }
+
+    /// Run `run_id`, which runs no script: one direct or passthrough call
+    /// (#36). Its `language` is `null`.
+    pub fn without_script(run_id: impl Into<String>) -> Self {
+        Self {
             run_id: run_id.into(),
-            language: language.into(),
+            language: None,
             user: None,
+            mode: None,
+            client: None,
+            conversation: None,
         }
     }
 
     /// The user the run acts for.
     pub fn user(mut self, user: impl Into<String>) -> Self {
         self.user = Some(user.into());
+        self
+    }
+
+    /// How the run was started: `code`, `direct` or `passthrough`.
+    pub fn mode(mut self, mode: impl Into<String>) -> Self {
+        self.mode = Some(mode.into());
+        self
+    }
+
+    /// The MCP client that started the run, by the name it gave.
+    pub fn client(mut self, client: impl Into<String>) -> Self {
+        self.client = Some(client.into());
+        self
+    }
+
+    /// The conversation the run belongs to.
+    pub fn conversation(mut self, conversation_id: impl Into<String>) -> Self {
+        self.conversation = Some(conversation_id.into());
         self
     }
 }
@@ -823,11 +856,20 @@ impl Writer {
         body: Body,
     ) -> Option<(EntryKind, Value, Option<Stored>)> {
         Some(match body {
-            Body::RunStarted(run) => (
-                EntryKind::RunStarted,
-                json!({"language": run.language, "user": run.user, "at_ms": at_ms}),
-                None,
-            ),
+            Body::RunStarted(run) => {
+                let mut data = json!({"language": run.language, "user": run.user, "at_ms": at_ms});
+                // Set only: runs recorded before these fields keep their shape.
+                for (key, value) in [
+                    ("mode", run.mode),
+                    ("client", run.client),
+                    ("conversation_id", run.conversation),
+                ] {
+                    if let (Some(value), Value::Object(data)) = (value, &mut data) {
+                        data.insert(key.to_owned(), value.into());
+                    }
+                }
+                (EntryKind::RunStarted, data, None)
+            }
             Body::Call(call) => (EntryKind::Call, self.call_data(&call, at_ms), None),
             Body::Decision(decision, done) => {
                 let Some(args) = self.take_call(run_id, &decision) else {
@@ -1042,6 +1084,38 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// A run without a script (one passthrough call, #36) records its mode,
+    /// client and conversation, and a `null` language; a script run that
+    /// sets none of them keeps its old shape.
+    #[tokio::test]
+    async fn jrn_001_a_run_records_its_mode_client_and_conversation_when_set() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        journal
+            .run_started(
+                RunRecord::without_script("run_1")
+                    .mode("passthrough")
+                    .client("claude-code")
+                    .conversation("conv_1"),
+            )
+            .await;
+        journal.run_started(RunRecord::new("run_2", "python")).await;
+        journal.flush().await.expect("flush");
+
+        let passthrough = &journal.entries("run_1").await.expect("entries")[0].data;
+        assert_eq!(passthrough["language"], Value::Null);
+        assert_eq!(passthrough["mode"], "passthrough");
+        assert_eq!(passthrough["client"], "claude-code");
+        assert_eq!(passthrough["conversation_id"], "conv_1");
+        let script = &journal.entries("run_2").await.expect("entries")[0].data;
+        let keys: Vec<&str> = script
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["at_ms", "language", "user"]);
     }
 
     /// On a current-thread runtime the writer runs only when the caller
