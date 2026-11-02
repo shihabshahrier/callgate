@@ -34,8 +34,9 @@ pub fn runtime() -> tokio::runtime::Runtime {
         .expect("a runtime")
 }
 
-/// `svc` and callgate in front of it, on `runtime`.
-pub fn fixture(runtime: &tokio::runtime::Runtime) -> Fixture {
+/// `svc` and callgate in front of it, on `runtime`, the journal as durable
+/// as `durability` (`process` or `fsync`).
+pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
     let mock = MockServer::builder("svc")
         .tool(
             MockTool::new("ping")
@@ -49,7 +50,8 @@ pub fn fixture(runtime: &tokio::runtime::Runtime) -> Fixture {
     let dir = tempfile::tempdir().expect("a directory");
     let journal = dir.path().join("journal.db");
     let config = format!(
-        "version = 1\n\n[journal]\nstore = {store:?}\n\n[server.svc]\nurl = {url:?}\n\n\
+        "version = 1\n\n[journal]\nstore = {store:?}\ndurability = {durability:?}\n\n\
+         [server.svc]\nurl = {url:?}\n\n\
          [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n",
         store = format!("sqlite:{}", journal.display()),
         url = http.url(),

@@ -73,11 +73,13 @@ case "$1 ${2:-}" in
         mkdir -p target/bench
         if [ "${FAKE_BENCH:-pass}" = fail ]; then
             echo "  FAIL gate_overhead: p50 9.700 ms (budget < 1 ms), p99 14.000 ms (budget < 5 ms)"
+            echo "  info gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget)"
             echo "  ok   tier0_latency: p50 1.200 ms (budget < 50 ms)"
             echo '{"schema": 1, "pass": false}' > target/bench/phase1.json
             exit 1
         fi
         echo "  ok   gate_overhead: p50 0.600 ms (budget < 1 ms), p99 2.000 ms (budget < 5 ms)"
+        echo "  info gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget)"
         echo "  ok   tier0_latency: p50 1.200 ms (budget < 50 ms)"
         echo '{"schema": 1, "pass": true}' > target/bench/phase1.json
         ;;
@@ -175,7 +177,7 @@ check "each target has its runs and corpus" \
 check "the benchmarks run bench-check" has "$c/cargo.log" "xtask bench-check"
 check "the benchmark details are bench-check's lines" \
     is "$(q "$c" '.checks[1].details')" \
-    "gate_overhead: p50 0.600 ms (budget < 1 ms), p99 2.000 ms (budget < 5 ms); tier0_latency: p50 1.200 ms (budget < 50 ms)"
+    "gate_overhead: p50 0.600 ms (budget < 1 ms), p99 2.000 ms (budget < 5 ms); gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget); tier0_latency: p50 1.200 ms (budget < 50 ms)"
 check "phase1.json goes with the run" has "$(dirname "$(summary "$c")")/phase1.json" '"pass": true'
 check "there are no crashes" is "$(q "$c" '.crashes | length')" 0
 check "every target is fuzzed, with CI's flags" [ "$(lines "$c/fuzz-run.log" " -- -max_total_time=5 -rss_limit_mb=2048")" = 3 ]
@@ -295,7 +297,7 @@ run "$c" FAKE_BENCH=fail
 check "a benchmark over budget fails the night" is "$status" 1
 check "the benchmark check says which" \
     is "$(q "$c" '.checks[1] | .result + ": " + .details')" \
-    "fail: exit 1; gate_overhead: p50 9.700 ms (budget < 1 ms), p99 14.000 ms (budget < 5 ms); tier0_latency: p50 1.200 ms (budget < 50 ms)"
+    "fail: exit 1; gate_overhead: p50 9.700 ms (budget < 1 ms), p99 14.000 ms (budget < 5 ms); gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget); tier0_latency: p50 1.200 ms (budget < 50 ms)"
 check "the fuzz targets still run after it" is "$(q "$c" '.checks[2].result')" ok
 check "the failing phase1.json goes with the run" has "$(dirname "$(summary "$c")")/phase1.json" '"pass": false'
 

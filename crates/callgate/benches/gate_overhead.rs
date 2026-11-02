@@ -3,7 +3,10 @@
 //! permit, the dispatcher's own work and the result record) against `svc`,
 //! which answers at once. `mock_alone` is the same call straight to `svc`,
 //! so `calls_call` minus `mock_alone` is callgate's own time. Budget: p50
-//! under 1 ms, p99 under 5 ms (`cargo xtask bench-check`).
+//! under 1 ms, p99 under 5 ms (`cargo xtask bench-check`), with the default
+//! `[journal] durability = "process"`. `calls_call_fsync` is the same with
+//! `durability = "fsync"`: its disk sync per decision is reported, not
+//! budgeted (decision on #122).
 
 use std::time::{Duration, Instant};
 
@@ -16,10 +19,14 @@ mod support;
 
 fn gate_overhead(c: &mut Criterion) {
     let runtime = support::runtime();
-    let fixture = support::fixture(&runtime);
+    let fixture = support::fixture(&runtime, "process");
+    let durable = support::fixture(&runtime, "fsync");
     let bench = &fixture.bench;
     let tool = runtime
         .block_on(bench.tool("svc", "ping"))
+        .expect("svc.ping");
+    let durable_tool = runtime
+        .block_on(durable.bench.tool("svc", "ping"))
         .expect("svc.ping");
     let client = runtime
         .block_on(connect_http(&fixture.url, Revision::V2026_07_28))
@@ -33,6 +40,13 @@ fn gate_overhead(c: &mut Criterion) {
     let call_once = || async {
         bench
             .call("svc", &tool, json!({}))
+            .await
+            .expect("an allowed call")
+    };
+    let durable_once = || async {
+        durable
+            .bench
+            .call("svc", &durable_tool, json!({}))
             .await
             .expect("an allowed call")
     };
@@ -56,6 +70,15 @@ fn gate_overhead(c: &mut Criterion) {
             total
         });
     });
+    group.bench_function("calls_call_fsync", |b| {
+        b.to_async(&runtime).iter_custom(|iters| async move {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                total += durable_once().await;
+            }
+            total
+        });
+    });
     group.finish();
 
     if let Some(dir) = support::samples_dir() {
@@ -69,11 +92,21 @@ fn gate_overhead(c: &mut Criterion) {
         });
         support::write_samples(&dir, "gate_overhead.mock_alone", &mock);
         support::write_samples(&dir, "gate_overhead.calls_call", &calls);
+        // A disk sync each: a tenth as many.
+        let mut durable_calls = Vec::with_capacity(support::SAMPLES / 10);
+        runtime.block_on(async {
+            for _ in 0..support::SAMPLES / 10 {
+                durable_calls.push(durable_once().await);
+            }
+        });
+        support::write_samples(&dir, "gate_overhead.calls_call_fsync", &durable_calls);
     }
     drop(client);
-    runtime
-        .block_on(fixture.bench.close())
-        .expect("the journal stored every record");
+    for fixture in [fixture, durable] {
+        runtime
+            .block_on(fixture.bench.close())
+            .expect("the journal stored every record");
+    }
 }
 
 criterion_group!(benches, gate_overhead);

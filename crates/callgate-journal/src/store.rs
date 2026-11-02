@@ -104,16 +104,74 @@ const SCHEMA: &[&str] = &[
         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
 ];
 
+/// How durable a stored entry is once the store acknowledges it
+/// (`[journal] durability`; data.md, "Journal").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// WAL with `synchronous = NORMAL`: an acknowledged entry survives any
+    /// crash of callgate itself, `SIGKILL` included, but a power loss or OS
+    /// crash can lose the most recent ones.
+    #[default]
+    Process,
+    /// WAL with `synchronous = FULL`, and `fullfsync` on macOS: an
+    /// acknowledged entry is on stable storage, at the cost of a disk sync
+    /// per write.
+    Fsync,
+}
+
+impl Durability {
+    /// Every value, as `[journal] durability` names them.
+    pub const ALL: &[Durability] = &[Durability::Process, Durability::Fsync];
+
+    /// `process` or `fsync`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::Fsync => "fsync",
+        }
+    }
+
+    /// The value `name` names, if any.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|d| d.as_str() == name)
+    }
+}
+
 impl SqliteStore {
-    /// Opens (or creates) the database at `path`.
+    /// Opens (or creates) the database at `path`, with the default
+    /// durability ([`Durability::Process`]).
     pub async fn open(path: impl AsRef<Path>) -> Result<SqliteStore, StoreError> {
+        Self::open_with(path, Durability::default()).await
+    }
+
+    /// Opens (or creates) the database at `path`, its writes as durable as
+    /// `durability`.
+    pub async fn open_with(
+        path: impl AsRef<Path>,
+        durability: Durability,
+    ) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::new()
             .filename(path.as_ref())
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
-            // An audit record that is acknowledged must survive a power loss.
-            .synchronous(SqliteSynchronous::Full)
             .foreign_keys(true);
+        let options = match durability {
+            // Each commit is written to the WAL before it is acknowledged,
+            // so it outlives the process; the WAL is synced at checkpoints.
+            Durability::Process => options.synchronous(SqliteSynchronous::Normal),
+            // Each commit is synced before it is acknowledged; macOS needs
+            // F_FULLFSYNC for that to reach the platter.
+            Durability::Fsync => {
+                let options = options.synchronous(SqliteSynchronous::Full);
+                if cfg!(target_os = "macos") {
+                    options
+                        .pragma("fullfsync", "ON")
+                        .pragma("checkpoint_fullfsync", "ON")
+                } else {
+                    options
+                }
+            }
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -180,5 +238,35 @@ impl Store for SqliteStore {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PRAGMA synchronous` on one of the store's connections.
+    async fn synchronous(store: &SqliteStore) -> i64 {
+        sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&store.pool)
+            .await
+            .expect("the pragma")
+    }
+
+    #[tokio::test]
+    async fn jrn_001_durability_sets_how_sqlite_syncs() {
+        let dir = tempfile::tempdir().expect("dir");
+        // SQLite's values: 1 is NORMAL, 2 is FULL.
+        let process = SqliteStore::open(dir.path().join("process.db"))
+            .await
+            .expect("open");
+        assert_eq!(synchronous(&process).await, 1, "the default is `process`");
+        let fsync = SqliteStore::open_with(dir.path().join("fsync.db"), Durability::Fsync)
+            .await
+            .expect("open");
+        assert_eq!(synchronous(&fsync).await, 2);
+        assert_eq!(Durability::parse("fsync"), Some(Durability::Fsync));
+        assert_eq!(Durability::parse("process"), Some(Durability::Process));
+        assert_eq!(Durability::parse("full"), None);
     }
 }

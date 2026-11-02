@@ -9,6 +9,10 @@
 //! - The downstream server's own time is subtracted: gate overhead is
 //!   `calls_call` minus `mock_alone` (the median, for p50 and p99 alike), and
 //!   Tier 0 latency is `execute_code` minus `passthrough`.
+//! - The gate's budget holds for the default `[journal] durability =
+//!   "process"`. `gate_overhead_fsync`, the same with `durability = "fsync"`,
+//!   is reported with no budget, so a disk sync's price stays visible
+//!   (decision on #122).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -17,11 +21,18 @@
 //! ```text
 //! {"schema": 1, "commit": "<40 hex>", "dirty": <bool>, "at": "<YYYY-mm-ddTHH:MM:SSZ>",
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null},
-//!  "benches": [{"name": "gate_overhead" | "tier0_latency",
+//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
-//!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null},
-//!               "pass": <bool>, "measured": {"<bench>": {"median_ms": <ms>, "p99_ms": <ms>}, ...}}],
+//!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
+//!               "pass": <bool> | null,
+//!               "measured": {"<bench>": {"median_ms": <ms>, "p99_ms": <ms>}, ...}}],
 //!  "pass": <bool>}
+//! ```
+//!
+//! An entry whose `budget` is `null` is reported only: its `pass` is `null`,
+//! and the top-level `pass` leaves it out.
+//!
+//! ```text
 //! ```
 
 use std::fs;
@@ -34,35 +45,65 @@ use serde_json::{Value, json};
 /// The crate the benches live in.
 const PACKAGE: &str = "callgate";
 
-/// One budget of overview.md's table.
+/// One number `bench-check` reports, and its budget from overview.md's
+/// table, if it has one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Budget {
-    /// The bench (criterion group) it is measured by.
+    /// The entry's name in `phase1.json`.
     pub name: &'static str,
+    /// The criterion group (and bench target) it is measured by.
+    pub group: &'static str,
     /// What is measured, minus what is subtracted.
     pub measured: &'static str,
     pub baseline: &'static str,
+    /// `None`: reported only.
+    pub limits: Option<Limits>,
+}
+
+/// A budget: p50, and p99 where one is set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
     pub p50_ms: f64,
     pub p99_ms: Option<f64>,
 }
 
-/// overview.md, "Performance budgets", for G7.
+/// overview.md, "Performance budgets", for G7, and what is reported beside.
 pub const BUDGETS: &[Budget] = &[
     Budget {
         name: "gate_overhead",
+        group: "gate_overhead",
         measured: "calls_call",
         baseline: "mock_alone",
-        p50_ms: 1.0,
-        p99_ms: Some(5.0),
+        limits: Some(Limits {
+            p50_ms: 1.0,
+            p99_ms: Some(5.0),
+        }),
+    },
+    Budget {
+        name: "gate_overhead_fsync",
+        group: "gate_overhead",
+        measured: "calls_call_fsync",
+        baseline: "mock_alone",
+        limits: None,
     },
     Budget {
         name: "tier0_latency",
+        group: "tier0_latency",
         measured: "execute_code",
         baseline: "passthrough",
-        p50_ms: 50.0,
-        p99_ms: None,
+        limits: Some(Limits {
+            p50_ms: 50.0,
+            p99_ms: None,
+        }),
     },
 ];
+
+/// The bench targets to run, each once.
+fn groups() -> Vec<&'static str> {
+    let mut groups: Vec<&'static str> = BUDGETS.iter().map(|b| b.group).collect();
+    groups.dedup();
+    groups
+}
 
 /// One bench's numbers, in milliseconds.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,22 +123,25 @@ pub struct Measured {
 pub struct Verdict {
     pub p50_ms: f64,
     pub p99_ms: Option<f64>,
-    pub pass: bool,
+    /// `None` for a number reported only.
+    pub pass: Option<bool>,
 }
 
 impl Budget {
     /// The verdict on `measured`: the baseline's median subtracted, each
-    /// number below its budget.
+    /// number below its budget. A number without a budget reports p50 and
+    /// p99, and no pass.
     pub fn judge(&self, measured: &Measured) -> Verdict {
         let p50 = measured.median_ms - measured.baseline_median_ms;
-        let p99 = self
-            .p99_ms
-            .map(|_| measured.p99_ms - measured.baseline_median_ms);
-        let pass = p50 < self.p50_ms
-            && match (p99, self.p99_ms) {
-                (Some(p99), Some(budget)) => p99 < budget,
-                _ => true,
-            };
+        let wants_p99 = self.limits.is_none_or(|limits| limits.p99_ms.is_some());
+        let p99 = wants_p99.then_some(measured.p99_ms - measured.baseline_median_ms);
+        let pass = self.limits.map(|limits| {
+            p50 < limits.p50_ms
+                && match (p99, limits.p99_ms) {
+                    (Some(p99), Some(budget)) => p99 < budget,
+                    _ => true,
+                }
+        });
         Verdict {
             p50_ms: p50,
             p99_ms: p99,
@@ -124,9 +168,9 @@ fn run(root: &Path) -> Result<bool, String> {
     let out = target.join("bench");
     let samples = out.join("samples");
     let _ = fs::remove_dir_all(&samples);
-    for budget in BUDGETS {
+    for group in groups() {
         // Estimates from an earlier run must not stand in for this one's.
-        let _ = fs::remove_dir_all(target.join("criterion").join(budget.name));
+        let _ = fs::remove_dir_all(target.join("criterion").join(group));
     }
     cargo(
         root,
@@ -137,8 +181,8 @@ fn run(root: &Path) -> Result<bool, String> {
         .join("release")
         .join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX));
     let mut args = vec!["bench", "--locked", "-p", PACKAGE];
-    for budget in BUDGETS {
-        args.extend(["--bench", budget.name]);
+    for group in groups() {
+        args.extend(["--bench", group]);
     }
     cargo(
         root,
@@ -155,7 +199,7 @@ fn run(root: &Path) -> Result<bool, String> {
     for budget in BUDGETS {
         let measured = measure(&target, &samples, budget)?;
         let verdict = budget.judge(&measured);
-        pass &= verdict.pass;
+        pass &= verdict.pass.unwrap_or(true);
         println!("  {}", line(budget, &verdict));
         benches.push(entry(budget, &measured, &verdict));
     }
@@ -182,14 +226,23 @@ fn run(root: &Path) -> Result<bool, String> {
 
 /// One line of the report: what was measured, and the budget.
 fn line(budget: &Budget, verdict: &Verdict) -> String {
+    let state = match verdict.pass {
+        Some(true) => "ok  ",
+        Some(false) => "FAIL",
+        None => "info",
+    };
+    let Some(limits) = budget.limits else {
+        let mut text = format!("{state} {}: p50 {:.3} ms", budget.name, verdict.p50_ms);
+        if let Some(p99) = verdict.p99_ms {
+            text.push_str(&format!(", p99 {p99:.3} ms"));
+        }
+        return text + " (reported, no budget)";
+    };
     let mut text = format!(
-        "{} {}: p50 {:.3} ms (budget < {} ms)",
-        if verdict.pass { "ok  " } else { "FAIL" },
-        budget.name,
-        verdict.p50_ms,
-        budget.p50_ms
+        "{state} {}: p50 {:.3} ms (budget < {} ms)",
+        budget.name, verdict.p50_ms, limits.p50_ms
     );
-    if let (Some(p99), Some(limit)) = (verdict.p99_ms, budget.p99_ms) {
+    if let (Some(p99), Some(limit)) = (verdict.p99_ms, limits.p99_ms) {
         text.push_str(&format!(", p99 {p99:.3} ms (budget < {limit} ms)"));
     }
     text
@@ -200,7 +253,7 @@ fn entry(budget: &Budget, measured: &Measured, verdict: &Verdict) -> Value {
         "name": budget.name,
         "p50_ms": verdict.p50_ms,
         "p99_ms": verdict.p99_ms,
-        "budget": {"p50_ms": budget.p50_ms, "p99_ms": budget.p99_ms},
+        "budget": budget.limits.map(|limits| json!({"p50_ms": limits.p50_ms, "p99_ms": limits.p99_ms})),
         "pass": verdict.pass,
         "measured": {
             budget.measured: {"median_ms": measured.median_ms, "p99_ms": measured.p99_ms},
@@ -215,7 +268,7 @@ fn measure(target: &Path, samples: &Path, budget: &Budget) -> Result<Measured, S
     let estimate = |bench: &str| -> Result<f64, String> {
         let path = target
             .join("criterion")
-            .join(budget.name)
+            .join(budget.group)
             .join(bench)
             .join("new")
             .join("estimates.json");
@@ -223,7 +276,7 @@ fn measure(target: &Path, samples: &Path, budget: &Budget) -> Result<Measured, S
             .map_err(|e| format!("no estimates at {}: {e}", path.display()))?;
         median_ms(&text).ok_or_else(|| format!("{} holds no median", path.display()))
     };
-    let path = samples.join(format!("{}.{}.samples", budget.name, budget.measured));
+    let path = samples.join(format!("{}.{}.samples", budget.group, budget.measured));
     let text =
         fs::read_to_string(&path).map_err(|e| format!("no samples at {}: {e}", path.display()))?;
     let mut nanos =
@@ -377,15 +430,33 @@ mod tests {
             samples: 2000,
         };
         let within = gate.judge(&measured(1.2, 3.0));
-        assert!(within.pass, "{within:?}");
+        assert_eq!(within.pass, Some(true), "{within:?}");
         assert!((within.p50_ms - 0.7).abs() < 1e-9);
         assert_eq!(within.p99_ms.map(|p| (p * 10.0).round() / 10.0), Some(2.5));
-        assert!(!gate.judge(&measured(1.6, 3.0)).pass, "p50 over budget");
-        assert!(!gate.judge(&measured(1.2, 5.6)).pass, "p99 over budget");
-        let tier0 = BUDGETS[1];
+        assert_eq!(
+            gate.judge(&measured(1.6, 3.0)).pass,
+            Some(false),
+            "p50 over budget"
+        );
+        assert_eq!(
+            gate.judge(&measured(1.2, 5.6)).pass,
+            Some(false),
+            "p99 over budget"
+        );
+        let tier0 = BUDGETS[2];
         let verdict = tier0.judge(&measured(49.0, 400.0));
-        assert!(verdict.pass && verdict.p99_ms.is_none(), "{verdict:?}");
-        assert!(!tier0.judge(&measured(51.0, 0.0)).pass);
+        assert!(
+            verdict.pass == Some(true) && verdict.p99_ms.is_none(),
+            "{verdict:?}"
+        );
+        assert_eq!(tier0.judge(&measured(51.0, 0.0)).pass, Some(false));
+        // fsync's price is reported, not judged.
+        let fsync = BUDGETS[1];
+        let reported = fsync.judge(&measured(10.5, 30.0));
+        assert_eq!(reported.pass, None);
+        assert!((reported.p50_ms - 10.0).abs() < 1e-9 && reported.p99_ms.is_some());
+        assert!(line(&fsync, &reported).starts_with("info gate_overhead_fsync: p50 10.000 ms"));
+        assert_eq!(groups(), ["gate_overhead", "tier0_latency"]);
     }
 
     #[test]

@@ -254,7 +254,7 @@ fi
 bench_status=0
 (cd "$clone" && timeout --kill-after=60 3600 "$cargo" xtask bench-check) \
     > "$logs/bench.log" 2>&1 || bench_status=$?
-bench_lines=$(sed -n 's/^  \(ok  \|FAIL\) //p' "$logs/bench.log" | paste -sd ';' - | sed 's/;/; /g' || true)
+bench_lines=$(sed -n 's/^  \(ok  \|FAIL\|info\) //p' "$logs/bench.log" | paste -sd ';' - | sed 's/;/; /g' || true)
 if [ -f "$clone/target/bench/phase1.json" ]; then
     cp "$clone/target/bench/phase1.json" "$run/phase1.json"
 fi

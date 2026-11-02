@@ -97,7 +97,7 @@ The two G7 rows are measured on the dev box by criterion benchmarks, which `carg
 | Path | Budget |
 |---|---|
 | `Gate::check`, 200-rule policy | p99 < 100 µs |
-| Gate overhead per call end to end (excluding downstream time), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms |
+| Gate overhead per call end to end (excluding downstream time; journal `durability = "process"`, the default), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms; with `fsync`, reported only |
 | `search_tools` over 5,000 tools | p99 < 5 ms |
 | Worker checkout from a warm pool | p50 < 5 ms |
 | Tier 0 `execute_code` added latency (trivial script), [`tier0_latency`](../../crates/callgate/benches/tier0_latency.rs) | p50 < 50 ms |

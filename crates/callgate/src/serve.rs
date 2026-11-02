@@ -173,7 +173,7 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = open_store(path).await?;
+    let store = open_store(path, loaded.journal.durability).await?;
     let journal = Arc::new(Journal::new(Arc::new(store), config));
 
     let names = loaded
@@ -226,7 +226,10 @@ fn worker_path() -> PathBuf {
 
 /// Opens the journal database at `path`. Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
-async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
+async fn open_store(
+    path: &Path,
+    durability: callgate_journal::Durability,
+) -> Result<SqliteStore, ServeError> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -239,12 +242,14 @@ async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
             ))
         })?;
     }
-    SqliteStore::open(path).await.map_err(|error| {
-        ServeError(format!(
-            "cannot open the journal at {}: {error}",
-            path.display()
-        ))
-    })
+    SqliteStore::open_with(path, durability)
+        .await
+        .map_err(|error| {
+            ServeError(format!(
+                "cannot open the journal at {}: {error}",
+                path.display()
+            ))
+        })
 }
 
 /// The journal MAC key from `store`. A missing key is generated and stored

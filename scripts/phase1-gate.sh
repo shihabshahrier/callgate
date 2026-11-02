@@ -117,9 +117,13 @@ if report.get("schema") != 1 or report.get("commit") != sys.argv[2] or report.ge
     sys.exit()
 parts = []
 for bench in report.get("benches", []):
-    text = "%s p50 %.3f ms (< %s)" % (bench["name"], bench["p50_ms"], bench["budget"]["p50_ms"])
-    if bench.get("p99_ms") is not None:
-        text += ", p99 %.3f ms (< %s)" % (bench["p99_ms"], bench["budget"]["p99_ms"])
+    budget = bench.get("budget")
+    if budget is None:
+        text = "%s p50 %.3f ms (reported, no budget)" % (bench["name"], bench["p50_ms"])
+    else:
+        text = "%s p50 %.3f ms (< %s)" % (bench["name"], bench["p50_ms"], budget["p50_ms"])
+        if bench.get("p99_ms") is not None:
+            text += ", p99 %.3f ms (< %s)" % (bench["p99_ms"], budget["p99_ms"])
     parts.append(text)
 print(("pass" if report.get("pass") is True else "fail") + "\t" + "; ".join(parts))
 ' "$bench" "$commit")

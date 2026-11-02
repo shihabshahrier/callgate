@@ -16,7 +16,7 @@ const SCRIPT: &str = "svc.ping()\n";
 
 fn tier0_latency(c: &mut Criterion) {
     let runtime = support::runtime();
-    let fixture = support::fixture(&runtime);
+    let fixture = support::fixture(&runtime, "process");
     let bench = &fixture.bench;
     // A warm pool, and `svc` listed.
     runtime
