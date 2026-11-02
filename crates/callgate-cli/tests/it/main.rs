@@ -7,6 +7,7 @@ mod conventions;
 mod durability;
 mod headers;
 mod init;
+mod isolation;
 mod meta_tools;
 mod passthrough;
 mod redteam;
