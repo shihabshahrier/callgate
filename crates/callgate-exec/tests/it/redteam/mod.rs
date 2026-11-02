@@ -4,3 +4,5 @@
 //! threat-model entry it covers, in docs/security/redteam.md.
 
 mod protocol;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sandbox;

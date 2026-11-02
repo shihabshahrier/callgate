@@ -18,6 +18,31 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 /// At most this many problems are printed; the rest are counted.
 const MAX_SHOWN: usize = 50;
 
+mod init;
+
+const INIT_HELP: &str = "\
+Reads Claude Code (~/.claude.json and ./.mcp.json) and Cursor (~/.cursor/mcp.json
+and ./.cursor/mcp.json). Each literal value in a server's env, and every header
+value, becomes a secret named <server>-<key> in the --secrets store, referenced
+as secret:<name>: a bearer token in Authorization goes to the server's auth, and
+other headers to its headers. Values are never printed. Env values shorter than
+4 characters stay literal and are listed by name; a header value that short
+stops the import. Before a client file changes, it is copied to
+<file>.callgate-<time>.bak, readable only by you because it holds the original's
+tokens.
+
+Only the mcpServers sections of a client file change, so what the client writes
+elsewhere in it meanwhile is kept. --undo puts the original servers back from the
+backups and leaves the rest of each file as it is now; if the servers changed
+since init, it changes nothing and names the backup.
+
+Exit status:
+  0  imported (with --dry-run: nothing changed; with --undo: restored)
+  1  nothing to import, the config exists, a secret is missing from the env or
+     file store, a file could not be changed (and nothing else was), or (with
+     --undo) the servers changed since init
+  2  usage error";
+
 const CHECK_EXIT_STATUS: &str = "\
 Exit status:
   0  the file is a valid config
@@ -93,6 +118,49 @@ fn cli() -> Command {
                         .value_parser(value_parser!(PathBuf)),
                 )
                 .after_help(CHECK_EXIT_STATUS),
+        )
+        .subcommand(
+            Command::new("init")
+                .about(
+                    "Import the MCP servers of Claude Code and Cursor into a new callgate.toml, \
+                     and point the clients at callgate",
+                )
+                .arg(
+                    Arg::new("dry-run")
+                        .long("dry-run")
+                        .action(ArgAction::SetTrue)
+                        .help("Print the servers, secrets and files it would import and change; change nothing"),
+                )
+                .arg(
+                    Arg::new("undo")
+                        .long("undo")
+                        .action(ArgAction::SetTrue)
+                        .conflicts_with_all(["dry-run", "client", "secrets", "config"])
+                        .help("Put back the servers the last init replaced, from its backups"),
+                )
+                .arg(
+                    Arg::new("client")
+                        .long("client")
+                        .value_name("CLIENT")
+                        .value_parser(["claude-code", "cursor"])
+                        .help("Import from this client only [default: every client with a config]"),
+                )
+                .arg(
+                    Arg::new("secrets")
+                        .long("secrets")
+                        .value_name("STORE")
+                        .value_parser(["keychain", "env", "file"])
+                        .default_value("keychain")
+                        .help("Where the secrets go; written as [secrets] backend"),
+                )
+                .arg(
+                    Arg::new("config")
+                        .long("config")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Where to write the config [default: ./callgate.toml]"),
+                )
+                .after_help(INIT_HELP),
         )
         .subcommand(
             Command::new("serve")
@@ -185,6 +253,21 @@ fn main() -> ExitCode {
             ),
         },
         Some(("secrets", args)) => secrets(args, output),
+        Some(("init", args)) => init::run(
+            &init::Options {
+                dry_run: args.get_flag("dry-run"),
+                undo: args.get_flag("undo"),
+                client: args
+                    .get_one::<String>("client")
+                    .and_then(|flag| init::Client::parse(flag)),
+                store: args
+                    .get_one::<String>("secrets")
+                    .and_then(|flag| init::Store::parse(flag))
+                    .unwrap_or(init::Store::Keychain),
+                config: args.get_one::<PathBuf>("config").cloned(),
+            },
+            output,
+        ),
         _ => unreachable!("clap requires a known subcommand"),
     }
 }
