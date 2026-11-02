@@ -435,3 +435,40 @@ async fn crd_003_a_secret_equal_to_a_schema_keyword_keeps_the_tools_listable() {
         "callgate logged the unredacted answer:\n{stderr}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_a_secret_equal_to_a_protocol_word_keeps_answers_and_schemas_whole() {
+    // A protocol vocabulary value stays when it is one the protocol defines
+    // for that field (decision on #97): a block's `type` of `text`, a
+    // schema's `type` of `object`. The same word elsewhere is the server's
+    // and is redacted.
+    for secret in ["text", "object"] {
+        let setup = Setup::new();
+        let (child, client) = setup.serve_with(secret).await;
+
+        let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+            .await
+            .expect("tools/list in time")
+            .expect("tools/list");
+        let result = whoami(&client).await;
+        stop(child, client).await;
+
+        assert!(!tools.is_empty(), "{secret}: no tools listed");
+        for tool in &tools {
+            assert_eq!(
+                tool.input_schema.get("type"),
+                Some(&serde_json::json!("object")),
+                "{secret}: {}: {:?}",
+                tool.name,
+                tool.input_schema
+            );
+        }
+        let model_sees = serde_json::to_string(&result).expect("json");
+        assert_ne!(result.is_error, Some(true), "{secret}: {model_sees}");
+        assert_eq!(
+            result.content[0].as_text().map(|t| t.text.as_str()),
+            Some("account: [REDACTED:echo-token]"),
+            "{secret}: {model_sees}"
+        );
+    }
+}
