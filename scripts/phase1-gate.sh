@@ -102,7 +102,35 @@ record G2 "not run" "10 scripted BikroyBuddy tasks in both modes; $needs_bikroyb
 record G3 "not run" "5 tasks with a real model; the owner's model key (AGT-03)"
 record G4 "not run" "BikroyBuddy's phase1 workload with the I1 reconciliation; $needs_bikroybuddy"
 record G6-macos "not run" "cargo nextest run --profile redteam on the owner's or architect's Mac at $commit (S4)"
-record G7 "not run" "criterion benchmarks of Gate::check and Tier 0 execute_code do not exist yet (S5, builder)"
+# G7 (S5): the box's `cargo xtask bench-check` writes target/bench/phase1.json;
+# it counts only when it is of this commit, built from a clean tree.
+bench=${PHASE1_GATE_BENCH:-$root/target/bench/phase1.json}
+g7=$(python3 -I -c '
+import json, sys
+try:
+    report = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    print("none")
+    sys.exit()
+if report.get("schema") != 1 or report.get("commit") != sys.argv[2] or report.get("dirty") is not False:
+    print("stale")
+    sys.exit()
+parts = []
+for bench in report.get("benches", []):
+    text = "%s p50 %.3f ms (< %s)" % (bench["name"], bench["p50_ms"], bench["budget"]["p50_ms"])
+    if bench.get("p99_ms") is not None:
+        text += ", p99 %.3f ms (< %s)" % (bench["p99_ms"], bench["budget"]["p99_ms"])
+    parts.append(text)
+print(("pass" if report.get("pass") is True else "fail") + "\t" + "; ".join(parts))
+' "$bench" "$commit")
+case $g7 in
+pass* | fail*)
+    record G7 "${g7%%$'\t'*}" "cargo xtask bench-check at $commit on $(hostname): ${g7#*$'\t'}"
+    ;;
+*)
+    record G7 "not run" "run cargo xtask bench-check at $commit on the dev box first (S5); $bench is ${g7/none/missing}"
+    ;;
+esac
 record D2 "not run" "Tier 0 adequacy over the benchmark script corpus (S7)"
 
 failed=0
