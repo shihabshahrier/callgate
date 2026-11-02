@@ -7,3 +7,8 @@
   (`ping`, or `server/discover` on 2026-07-28) and replaced when they stop answering.
   `Dispatcher::health` reports a server's state without starting it. `callgate check`
   validates the `[server.<name>] timeout` (`1s` to `30m`) and `concurrency` (1 to 256) keys.
+
+### Fixed
+
+- The connection manager's health-check tests wait for the hung server to exit instead of
+  betting on timings, so they no longer fail on a loaded machine (#96).
