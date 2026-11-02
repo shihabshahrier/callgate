@@ -15,6 +15,11 @@
 //!   it: a `call` for a name no stub offers (`evil`, an ESC sequence and 300
 //!   `x`), a `call` numbered 7 first, a frame header over the protocol's
 //!   limit, or a frame that is not JSON (threat model A3).
+//! - `scripted`: for each script, sends the messages in `script.json` next
+//!   to the binary, in order, whatever the script's code says. After each
+//!   `call` it waits for the host's `result` (or a closed pipe), then goes
+//!   on. Last comes `done`, whose output is the results it received, one
+//!   JSON line each.
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -44,12 +49,13 @@ fn main() -> ExitCode {
 }
 
 /// The modes, as directory names.
-const MODES: [&str; 5] = [
+const MODES: [&str; 6] = [
     "log-flood",
     "unknown-name",
     "bad-seq",
     "oversized",
     "malformed",
+    "scripted",
 ];
 
 fn serve(mode: &str) -> io::Result<()> {
@@ -64,6 +70,10 @@ fn serve(mode: &str) -> io::Result<()> {
             continue;
         }
         let code = message["code"].as_str().unwrap_or_default().to_owned();
+        if mode == "scripted" {
+            play(&script()?, &mut stdin, &mut stdout)?;
+            continue;
+        }
         if mode != "log-flood" {
             violate(&mut stdout, mode)?;
             // The host ends the run; wait until it closes the pipe.
@@ -90,6 +100,46 @@ fn serve(mode: &str) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The messages of `script.json` next to the binary.
+fn script() -> io::Result<Vec<Value>> {
+    let path = std::env::current_exe()?
+        .parent()
+        .ok_or_else(|| io::Error::other("the binary has no directory"))?
+        .join("script.json");
+    serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)
+}
+
+/// Sends `script`'s messages, waiting for the `result` of each `call`, then
+/// `done` with the results as its output.
+fn play(script: &[Value], input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
+    let mut results = Vec::new();
+    for message in script {
+        send(out, message)?;
+        if message["type"] == "call" {
+            loop {
+                match receive(input)? {
+                    Some(reply) if reply["type"] == "result" => {
+                        results.push(reply);
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => return Ok(()),
+                }
+            }
+        }
+    }
+    let output: String = results.iter().map(|r| format!("{r}\n")).collect();
+    send(
+        out,
+        &json!({
+            "type": "done",
+            "output": output,
+            "value": null,
+            "stats": {"duration_ms": 0, "calls": results.len(), "peak_memory_bytes": 0}
+        }),
+    )
 }
 
 /// Breaks the protocol as `mode` says.

@@ -3,6 +3,7 @@
 
 mod check;
 mod conventions;
+mod dispatch;
 #[cfg(unix)]
 mod durability;
 mod headers;

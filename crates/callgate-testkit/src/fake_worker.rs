@@ -37,11 +37,28 @@ pub fn fake_worker_path() -> PathBuf {
 /// path. The host starts workers without arguments or environment, so the
 /// directory's name is the mode, and the file's name is the real worker's,
 /// so process listings find it as one. Modes: `log-flood`, `unknown-name`,
-/// `bad-seq`, `oversized`, `malformed` (see the binary).
+/// `bad-seq`, `oversized`, `malformed` and `scripted` (see the binary;
+/// [`install_scripted`] writes the script).
 pub fn install(mode: &str, dir: &Path) -> PathBuf {
     let home = dir.join(mode);
     std::fs::create_dir_all(&home).expect("the fake worker's directory");
     let path = home.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(fake_worker_path(), &path).expect("copy the fake worker");
+    path
+}
+
+/// Installs the fake worker in mode `scripted`, sending `messages` for every
+/// script the host starts (worker protocol messages as JSON; `call`s with
+/// `seq`, `tool`, `arguments` and `position`).
+pub fn install_scripted(dir: &Path, messages: &[serde_json::Value]) -> PathBuf {
+    let path = install("scripted", dir);
+    let script = serde_json::to_vec(messages).expect("the script as JSON");
+    std::fs::write(
+        path.parent()
+            .expect("the mode's directory")
+            .join("script.json"),
+        script,
+    )
+    .expect("write script.json");
     path
 }
