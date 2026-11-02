@@ -39,9 +39,9 @@ pub struct Service {
 }
 
 #[derive(Debug)]
-struct Parts {
-    dispatcher: Arc<Dispatcher>,
-    journal: Arc<Journal>,
+pub(crate) struct Parts {
+    pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) journal: Arc<Journal>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -130,7 +130,10 @@ impl Service {
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
-async fn open(loaded: Loaded, seen: Redaction) -> Result<(Arc<Calls>, Parts), ServeError> {
+pub(crate) async fn open(
+    loaded: Loaded,
+    seen: Redaction,
+) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
     // Every secret value the store hands out joins `secrets_loaded`, so it is
