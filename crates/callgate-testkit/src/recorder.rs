@@ -18,12 +18,14 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// How a request reached the mock server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Channel {
     /// The in-process pipe ([`MockServer::serve_pipe`](crate::MockServer::serve_pipe)).
     Pipe,
@@ -32,7 +34,8 @@ pub enum Channel {
 }
 
 /// How the server answered a request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// A result (for `tools/call` this includes tool errors, `isError: true`).
     Result,
@@ -47,7 +50,7 @@ pub enum Outcome {
 }
 
 /// One message received by a mock server.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     /// Position in the log, from 0.
     pub index: usize,
@@ -160,11 +163,22 @@ pub struct Recorder {
     inner: Arc<Inner>,
 }
 
-#[derive(Debug)]
 struct Inner {
     started: Instant,
     log: Mutex<Log>,
     changed: Notify,
+    sink: Mutex<Option<Sink>>,
+}
+
+/// Called with every request as it is recorded, and again each time it changes.
+pub type Sink = Arc<dyn Fn(&Request) + Send + Sync>;
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inner")
+            .field("log", &self.log)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -187,6 +201,7 @@ impl Recorder {
                 started: Instant::now(),
                 log: Mutex::new(Log::default()),
                 changed: Notify::new(),
+                sink: Mutex::new(None),
             }),
         }
     }
@@ -198,17 +213,49 @@ impl Recorder {
         let index = {
             let mut log = self.lock();
             request.index = log.requests.len();
-            log.requests.push(request);
+            log.requests.push(request.clone());
             log.requests.len() - 1
         };
+        request.index = index;
+        self.emit(&request);
         self.inner.changed.notify_waiters();
         index
     }
 
+    /// Sends every request from now on to `sink`, as it is recorded and again
+    /// whenever it changes (for example when its outcome is set). The mock
+    /// server process uses this to write its log to a file as it goes.
+    pub fn set_sink(&self, sink: Sink) {
+        *self
+            .inner
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+    }
+
+    fn emit(&self, request: &Request) {
+        let sink = self
+            .inner
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(sink) = sink {
+            sink(request);
+        }
+    }
+
     /// Changes the recorded request at `index` (for example to set its outcome).
     pub fn update(&self, index: usize, change: impl FnOnce(&mut Request)) {
-        if let Some(request) = self.lock().requests.get_mut(index) {
-            change(request);
+        let changed = {
+            let mut log = self.lock();
+            log.requests.get_mut(index).map(|request| {
+                change(request);
+                request.clone()
+            })
+        };
+        if let Some(request) = changed {
+            self.emit(&request);
         }
         self.inner.changed.notify_waiters();
     }

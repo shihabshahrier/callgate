@@ -1,0 +1,23 @@
+# The dev box's nightly checks (#83), report side: scripts/box-nightly-report.py
+# as ubuntu, started when the run unit ends (#86). It reads the run's
+# summary.json as untrusted data, checks it against schema 1, and posts the
+# summary on the tracking issue and an issue per new crash with ubuntu's gh login.
+[Unit]
+Description=callgate nightly: post the run's summary on the tracking issue
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+Environment=HOME=/home/ubuntu
+Environment=GH_NO_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1
+Environment=XDG_CACHE_HOME=/home/ubuntu/.local/state/callgate-nightly/cache
+EnvironmentFile=/etc/callgate-nightly/env
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/callgate-nightly/box-nightly-report.py --expect-new
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ubuntu/.local/state/callgate-nightly
