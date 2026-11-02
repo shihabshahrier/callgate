@@ -260,7 +260,7 @@ impl Calls {
     }
 
     /// Starts the run of one call; `mode` is `direct` or `passthrough`.
-    async fn start(&self, mode: &str, from: &CallContext) -> String {
+    pub(crate) async fn start(&self, mode: &str, from: &CallContext) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::without_script(&run_id).mode(mode);
         if let Some(client) = from.client() {

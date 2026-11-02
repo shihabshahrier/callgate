@@ -42,7 +42,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use store::{MemoryStore, SqliteStore, Store, StoreError};
+pub use store::{Durability, MemoryStore, SqliteStore, Store, StoreError};
 
 use chain::{entry_hash, hex, hex_sha256};
 
