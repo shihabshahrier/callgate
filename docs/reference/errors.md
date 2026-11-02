@@ -60,7 +60,7 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 A meta-tool's arguments do not match its input schema: an unknown key, a wrong type, a missing required argument or a value out of range.
 
 ```text
-invalid_arguments: `search_tools` got arguments it cannot use. `limit` must be an integer from 1 to 50. Call it again with arguments that match its input schema.
+invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
 ```
 
 ### unknown_tool

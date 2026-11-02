@@ -17,13 +17,13 @@ expression: schema
     },
     "limit": {
       "default": 10,
-      "description": "The most tools to return.",
-      "maximum": 50,
+      "description": "The most tools to return; at most 50 are.",
       "minimum": 1,
       "type": "integer"
     },
     "query": {
       "description": "What the tool should do, in a few words, such as `list open issues`.",
+      "maxLength": 500,
       "type": "string"
     },
     "servers": {

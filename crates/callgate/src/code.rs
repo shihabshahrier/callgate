@@ -34,6 +34,9 @@ const MODE: &str = "direct";
 /// `search_tools`'s `limit` when none is given.
 const DEFAULT_LIMIT: u64 = 10;
 
+/// Longest `search_tools` query, in characters.
+const MAX_QUERY_CHARS: usize = 500;
+
 /// Longest query repeated back in a message, in characters.
 const MAX_ECHO_CHARS: usize = 100;
 
@@ -74,22 +77,25 @@ impl CodeMode {
             &["query", "servers", "detail", "limit"],
         )?;
         let query = args.string("query")?.ok_or_else(|| args.missing("query"))?;
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(args.invalid(&format!(
+                "`query` must be at most {MAX_QUERY_CHARS} characters; say what the tool does in a \
+                 few words."
+            )));
+        }
         let servers = args.strings("servers")?;
         let detail = match args.string("detail")? {
             None => Detail::Signature,
             Some(text) => Detail::parse(text)
                 .ok_or_else(|| args.invalid("`detail` must be `name`, `signature` or `full`."))?,
         };
+        // Above MAX_RESULTS, the catalog caps it (DIS-001).
         let limit = match arguments.get("limit") {
             None => DEFAULT_LIMIT,
             Some(value) => value
                 .as_u64()
-                .filter(|n| (1..=MAX_RESULTS as u64).contains(n))
-                .ok_or_else(|| {
-                    args.invalid(&format!(
-                        "`limit` must be an integer from 1 to {MAX_RESULTS}."
-                    ))
-                })?,
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| args.invalid("`limit` must be a positive integer."))?,
         };
         let limit = usize::try_from(limit).unwrap_or(MAX_RESULTS);
 
@@ -344,6 +350,7 @@ fn meta_tools() -> Vec<Tool> {
                 "properties": {
                     "query": {
                         "type": "string",
+                        "maxLength": MAX_QUERY_CHARS,
                         "description": "What the tool should do, in a few words, such as `list open issues`."
                     },
                     "servers": {
@@ -360,9 +367,8 @@ fn meta_tools() -> Vec<Tool> {
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": MAX_RESULTS,
                         "default": DEFAULT_LIMIT,
-                        "description": "The most tools to return."
+                        "description": "The most tools to return; at most 50 are."
                     }
                 },
                 "required": ["query"],
