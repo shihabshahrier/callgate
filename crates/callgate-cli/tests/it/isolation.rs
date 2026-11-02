@@ -543,6 +543,12 @@ async fn http_server(mock: &StdioMock) -> (Child, String) {
 }
 
 /// The environment a stdio server recorded at start: name to digest.
+/// macOS: CoreFoundation sets this variable in a process's own environment
+/// when the process initialises. Its value is the user's uid and text
+/// encoding, not a secret. So a stdio server has it on macOS although
+/// callgate never passed it (the architect's Mac run on #114).
+const MACOS_CF_ENCODING: &str = "__CF_USER_TEXT_ENCODING";
+
 fn server_env(mock: &StdioMock) -> BTreeMap<String, String> {
     let start = mock
         .requests()
@@ -659,6 +665,14 @@ async fn crd_002_a_servers_secret_reaches_only_that_server() {
         (&b, "B_TOKEN", "b-token", false),
     ] {
         let env = server_env(mock);
+        // What callgate passed: on macOS, without the one variable the
+        // process adds to itself. The check for foreign secrets below still
+        // looks at every variable.
+        let passed: BTreeMap<String, String> = env
+            .iter()
+            .filter(|(name, _)| !(cfg!(target_os = "macos") && name.as_str() == MACOS_CF_ENCODING))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
         let mut expected: BTreeMap<String, String> = expected_base
             .iter()
             .map(|(name, digest)| ((*name).to_owned(), digest.clone()))
@@ -668,11 +682,14 @@ async fn crd_002_a_servers_secret_reaches_only_that_server() {
             expected.insert("HTTPS_PROXY".to_owned(), inherited.clone());
         }
         assert_eq!(
-            env.keys().collect::<Vec<_>>(),
+            passed.keys().collect::<Vec<_>>(),
             expected.keys().collect::<Vec<_>>(),
             "{own_name}'s server: the variable names"
         );
-        assert_eq!(env, expected, "{own_name}'s server: the values (digests)");
+        assert_eq!(
+            passed, expected,
+            "{own_name}'s server: the values (digests)"
+        );
         let foreign: Vec<&str> = digests
             .iter()
             .filter(|(name, digest)| **name != own_secret && env.values().any(|v| v == *digest))
