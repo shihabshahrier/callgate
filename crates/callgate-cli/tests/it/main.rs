@@ -3,6 +3,7 @@
 
 mod check;
 mod conventions;
+mod dispatch;
 mod headers;
 mod init;
 mod meta_tools;
