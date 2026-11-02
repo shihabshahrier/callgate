@@ -4,17 +4,22 @@
 name: ci
 
 on:
+  # Draft pull requests do not run CI (the box runs the same checks locally);
+  # CI runs when a PR is opened ready, marked ready, or pushed to while ready.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
-  schedule:
-    - cron: "17 3 * * *" # nightly, 03:17 UTC
+  # Linux jobs run on the self-hosted runner on the dev box (label letx-devbox,
+  # user ghrunner, firewalled from the metadata service and local services).
+  # Dependabot pull requests never run there: a dependency's build script would
+  # run on the box. No schedule; macOS and Windows run only when dispatched.
   workflow_dispatch:
 
 permissions: {}
 
 # A newer push to a pull request cancels its older run. Other events are keyed on
-# the commit, so every main commit and every nightly run gets its own run.
+# the commit, so every main commit gets its own run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -25,8 +30,9 @@ env:
 
 jobs:
   fmt:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: fmt
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -39,8 +45,9 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: clippy
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -57,13 +64,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: test (${{ matrix.os }})
-    # macOS and Windows only on main and nightly while the repository is private.
+    # macOS and Windows only on manual dispatch while the repository is private.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'schedule') && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
-    runs-on: ${{ matrix.os }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && fromJSON('["self-hosted", "letx-devbox"]') || matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -111,8 +119,9 @@ jobs:
           retention-days: 14
 
   deny:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: cargo-deny
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -129,8 +138,9 @@ jobs:
       - run: cargo deny --locked check
 
   bench:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: bench
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -154,8 +164,9 @@ jobs:
         run: uvx ruff@0.14.0 check bench
 
   zizmor:
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
     name: zizmor
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
     permissions:
       contents: read
@@ -166,15 +177,15 @@ jobs:
       # The token lets zizmor run its online audits (for example, that each
       # pinned SHA belongs to the action's repository).
       - name: Lint workflows
-        run: pipx run zizmor==1.31.1 --format=github .github/
+        run: uvx zizmor==1.31.1 --format=github .github/
         env:
           GH_TOKEN: ${{ github.token }}
 
   dco:
     name: dco
     # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
-    if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
-    runs-on: ubuntu-24.04
+    if: (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 5
     permissions:
       contents: read
@@ -204,8 +215,8 @@ jobs:
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
     name: changelog
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    if: (github.event_name == 'pull_request' || github.event_name == 'push') && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 15
     permissions:
       contents: read
