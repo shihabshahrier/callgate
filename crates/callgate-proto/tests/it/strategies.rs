@@ -116,9 +116,11 @@ pub fn worker_message() -> impl Strategy<Value = WorkerMessage> {
             any::<String>(),
             any::<Option<u32>>(),
             any::<String>(),
-            proptest::option::of(limit_kind())
+            limit_kind()
         )
             .prop_map(|(kind, message, line, partial_output, limit)| {
+                // `limit` goes with `kind: limit` only (the wire rule).
+                let limit = (kind == FailureKind::Limit).then_some(limit);
                 WorkerMessage::Failed {
                     kind,
                     message,

@@ -313,3 +313,39 @@ fn exe_001_wire_integers_of_any_size_are_exact() {
         );
     }
 }
+
+/// `failed.limit` names the limit exactly when `kind` is `limit`. The worker
+/// is untrusted (threat model A3): a `failed` that says `limit` without
+/// naming one, or names a limit for another kind, is a protocol error, so a
+/// compromised worker cannot make the journal record a limit that was never
+/// hit, or hide which one was.
+#[test]
+fn exe_003_wire_failed_limit_goes_with_kind_limit_only() {
+    let failed = |kind: &str, limit: &str| {
+        format!(
+            r#"{{"type":"failed","kind":"{kind}","message":"m","line":null,"partial_output":"","limit":{limit}}}"#
+        )
+    };
+    for (kind, limit) in [
+        ("limit", "null"),
+        ("runtime", "\"memory\""),
+        ("syntax", "\"wall_time\""),
+        ("internal", "\"output\""),
+    ] {
+        let text = failed(kind, limit);
+        assert!(
+            callgate_proto::decode_worker_message(&raw(&text)).is_err(),
+            "accepted kind {kind} with limit {limit}"
+        );
+    }
+    for (kind, limit) in [("limit", "\"memory\""), ("runtime", "null")] {
+        let text = failed(kind, limit);
+        assert!(
+            matches!(
+                callgate_proto::decode_worker_message(&raw(&text)),
+                Ok(Some(_))
+            ),
+            "refused kind {kind} with limit {limit}"
+        );
+    }
+}
