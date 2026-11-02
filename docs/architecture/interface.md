@@ -184,6 +184,7 @@ version = 1
 command  = "github-mcp-server"
 args     = ["stdio"]
 env      = { GITHUB_TOKEN = "secret:github-readonly" }   # resolved from the secret store, never stored here
+env_inherit = ["HTTPS_PROXY"]                            # names of more of serve's variables to pass on (cli.md)
 
 [server.linear]
 url      = "https://mcp.linear.app/mcp"

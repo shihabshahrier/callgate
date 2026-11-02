@@ -29,6 +29,11 @@ libc.workspace = true
 # A run's CPU budget: prlimit(RLIMIT_CPU) on the worker, safely (EXE-003).
 rustix = { workspace = true, features = ["process", "param"] }
 
+[features]
+# `CALLGATE_TEST_PROTOCOL_LOG`: every protocol message, logged for tests
+# (CRD-002). Only test builds turn it on.
+test-hooks = []
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true

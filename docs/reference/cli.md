@@ -71,6 +71,13 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
   - No level logs argument values, results or tool descriptions (data.md, "Telemetry").
   - A line that cannot be written (stderr closed) is dropped, and `serve` keeps serving.
 - **Secrets.** Before it answers anything, `serve` resolves every `secret:` reference of every server from the secret store, so each is redacted from the first answer on. If one cannot be resolved, `serve` exits `1` and the message names the server and the secret.
+- **macOS: `env`-backend secrets.** If any `CALLGATE_SECRET_*` variable is set, `serve` first re-execs itself once without them, handing their values to the new image over an inherited pipe (named by `CALLGATE_SERVE_SECRETS_FD`, which holds no secret), so another process of the user cannot read them from its exec-time environment (#111; threat model, macOS). If the re-exec fails, `serve` exits `1`. The values together may take at most 16 KiB; keep more in the keychain backend.
+- **What a stdio server's process gets** (decision on #114):
+  - these eight variables of `serve`'s environment, when they are set: `HOME`, `LANG`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`. They are the MCP SDKs' defaults, which servers started with `npx` or `uvx` rely on, plus `LANG` and `TMPDIR`. On Windows the base is the SDKs' list: `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`, `PROGRAMFILES`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME` and `USERPROFILE`;
+  - the variables its `env_inherit` names, when they are set, for example `env_inherit = ["HTTPS_PROXY", "NO_PROXY"]`. These are names only, never values. `check` refuses a name that is not `[A-Z_][A-Z0-9_]*`, refuses any `CALLGATE_*` name, and refuses `env_inherit` on an HTTP server;
+  - its `env` table, with `secret:` references resolved. These win over the variables above.
+
+  Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable, or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
