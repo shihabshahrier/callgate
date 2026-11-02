@@ -2,7 +2,7 @@
 # The Phase 1 gate run, the part that runs in this repository
 # (docs/plan/phase-1-gate.md, "The gate run"). On one clean commit it builds
 # the release binaries and records their hashes, runs the suites that live
-# here, and writes the gate report: one row per gate item with its result
+# here (and a `cargo install`ed build, #112), and writes the gate report: one row per gate item with its result
 # and evidence. Items that need a run elsewhere (BikroyBuddy's scenarios, the
 # Mac, real clients, a real model, benchmarks that do not exist yet) are
 # reported as "not run here", with what they need.
@@ -95,6 +95,8 @@ run_step G6-linux g6-linux.log "red-team suite on Linux, nextest profile redteam
     "$cargo" nextest run --profile redteam
 run_step G8 g8.log "official MCP conformance on both revisions" \
     "$cargo" xtask mcp-conformance
+run_step install install.log "cargo install of callgate-cli ships the worker and runs a script" \
+    "$cargo" xtask install-check
 
 needs_bikroybuddy="needs BikroyBuddy's scenario runner with CALLGATE_BIN set to this build (S2, S3)"
 record G1 "not run" "callgate init against BikroyBuddy's examples/clients; $needs_bikroybuddy; the real clients are the owner's (S3)"
