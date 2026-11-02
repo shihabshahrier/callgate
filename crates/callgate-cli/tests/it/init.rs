@@ -644,6 +644,195 @@ fn con_002_an_unset_variable_reference_stops_the_import() {
     assert!(machine.backups(&machine.claude_project()).is_empty());
 }
 
+/// What the mock keychain holds, by account: the file the mock keeps under
+/// the test's home (#32), `<service>/<account><TAB><hex value>` lines.
+fn mock_keychain(machine: &Machine) -> BTreeMap<String, String> {
+    fn find(dir: &Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "test-keychain") {
+                return Some(path);
+            }
+            if path.is_dir()
+                && let Some(found) = find(&path)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let Some(file) = find(machine.home.path()) else {
+        return BTreeMap::new();
+    };
+    let text = std::fs::read_to_string(file).expect("the mock keychain");
+    text.lines()
+        .filter_map(|line| {
+            let (key, hex) = line.split_once('\t')?;
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .filter_map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+                .collect();
+            let account = key.strip_prefix("callgate/").unwrap_or(key);
+            Some((
+                account.to_owned(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn con_002_headers_become_auth_or_header_secrets_with_the_right_values() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {
+            "linear": {
+                "type": "http",
+                "url": "https://mcp.linear.app/mcp",
+                "headers": {"Authorization": "Bearer lin_CANARYbearer987"}
+            },
+            "shop": {
+                "type": "http",
+                "url": "https://shop.example.com/mcp",
+                "headers": {
+                    "X-Api-Key": "key-CANARY-555",
+                    "Authorization": "Basic CANARYbasic=="
+                }
+            }
+        }}),
+    );
+
+    let dry = machine.init(&["--dry-run"]);
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    let config: DeTable = DeTable::parse(&toml).expect("TOML").into_inner();
+    let server = |name: &str| match config["server"].get_ref() {
+        DeValue::Table(servers) => servers[name].get_ref().clone(),
+        other => panic!("[server] is {other:?}"),
+    };
+    // `Authorization: Bearer <token>` is `auth`; the token is stored without
+    // its scheme, because `auth` sends `Bearer ` itself.
+    let DeValue::Table(linear) = server("linear") else {
+        panic!("{toml}")
+    };
+    assert!(
+        matches!(
+            linear.get("auth").map(|v| v.get_ref()),
+            Some(DeValue::String(auth)) if auth == "secret:linear-authorization"
+        ),
+        "{toml}"
+    );
+    assert!(linear.get("headers").is_none(), "{toml}");
+    // Any other header or scheme is a `headers` entry with its own secret,
+    // stored as it was.
+    let DeValue::Table(shop) = server("shop") else {
+        panic!("{toml}")
+    };
+    assert!(shop.get("auth").is_none(), "{toml}");
+    let Some(DeValue::Table(headers)) = shop.get("headers").map(|v| v.get_ref().clone()) else {
+        panic!("shop has no headers table:\n{toml}")
+    };
+    let header = |name: &str| match headers[name].get_ref() {
+        DeValue::String(value) => value.to_string(),
+        other => panic!("{name} is {other:?}"),
+    };
+    assert_eq!(header("X-Api-Key"), "secret:shop-x-api-key");
+    assert_eq!(header("Authorization"), "secret:shop-authorization");
+    let stored = mock_keychain(&machine);
+    assert_eq!(
+        stored.get("linear-authorization").map(String::as_str),
+        Some("lin_CANARYbearer987")
+    );
+    assert_eq!(
+        stored.get("shop-x-api-key").map(String::as_str),
+        Some("key-CANARY-555")
+    );
+    assert_eq!(
+        stored.get("shop-authorization").map(String::as_str),
+        Some("Basic CANARYbasic==")
+    );
+    for run in [&dry, &result] {
+        assert!(
+            !run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"),
+            "a value was printed:\n{}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+    assert!(!toml.contains("CANARY"), "{toml}");
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+#[test]
+fn con_002_short_literal_env_values_stay_literal_and_the_split_is_listed_by_name() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_project(),
+        &json!({"mcpServers": {"shop": {
+            "command": "shop-mcp",
+            "env": {
+                "DEBUG": "1",
+                "LOG_LEVEL": "dbg",
+                "REGION": "bd-1",
+                "SHOP_TOKEN": "tok-CANARY-long-0123"
+            }
+        }}}),
+    );
+
+    let dry = machine.init(&["--dry-run"]);
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    let config: DeTable = DeTable::parse(&toml).expect("TOML").into_inner();
+    let DeValue::Table(servers) = config["server"].get_ref() else {
+        panic!("{toml}")
+    };
+    let DeValue::Table(shop) = servers["shop"].get_ref() else {
+        panic!("{toml}")
+    };
+    let DeValue::Table(env) = shop["env"].get_ref() else {
+        panic!("{toml}")
+    };
+    let value = |name: &str| match env[name].get_ref() {
+        DeValue::String(value) => value.to_string(),
+        other => panic!("{name} is {other:?}"),
+    };
+    // Under 4 characters: not a credential, and the store would refuse it.
+    assert_eq!(value("DEBUG"), "1");
+    assert_eq!(value("LOG_LEVEL"), "dbg");
+    // 4 characters or more: a secret.
+    assert_eq!(value("REGION"), "secret:shop-region");
+    assert_eq!(value("SHOP_TOKEN"), "secret:shop-shop-token");
+    // Both runs list the split by name, so the user can review it.
+    for run in [&dry, &result] {
+        let out = run.stdout.to_lowercase();
+        for name in ["debug", "log_level", "region", "shop_token"] {
+            assert!(out.contains(name), "{name} is not listed:\n{}", run.stdout);
+        }
+        assert!(
+            out.contains("literal") && out.contains("secret"),
+            "the split is not said:\n{}",
+            run.stdout
+        );
+        assert!(
+            !run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"),
+            "a value was printed:\n{}",
+            run.stdout
+        );
+    }
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
 // --- choosing the secret store: `init --secrets <keychain|env|file>` (#17) -------------
 
 #[test]
