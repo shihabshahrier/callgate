@@ -186,7 +186,7 @@ Retention and export (JRN-007): configurable retention by age, export to JSON Li
 
 ## Telemetry (JRN-006)
 
-- `tracing` for structured logs everywhere.
+- `tracing` for structured logs everywhere. `callgate serve` writes them to stderr, redacted with every loaded secret, at `--log-level` or `CALLGATE_LOG`; other crates' lines are capped at `warn`, since theirs can carry message bodies (docs/reference/cli.md, `serve`).
 - OpenTelemetry 0.33 with `tracing-opentelemetry`: one span per run and per call, carrying the verdict, rule ids, tier and sizes (never argument values). In opentelemetry-rust, logs and metrics are stable but the trace SDK and OTLP exporter are still beta, so telemetry sits behind a cargo feature and is off unless an endpoint is configured.
 - `traceparent` is propagated to downstream servers in `_meta` (rmcp `RequestParamsMeta::set_traceparent`).
 - Prometheus metrics endpoint in server mode (OPS-003): calls by verdict, approvals pending, approval latency, worker pool stats, store latency.

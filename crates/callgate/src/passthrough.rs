@@ -133,9 +133,18 @@ impl Passthrough {
         from: &CallContext,
     ) -> CallToolResult {
         let run_id = self.start(from).await;
+        let started = Instant::now();
         let call = RejectedCall::new(&run_id, SEQUENCE, name, arguments, error.code().as_str())
             .caller(Caller::Direct);
         self.journal.rejected(call).await;
+        log_call(
+            &run_id,
+            name,
+            "rejected",
+            &[],
+            started,
+            error.code().as_str(),
+        );
         let answer = error_result(error);
         self.finish(&run_id, RunEnd::Rejected, &answer).await;
         answer
@@ -152,6 +161,8 @@ impl Passthrough {
     ) -> CallToolResult {
         let run_id = self.start(from).await;
         let namespaced = format!("{server}.{tool}");
+        let started = Instant::now();
+        let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision.
         self.journal
             .call(CallRecord::new(
@@ -165,16 +176,36 @@ impl Passthrough {
         let permit = match self.gate.check(&call, &RunState::new(&run_id)).await {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
+                let verdict = decision.verdict.as_str();
+                log_call(
+                    &run_id,
+                    &namespaced,
+                    verdict,
+                    &decision.rules,
+                    started,
+                    "denied",
+                );
                 let answer = error_result(&denial(name, &decision));
                 self.finish(&run_id, RunEnd::Denied, &answer).await;
                 return answer;
             }
             Outcome::NeedsApproval(ticket) => {
-                let answer = error_result(&denial(name, ticket.decision()));
+                let decision = ticket.decision();
+                let verdict = decision.verdict.as_str();
+                log_call(
+                    &run_id,
+                    &namespaced,
+                    verdict,
+                    &decision.rules,
+                    started,
+                    "denied",
+                );
+                let answer = error_result(&denial(name, decision));
                 self.finish(&run_id, RunEnd::Denied, &answer).await;
                 return answer;
             }
         };
+        let rules = permit.rules().to_vec();
         // data.md, "Journal": no audit, no action.
         if self.journal.ensure_writable(&run_id).is_err() {
             let answer = error_result(&ModelError::new(
@@ -183,13 +214,21 @@ impl Passthrough {
                 "No call is made without its record in the journal.",
                 "Try again later; if it keeps failing, tell the user the journal is unavailable.",
             ));
+            log_call(
+                &run_id,
+                &namespaced,
+                "allow",
+                &rules,
+                started,
+                "journal_error",
+            );
             self.finish(&run_id, RunEnd::Failed, &answer).await;
             return answer;
         }
 
-        let started = Instant::now();
+        let dispatched = Instant::now();
         let outcome = self.dispatcher.call(permit, call).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let duration_ms = u64::try_from(dispatched.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (status, recorded, answer, end) = match outcome {
             Ok(result) => {
                 let status = if result.is_error == Some(true) {
@@ -212,9 +251,26 @@ impl Passthrough {
                 )
             }
         };
+        let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
         self.journal
             .result(ResultRecord::new(&run_id, SEQUENCE, status, recorded).duration_ms(duration_ms))
             .await;
+        log_call(
+            &run_id,
+            &namespaced,
+            "allow",
+            &rules,
+            started,
+            status.as_str(),
+        );
+        // Sizes only, never values (data.md, "Telemetry").
+        tracing::debug!(
+            run_id = %run_id,
+            tool = %namespaced,
+            argument_bytes,
+            result_bytes,
+            "call sizes",
+        );
         self.finish(&run_id, end, &answer).await;
         answer
     }
@@ -542,6 +598,29 @@ impl RunIds {
 
 const LOW_80: u128 = (1 << 80) - 1;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// The one `info` line of a call (#103): its run, tool, verdict, the rules
+/// that matched, how long it took and how it ended. Never its arguments or
+/// result (data.md, "Telemetry").
+fn log_call(
+    run_id: &str,
+    tool: &str,
+    verdict: &str,
+    rules: &[String],
+    started: Instant,
+    outcome: &str,
+) {
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(
+        run_id = %run_id,
+        tool = %tool,
+        verdict = %verdict,
+        rule_ids = ?rules,
+        duration_ms,
+        outcome = %outcome,
+        "call",
+    );
+}
 
 #[cfg(test)]
 mod tests {

@@ -190,6 +190,7 @@ pub struct Permit {
     run: String,
     tool: String,
     args_hash: ArgsHash,
+    rules: Vec<String>,
 }
 
 impl Permit {
@@ -212,6 +213,12 @@ impl Permit {
     /// The hash of the arguments the call was allowed with.
     pub fn args_hash(&self) -> &ArgsHash {
         &self.args_hash
+    }
+
+    /// The ids of the rules that matched the call, sorted, as its decision
+    /// records them (for the call's log line, #103).
+    pub fn rules(&self) -> &[String] {
+        &self.rules
     }
 }
 
@@ -371,6 +378,7 @@ impl Gate {
                 run: decision.run_id,
                 tool: decision.tool,
                 args_hash: decision.args_hash,
+                rules: decision.rules,
             }),
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }

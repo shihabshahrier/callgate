@@ -450,6 +450,17 @@ pub enum ExposeMode {
     Hybrid,
 }
 
+impl ExposeMode {
+    /// `code`, `passthrough` or `hybrid`, as `[expose] mode` names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Passthrough => "passthrough",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
 /// The `[journal]` section, with what is not set left to the journal's
 /// defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -96,6 +96,14 @@ impl LoadedSecrets {
         (!inner.secrets.is_empty()).then(|| inner.redactor.clone())
     }
 
+    /// `text` with every loaded secret redacted.
+    pub(crate) fn text(&self, text: &str) -> String {
+        match self.redactor() {
+            Some(redactor) => redactor.redact(text),
+            None => text.to_owned(),
+        }
+    }
+
     /// `result` as the model may see it. A result that no longer parses
     /// once redacted is replaced by an error, never passed on unredacted.
     pub(crate) fn result(&self, result: CallToolResult) -> CallToolResult {
@@ -130,6 +138,12 @@ impl LoadedSecrets {
                 serde_json::from_value(walk(&redactor, &TOOL, &value)).ok()
             })
             .collect()
+    }
+}
+
+impl callgate_mcp::LineRedactor for LoadedSecrets {
+    fn redact_line(&self, line: &str) -> String {
+        self.text(line)
     }
 }
 

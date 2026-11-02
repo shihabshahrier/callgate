@@ -18,9 +18,10 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::connection::SECRET_PREFIX;
-use crate::connection::{Health, Server};
+use crate::connection::{Health, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
 use crate::server::{ServerConfig, Transport, is_server_name};
+use crate::stderr::LineRedactor;
 
 /// How often started stdio servers are health-checked, unless
 /// [`Dispatcher::with_health_interval`] says otherwise.
@@ -47,6 +48,8 @@ pub struct Dispatcher {
 struct Inner {
     /// Where `secret:<name>` references in server settings are resolved.
     secrets: std::sync::RwLock<Option<Arc<dyn SecretStore>>>,
+    /// What redacts a stdio server's stderr before it is logged.
+    stderr: std::sync::RwLock<Option<Arc<dyn LineRedactor>>>,
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
@@ -86,6 +89,7 @@ impl Dispatcher {
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
                 secrets: std::sync::RwLock::new(None),
+                stderr: std::sync::RwLock::new(None),
             }),
         })
     }
@@ -99,6 +103,18 @@ impl Dispatcher {
             .secrets
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store);
+        self
+    }
+
+    /// What redacts each line a stdio server writes on its stderr before
+    /// callgate logs it (#103, CRD-003). Without one, lines are logged as
+    /// they are.
+    pub fn with_stderr_redactor(self, redactor: Arc<dyn LineRedactor>) -> Self {
+        *self
+            .inner
+            .stderr
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(redactor);
         self
     }
 
@@ -247,7 +263,17 @@ impl Dispatcher {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let lease = server.lease(secrets.as_deref()).await?;
+        let stderr = self
+            .inner
+            .stderr
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let start = Start {
+            secrets: secrets.as_deref(),
+            stderr: stderr.as_ref(),
+        };
+        let lease = server.lease(start).await?;
         self.start_health_checks();
         Ok(lease)
     }
