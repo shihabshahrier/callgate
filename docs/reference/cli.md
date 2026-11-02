@@ -35,7 +35,7 @@ With `--json`:
 
 Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, `./.mcp.json`) and Cursor (`~/.cursor/mcp.json`, `./.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate (CON-002).
 
-- **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add and stops). It is referenced as `secret:<name>`. Values shorter than 4 characters stay literal and are listed by name. Values are never printed.
+- **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed.
 - **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired.
 - **`--undo`** puts the original servers back from the backups and leaves the rest of each file as it is now, then deletes the backups. If the servers in a file changed since `init`, it changes nothing and names the backup. `callgate.toml` stays.
 - **`--dry-run`** prints the servers, secrets and files, and changes nothing.
