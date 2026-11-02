@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use callgate_mcp::ServerConfig;
+
+use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
 use toml::Spanned;
@@ -78,8 +80,6 @@ const RESERVED_HEADERS: &[&str] = &[
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
-/// What separates the server from the tool in a passthrough tool name.
-const PASSTHROUGH_SEPARATOR: &str = "__";
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
 /// Keys that live elsewhere: where they are reported, the key, and where it
