@@ -622,9 +622,14 @@ fn failed(
                 Some(limit) => format!("The script was stopped{place}: {}", limits.text(limit)),
                 None => format!("The script was stopped{place}: {}", stop(message)),
             },
-            "It hit one of its run's limits, so callgate stopped it; catching the error does not \
-             save a run."
-                .to_owned(),
+            if limit == Some(LimitKind::Recursion) {
+                // CPython's behaviour, and Monty's: a script may catch it (#126).
+                "It called itself too deeply and did not catch the `RecursionError`.".to_owned()
+            } else {
+                "It hit one of its run's limits, so callgate stopped it; catching the error does \
+                 not save a run."
+                    .to_owned()
+            },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
         FailureKind::Syntax => (
@@ -1023,6 +1028,41 @@ mod tests {
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// A script may catch `RecursionError` (#126), so its answer does not
+    /// claim that catching could not have saved the run.
+    #[test]
+    fn exe_003_a_recursion_limit_says_the_error_was_not_caught() {
+        let limits = ScriptLimits::default();
+        let recursion = Failure {
+            limit: Some(LimitKind::Recursion),
+            ..failure(
+                FailureKind::Limit,
+                "RecursionError: maximum recursion depth exceeded",
+                Some(2),
+                "",
+            )
+        };
+        let text = texts(&failed("run_1", &recursion, &limits, &[]))[0].clone();
+        assert!(
+            text.contains("nested deeper than 1000 (`recursion`)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("did not catch the `RecursionError`"),
+            "{text}"
+        );
+        assert!(!text.contains("does not save a run"), "{text}");
+        let memory = Failure {
+            limit: Some(LimitKind::Memory),
+            ..failure(FailureKind::Limit, "MemoryError", None, "")
+        };
+        let text = texts(&failed("run_1", &memory, &limits, &[]))[0].clone();
+        assert!(
+            text.contains("catching the error does not save a run"),
+            "{text}"
+        );
     }
 
     /// A limit's message names the configured value, and the partial output

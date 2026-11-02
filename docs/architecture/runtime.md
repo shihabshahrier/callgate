@@ -158,7 +158,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
-| Recursion depth | 1,000 | Monty |
+| Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | 1,000 | Monty and host |
 
 All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`) and can be tightened per tool or user by policy. Each is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `callgate check` refuses anything else. The 16 MiB output cap and the 8 MiB message size are fixed.
@@ -171,7 +171,7 @@ How each limit ends a run:
 - **Tool calls.** The executor counts the worker's `call` messages; the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
-- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls (`recursion`).
+- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty 1.4 makes it catchable on purpose, and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
 
 The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`. The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 
