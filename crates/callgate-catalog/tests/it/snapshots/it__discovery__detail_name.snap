@@ -1,0 +1,9 @@
+---
+source: crates/callgate-catalog/tests/it/discovery.rs
+expression: "catalog.describe(PICK, detail)"
+---
+github.create_issue
+github.list_issues
+github.get_file_contents
+github.create_pull_request
+github.get_me

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 // --- helpers -----------------------------------------------------------------
 
 /// The fixture `name`'s tools (tests/fixtures/schemas/<name>.json).
-fn fixture(name: &str) -> Vec<Tool> {
+pub(crate) fn fixture(name: &str) -> Vec<Tool> {
     let path = format!(
         "{}/tests/fixtures/schemas/{name}.json",
         env!("CARGO_MANIFEST_DIR")
@@ -60,25 +60,25 @@ fn with_params(name: &str, properties: Value, required: &[&str]) -> Tool {
     }))
 }
 
-/// A parsed stub and its source.
-struct Stub {
-    source: String,
-    module: ModModule,
+/// A parsed stub and its source (also used by the DIS-002/003 tests).
+pub(crate) struct Stub {
+    pub(crate) source: String,
+    pub(crate) module: ModModule,
 }
 
 impl Stub {
-    fn of(source: String) -> Stub {
+    pub(crate) fn of(source: String) -> Stub {
         let module = ruff_python_parser::parse_module(&source)
             .unwrap_or_else(|error| panic!("the stub is not valid Python: {error}\n{source}"))
             .into_syntax();
         Stub { source, module }
     }
 
-    fn text(&self, node: &impl Ranged) -> String {
+    pub(crate) fn text(&self, node: &impl Ranged) -> String {
         self.source[node.range()].to_owned()
     }
 
-    fn functions(&self) -> Vec<&StmtFunctionDef> {
+    pub(crate) fn functions(&self) -> Vec<&StmtFunctionDef> {
         self.module
             .body
             .iter()
@@ -89,14 +89,14 @@ impl Stub {
             .collect()
     }
 
-    fn function_names(&self) -> Vec<String> {
+    pub(crate) fn function_names(&self) -> Vec<String> {
         self.functions()
             .iter()
             .map(|f| f.name.to_string())
             .collect()
     }
 
-    fn function(&self, name: &str) -> &StmtFunctionDef {
+    pub(crate) fn function(&self, name: &str) -> &StmtFunctionDef {
         self.functions()
             .into_iter()
             .find(|f| f.name.as_str() == name)
@@ -109,7 +109,7 @@ impl Stub {
             })
     }
 
-    fn classes(&self) -> Vec<&StmtClassDef> {
+    pub(crate) fn classes(&self) -> Vec<&StmtClassDef> {
         self.module
             .body
             .iter()
@@ -120,7 +120,7 @@ impl Stub {
             .collect()
     }
 
-    fn class(&self, name: &str) -> &StmtClassDef {
+    pub(crate) fn class(&self, name: &str) -> &StmtClassDef {
         self.classes()
             .into_iter()
             .find(|c| c.name.as_str() == name)
@@ -129,7 +129,7 @@ impl Stub {
 
     /// `class`'s fields: name and annotation (without spaces), sorted by
     /// name, since the order of a JSON object's keys is not significant.
-    fn fields(&self, class: &str) -> Vec<(String, String)> {
+    pub(crate) fn fields(&self, class: &str) -> Vec<(String, String)> {
         let mut fields: Vec<(String, String)> = self
             .class(class)
             .body
@@ -148,7 +148,7 @@ impl Stub {
 
     /// `function`'s parameters: name, annotation (without spaces) and
     /// default. Every parameter must be keyword-only.
-    fn params(&self, function: &str) -> Vec<(String, String, Option<String>)> {
+    pub(crate) fn params(&self, function: &str) -> Vec<(String, String, Option<String>)> {
         let f = self.function(function);
         assert!(
             f.parameters.posonlyargs.is_empty()
@@ -175,7 +175,7 @@ impl Stub {
             .collect()
     }
 
-    fn param(&self, function: &str, name: &str) -> (String, Option<String>) {
+    pub(crate) fn param(&self, function: &str, name: &str) -> (String, Option<String>) {
         self.params(function)
             .into_iter()
             .find(|(n, _, _)| n == name)
@@ -183,7 +183,7 @@ impl Stub {
             .unwrap_or_else(|| panic!("`{function}` has no parameter `{name}`:\n{}", self.source))
     }
 
-    fn returns(&self, function: &str) -> String {
+    pub(crate) fn returns(&self, function: &str) -> String {
         self.function(function)
             .returns
             .as_deref()
@@ -191,13 +191,13 @@ impl Stub {
             .unwrap_or_else(|| panic!("`{function}` has no return annotation"))
     }
 
-    fn docstring(&self, function: &str) -> String {
+    pub(crate) fn docstring(&self, function: &str) -> String {
         docstring(&self.function(function).body)
             .unwrap_or_else(|| panic!("`{function}` has no docstring:\n{}", self.source))
     }
 
     /// The source ranges of every docstring (module, class or function).
-    fn docstring_ranges(&self) -> Vec<std::ops::Range<usize>> {
+    pub(crate) fn docstring_ranges(&self) -> Vec<std::ops::Range<usize>> {
         fn walk(body: &[Stmt], out: &mut Vec<std::ops::Range<usize>>) {
             if let Some(Stmt::Expr(expr)) = body.first()
                 && let Expr::StringLiteral(_) = expr.value.as_ref()
@@ -218,7 +218,7 @@ impl Stub {
     }
 
     /// Every place `needle` occurs is inside a docstring.
-    fn only_in_docstrings(&self, needle: &str) -> bool {
+    pub(crate) fn only_in_docstrings(&self, needle: &str) -> bool {
         let ranges = self.docstring_ranges();
         self.source
             .match_indices(needle)

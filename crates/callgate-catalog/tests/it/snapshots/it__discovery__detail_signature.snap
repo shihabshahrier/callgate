@@ -1,0 +1,9 @@
+---
+source: crates/callgate-catalog/tests/it/discovery.rs
+expression: "catalog.describe(PICK, detail)"
+---
+def create_issue(*, owner: str, repo: str, title: str, body: str | None = None, parent_issue_number: float | None = None, parent_owner: str | None = None, parent_repo: str | None = None) -> CreateIssueResult | None: ...  # github.create_issue — Create a new issue in a GitHub repository with a title and optional body.
+def list_issues(*, owner: str, repo: str, after: str | None = None, direction: Literal["ASC", "DESC"] | None = None, field_filters: list[ListIssuesFieldFiltersItem] | None = None, fields: list[Literal["number", "title", "body", "state", "user", "labels", "assignees", "comments", "created_at", "updated_at", "field_values"]] | None = None, labels: list[str] | None = None, orderBy: Literal["CREATED_AT", "UPDATED_AT", "COMMENTS"] | None = None, perPage: float | None = None, since: str | None = None, state: Literal["OPEN", "CLOSED"] | None = None) -> ListIssuesResult: ...  # github.list_issues — List issues in a GitHub repository.
+def get_file_contents(*, owner: str, repo: str, fields: list[Literal["type", "name", "path", "size", "sha", "url", "git_url", "html_url", "download_url"]] | None = None, path: str = "/", ref: str | None = None, sha: str | None = None) -> list[GetFileContentsResultItem | None] | GetFileContentsResult | None: ...  # github.get_file_contents — Get the contents of a file or directory from a GitHub repository
+def create_pull_request(*, owner: str, repo: str, title: str, head: str, base: str, body: str | None = None, draft: bool | None = None, maintainer_can_modify: bool | None = None, reviewers: list[str] | None = None) -> CreatePullRequestResult | CreatePullRequestResult2: ...  # github.create_pull_request — Create a new pull request in a GitHub repository.
+def get_me() -> GetMeResult: ...  # github.get_me — Get details of the authenticated GitHub user.
