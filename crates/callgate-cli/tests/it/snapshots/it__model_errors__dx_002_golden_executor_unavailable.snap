@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine. Make each call with `call_tool` instead.
+
+{
+  "code": "executor_unavailable",
+  "message": "callgate cannot run scripts here.",
+  "next": "Make each call with `call_tool` instead.",
+  "reason": "The script sandbox could not start on this machine."
+}
