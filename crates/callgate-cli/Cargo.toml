@@ -23,6 +23,8 @@ callgate.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true
+# `secrets set` zeroes the buffer it read a value into.
+zeroize.workspace = true
 # `secrets list --json`.
 serde_json.workspace = true
 # The runtime the secret stores' async operations run on.
