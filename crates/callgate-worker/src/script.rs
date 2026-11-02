@@ -143,9 +143,10 @@ pub(crate) fn run(
         script.suspensions += 1;
         if script.suspensions > script.max_suspensions {
             return Ok(script.limit(
-                LimitKind::ToolCalls,
+                LimitKind::Suspensions,
                 format!(
-                    "the script suspended more than {} times (tool calls and lookups)",
+                    "the script suspended more than {} times (tool calls, reads of outputs and \
+                     lookups)",
                     script.max_suspensions
                 ),
             ));

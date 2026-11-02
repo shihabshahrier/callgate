@@ -131,11 +131,14 @@ pub enum LimitKind {
     /// A message larger than the protocol allows (a tool call's arguments,
     /// or the final value).
     MessageSize,
+    /// Suspensions per run: tool calls, `callgate.read_output` and name
+    /// lookups together, a bound above `calls_per_run`.
+    Suspensions,
 }
 
 impl LimitKind {
     /// Every limit.
-    pub const ALL: [LimitKind; 7] = [
+    pub const ALL: [LimitKind; 8] = [
         Self::WallTime,
         Self::CpuTime,
         Self::Memory,
@@ -143,11 +146,12 @@ impl LimitKind {
         Self::Output,
         Self::Recursion,
         Self::MessageSize,
+        Self::Suspensions,
     ];
 
     /// The limit's name, as the journal records it: `wall_time`,
-    /// `cpu_time`, `memory`, `tool_calls`, `output`, `recursion` or
-    /// `message_size`.
+    /// `cpu_time`, `memory`, `tool_calls`, `output`, `recursion`,
+    /// `message_size` or `suspensions`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WallTime => "wall_time",
@@ -157,6 +161,7 @@ impl LimitKind {
             Self::Output => "output",
             Self::Recursion => "recursion",
             Self::MessageSize => "message_size",
+            Self::Suspensions => "suspensions",
         }
     }
 }
@@ -511,7 +516,7 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "description": "The limit it hit, for `kind: \"limit\"` (`null` otherwise; never omitted).",
         "enum": [
             "wall_time", "cpu_time", "memory", "tool_calls", "output", "recursion",
-            "message_size", null
+            "message_size", "suspensions", null
         ]
     })
 }

@@ -610,6 +610,12 @@ impl ScriptLimits {
         }
     }
 
+    /// How many times a run may suspend: `calls_per_run`, and 1000 more for
+    /// reads of outputs and lookups, which are no tool calls.
+    fn suspensions(&self) -> u32 {
+        self.calls_per_run.saturating_add(1000)
+    }
+
     /// `output_kb`, in bytes: the most output the model is shown.
     fn output_bytes(&self) -> usize {
         usize::try_from(self.output_kb.saturating_mul(1024)).unwrap_or(usize::MAX)
@@ -622,9 +628,9 @@ impl ScriptLimits {
                 memory_bytes: self.memory_mb.saturating_mul(1024 * 1024),
                 recursion_depth: self.recursion,
                 duration_ms: self.wall_ms,
-                // Lookups and refused operations suspend too; the call limit
-                // is the one a script meets.
-                suspensions: self.calls_per_run.saturating_add(1000),
+                // Lookups, reads and refused operations suspend too; the call
+                // limit is the one a script meets first.
+                suspensions: self.suspensions(),
             })
             .max_calls(self.calls_per_run)
             .cpu_ms(self.cpu_ms)
@@ -665,6 +671,11 @@ impl ScriptLimits {
                                        than the protocol's 8 MiB message limit; nothing was \
                                        sent."
                 .to_owned(),
+            LimitKind::Suspensions => format!(
+                "it suspended more than {} times: tool calls, `callgate.read_output` and lookups \
+                 together, at most `calls_per_run` + 1000.",
+                self.suspensions()
+            ),
         }
     }
 }
