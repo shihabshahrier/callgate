@@ -299,6 +299,10 @@ impl ToolHost for Host<'_> {
                     ToolOutcome::Error(self.redacted(&error))
                 }
             },
+            CallEnd::Rejected(error) => {
+                self.record(seq, tool, "rejected", Some(&error));
+                ToolOutcome::Error(self.redacted(&error))
+            }
             CallEnd::Denied(error) => {
                 self.record(seq, tool, "denied", Some(&error));
                 ToolOutcome::Error(self.redacted(&error))

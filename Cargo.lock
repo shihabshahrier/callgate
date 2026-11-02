@@ -663,6 +663,7 @@ name = "callgate-cli"
 version = "0.0.1"
 dependencies = [
  "assert_cmd",
+ "base64 0.23.1",
  "callgate",
  "callgate-gate",
  "callgate-journal",
@@ -671,6 +672,8 @@ dependencies = [
  "clap",
  "insta",
  "jsonschema",
+ "nix",
+ "proptest",
  "rmcp",
  "rpassword",
  "rstest",

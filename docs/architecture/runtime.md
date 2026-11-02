@@ -58,7 +58,7 @@ Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout
 | worker → host | `done` | printed output, final value, interpreter stats |
 | worker → host | `failed` | error kind, message, line, partial stdout |
 
-The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them.
+The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them (#113; interface.md, "Arguments"). An argument with no JSON form never becomes a string to fit: the worker refuses it before any `call` ("What the Tier 0 worker binds").
 
 ## How tools appear in a script (Python)
 
@@ -70,7 +70,7 @@ The worker never receives host objects; only JSON values cross the boundary. Too
 
 What the Tier 0 worker binds (EXE-002):
 - **Modules.** The run's `stubs` are the servers' `python_stub` modules, joined. A module starts at its `# server: <name> · …` line and is bound under the server name's identifier (`callgate_proto::python::identifier`, the rule the stubs are written with); its functions are its top-level `def` lines. These names, `import <server>` and `import tools` (`tools.<server>`) are the only names the worker supplies: any other unknown name is a `NameError`, so nothing of an earlier run can be found.
-- **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
+- **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. So does an argument with no JSON form: a non-finite float, bytes, a set, a dict with a key that is not a `str`, any other object, or nesting deeper than 64 levels; the message names the parameter (#113). The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
 - **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
 - **Output.** Printed text goes to the host as `log` chunks of at most 16 KiB, sent before every suspension. `done` and `failed` carry what was printed on stdout, up to 1 MiB; printing more fails the run with a limit error.

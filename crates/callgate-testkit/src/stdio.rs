@@ -57,6 +57,11 @@ pub struct Scenario {
     /// Environment variables whose SHA-256 (or absence) is recorded at start.
     #[serde(default)]
     pub record_env: Vec<String>,
+    /// Record every environment variable the process has at start, by name
+    /// with its SHA-256 (never its value), for tests of exactly what a
+    /// server is given (CRD-002).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_all_env: bool,
     /// Speak only the 2025-era protocol ([`MockServerBuilder::legacy_only`](crate::MockServerBuilder::legacy_only)).
     #[serde(default)]
     pub legacy_only: bool,
@@ -359,7 +364,7 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
                 let _ = file.write_all(format!("{line}\n").as_bytes());
             }
         }));
-    let env: BTreeMap<String, Value> = scenario
+    let mut env: BTreeMap<String, Value> = scenario
         .record_env
         .iter()
         .map(|name| {
@@ -369,6 +374,12 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
             (name.clone(), digest.unwrap_or(Value::Null))
         })
         .collect();
+    if scenario.record_all_env {
+        for (name, value) in std::env::vars_os() {
+            let digest = env_digest(&value.to_string_lossy());
+            env.insert(name.to_string_lossy().into_owned(), Value::String(digest));
+        }
+    }
     server.recorder().record(Request::from_message(
         START_METHOD,
         Some(json!({"pid": std::process::id(), "env": env})),

@@ -165,6 +165,7 @@ pub struct RejectedCall {
     code: String,
     arguments: Value,
     violation: Option<String>,
+    reason: Option<String>,
 }
 
 impl RejectedCall {
@@ -191,6 +192,7 @@ impl RejectedCall {
             code: code.into(),
             arguments,
             violation: None,
+            reason: None,
         }
     }
 
@@ -205,6 +207,14 @@ impl RejectedCall {
     /// refused with `protocol_violation`.
     pub fn violation(mut self, kind: impl Into<String>) -> Self {
         self.violation = Some(kind.into());
+        self
+    }
+
+    /// What the call was checked against when it was refused: `schema` for
+    /// arguments its tool's input schema refuses, or a schema that does not
+    /// compile (#113).
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
         self
     }
 }
@@ -1118,6 +1128,9 @@ impl Writer {
         if let Some(kind) = &call.violation {
             data.insert("violation".into(), json!(kind));
         }
+        if let Some(reason) = &call.reason {
+            data.insert("reason".into(), json!(reason));
+        }
         let (_, redacted) = self.redact_arguments(&call.arguments);
         if redacted {
             data.insert("redacted".into(), json!(true));
@@ -1347,6 +1360,38 @@ mod tests {
     /// `rejected` and its code, the name as requested (bounded, without
     /// control characters) and the caller, and only the arguments' hash. It
     /// admits no decision.
+    #[tokio::test]
+    async fn gat_002_a_call_refused_by_its_schema_records_the_reason() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let args = json!({"name": 5});
+        journal
+            .rejected(
+                RejectedCall::new("run_1", 1, "svc.find", args.clone(), "invalid_arguments")
+                    .reason("schema"),
+            )
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "svc.nope",
+                json!({}),
+                "unknown_tool",
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert_eq!(entries[0].data["status"], "rejected");
+        assert_eq!(entries[0].data["code"], "invalid_arguments");
+        assert_eq!(entries[0].data["reason"], "schema");
+        assert_eq!(entries[0].data["args_hash"], args_hash(&args).to_string());
+        assert!(
+            entries[1].data.get("reason").is_none(),
+            "{}",
+            entries[1].data
+        );
+    }
+
     #[tokio::test]
     async fn jrn_001_a_rejected_call_keeps_the_name_and_hash_but_not_the_arguments() {
         let journal = Arc::new(Journal::new(

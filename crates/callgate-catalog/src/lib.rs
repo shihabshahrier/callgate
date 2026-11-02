@@ -4,12 +4,16 @@
 //! [`python_stub`] and [`python_tool_stub`]; tool search and discovery
 //! (DIS-001 to DIS-003): a [`Catalog`] ranks tools for a query, describes
 //! them at a [`Detail`] and gives one tool's stub; and result normalization (TYP-003):
-//! [`normalize`] turns a downstream tool's result into what a script gets.
+//! [`normalize`] turns a downstream tool's result into what a script gets;
+//! and argument checks (#113): [`InputSchemas`] checks a call's arguments
+//! against its tool's input schema before the gate.
 
+mod arguments;
 mod normalize;
 mod search;
 mod stubs;
 
+pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize};
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{MAX_DEPTH, python_functions, python_stub, python_tool_stub};

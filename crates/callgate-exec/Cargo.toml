@@ -25,6 +25,11 @@ tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "tim
 # Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
 libc.workspace = true
 
+[features]
+# `CALLGATE_TEST_PROTOCOL_LOG`: every protocol message, logged for tests
+# (CRD-002). Only test builds turn it on.
+test-hooks = []
+
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
