@@ -3,4 +3,4 @@ source: crates/callgate-cli/tests/it/check.rs
 expression: result.stderr
 ---
 unknown-key.toml:6:1: error: unknown key `arg` in [server.github]
-  hint: did you mean `args`? Known keys: `command`, `args`, `env`, `url`, `auth`, `trust_annotations`
+  hint: did you mean `args`? Known keys: `command`, `args`, `env`, `url`, `auth`, `headers`, `trust_annotations`
