@@ -22,9 +22,14 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-exec",
     "callgate-mcp",
     "callgate-secrets",
+    "callgate-worker",
     "callgate",
     "callgate-cli",
 ];
+
+/// The binaries `callgate-cli` ships, side by side (decision on #112): every
+/// package holds both, and `callgate serve` finds the worker next to itself.
+pub const BINARIES: &[&str] = &["callgate", "callgate-worker"];
 
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
@@ -41,6 +46,8 @@ pub struct NpmPlatform {
     pub os: &'static str,
     pub cpu: &'static str,
     pub exe: &'static str,
+    /// The worker binary's file name, beside `exe`.
+    pub worker: &'static str,
     pub label: &'static str,
 }
 
@@ -53,6 +60,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         os: "darwin",
         cpu: "arm64",
         exe: "callgate",
+        worker: "callgate-worker",
         label: "macOS arm64",
     },
     NpmPlatform {
@@ -61,6 +69,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         os: "darwin",
         cpu: "x64",
         exe: "callgate",
+        worker: "callgate-worker",
         label: "macOS x64",
     },
     NpmPlatform {
@@ -69,6 +78,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         os: "linux",
         cpu: "arm64",
         exe: "callgate",
+        worker: "callgate-worker",
         label: "Linux arm64, static",
     },
     NpmPlatform {
@@ -77,6 +87,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         os: "linux",
         cpu: "x64",
         exe: "callgate",
+        worker: "callgate-worker",
         label: "Linux x64, static",
     },
     NpmPlatform {
@@ -85,6 +96,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         os: "win32",
         cpu: "x64",
         exe: "callgate.exe",
+        worker: "callgate-worker.exe",
         label: "Windows x64",
     },
 ];
@@ -100,7 +112,8 @@ impl NpmPlatform {
             "name": self.package(),
             "version": VERSION,
             "description": format!(
-                "The callgate binary for {}. Installed by the `callgate` package.",
+                "The callgate binaries (callgate and callgate-worker) for {}. Installed by the \
+                 `callgate` package.",
                 self.label
             ),
             "license": "Apache-2.0",
@@ -194,19 +207,34 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
     }
 }
 
+/// Writes `platform`'s package into `out`: `binary` as its `callgate`, and
+/// the `callgate-worker` beside `binary` as its worker, both in `bin/`.
 fn write_platform_package(
     platform: &NpmPlatform,
     binary: &Path,
     out: &Path,
 ) -> std::io::Result<()> {
+    let worker = binary.with_file_name(platform.worker);
+    if !worker.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "{} is not beside {}: build callgate-cli, which builds both",
+                platform.worker,
+                binary.display()
+            ),
+        ));
+    }
     let bin = out.join("bin");
     fs::create_dir_all(&bin)?;
-    let target = bin.join(platform.exe);
-    fs::copy(binary, &target)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    for (source, name) in [(binary, platform.exe), (worker.as_path(), platform.worker)] {
+        let target = bin.join(name);
+        fs::copy(source, &target)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+        }
     }
     let mut manifest = serde_json::to_string_pretty(&platform.manifest())?;
     manifest.push('\n');
@@ -261,13 +289,15 @@ pub fn check(root: &Path) -> ExitCode {
     );
     let manifest = root.join("crates/callgate-cli/Cargo.toml");
     let wheels = scratch.join("wheels");
+    let wheel_built = run(maturin(root)
+        .args(["build", "--release", "--locked", "-m"])
+        .arg(&manifest)
+        .arg("-o")
+        .arg(&wheels));
+    step("maturin build (wheel)", wheel_built);
     step(
-        "maturin build (wheel)",
-        run(maturin(root)
-            .args(["build", "--release", "--locked", "-m"])
-            .arg(&manifest)
-            .arg("-o")
-            .arg(&wheels)),
+        "the wheel holds callgate and callgate-worker",
+        wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
         "maturin sdist",
@@ -295,18 +325,27 @@ pub fn check(root: &Path) -> ExitCode {
             let binary = root.join("target/release").join(platform.exe);
             // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
             // in builds with the `test-hooks` feature, which a release never has.
-            let hooks = fs::read(&binary).map(|bytes| has_test_hooks(&bytes));
-            match &hooks {
-                Ok(true) => eprintln!(
-                    "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
-                    binary.display()
-                ),
-                Err(error) => eprintln!("  cannot read {}: {error}", binary.display()),
-                Ok(false) => {}
+            let mut clean = built;
+            for name in [platform.exe, platform.worker] {
+                let path = root.join("target/release").join(name);
+                match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
+                    Ok(true) => {
+                        eprintln!(
+                            "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
+                            path.display()
+                        );
+                        clean = false;
+                    }
+                    Err(error) => {
+                        eprintln!("  cannot read {}: {error}", path.display());
+                        clean = false;
+                    }
+                    Ok(false) => {}
+                }
             }
             step(
-                "release binary has no test hooks (no `CALLGATE_TEST_` string)",
-                built && matches!(hooks, Ok(false)),
+                "release binaries have no test hooks (no `CALLGATE_TEST_` string)",
+                clean,
             );
             let out = scratch.join("npm").join(platform.name);
             let packed = built
@@ -333,6 +372,50 @@ pub fn check(root: &Path) -> ExitCode {
         );
         ExitCode::FAILURE
     }
+}
+
+/// Whether the wheel maturin wrote into `wheels` holds every binary of
+/// [`BINARIES`] among its scripts.
+fn wheel_holds_binaries(wheels: &Path) -> bool {
+    let Some(wheel) = fs::read_dir(wheels).ok().and_then(|entries| {
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|e| e == "whl"))
+    }) else {
+        eprintln!("  no wheel in {}", wheels.display());
+        return false;
+    };
+    // A wheel is a zip; Python reads it without another dependency here.
+    let listing = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys, zipfile; print(\"\\n\".join(zipfile.ZipFile(sys.argv[1]).namelist()))",
+        ])
+        .arg(&wheel)
+        .output();
+    let Some(listing) = listing.ok().filter(|output| output.status.success()) else {
+        eprintln!("  cannot list {}", wheel.display());
+        return false;
+    };
+    let names = String::from_utf8_lossy(&listing.stdout);
+    let missing: Vec<&&str> = BINARIES
+        .iter()
+        .filter(|binary| !scripts_hold(&names, binary))
+        .collect();
+    for binary in &missing {
+        eprintln!("  {} has no {binary} script", wheel.display());
+    }
+    missing.is_empty()
+}
+
+/// Whether a wheel's file listing has `binary` under `<name>.data/scripts/`.
+fn scripts_hold(names: &str, binary: &str) -> bool {
+    names.lines().any(|name| {
+        name.split_once(".data/scripts/")
+            .is_some_and(|(_, file)| file == binary || file == format!("{binary}.exe"))
+    })
 }
 
 fn npm_root_ok(root: &Path) -> bool {
@@ -521,6 +604,26 @@ mod tests {
     }
 
     #[test]
+    fn exe_002_a_wheel_holds_both_binaries_as_scripts() {
+        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        assert!(BINARIES.iter().all(|b| scripts_hold(both, b)));
+        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\n";
+        assert!(BINARIES.iter().all(|b| scripts_hold(windows, b)));
+        let one = "callgate-0.0.1.data/scripts/callgate\n";
+        assert!(!scripts_hold(one, "callgate-worker"));
+        assert!(
+            !scripts_hold("callgate-worker\n", "callgate-worker"),
+            "not a script"
+        );
+        for platform in NPM_PLATFORMS {
+            assert_eq!(
+                platform.worker,
+                platform.exe.replace("callgate", "callgate-worker")
+            );
+        }
+    }
+
+    #[test]
     fn writes_a_platform_package() {
         let dir = std::env::temp_dir().join(format!("xtask-npm-platform-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -528,8 +631,13 @@ mod tests {
         let binary = dir.join("callgate-binary");
         fs::write(&binary, b"binary").expect("write");
         let platform = &NPM_PLATFORMS[0];
+        // Without the worker beside it, there is no package.
+        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        fs::write(dir.join(platform.worker), b"worker").expect("write");
 
         write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
+        let worker = fs::read(dir.join("out/bin").join(platform.worker)).expect("the worker");
+        assert_eq!(worker, b"worker");
 
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(dir.join("out/package.json")).expect("read package.json"),

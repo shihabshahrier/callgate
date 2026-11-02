@@ -114,11 +114,12 @@ crates/
   callgate-catalog    tool catalog, pinning, search, stubs, observed types
   callgate-mcp        downstream connection manager and upstream MCP front end
   callgate-exec       executor trait, worker pool, OS sandbox setup, tier drivers
-  callgate-worker     the sandboxed worker binary (links the interpreter, nothing else)
+  callgate-worker     the sandboxed worker's code (links the interpreter, nothing else);
+                      its binary ships with callgate-cli, beside callgate (#112)
   callgate-journal    journal, idempotency, replay, receipts, store backends
   callgate-secrets    secret stores and redaction
   callgate            public library facade (the API that Python and npm wrap)
-  callgate-cli        the `callgate` binary: CLI, init, doctor, serve
+  callgate-cli        the `callgate` binary (CLI, init, doctor, serve) and `callgate-worker`
   callgate-testkit    instrumented mock MCP servers, scripted fake model, fixtures
 bindings/
   python              PyO3 package (Phase 4)

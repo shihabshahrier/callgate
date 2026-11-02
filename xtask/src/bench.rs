@@ -178,7 +178,16 @@ fn run(root: &Path) -> Result<bool, String> {
     }
     cargo(
         root,
-        &["build", "--release", "--locked", "-p", "callgate-worker"],
+        // The worker binary ships with `callgate-cli` (#112).
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "callgate-cli",
+            "--bin",
+            "callgate-worker",
+        ],
         &[],
     )?;
     let load_start = load();
