@@ -1,0 +1,10 @@
+error[E0382]: use of moved value: `permit`
+ --> tests/compile_fail/permit_reuse.rs:8:29
+  |
+4 |     permit: callgate_gate::Permit,
+  |     ------ move occurs because `permit` has type `Permit`, which does not implement the `Copy` trait
+...
+7 |     let _ = dispatcher.call(permit, call.clone()).await;
+  |                             ------ value moved here
+8 |     let _ = dispatcher.call(permit, call).await;
+  |                             ^^^^^^ value used here after move

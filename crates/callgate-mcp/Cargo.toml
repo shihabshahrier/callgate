@@ -11,6 +11,29 @@ publish = false
 
 [dependencies]
 callgate-gate.workspace = true
+# `secret:` references in server settings, resolved at start (#16, CRD-001).
+callgate-secrets.workspace = true
+# MCP clients for downstream servers (data.md, "Downstream connections"):
+# child processes, Streamable HTTP over reqwest, and TLS through rustls.
+rmcp = { workspace = true, features = [
+    "client",
+    "reqwest",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["process", "sync"] }
+
+[dev-dependencies]
+# Path only, no version: cargo strips such dev-dependencies when publishing,
+# and the test kit is never published.
+callgate-testkit = { path = "../callgate-testkit" }
+callgate-policy.workspace = true
+rmcp = { workspace = true, features = ["client", "server"] }
+rstest.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "time"] }
+trybuild.workspace = true
 
 [lints]
 workspace = true

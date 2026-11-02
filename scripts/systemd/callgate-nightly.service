@@ -1,0 +1,41 @@
+# The dev box's nightly checks (#83), run side: scripts/box-nightly.sh as
+# ghrunner, the nightly's own user (the Actions runners run as ghr-callgate and
+# ghr-bb), behind the runners' firewall and with their resource limits. It holds no GitHub credential (#86): it fetches main from the
+# box's read-only mirror and writes summary.json, and the report unit, as
+# another user, posts it. scripts/box-nightly-install.sh installs it;
+# docs/engineering/testing.md ("Box nightly") describes it.
+[Unit]
+Description=callgate nightly: the red-team suite and the fuzz targets on main
+# The mirror is fetched first; a failed fetch still lets the run test the
+# mirror's last main, and the summary names that commit.
+Wants=callgate-nightly-mirror.service
+After=callgate-nightly-mirror.service ghrunner-firewall.service
+Requires=ghrunner-firewall.service
+OnSuccess=callgate-nightly-report.service
+OnFailure=callgate-nightly-report.service
+
+[Service]
+Type=oneshot
+User=ghrunner
+Group=ghrunner
+WorkingDirectory=/home/ghrunner/nightly
+Environment=HOME=/home/ghrunner
+Environment=PATH=/home/ghrunner/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Any tool's state goes with the nightly's, not into the runner's home.
+Environment=XDG_CONFIG_HOME=/home/ghrunner/nightly/.config
+Environment=XDG_CACHE_HOME=/home/ghrunner/nightly/.cache
+Environment=XDG_STATE_HOME=/home/ghrunner/nightly/.state
+ExecStart=/usr/local/libexec/callgate-nightly/box-nightly.sh
+
+# The runner's limits (actions.runner.*.service.d/limits.conf).
+Nice=10
+CPUQuota=400%
+MemoryMax=12G
+# Up to 4 targets fuzz at once for 30 minutes, after the builds and the red team.
+TimeoutStartSec=6h
+
+# The run writes only its own state, its run directories and the toolchains.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ghrunner/nightly /var/lib/callgate-nightly /home/ghrunner/.cargo /home/ghrunner/.rustup
