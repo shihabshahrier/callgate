@@ -16,3 +16,6 @@
 - stdio servers inherit only a short list of environment variables (`PATH`, `HOME` and a
   few others) plus their own `env`, so no server sees callgate's or another server's
   credentials.
+
+- An HTTP server with `auth` must use `https://`, or `http://` only to a loopback address,
+  so a bearer token never crosses the network unencrypted.

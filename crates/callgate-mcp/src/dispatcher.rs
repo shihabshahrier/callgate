@@ -90,8 +90,9 @@ impl Dispatcher {
     /// a server name that is not letters, digits, `_` and `-`, a name used
     /// twice, an HTTP URL that is not `http://` or `https://`, an empty
     /// command, `args` or `env` on an HTTP server, `auth` on a stdio one, an
-    /// `auth` that is not `secret:<name>`, and a `secret:` reference whose
-    /// name is not a valid secret name.
+    /// `auth` that is not `secret:<name>`, `auth` over `http://` to a host
+    /// that is not loopback (the token would travel in cleartext), and a
+    /// `secret:` reference whose name is not a valid secret name.
     pub fn new(servers: Vec<ServerConfig>) -> Result<Self, DispatchError> {
         let mut map = HashMap::with_capacity(servers.len());
         for config in servers {
@@ -292,6 +293,9 @@ async fn connect(
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
             if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
                 let token = resolve(name, reference, secrets).await?;
+                // reqwest drops `Authorization` when a redirect goes to another
+                // host, so a redirecting server cannot pass the token on. Keep
+                // that in mind before swapping in another HTTP client.
                 transport_config = transport_config.auth_header(token.expose_secret().to_owned());
             }
             let transport = StreamableHttpClientTransport::from_config(transport_config);
@@ -361,7 +365,7 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
             .iter()
             .filter_map(|(_, value)| value.strip_prefix(SECRET_PREFIX))
             .collect::<Vec<_>>(),
-        Transport::Http { auth, .. } => {
+        Transport::Http { url, auth } => {
             if let Some(auth) = auth
                 && !auth.starts_with(SECRET_PREFIX)
             {
@@ -369,6 +373,13 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
                     name,
                     "`auth` takes `secret:<name>` (a bearer token from the secret store); \
                      OAuth arrives with CRD-004",
+                ));
+            }
+            if auth.is_some() && cleartext_to_another_host(url) {
+                return Err(invalid_config(
+                    name,
+                    "`auth` sends a bearer token; use `https://`, or `http://` only to a \
+                     loopback address",
                 ));
             }
             auth.iter()
@@ -398,6 +409,25 @@ fn validate(config: &ServerConfig) -> Result<(), DispatchError> {
         }
         _ => Ok(()),
     }
+}
+
+/// Whether `url` is `http://` to a host other than `localhost`, 127.0.0.0/8
+/// or `::1`: anything sent there crosses the network unencrypted.
+fn cleartext_to_another_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    !loopback
 }
 
 /// `<server>.<tool>`, split at the first `.` (server names have none).
@@ -633,6 +663,47 @@ mod tests {
             ServerConfig::http("h", "https://h.example/mcp").auth("secret:shop-token"),
         ])
         .expect("an auth reference is valid");
+    }
+
+    /// #16 review: a bearer token never travels in cleartext.
+    #[test]
+    fn con_001_auth_needs_https_except_to_a_loopback_address() {
+        for url in [
+            "http://shop.example.com/mcp",
+            "http://10.0.0.5/mcp",
+            "http://user@shop.example.com:8080/mcp",
+            "http://127.0.0.1.example.com/mcp",
+        ] {
+            let error = Dispatcher::new(vec![
+                ServerConfig::http("shop", url).auth("secret:shop-token"),
+            ])
+            .expect_err(url)
+            .to_string();
+            assert!(error.contains("use `https://`"), "{url}: {error}");
+            assert!(
+                !error.contains("example"),
+                "the message repeats the URL: {error}"
+            );
+        }
+        for url in [
+            "http://127.0.0.1:8080/mcp",
+            "http://127.9.9.9/mcp",
+            "http://[::1]:8080/mcp",
+            "http://localhost:8080/mcp",
+            "http://LOCALHOST/mcp",
+            "https://shop.example.com/mcp",
+        ] {
+            Dispatcher::new(vec![
+                ServerConfig::http("shop", url).auth("secret:shop-token"),
+            ])
+            .unwrap_or_else(|error| panic!("{url}: {error}"));
+        }
+        // Without a token there is nothing to protect.
+        Dispatcher::new(vec![ServerConfig::http(
+            "shop",
+            "http://shop.example.com/mcp",
+        )])
+        .expect("plain http without auth");
     }
 
     /// #16: an HTTP server's `auth` reference becomes its bearer token.
