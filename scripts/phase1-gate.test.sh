@@ -107,7 +107,7 @@ d=$t/pass
 repo "$d"
 gate "$d"
 [[ $status == 0 ]] || fail "a passing run exits $status: $(cat "$d.gate.out")"
-for id in build S1 G5 G6-linux G8; do
+for id in build S1 G5 G6-linux G8 install; do
     [[ $(item "$id") == pass ]] || fail "$id is $(item "$id"), not pass"
 done
 for id in G1 G2 G3 G4 G6-macos G7 D2; do
@@ -124,11 +124,12 @@ for name in ("callgate", "callgate-worker"):
 grep -q "Commit: \`$commit\`" "$out/report.md" || fail "the report does not name the commit"
 grep -q '| G8 | pass |' "$out/report.md" || fail "the report has no G8 row"
 grep -q '0 failed, 7 not run here.' "$out/report.md" || fail "the report's count: $(tail -1 "$out/report.md")"
-expected_calls="build --release --locked -p callgate-cli -p callgate-worker
+expected_calls="build --release --locked -p callgate-cli
 nextest run --workspace --profile ci
 nextest run -p callgate-cli -E test(/(^|::)gat_001_/)
 nextest run --profile redteam
-xtask mcp-conformance"
+xtask mcp-conformance
+xtask install-check"
 [[ $(cat "$d.cargo.log") == "$expected_calls" ]] || fail "cargo calls: $(cat "$d.cargo.log")"
 
 # 2. --require-all: the items not run here fail the gate.

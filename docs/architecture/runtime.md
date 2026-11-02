@@ -23,7 +23,7 @@ The tier is chosen per run: `tier = "auto"` starts at Tier 0 and escalates when 
 
 ## The worker
 
-`callgate-worker` is a small, separate binary. It links the interpreters and `callgate-proto`, and nothing that can talk to a network or a secret store.
+`callgate-worker` is a small, separate binary. It links the interpreters and `callgate-proto`, and nothing that can talk to a network or a secret store: its dependencies are a fixed allowlist (`cargo xtask worker-deps`, ADR-006). Its code is the `callgate-worker` crate; the binary ships with `callgate-cli`, beside `callgate`, in every package (decision on #112).
 
 ### Start-up sequence
 

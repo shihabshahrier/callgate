@@ -2,7 +2,7 @@
 # The Phase 1 gate run, the part that runs in this repository
 # (docs/plan/phase-1-gate.md, "The gate run"). On one clean commit it builds
 # the release binaries and records their hashes, runs the suites that live
-# here, and writes the gate report: one row per gate item with its result
+# here (and a `cargo install`ed build, #112), and writes the gate report: one row per gate item with its result
 # and evidence. Items that need a run elsewhere (BikroyBuddy's scenarios, the
 # Mac, real clients, a real model) are reported as "not run here", with what
 # they need. G7 comes from the benchmark report the box's
@@ -81,7 +81,7 @@ run_step() {
 # The binaries the gate run uses, and their hashes.
 echo "phase1-gate: building the release binaries at $commit"
 declare -A hashes
-if "$cargo" build --release --locked -p callgate-cli -p callgate-worker >"$out/build.log" 2>&1; then
+if "$cargo" build --release --locked -p callgate-cli >"$out/build.log" 2>&1; then
     for binary in callgate callgate-worker; do
         hashes[$binary]=$(sha256sum "target/release/$binary" | cut -d' ' -f1)
     done
@@ -98,6 +98,8 @@ run_step G6-linux g6-linux.log "red-team suite on Linux, nextest profile redteam
     "$cargo" nextest run --profile redteam
 run_step G8 g8.log "official MCP conformance on both revisions" \
     "$cargo" xtask mcp-conformance
+run_step install install.log "cargo install of callgate-cli ships the worker and runs a script" \
+    "$cargo" xtask install-check
 
 needs_bikroybuddy="needs BikroyBuddy's scenario runner with CALLGATE_BIN set to this build (S2, S3)"
 record G1 "not run" "callgate init against BikroyBuddy's examples/clients; $needs_bikroybuddy; the real clients are the owner's (S3)"

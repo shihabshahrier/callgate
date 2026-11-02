@@ -72,7 +72,8 @@ pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
 }
 
 /// `callgate-worker`: `CALLGATE_WORKER`, or the one built next to the bench
-/// (`cargo build --release -p callgate-worker`; `bench-check` builds it).
+/// (`cargo build --release -p callgate-cli --bin callgate-worker`;
+/// `bench-check` builds it).
 pub fn worker() -> PathBuf {
     if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
         return PathBuf::from(path);
@@ -83,7 +84,9 @@ pub fn worker() -> PathBuf {
         .take(2)
         .map(|dir| dir.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX)))
         .find(|path| path.is_file())
-        .expect("callgate-worker is built: cargo build --release -p callgate-worker")
+        .expect(
+            "callgate-worker is built: cargo build --release -p callgate-cli --bin callgate-worker",
+        )
 }
 
 /// Where `bench-check` wants per-call samples (`CALLGATE_BENCH_OUT`), if it

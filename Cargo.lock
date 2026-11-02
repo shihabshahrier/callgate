@@ -668,6 +668,7 @@ dependencies = [
  "callgate-gate",
  "callgate-journal",
  "callgate-testkit",
+ "callgate-worker",
  "clap",
  "insta",
  "jsonschema",
