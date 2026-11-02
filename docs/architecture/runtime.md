@@ -56,7 +56,7 @@ Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout
 | worker → host | `snapshot` | opaque bytes (sealed by the host before storage) |
 | host → worker | `restore` | snapshot bytes (after the host verified the seal) |
 | worker → host | `done` | printed output, final value, interpreter stats |
-| worker → host | `failed` | error kind, message, line, partial stdout |
+| worker → host | `failed` | error kind, message, line, partial stdout, and the limit hit: set exactly when the kind is `limit` (a `failed` with any other pairing is a protocol violation, `malformed`) |
 
 The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them.
 
