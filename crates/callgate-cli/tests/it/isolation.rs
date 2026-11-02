@@ -542,13 +542,13 @@ async fn http_server(mock: &StdioMock) -> (Child, String) {
     (child, url)
 }
 
-/// The environment a stdio server recorded at start: name to digest.
 /// macOS: CoreFoundation sets this variable in a process's own environment
 /// when the process initialises. Its value is the user's uid and text
 /// encoding, not a secret. So a stdio server has it on macOS although
 /// callgate never passed it (the architect's Mac run on #114).
 const MACOS_CF_ENCODING: &str = "__CF_USER_TEXT_ENCODING";
 
+/// The environment a stdio server recorded at start: name to digest.
 fn server_env(mock: &StdioMock) -> BTreeMap<String, String> {
     let start = mock
         .requests()
