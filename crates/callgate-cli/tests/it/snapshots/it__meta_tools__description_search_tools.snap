@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: tool.description.as_deref().unwrap_or_default()
+---
+Find tools by what they do, across every connected server. Returns the best matches, each as `server.tool` with its Python signature by default. Use it first when you do not know a tool's exact name; then call the tool with `call_tool` or from a script with `execute_code`.

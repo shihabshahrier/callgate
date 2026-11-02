@@ -1,0 +1,41 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: schema
+---
+{
+  "additionalProperties": false,
+  "properties": {
+    "detail": {
+      "default": "signature",
+      "description": "`name`: `server.tool` only. `signature`: one line of Python per tool. `full`: each tool's whole stub with its types.",
+      "enum": [
+        "name",
+        "signature",
+        "full"
+      ],
+      "type": "string"
+    },
+    "limit": {
+      "default": 10,
+      "description": "The most tools to return.",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "query": {
+      "description": "What the tool should do, in a few words, such as `list open issues`.",
+      "type": "string"
+    },
+    "servers": {
+      "description": "Search only these servers' tools.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "query"
+  ],
+  "type": "object"
+}
