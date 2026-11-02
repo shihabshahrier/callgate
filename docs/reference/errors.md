@@ -81,10 +81,10 @@ tool_error: `repo.list_issues` reported an error. Repository acme/site not found
 
 ### executor_unavailable
 
-callgate cannot run scripts here: the script sandbox could not start on this machine (no `callgate-worker`, or no sandbox the worker can confine itself with). callgate's log, and `callgate doctor`, say why.
+callgate cannot run scripts here: the script sandbox could not start on this machine (no `callgate-worker`, or no sandbox the worker can confine itself with). A `warn` event says why.
 
 ```text
-executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine; `callgate doctor` and callgate's log say why. Make each call with `call_tool` instead.
+executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine. Make each call with `call_tool` instead.
 ```
 
 ### script_error

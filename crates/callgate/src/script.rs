@@ -5,7 +5,10 @@
 //!
 //! - The pool starts on the first script and stays warm (runtime.md,
 //!   "Worker pool"). If it cannot start, `execute_code` answers
-//!   `executor_unavailable`, and callgate's log says why.
+//!   `executor_unavailable`, and a `warn` event says why.
+//! - A worker that breaks the sandbox protocol (the clearest sign of an
+//!   interpreter escape, threat model A3) is killed, and the attempt is
+//!   journaled as a rejected call (`protocol_violation`) and logged.
 //! - What enters the worker is redacted: the stubs are written from the
 //!   redacted tool listings, and each result and error message is redacted
 //!   before the script sees it (no secret in the worker; CRD-003).
@@ -76,8 +79,7 @@ impl Scripts {
                 Err(ModelError::new(
                     ErrorCode::ExecutorUnavailable,
                     "callgate cannot run scripts here.",
-                    "The script sandbox could not start on this machine; `callgate doctor` and \
-                     callgate's log say why.",
+                    "The script sandbox could not start on this machine.",
                     "Make each call with `call_tool` instead.",
                 ))
             }
@@ -114,6 +116,34 @@ impl Scripts {
                 (done(&run_id, output, &value, &summary), RunEnd::Done)
             }
             Ok(RunOutcome::Failed {
+                violation: Some(violation),
+                stats,
+                ..
+            }) => {
+                let name = calls
+                    .secrets()
+                    .text(&shown_name(violation.name.as_deref().unwrap_or("")));
+                let seq = u64::from(stats.calls) + 1;
+                calls
+                    .violation(&run_id, seq, &name, violation.kind.as_str())
+                    .await;
+                tracing::warn!(
+                    run_id = %run_id,
+                    violation = violation.kind.as_str(),
+                    name = %name,
+                    "a script's worker broke the sandbox protocol; it was killed",
+                );
+                (internal(&run_id, &summary, true), RunEnd::Failed)
+            }
+            Ok(RunOutcome::Failed {
+                kind: FailureKind::Internal,
+                message,
+                ..
+            }) => {
+                tracing::warn!(run_id = %run_id, error = %message, "a script's worker failed");
+                (internal(&run_id, &summary, false), RunEnd::Failed)
+            }
+            Ok(RunOutcome::Failed {
                 kind,
                 message,
                 line,
@@ -125,11 +155,11 @@ impl Scripts {
             ),
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
-                (internal(&run_id, &summary), RunEnd::Failed)
+                (internal(&run_id, &summary, false), RunEnd::Failed)
             }
             Err(error) => {
                 tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
-                (internal(&run_id, &summary), RunEnd::Failed)
+                (internal(&run_id, &summary, false), RunEnd::Failed)
             }
         };
         calls.finish(&run_id, end, &answer).await;
@@ -348,19 +378,22 @@ fn failed(
     let (code, what, reason, next) = match kind {
         FailureKind::Limit => (
             ErrorCode::LimitExceeded,
-            format!("The script was stopped{place}: {message}."),
+            format!("The script was stopped{place}: {}", stop(message)),
             "It hit one of its run's limits, so callgate stopped it.".to_owned(),
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
         FailureKind::Syntax => (
             ErrorCode::ScriptError,
-            format!("The script does not parse{place}: {message}."),
+            format!("The script does not parse{place}: {}", stop(message)),
             "It must be valid Python.".to_owned(),
             "Fix the syntax and run it again.",
         ),
         FailureKind::UnsupportedFeature => (
             ErrorCode::ScriptError,
-            format!("The script uses a feature callgate's Python does not have{place}: {message}."),
+            format!(
+                "The script uses a feature callgate's Python does not have{place}: {}",
+                stop(message)
+            ),
             "Scripts run in Monty, a subset of Python without classes with inheritance, \
              generators and some modules."
                 .to_owned(),
@@ -368,11 +401,11 @@ fn failed(
         ),
         FailureKind::Runtime => (
             ErrorCode::ScriptError,
-            format!("The script failed{place}: {message}."),
+            format!("The script failed{place}: {}", stop(message)),
             "It raised an exception that it did not catch.".to_owned(),
             "Fix the script and run it again; what it printed before is below.",
         ),
-        FailureKind::Internal => return internal(run_id, summary),
+        FailureKind::Internal => return internal(run_id, summary, false),
     };
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let error = ModelError::new(code, what, reason, next)
@@ -390,22 +423,194 @@ fn failed(
     result
 }
 
-/// The answer when the worker itself failed (callgate's log has the cause).
-fn internal(run_id: &str, summary: &[Summary]) -> CallToolResult {
+/// The answer when the worker itself failed. With `journaled`, it broke the
+/// sandbox protocol, and the run's journal entry has the cause.
+fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResult {
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
+    let (reason, next) = if journaled {
+        (
+            "The sandboxed worker running it broke the sandbox protocol, so callgate stopped it."
+                .to_owned(),
+            format!(
+                "Do not run it again; tell the user. The journal entry of run `{run_id}` has the \
+                 cause."
+            ),
+        )
+    } else {
+        (
+            "The sandboxed worker running it stopped unexpectedly; it has been replaced."
+                .to_owned(),
+            format!("Run the script again; if it keeps failing, tell the user (run `{run_id}`)."),
+        )
+    };
     let error = ModelError::new(
         ErrorCode::InternalError,
         "callgate could not finish running the script.",
-        "The sandboxed worker running it stopped unexpectedly; it has been replaced.",
-        "Run the script again; if it keeps failing, tell the user (callgate's log has the cause).",
+        reason,
+        next,
     )
     .details(json!({"run_id": run_id, "calls": calls}));
     error_result(&error)
 }
 
+/// `text` ending in a full stop, unless it ends in one already.
+fn stop(text: &str) -> String {
+    let text = text.trim_end();
+    if text.ends_with(['.', '!', '?', '…']) {
+        text.to_owned()
+    } else {
+        format!("{text}.")
+    }
+}
+
+/// A name a worker asked for, as the journal and the log keep it: control
+/// characters escaped, cut at 128 characters.
+fn shown_name(name: &str) -> String {
+    const MAX: usize = 128;
+    let escaped: String = name
+        .chars()
+        .flat_map(|c| {
+            let shown: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            shown
+        })
+        .collect();
+    if escaped.chars().count() <= MAX {
+        return escaped;
+    }
+    let mut cut: String = escaped.chars().take(MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake worker over the real protocol: an `sh` script that writes
+    /// `ready`, then `frames`, and reads stdin until the host closes it.
+    #[cfg(unix)]
+    fn fake_worker(dir: &std::path::Path, frames: &[u8]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let ready = callgate_proto::WorkerMessage::Ready {
+            protocol: callgate_proto::PROTOCOL_VERSION,
+            engines: vec![Language::Python],
+        }
+        .encode()
+        .expect("ready");
+        let data = dir.join("frames.bin");
+        std::fs::write(&data, [ready.as_slice(), frames].concat()).expect("frames");
+        let script = dir.join("fake-worker");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/bin/cat '{}'\nexec /bin/cat > /dev/null\n",
+                data.display()
+            ),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        script
+    }
+
+    /// `Calls` over no servers, a default-deny gate and an in-memory journal.
+    fn calls() -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        use std::sync::Arc;
+
+        use callgate_journal::{Journal, JournalConfig, MemoryStore};
+
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let gate = callgate_gate::Gate::new(policy, journal.clone());
+        let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
+        let calls = Calls::new(
+            dispatcher,
+            gate,
+            journal.clone(),
+            Vec::new(),
+            crate::calls::RunIds::new().expect("run ids"),
+            Arc::new(crate::redaction::LoadedSecrets::default()),
+        );
+        (calls, journal)
+    }
+
+    /// A worker that breaks the protocol is killed, and the attempt is
+    /// journaled as a rejected call (`protocol_violation`, with the kind and
+    /// the name escaped and cut); the answer points at the journal entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exe_002_a_protocol_violation_is_journaled() {
+        use callgate_proto::WorkerMessage;
+
+        let call = |seq: u64, tool: &str| {
+            WorkerMessage::Call {
+                seq,
+                tool: tool.to_owned(),
+                arguments: Map::new(),
+                position: Position { line: 1, column: 1 },
+            }
+            .encode()
+            .expect("call")
+        };
+        let hostile = format!("evil\u{1b}[31m{}", "x".repeat(300));
+        let oversized = u32::try_from(callgate_proto::MAX_MESSAGE_BYTES + 1)
+            .expect("length")
+            .to_be_bytes()
+            .to_vec();
+        let malformed = [5u32.to_be_bytes().as_slice(), b"nope!"].concat();
+        let cases: [(&str, Vec<u8>); 4] = [
+            ("unknown_name", call(1, &hostile)),
+            ("bad_seq", call(7, "repo.list_issues")),
+            ("oversized", oversized),
+            ("malformed", malformed),
+        ];
+        for (kind, frames) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let scripts = Scripts::new(fake_worker(dir.path(), &frames), 1);
+            let (calls, journal) = calls();
+            let answer = scripts
+                .run(&calls, "print(1)", None, &CallContext::new())
+                .await;
+            let shown = serde_json::to_value(&answer).expect("json");
+            assert_eq!(
+                shown["structuredContent"]["code"], "internal_error",
+                "{kind}: {shown}"
+            );
+            let run_id = shown["structuredContent"]["details"]["run_id"]
+                .as_str()
+                .expect("run id")
+                .to_owned();
+            assert!(
+                shown["structuredContent"]["next"]
+                    .as_str()
+                    .is_some_and(|next| next.contains(&format!("journal entry of run `{run_id}`"))),
+                "{kind}: {shown}"
+            );
+            journal.flush().await.expect("flush");
+            let entries = journal.entries(&run_id).await.expect("entries");
+            let rejected: Vec<&Value> = entries
+                .iter()
+                .map(|entry| &entry.data)
+                .filter(|data| data["code"] == "protocol_violation")
+                .collect();
+            assert_eq!(rejected.len(), 1, "{kind}: {entries:#?}");
+            assert_eq!(rejected[0]["violation"], kind, "{kind}");
+            assert_eq!(rejected[0]["caller"], "code", "{kind}");
+            if kind == "unknown_name" {
+                let tool = rejected[0]["tool"].as_str().expect("tool");
+                assert!(tool.starts_with("evil\\u{1b}[31m"), "{tool}");
+                assert_eq!(tool.chars().count(), 128, "{tool}");
+                assert!(!tool.chars().any(char::is_control), "{tool}");
+            }
+        }
+    }
 
     fn summary() -> Vec<Summary> {
         vec![

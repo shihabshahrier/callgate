@@ -220,8 +220,8 @@ impl Calls {
     /// from their redacted listings, so no secret enters the worker), and
     /// for each function in them, as the script calls it
     /// (`module.function`), the tool it is (`server.tool`). Servers not
-    /// listed yet are listed first. A server whose identifier is taken by an
-    /// earlier one (`a-b` and `a_b`) is left out, with a warning.
+    /// listed yet are listed first. No two servers share an identifier:
+    /// `callgate check` refuses such a config.
     pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
         let missing = {
             let tools = lock(&self.tools);
@@ -233,7 +233,6 @@ impl Calls {
             self.list_all().await;
         }
         let listed = lock(&self.tools).clone();
-        let mut modules = HashSet::new();
         let mut stubs = String::new();
         let mut names = Vec::new();
         for server in &self.servers {
@@ -241,14 +240,6 @@ impl Calls {
                 continue;
             };
             let module = callgate_proto::python::identifier(server);
-            if !modules.insert(module.clone()) {
-                tracing::warn!(
-                    server = %server,
-                    module = %module,
-                    "the server's script name is taken by another server; scripts cannot call it",
-                );
-                continue;
-            }
             let (raw, shown): (Vec<&Tool>, Vec<Tool>) = tools
                 .iter()
                 .filter_map(|tool| {
@@ -330,6 +321,23 @@ impl Calls {
     ) {
         let call =
             RejectedCall::new(run_id, seq, name, arguments, error.code().as_str()).caller(caller);
+        self.journal.rejected(call).await;
+    }
+
+    /// Call `seq` of run `run_id` refused because the script's worker broke
+    /// the sandbox protocol (threat model A3): journaled as rejected, with
+    /// code `protocol_violation`, the name it asked for (already escaped and
+    /// cut) and the kind of violation.
+    pub(crate) async fn violation(&self, run_id: &str, seq: u64, name: &str, kind: &str) {
+        let call = RejectedCall::new(
+            run_id,
+            seq,
+            name,
+            Value::Object(serde_json::Map::new()),
+            "protocol_violation",
+        )
+        .caller(Caller::Code)
+        .violation(kind);
         self.journal.rejected(call).await;
     }
 

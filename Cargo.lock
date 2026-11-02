@@ -615,6 +615,7 @@ dependencies = [
  "getrandom 0.4.3",
  "rmcp",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "tracing",
