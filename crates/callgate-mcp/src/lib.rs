@@ -18,5 +18,7 @@ mod server;
 pub use connection::{Health, INHERITED_ENV};
 pub use dispatcher::Dispatcher;
 pub use error::DispatchError;
-pub use front::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
+pub use front::{
+    CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, Surface, error_result,
+};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};

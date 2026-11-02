@@ -2,8 +2,9 @@
 //!
 //! **Pre-alpha.** It contains [`config`], strict validation of a
 //! `callgate.toml` (the same check `callgate check` runs), and [`serve`], the
-//! MCP front end `callgate serve` runs. The gate, executor and journal arrive
-//! in later releases.
+//! MCP front end `callgate serve` runs, with passthrough mode: every
+//! downstream tool through the gate and the journal. Code mode and the
+//! executor arrive in later releases.
 //!
 //! ```
 //! use std::path::Path;
@@ -20,12 +21,9 @@
 
 pub mod config;
 
-/// The MCP front end (EXP-001), as `callgate serve` runs it: stdio, or
-/// Streamable HTTP on a loopback address, for 2026-07-28 and 2025-11-25
-/// clients.
-pub mod serve {
-    pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
-}
+pub mod serve;
+
+mod passthrough;
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
@@ -54,6 +52,15 @@ pub mod secrets {
                 Backend::Keychain(store) => store,
                 Backend::Env(store) => store,
                 Backend::File(store) => store,
+            }
+        }
+
+        /// The backend as a shared [`SecretStore`], for the dispatcher.
+        pub fn into_shared(self) -> std::sync::Arc<dyn SecretStore> {
+            match self {
+                Backend::Keychain(store) => std::sync::Arc::new(store),
+                Backend::Env(store) => std::sync::Arc::new(store),
+                Backend::File(store) => std::sync::Arc::new(store),
             }
         }
     }
