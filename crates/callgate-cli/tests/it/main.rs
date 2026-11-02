@@ -2,6 +2,7 @@
 //! crate, see docs/engineering/testing.md).
 
 mod check;
+mod headers;
 mod secrets;
 mod smoke;
 mod support;

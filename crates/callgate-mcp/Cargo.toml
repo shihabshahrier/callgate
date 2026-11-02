@@ -13,6 +13,8 @@ publish = false
 callgate-gate.workspace = true
 # `secret:` references in server settings, resolved at start (#16, CRD-001).
 callgate-secrets.workspace = true
+# `[server] headers`, sent through rmcp's `custom_headers` (#17).
+http.workspace = true
 # MCP clients for downstream servers (data.md, "Downstream connections"):
 # child processes, Streamable HTTP over reqwest, and TLS through rustls.
 rmcp = { workspace = true, features = [

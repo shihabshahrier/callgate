@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
+use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, unavailable};
 use crate::server::{ServerConfig, Transport};
 
@@ -374,8 +375,18 @@ async fn connect(
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
-        Transport::Http { url, auth } => {
+        Transport::Http { url, auth, headers } => {
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            // `[server] headers` (#17): each `secret:` resolved before any request,
+            // so a missing secret sends nothing.
+            for (header, reference) in headers {
+                let reference = reference.strip_prefix(SECRET_PREFIX).unwrap_or(reference);
+                let value = resolve(name, reference, secrets).await?;
+                transport_config.custom_headers.insert(
+                    header_name(name, header)?,
+                    header_value(name, header, reference, &value)?,
+                );
+            }
             if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
                 let token = resolve(name, reference, secrets).await?;
                 // reqwest drops `Authorization` when a redirect goes to another
@@ -460,4 +471,30 @@ async fn resolve(
             format!("it needs a secret that is not available: {error}"),
         )
     })
+}
+
+fn header_name(server: &str, header: &str) -> Result<http::HeaderName, DispatchError> {
+    http::HeaderName::from_bytes(header.as_bytes())
+        .map_err(|_| invalid_config(server, format!("{header:?} is not an HTTP header name")))
+}
+
+/// The resolved secret as a header value, marked sensitive so it is never
+/// shown in logs or `Debug`.
+fn header_value(
+    server: &str,
+    header: &str,
+    reference: &str,
+    value: &SecretString,
+) -> Result<http::HeaderValue, DispatchError> {
+    let mut value = http::HeaderValue::from_str(value.expose_secret()).map_err(|_| {
+        invalid_config(
+            server,
+            format!(
+                "the value of `secret:{reference}` cannot be sent as the header `{header}`: it \
+                 holds a character HTTP headers do not allow, such as a line break"
+            ),
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
 }
