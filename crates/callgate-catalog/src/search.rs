@@ -4,8 +4,11 @@
 //!
 //! - Tokens are the runs of ASCII letters and digits, split at case changes
 //!   (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`,
-//!   `server`) and between letters and digits, lowercased. No stemming and
-//!   no stop words.
+//!   `server`) and between letters and digits, lowercased. An acronym keeps
+//!   a plural `s` that ends its letters or comes before an upper-case
+//!   letter or a digit (`APIs` → `apis`, `getURLsByIDs` → `get`, `urls`,
+//!   `by`, `ids`), but not one that starts a word (`APIsearch` → `ap`,
+//!   `isearch`). No stemming and no stop words.
 //! - A tool's document is its tool-name tokens three times, its
 //!   parameter-name tokens twice, and its server-name and description
 //!   tokens once each.
@@ -277,7 +280,14 @@ fn tokens(text: &str) -> Vec<String> {
                 while j < chars.len() && chars[j].is_ascii_uppercase() {
                     j += 1;
                 }
-                if j < chars.len() && chars[j].is_ascii_lowercase() {
+                // A plural acronym keeps its `s` (`APIs`, `URLsBy`, `IDs2`),
+                // unless the `s` starts a lower-case word (`APIsearch`).
+                let plural = j - i > 1
+                    && chars.get(j) == Some(&b's')
+                    && chars.get(j + 1).is_none_or(|c| !c.is_ascii_lowercase());
+                if plural {
+                    i = j + 1;
+                } else if j < chars.len() && chars[j].is_ascii_lowercase() {
                     if j - i > 1 {
                         i = j - 1;
                     } else {
@@ -309,7 +319,10 @@ mod tests {
         assert_eq!(tokens("getBaziDetail"), ["get", "bazi", "detail"]);
         assert_eq!(tokens("HTTPServer"), ["http", "server"]);
         assert_eq!(tokens("v2 s3-like"), ["v", "2", "s", "3", "like"]);
-        assert_eq!(tokens("APIs"), ["ap", "is"]);
+        assert_eq!(tokens("APIs"), ["apis"]);
+        assert_eq!(tokens("getURLsByIDs"), ["get", "urls", "by", "ids"]);
+        assert_eq!(tokens("IDs2"), ["ids", "2"]);
+        assert_eq!(tokens("APIsearch"), ["ap", "isearch"]);
         assert!(tokens("  !!! é ").is_empty());
     }
 }

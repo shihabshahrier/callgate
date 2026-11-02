@@ -7,7 +7,10 @@
 //! - tokens: each run of ASCII letters and digits, split at case changes
 //!   (`getBaziDetail` → `get`, `bazi`, `detail`; `HTTPServer` → `http`,
 //!   `server`) and between letters and digits, lowercased; no stemming and
-//!   no stop words;
+//!   no stop words; an upper-case run of two or more letters keeps a plural
+//!   `s` that ends the run of letters or comes before an upper-case letter or
+//!   a digit (`APIs` → `apis`; `getURLsByIDs` → `get`, `urls`, `by`, `ids`),
+//!   so it gives the same token as the lower-case spelling;
 //! - a tool's document is its tool-name tokens three times, its
 //!   parameter-name tokens twice, and its server-name and description tokens
 //!   once each; BM25 over these documents with k1 = 1.2, b = 0.75 and
@@ -106,7 +109,13 @@ fn reference_tokens(text: &str) -> Vec<String> {
                 while j < chars.len() && chars[j].is_ascii_uppercase() {
                     j += 1;
                 }
-                if j < chars.len() && chars[j].is_ascii_lowercase() {
+                // A plural acronym keeps its `s` (`APIs`, `URLsBy`, `IDs2`).
+                let plural = j - i > 1
+                    && chars.get(j) == Some(&'s')
+                    && chars.get(j + 1).is_none_or(|c| !c.is_ascii_lowercase());
+                if plural {
+                    i = j + 1;
+                } else if j < chars.len() && chars[j].is_ascii_lowercase() {
                     if j - i > 1 {
                         i = j - 1;
                     } else {
@@ -247,19 +256,29 @@ fn dis_001_each_labeled_query_finds_its_tool_in_the_top_5() {
 fn dis_001_rankings_follow_the_reference_exactly() {
     let tools = catalog_tools();
     let catalog = Catalog::new(tools.clone());
+    // The labeled queries, and words the fixture's descriptions hold as
+    // plural acronyms (`IDs`, `PDFs`, `SDKs`, `SKUs`, `URLs`, `VIPs`).
+    let plurals = [
+        "ids",
+        "pdfs",
+        "sdks",
+        "skus",
+        "urls",
+        "vips",
+        "export PDFs",
+        "list SKUs",
+    ];
+    let texts = queries()
+        .into_iter()
+        .map(|q| q.query)
+        .chain(plurals.map(str::to_owned));
 
-    for query in queries() {
-        let hits = catalog.search(&query.query, None, 10);
-        assert_eq!(
-            names(&hits),
-            reference(&tools, &query.query, 10),
-            "{:?}",
-            query.query
-        );
+    for query in texts {
+        let hits = catalog.search(&query, None, 10);
+        assert_eq!(names(&hits), reference(&tools, &query, 10), "{query:?}");
         assert!(
             hits.windows(2).all(|w| w[0].score >= w[1].score),
-            "scores are not descending for {:?}",
-            query.query
+            "scores are not descending for {query:?}"
         );
     }
 }
@@ -312,6 +331,49 @@ fn dis_001_tokens_split_at_case_and_punctuation_without_stemming() {
         catalog.search("account", None, 10).is_empty(),
         "no stemming: `account` does not match `accounts`"
     );
+}
+
+#[test]
+fn dis_001_plural_acronyms_are_one_token() {
+    // Tool descriptions often say `PDFs`, `APIs` or `IDs`; a query in lower
+    // case must find them, and must not find them by their broken halves
+    // (`pd` and `fs`).
+    let tools = vec![
+        (
+            "docs".to_owned(),
+            tool("merge_files", "Merge PDFs into one document.", &[]),
+        ),
+        (
+            "gateway".to_owned(),
+            tool("listAPIs", "Lists the APIs of a project.", &[]),
+        ),
+        (
+            "links".to_owned(),
+            tool("getURLsByIDs", "Resolve links.", &["pageIDs2"]),
+        ),
+        (
+            "search".to_owned(),
+            tool("APIsearch", "Search the catalogue.", &[]),
+        ),
+    ];
+    let catalog = Catalog::new(tools);
+    let top = |q: &str| names(&catalog.search(q, None, 10)).first().cloned();
+
+    assert_eq!(top("pdfs").as_deref(), Some("docs.merge_files"));
+    assert_eq!(top("merge PDFs").as_deref(), Some("docs.merge_files"));
+    assert_eq!(top("apis").as_deref(), Some("gateway.listAPIs"));
+    assert_eq!(top("urls").as_deref(), Some("links.getURLsByIDs"));
+    assert_eq!(top("ids").as_deref(), Some("links.getURLsByIDs"));
+    for half in ["pd", "fs", "ur", "ls", "ds"] {
+        assert!(
+            catalog.search(half, None, 10).is_empty(),
+            "{half:?} is half of a plural acronym, not a token"
+        );
+    }
+    // An `s` that starts a lower-case word is not a plural: `APIsearch` is
+    // `ap` and `isearch`, as before.
+    assert_eq!(top("isearch").as_deref(), Some("search.APIsearch"));
+    assert!(catalog.search("apis search", None, 10).len() >= 2);
 }
 
 #[test]
