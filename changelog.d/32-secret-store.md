@@ -17,3 +17,9 @@
   refuses an empty value.
 - `callgate secrets set` and `rm` take `--json`, and with `--json` all three print one JSON
   document even on failure, with an error code (docs/reference/cli.md).
+
+### Security
+
+- `callgate secrets set` zeroes the buffer it reads a piped value into, also when it refuses
+  the value (larger than 64 KiB, or not UTF-8), and stores the value without leaving an
+  unzeroed copy behind.
