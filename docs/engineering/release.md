@@ -63,7 +63,7 @@ What ships:
 
 | Registry | Packages |
 |---|---|
-| crates.io | `callgate` (the library) and `callgate-cli` (the binary), with the workspace crates they depend on: today `callgate-proto`, `callgate-policy`, `callgate-gate`, `callgate-mcp` and `callgate-secrets` (decisions.md: each release publishes the dependency closure). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
+| crates.io | `callgate` (the library) and `callgate-cli` (the binary), with the workspace crates they depend on: today `callgate-proto`, `callgate-policy`, `callgate-gate`, `callgate-journal`, `callgate-catalog`, `callgate-mcp` and `callgate-secrets` (decisions.md: each release publishes the dependency closure). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
 | PyPI | `callgate`: maturin `bin` wheels for five targets, plus the sdist. Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
 | npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with the binary. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
 
