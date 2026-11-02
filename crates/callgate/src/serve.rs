@@ -7,7 +7,7 @@
 //! every call is journaled, decided and only then dispatched.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -19,9 +19,12 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString, env_
 
 pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 
+use crate::calls::{Calls, RunIds};
+use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
-use crate::passthrough::{Passthrough, RunIds};
+use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
+use crate::script::Scripts;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -57,24 +60,32 @@ impl std::error::Error for ServeError {}
 impl Service {
     /// Opens what `loaded` describes. Call it inside a tokio runtime.
     ///
-    /// - `code` mode serves no tools yet (EXP-002);
-    /// - `passthrough` opens the secrets backend (when a server setting or
-    ///   journal redaction needs it), the journal MAC key (when redaction can
-    ///   apply), the journal database, the dispatcher and the gate;
-    /// - `hybrid` is refused (EXP-004).
+    /// `code` mode (the meta-tools, EXP-002) and `passthrough` mode
+    /// (EXP-003) open the secrets backend (when a server setting or journal
+    /// redaction needs it), the journal MAC key (when redaction can apply),
+    /// the journal database, the dispatcher and the gate. `hybrid` is
+    /// refused (EXP-004).
     pub async fn start(loaded: Loaded) -> Result<Service, ServeError> {
-        match loaded.expose {
-            ExposeMode::Code => Ok(Service {
-                front: FrontEnd::new(Vec::new()),
-                parts: None,
-            }),
-            ExposeMode::Hybrid => Err(ServeError(
+        let expose = loaded.expose;
+        if expose == ExposeMode::Hybrid {
+            return Err(ServeError(
                 "`mode = \"hybrid\"` in [expose] is not available yet (EXP-004); use \
                  `passthrough` or `code`"
                     .into(),
-            )),
-            ExposeMode::Passthrough => passthrough(loaded).await,
+            ));
         }
+        let (calls, parts) = open(loaded).await?;
+        let surface: Arc<dyn callgate_mcp::Surface> = match expose {
+            ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
+            _ => {
+                let size = std::thread::available_parallelism().map_or(1, usize::from);
+                Arc::new(CodeMode::new(calls, Scripts::new(worker_path(), size)))
+            }
+        };
+        Ok(Service {
+            front: FrontEnd::with_surface(surface),
+            parts: Some(parts),
+        })
     }
 
     /// The front end to serve. Clones share the service.
@@ -97,7 +108,9 @@ impl Service {
     }
 }
 
-async fn passthrough(loaded: Loaded) -> Result<Service, ServeError> {
+/// The journal, the dispatcher and the gate `loaded` describes, as the
+/// calls every mode makes.
+async fn open(loaded: Loaded) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
     // Every secret value the store hands out joins `secrets_loaded`, so it is
@@ -157,7 +170,7 @@ async fn passthrough(loaded: Loaded) -> Result<Service, ServeError> {
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
-    let surface = Passthrough::new(
+    let calls = Calls::new(
         dispatcher.clone(),
         gate,
         journal.clone(),
@@ -165,13 +178,26 @@ async fn passthrough(loaded: Loaded) -> Result<Service, ServeError> {
         run_ids,
         secrets_loaded,
     );
-    Ok(Service {
-        front: FrontEnd::with_surface(Arc::new(surface)),
-        parts: Some(Parts {
+    Ok((
+        Arc::new(calls),
+        Parts {
             dispatcher,
             journal,
-        }),
-    })
+        },
+    ))
+}
+
+/// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
+/// is set, otherwise the one next to this executable.
+fn worker_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+        return PathBuf::from(path);
+    }
+    let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// Opens the journal database at `path`. Missing directories are created,

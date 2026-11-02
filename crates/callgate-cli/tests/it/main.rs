@@ -6,6 +6,7 @@ mod conventions;
 mod headers;
 mod init;
 mod isolation;
+mod meta_tools;
 mod passthrough;
 mod secrets;
 mod serve;

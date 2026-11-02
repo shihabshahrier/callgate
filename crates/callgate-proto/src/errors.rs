@@ -43,8 +43,20 @@ pub enum ErrorCode {
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
+    /// A meta-tool's arguments do not match its input schema.
+    InvalidArguments,
     /// No connected server offers a tool by that name.
     UnknownTool,
+    /// The tool ran and reported an error (`isError: true`).
+    ToolError,
+    /// callgate cannot run scripts here: no executor, or no sandbox for it.
+    ExecutorUnavailable,
+    /// The script did not run to its end: it does not parse, uses a feature
+    /// the interpreter does not have, or raised an exception.
+    ScriptError,
+    /// The script hit one of its run's limits (time, memory, calls, output,
+    /// recursion, message size) and was stopped.
+    LimitExceeded,
     /// The tool's server could not be started or reached, or its connection
     /// closed during the call.
     ServerUnavailable,
@@ -70,7 +82,12 @@ impl ErrorCode {
         ErrorCode::ApprovalUnavailable,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
+        ErrorCode::InvalidArguments,
         ErrorCode::UnknownTool,
+        ErrorCode::ToolError,
+        ErrorCode::ExecutorUnavailable,
+        ErrorCode::ScriptError,
+        ErrorCode::LimitExceeded,
         ErrorCode::ServerUnavailable,
         ErrorCode::Timeout,
         ErrorCode::ProtocolError,
@@ -86,7 +103,12 @@ impl ErrorCode {
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
+            ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::ToolError => "tool_error",
+            ErrorCode::ExecutorUnavailable => "executor_unavailable",
+            ErrorCode::ScriptError => "script_error",
+            ErrorCode::LimitExceeded => "limit_exceeded",
             ErrorCode::ServerUnavailable => "server_unavailable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",
