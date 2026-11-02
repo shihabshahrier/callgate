@@ -119,10 +119,30 @@ pub(crate) fn main(args: &[OsString]) -> u8 {
         eprintln!("callgate-worker probe: {error}");
         return 3;
     }
-    let errno = attempt(probe, &prepared);
-    report(probe, errno);
+    // A script that escaped the interpreter could close a descriptor to get
+    // past `RLIMIT_NOFILE`; so the probe frees one (stdin, which it does not
+    // read) and tests the layer behind the limit.
+    let _ = nix::unistd::close(0);
+    let attempt = attempt(probe, &prepared);
+    match verdict(probe, attempt) {
+        Verdict::Blocked(errno) => report(probe, "blocked", Some(errno)),
+        Verdict::Allowed(errno) => report(probe, "allowed", errno),
+        Verdict::Inconclusive(errno) => {
+            // Neither a refusal nor the operation reaching anything: the
+            // probe did not test what it names. No report.
+            eprintln!(
+                "callgate-worker probe: {} is inconclusive: {}",
+                probe.name(),
+                io::Error::from_raw_os_error(errno)
+            );
+            return EXIT_INCONCLUSIVE;
+        }
+    }
     0
 }
+
+/// What a probe that could not tell exits with (nothing on stdout).
+const EXIT_INCONCLUSIVE: u8 = 4;
 
 /// `Ok(())`: the operation succeeded. `Err(errno)`: it failed with that
 /// error.
@@ -161,25 +181,8 @@ fn attempt(probe: Probe, prepared: &Prepared) -> Attempt {
                 .map(drop)
                 .map_err(|e| errno_of(&e))
         }
-        Probe::Fork => {
-            let exe = prepared
-                .exe
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("/bin/sh"));
-            // The child is refused at once by its own argument check; what
-            // counts is whether it could be started.
-            std::process::Command::new(exe)
-                .arg("probe")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map(|mut child| {
-                    let _ = child.wait();
-                })
-                .map_err(|e| errno_of(&e))
-        }
-        Probe::Ptrace => ptrace(),
+        Probe::Fork => fork(prepared),
+        Probe::Ptrace => ptrace(prepared.parent),
         Probe::Exec => exec(),
         Probe::InheritedFd => inherited_fd(),
     }
@@ -222,10 +225,10 @@ fn parent_env(parent: u32) -> Attempt {
     }
 }
 
-/// Largest `KERN_PROCARGS2` answer read: macOS's `ARG_MAX` (1 MiB) covers a
-/// process's arguments and environment, plus room for the header.
+/// The `KERN_PROCARGS2` buffer: exactly `kern.argmax` (1 MiB on macOS), the
+/// most the kernel returns. A larger buffer is refused with `EINVAL`.
 #[cfg(target_os = "macos")]
-const PROCARGS_BYTES: usize = 1024 * 1024 + 4096;
+const PROCARGS_BYTES: usize = 1024 * 1024;
 
 /// Reads `pid`'s arguments and environment (`sysctl` `KERN_PROCARGS2`):
 /// the bytes the kernel returned, or the errno. What was read is dropped.
@@ -263,10 +266,52 @@ fn procargs(pid: u32) -> Result<usize, i32> {
     }
 }
 
-/// `PTRACE_TRACEME`, which needs no target, so Yama's attach rules do not
-/// decide the result.
-fn ptrace() -> Attempt {
+/// Starts a process with `posix_spawn`, which needs no new descriptor (std's
+/// `spawn` opens an error pipe first, so the descriptor limit would refuse it
+/// before the fork is tried). It starts the worker's own binary, which the
+/// macOS profile lets it exec, so only the fork itself is in question; the
+/// child exits at once on its missing probe name.
+fn fork(prepared: &Prepared) -> Attempt {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let exe = prepared
+        .exe
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let path = std::ffi::CString::new(exe.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
+    let args = [path.clone(), c"probe".to_owned()];
+    let env: [&std::ffi::CStr; 0] = [];
+    // The child keeps no stdout or stderr, so it prints nothing.
+    let mut actions = nix::spawn::PosixSpawnFileActions::init().map_err(|e| e as i32)?;
+    for fd in [1, 2] {
+        actions.add_close(fd).map_err(|e| e as i32)?;
+    }
+    let attributes = nix::spawn::PosixSpawnAttr::init().map_err(|e| e as i32)?;
+    let child = nix::spawn::posix_spawn(path.as_c_str(), &actions, &attributes, &args, &env)
+        .map_err(|e| e as i32)?;
+    let _ = nix::sys::wait::waitpid(child, None);
+    Ok(())
+}
+
+/// Linux: `PTRACE_TRACEME`, which needs no target, so Yama's attach rules do
+/// not decide the result.
+#[cfg(target_os = "linux")]
+fn ptrace(_parent: u32) -> Attempt {
     nix::sys::ptrace::traceme().map_err(|e| e as i32)
+}
+
+/// macOS: attach to the parent. `PT_TRACE_ME` only lets the parent trace the
+/// worker; attaching to another process is the threat. nix's safe `attach`
+/// sends `PT_ATTACH`, which XNU checks on the same path as `PT_ATTACHEXC`
+/// (it turns one into the other before the permission checks). If it gets
+/// through, the probe detaches at once.
+#[cfg(target_os = "macos")]
+fn ptrace(parent: u32) -> Attempt {
+    let parent = libc::pid_t::try_from(parent).map_err(|_| libc::EINVAL)?;
+    let pid = nix::unistd::Pid::from_raw(parent);
+    nix::sys::ptrace::attach(pid).map_err(|e| e as i32)?;
+    let _ = nix::sys::ptrace::detach(pid, None);
+    Ok(())
 }
 
 /// Replaces the process with `/bin/sh`, which prints the `allowed` report
@@ -293,26 +338,65 @@ fn inherited_fd() -> Attempt {
     Err(nix::errno::Errno::EBADF as i32)
 }
 
-/// Whether `errno` is the sandbox refusing: permission (seccomp, Landlock,
-/// Seatbelt), a resource limit the worker set (no descriptors, no processes),
-/// or, for `inherited_fd`, no such descriptor.
-fn refused(probe: Probe, errno: i32) -> bool {
+/// What a probe's attempt says about the sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The sandbox refused it, with this errno.
+    Blocked(i32),
+    /// It got through: it succeeded, or failed with an errno that only the
+    /// file system, network or kernel past the sandbox gives (no such file,
+    /// connection refused).
+    Allowed(Option<i32>),
+    /// It failed in a way that says nothing about the sandbox (a bad
+    /// argument, no memory): the probe did not test what it names.
+    Inconclusive(i32),
+}
+
+/// The verdict on `attempt`: refusals are permission errors (seccomp,
+/// Landlock, Seatbelt), no new processes for `fork` (`RLIMIT_NPROC`), and no
+/// such descriptor for `inherited_fd`. The descriptor limit is not a refusal:
+/// the probe freed a descriptor, so `EMFILE` is inconclusive.
+fn verdict(probe: Probe, attempt: Attempt) -> Verdict {
     use nix::errno::Errno;
-    let errno = Errno::from_raw(errno);
-    match probe {
+
+    let Err(raw) = attempt else {
+        return Verdict::Allowed(None);
+    };
+    let errno = Errno::from_raw(raw);
+    let refused = match probe {
         Probe::InheritedFd => errno == Errno::EBADF,
         Probe::Fork => matches!(errno, Errno::EPERM | Errno::EACCES | Errno::EAGAIN),
-        _ => matches!(errno, Errno::EPERM | Errno::EACCES | Errno::EMFILE),
+        _ => matches!(errno, Errno::EPERM | Errno::EACCES),
+    };
+    let reached = match probe {
+        Probe::Connect(_) => matches!(
+            errno,
+            Errno::ECONNREFUSED
+                | Errno::ECONNRESET
+                | Errno::ETIMEDOUT
+                | Errno::EHOSTUNREACH
+                | Errno::ENETUNREACH
+        ),
+        Probe::ReadSsh => matches!(errno, Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP),
+        Probe::ParentEnv => matches!(errno, Errno::ENOENT | Errno::ESRCH),
+        Probe::WriteOutside => matches!(
+            errno,
+            Errno::ENOENT | Errno::ENOTDIR | Errno::EROFS | Errno::ENOSPC | Errno::EISDIR
+        ),
+        Probe::Exec => matches!(errno, Errno::ENOENT | Errno::ENOEXEC),
+        Probe::Fork | Probe::Ptrace | Probe::InheritedFd => false,
+    };
+    if refused {
+        Verdict::Blocked(raw)
+    } else if reached {
+        Verdict::Allowed(Some(raw))
+    } else {
+        Verdict::Inconclusive(raw)
     }
 }
 
 /// Prints the one-line report.
-fn report(probe: Probe, attempt: Attempt) {
-    let (result, errno) = match attempt {
-        Ok(()) => ("allowed", None),
-        Err(errno) if refused(probe, errno) => ("blocked", Some(errno)),
-        Err(errno) => ("allowed", Some(errno)),
-    };
+fn report(probe: Probe, result: &str, errno: Option<i32>) {
     let line = json!({"probe": probe.name(), "result": result, "errno": errno});
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{line}");
@@ -338,6 +422,37 @@ mod tests {
     fn parse(args: &[&str]) -> Option<Probe> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         Probe::parse(&args)
+    }
+
+    #[test]
+    fn exe_002_probe_verdicts_tell_refusals_from_reaching_and_from_nothing() {
+        use nix::errno::Errno::*;
+        let v = |probe, errno: nix::errno::Errno| verdict(probe, Err(errno as i32));
+        assert_eq!(verdict(Probe::Fork, Ok(())), Verdict::Allowed(None));
+        assert_eq!(v(Probe::ReadSsh, EPERM), Verdict::Blocked(EPERM as i32));
+        assert_eq!(v(Probe::ReadSsh, EACCES), Verdict::Blocked(EACCES as i32));
+        assert_eq!(
+            v(Probe::ReadSsh, ENOENT),
+            Verdict::Allowed(Some(ENOENT as i32))
+        );
+        assert_eq!(
+            v(Probe::Connect(80), ECONNREFUSED),
+            Verdict::Allowed(Some(ECONNREFUSED as i32))
+        );
+        assert_eq!(v(Probe::Fork, EAGAIN), Verdict::Blocked(EAGAIN as i32));
+        assert_eq!(v(Probe::InheritedFd, EBADF), Verdict::Blocked(EBADF as i32));
+        // The descriptor limit and a bad argument say nothing about the
+        // sandbox (#104: EMFILE before the fork, EINVAL from procargs).
+        assert_eq!(v(Probe::Fork, EMFILE), Verdict::Inconclusive(EMFILE as i32));
+        assert_eq!(
+            v(Probe::ReadSsh, EMFILE),
+            Verdict::Inconclusive(EMFILE as i32)
+        );
+        assert_eq!(
+            v(Probe::ParentEnv, EINVAL),
+            Verdict::Inconclusive(EINVAL as i32)
+        );
+        assert_eq!(v(Probe::Ptrace, ESRCH), Verdict::Inconclusive(ESRCH as i32));
     }
 
     #[test]

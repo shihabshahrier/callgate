@@ -33,6 +33,10 @@ const STDERR_TAIL_BYTES: usize = 4 * 1024;
 /// What a worker that fails to confine itself exits with (`callgate-worker`).
 const EXIT_CONFINE: i32 = 3;
 
+/// What a probe exits with when its attempt says nothing about the sandbox
+/// (`callgate-worker probe`): it prints no report.
+const EXIT_INCONCLUSIVE: i32 = 4;
+
 /// How the host spawns and confines workers.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
@@ -227,6 +231,14 @@ const SEATBELT_SYSCTLS: &[&str] = &[
     "sysctl.proc_translated",
 ];
 
+/// Listing the root directory itself (not anything below it). Without it
+/// every worker aborts at start-up under Seatbelt, before `main`, with
+/// nothing on stderr: found by bisecting the profile on macOS 27 (#104),
+/// where no narrower rule (any subpath under `/`) helped. Something in the
+/// process's start-up (dyld or libSystem) reads `/`.
+#[cfg(any(test, target_os = "macos"))]
+const ROOT_LISTING: &str = "(allow file-read-data (literal \"/\"))";
+
 /// sysctl name prefixes the runtime reads: CPU features and performance
 /// levels.
 #[cfg(any(test, target_os = "macos"))]
@@ -278,6 +290,7 @@ fn seatbelt_profile(worker: &Path, scratch: &Path) -> Result<String, ExecError> 
          (deny default)\n\
          (allow process-exec {binary})\n\
          (allow file-read* {})\n\
+         {ROOT_LISTING}\n\
          (allow file-read-metadata {})\n\
          (allow sysctl-read {})\n\
          (allow process-info* (target self))\n\
@@ -436,6 +449,13 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
             stderr.trim()
         )));
     }
+    if output.status.code() == Some(EXIT_INCONCLUSIVE) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(bad(format!(
+            "inconclusive (the attempt said nothing about the sandbox): {}",
+            stderr.trim()
+        )));
+    }
     if !output.status.success() {
         return Err(bad(format!("the probe ended with {}", output.status)));
     }
@@ -515,6 +535,11 @@ mod tests {
         }
         assert!(!metadata.contains("/Users"), "{metadata}");
         assert!(!line("file-read*").contains("(literal \"/\")"));
+        // Only the root directory's own listing (#104), and no other data.
+        assert_eq!(
+            line("file-read-data"),
+            "(allow file-read-data (literal \"/\"))"
+        );
         let sysctl = line("sysctl-read");
         assert!(sysctl.contains("(sysctl-name \"hw.pagesize\")"), "{sysctl}");
         assert!(!sysctl.contains("kern.proc"), "{sysctl}");
@@ -527,6 +552,62 @@ mod tests {
             "ipc-",
         ] {
             assert!(!profile.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    fn output(status: i32, stdout: &str, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt as _;
+        Output {
+            status: ExitStatus::from_raw(status),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn exe_002_a_probe_report_is_read_strictly() {
+        let ok = |out: &Output| report(Probe::Fork, out);
+        assert_eq!(
+            ok(&output(
+                0,
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n",
+                ""
+            ))
+            .expect("a report"),
+            ProbeReport {
+                result: ProbeResult::Blocked,
+                errno: Some(1)
+            }
+        );
+        // A seccomp kill with nothing printed is a refusal.
+        assert_eq!(
+            ok(&output(libc::SIGSYS, "", "")).expect("a kill").result,
+            ProbeResult::Blocked
+        );
+        // Inconclusive (exit 4), unconfined (exit 3), and anything that is
+        // not exactly one report are errors, never a verdict.
+        for bad in [
+            output(4 << 8, "", "fork is inconclusive: Too many open files"),
+            output(3 << 8, "", "confinement failed"),
+            output(0, "", ""),
+            output(
+                0,
+                "{\"probe\":\"exec\",\"result\":\"blocked\",\"errno\":1}\n",
+                "",
+            ),
+            output(
+                0,
+                "{\"probe\":\"fork\",\"result\":\"maybe\",\"errno\":1}\n",
+                "",
+            ),
+            output(0, "{\"probe\":\"fork\",\"result\":\"blocked\"}\n", ""),
+            output(
+                0,
+                "{\"probe\":\"fork\",\"result\":\"blocked\",\"errno\":1}\n{}\n",
+                "",
+            ),
+        ] {
+            assert!(ok(&bad).is_err(), "{bad:?}");
         }
     }
 

@@ -56,6 +56,13 @@ Out of scope: an attacker who already controls the host operating system or the 
 | Script writes or changes policy or configuration | Policy is loaded only from operator-controlled files; no tool, script or model output can write it; config files are outside the worker's view | Invariant I4 |
 | Model describes an action misleadingly to get it approved | Approval text is rendered from the actual call by callgate; model-written descriptions are never the approval request | APP-003 |
 
+**macOS: an escaped script can read other processes' environments.** Seatbelt does not mediate the `sysctl` `KERN_PROCARGS2`, which returns a process's arguments and environment as they were at exec. On the owner's Mac (Darwin 27.0.0, arm64; the run on #104), a worker under its `(deny default)` profile read its parent's and an unrelated same-user process's arguments and environment. Neither `(deny sysctl-read (sysctl-name "kern.procargs2"))`, nor a `kern.procargs` prefix or a `procargs` regex, nor `(deny process-info* (target others))` or `process-info-pidinfo` stopped it. So on macOS a script that has first escaped the interpreter can read the environment of every process of the same user, guessing pids: callgate's own (with `CALLGATE_SECRET_*` values under the `env` secret backend) and the user's shells. What limits it:
+- An interpreter escape is needed first. The worker holds no secrets and has no network, files or processes.
+- What it reads leaves only through the gated protocol: printed output and tool-call arguments, which reach the model and the gate, never a network.
+- The redactor knows only callgate's own loaded secrets. Another process's tokens would reach the model unredacted.
+
+Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment (#111). Keep secrets in the keychain, not in environment variables.
+
 ### B3: downstream servers
 
 | Threat | Mitigation | Features |
@@ -141,6 +148,7 @@ We say this plainly in the README and the docs.
 | Run taint is coarse; it may over-ask | Measure approvals per task; add handles (GAT-010) and value-level provenance (GAT-011) later |
 | PII detection has low recall | Tokenization is optional and labeled best-effort; never presented as a guarantee |
 | Monty is a young interpreter | It always runs inside the OS sandbox; fall back to Tier 1 |
+| macOS: Seatbelt does not mediate `KERN_PROCARGS2`, so an escaped script can read same-user processes' environments | Named above (B1 and B2); `doctor` warns on macOS; `serve` keeps `env`-backend secrets out of its exec-time environment (#111); keychain recommended. Revisit if Apple mediates it: the `parent_env` probe then reports `blocked` and its test fails for review |
 | The gate itself is a high-value target | External audit before 1.0 (TRU-005); minimal privileges for the callgate process |
 
 ## References
