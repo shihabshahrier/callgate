@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
-use callgate_testkit::fake_worker::install;
+use callgate_testkit::fake_worker::{install, install_scripted};
 use serde_json::{Value, json};
 
 fn send(input: &mut impl Write, message: &Value) {
@@ -56,5 +56,31 @@ fn the_fake_worker_answers_or_floods() {
     assert_eq!(log["type"], "log");
     assert!(log["chunk"].as_str().expect("chunk").len() > 8_000_000);
     let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn the_scripted_fake_worker_sends_its_script_and_reports_the_results() {
+    let dir = tempfile::tempdir().expect("dir");
+    let call = json!({"type": "call", "seq": 1, "tool": "svc.ping",
+                      "arguments": {"n": 1}, "position": {"line": 1, "column": 1}});
+    let mut child = Command::new(install_scripted(dir.path(), std::slice::from_ref(&call)))
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the fake worker");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = child.stdout.take().expect("stdout");
+
+    assert_eq!(receive(&mut output)["type"], "ready");
+    send(&mut input, &start("anything"));
+    assert_eq!(receive(&mut output), call);
+    let result = json!({"type": "result", "seq": 1, "outcome": {"value": "pong"}});
+    send(&mut input, &result);
+    let done = receive(&mut output);
+    assert_eq!(done["type"], "done", "{done}");
+    assert_eq!(done["output"], format!("{result}\n"));
+    drop(input);
     let _ = child.wait();
 }
