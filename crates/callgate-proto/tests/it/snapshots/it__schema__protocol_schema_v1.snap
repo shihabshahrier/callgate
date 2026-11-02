@@ -466,7 +466,7 @@ expression: schema
           "description": "The script finished.",
           "properties": {
             "output": {
-              "description": "Everything the script printed.",
+              "description": "What the script printed after its last `log` chunk: the host's\ncopy of the output is the `log` chunks, then this. (A worker that\nsends everything as `log` chunks leaves it empty.)",
               "type": "string"
             },
             "stats": {
@@ -497,6 +497,19 @@ expression: schema
               "$ref": "#/$defs/FailureKind",
               "description": "What kind of failure."
             },
+            "limit": {
+              "description": "The limit it hit, for `kind: \"limit\"` (`null` otherwise; never\nomitted).",
+              "enum": [
+                "wall_time",
+                "cpu_time",
+                "memory",
+                "tool_calls",
+                "output",
+                "recursion",
+                "message_size",
+                null
+              ]
+            },
             "line": {
               "description": "The script line, when known (`null` otherwise; never omitted).",
               "format": "uint32",
@@ -511,7 +524,7 @@ expression: schema
               "type": "string"
             },
             "partial_output": {
-              "description": "What the script printed before it failed.",
+              "description": "What the script printed before it failed, after its last `log`\nchunk (as `output` in `done`).",
               "type": "string"
             },
             "type": {
@@ -524,7 +537,8 @@ expression: schema
             "kind",
             "message",
             "line",
-            "partial_output"
+            "partial_output",
+            "limit"
           ],
           "type": "object"
         }

@@ -82,7 +82,9 @@ pub enum WorkerMessage {
     },
     /// The script finished.
     Done {
-        /// Everything the script printed.
+        /// What the script printed after its last `log` chunk: the host's
+        /// copy of the output is the `log` chunks, then this. (A worker that
+        /// sends everything as `log` chunks leaves it empty.)
         output: String,
         /// The script's final value.
         value: Value,
@@ -99,9 +101,64 @@ pub enum WorkerMessage {
         #[serde(deserialize_with = "strict::required")]
         #[schemars(required, schema_with = "nullable_line")]
         line: Option<u32>,
-        /// What the script printed before it failed.
+        /// What the script printed before it failed, after its last `log`
+        /// chunk (as `output` in `done`).
         partial_output: String,
+        /// The limit it hit, for `kind: "limit"` (`null` otherwise; never
+        /// omitted).
+        #[serde(deserialize_with = "strict::required")]
+        #[schemars(required, schema_with = "nullable_limit")]
+        limit: Option<LimitKind>,
     },
+}
+
+/// A limit a run can hit (runtime.md, "Limits"; EXE-003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    /// Wall time, tool calls included.
+    WallTime,
+    /// CPU time.
+    CpuTime,
+    /// Interpreter memory.
+    Memory,
+    /// Tool calls per run.
+    ToolCalls,
+    /// Printed output, past the hard cap.
+    Output,
+    /// Call-stack depth.
+    Recursion,
+    /// A message larger than the protocol allows (a tool call's arguments,
+    /// or the final value).
+    MessageSize,
+}
+
+impl LimitKind {
+    /// Every limit.
+    pub const ALL: [LimitKind; 7] = [
+        Self::WallTime,
+        Self::CpuTime,
+        Self::Memory,
+        Self::ToolCalls,
+        Self::Output,
+        Self::Recursion,
+        Self::MessageSize,
+    ];
+
+    /// The limit's name, as the journal records it: `wall_time`,
+    /// `cpu_time`, `memory`, `tool_calls`, `output`, `recursion` or
+    /// `message_size`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WallTime => "wall_time",
+            Self::CpuTime => "cpu_time",
+            Self::Memory => "memory",
+            Self::ToolCalls => "tool_calls",
+            Self::Output => "output",
+            Self::Recursion => "recursion",
+            Self::MessageSize => "message_size",
+        }
+    }
 }
 
 /// A message from the host to a worker.
@@ -317,6 +374,27 @@ impl WorkerMessage {
         encode(self)
     }
 
+    /// What the schema cannot say, checked on what the host receives: a
+    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003).
+    /// The worker is untrusted, so a mismatch would let it record a limit
+    /// that was never hit, or hide which one was.
+    fn check(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Failed { kind, limit, .. }
+                if (*kind == FailureKind::Limit) != limit.is_some() =>
+            {
+                Err(ProtocolError::Malformed {
+                    reason: if limit.is_some() {
+                        "a `failed` names a `limit`, but its kind is not `limit`".into()
+                    } else {
+                        "a `failed` of kind `limit` names no `limit`".into()
+                    },
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The message's `"type"`.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -352,7 +430,11 @@ impl HostMessage {
 /// `Ok(None)` while the frame is incomplete; `Ok(Some((message, bytes
 /// used)))` for a complete one.
 pub fn decode_worker_message(buf: &[u8]) -> Result<Option<(WorkerMessage, usize)>, ProtocolError> {
-    decode(buf)
+    let decoded: Option<(WorkerMessage, usize)> = decode(buf)?;
+    if let Some((message, _)) = &decoded {
+        message.check()?;
+    }
+    Ok(decoded)
 }
 
 /// Decodes one host message from the start of `buf` (the worker side).
@@ -421,6 +503,16 @@ fn nullable_line(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
         "type": ["integer", "null"],
         "format": "uint32",
         "minimum": 0
+    })
+}
+
+fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "The limit it hit, for `kind: \"limit\"` (`null` otherwise; never omitted).",
+        "enum": [
+            "wall_time", "cpu_time", "memory", "tool_calls", "output", "recursion",
+            "message_size", null
+        ]
     })
 }
 
@@ -706,6 +798,23 @@ mod strict {
 mod tests {
     use super::*;
 
+    /// The schema lists exactly the limits, as they serialize, and `null`.
+    #[test]
+    fn exe_003_the_limit_schema_lists_every_limit() {
+        let schema = nullable_limit(&mut schemars::SchemaGenerator::default());
+        let listed = schema.as_value()["enum"].clone();
+        let mut expected: Vec<Value> = LimitKind::ALL
+            .iter()
+            .map(|kind| {
+                let value = serde_json::to_value(kind).expect("serializes");
+                assert_eq!(value, json!(kind.as_str()));
+                value
+            })
+            .collect();
+        expected.push(Value::Null);
+        assert_eq!(listed, Value::Array(expected));
+    }
+
     fn frame(payload: &str) -> Vec<u8> {
         let mut bytes = u32::try_from(payload.len())
             .expect("fits")
@@ -738,7 +847,13 @@ mod tests {
             // ... and inside a nested value.
             host(r#"{"type":"result","seq":1,"outcome":{"value":{"x":{"k":1,"k":2}}}}"#).map(|_| ()),
             // `line` omitted rather than null.
-            worker(r#"{"type":"failed","kind":"runtime","message":"m","partial_output":""}"#)
+            worker(r#"{"type":"failed","kind":"runtime","message":"m","partial_output":"","limit":null}"#)
+                .map(|_| ()),
+            // `limit` omitted rather than null.
+            worker(r#"{"type":"failed","kind":"runtime","message":"m","line":null,"partial_output":""}"#)
+                .map(|_| ()),
+            // A limit no one defined.
+            worker(r#"{"type":"failed","kind":"limit","message":"m","line":null,"partial_output":"","limit":"patience"}"#)
                 .map(|_| ()),
             // Trailing whitespace after the value.
             worker("{\"type\":\"log\",\"stream\":\"stdout\",\"chunk\":\"\"}\n").map(|_| ()),
@@ -755,7 +870,8 @@ mod tests {
         for (index, result) in rejected.iter().enumerate() {
             assert!(result.is_err(), "case {index} was accepted: {result:?}");
         }
-        assert!(worker(r#"{"type":"failed","kind":"runtime","message":"m","line":null,"partial_output":""}"#).is_ok());
+        assert!(worker(r#"{"type":"failed","kind":"runtime","message":"m","line":null,"partial_output":"","limit":null}"#).is_ok());
+        assert!(worker(r#"{"type":"failed","kind":"limit","message":"m","line":null,"partial_output":"","limit":"tool_calls"}"#).is_ok());
     }
 
     #[test]

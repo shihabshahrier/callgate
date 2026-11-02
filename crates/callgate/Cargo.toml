@@ -49,12 +49,13 @@ toml.workspace = true
 callgate = { path = ".", features = ["bench"] }
 # The G7 benchmarks (#119): gate overhead and Tier 0 latency.
 criterion.workspace = true
-# The benches' in-process downstream server. Path only, no version: cargo
+# The benches' in-process downstream server, and the native fake worker for
+# the protocol-violation test (script.rs). Path only, no version: cargo
 # strips such dev-dependencies when publishing.
 callgate-testkit = { path = "../callgate-testkit" }
-# A fake worker's frames, in a temporary directory (script.rs tests).
+# A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [[bench]]
 name = "gate_overhead"

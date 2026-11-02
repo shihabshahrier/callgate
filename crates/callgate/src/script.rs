@@ -3,9 +3,11 @@
 //! run, decided by the gate and journaled like any other ([`Calls::call`]),
 //! so the worker only ever asks.
 //!
-//! - The pool starts on the first script and stays warm (runtime.md,
-//!   "Worker pool"). If it cannot start, `execute_code` answers
-//!   `executor_unavailable`, and a `warn` event says why.
+//! - The pool starts in the background when `serve` starts, so the first
+//!   script finds it warm (runtime.md, "Worker pool"). If it cannot start,
+//!   one `warn` event says why, and `execute_code` answers
+//!   `executor_unavailable`; a start is tried again at most once per backoff
+//!   (1 s, doubling to 60 s), never on every call.
 //! - A worker that breaks the sandbox protocol (the clearest sign of an
 //!   interpreter escape, threat model A3) is killed, and the attempt is
 //!   journaled as a rejected call (`protocol_violation`) and logged.
@@ -16,30 +18,56 @@
 //!   run id and each call's status; a failed script also gets what it
 //!   printed before it failed (DX-002 `script_error` or `limit_exceeded`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize};
-use callgate_exec::{Executor, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool};
+use callgate_exec::{
+    Executor, LimitKind, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool,
+};
 use callgate_journal::{RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
-use callgate_proto::{FailureKind, Language, Position, Stream};
+use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
 use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
+use crate::config::ExecuteLimits;
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
 
-/// Runs scripts on a worker pool that starts on first use.
+/// The first wait before a failed pool start is tried again.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait between tries.
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// Runs scripts on a pool of warm workers.
 pub(crate) struct Scripts {
     worker: PathBuf,
     size: usize,
-    pool: tokio::sync::Mutex<Option<WorkerPool>>,
+    limits: ScriptLimits,
+    /// Held while the pool starts, so a script that arrives meanwhile waits
+    /// for that start instead of beginning another.
+    state: tokio::sync::Mutex<PoolState>,
+}
+
+/// Where the pool is.
+enum PoolState {
+    /// Not started yet.
+    Idle,
+    Ready(WorkerPool),
+    /// The last start failed at `at`; the next waits until `at + retry`.
+    Failed {
+        at: Instant,
+        retry: Duration,
+    },
 }
 
 impl fmt::Debug for Scripts {
@@ -54,34 +82,55 @@ impl fmt::Debug for Scripts {
 impl Scripts {
     /// Scripts run in `callgate-worker` processes started from `worker`,
     /// `size` of them kept warm.
-    pub(crate) fn new(worker: PathBuf, size: usize) -> Self {
+    pub(crate) fn new(worker: PathBuf, size: usize, limits: ScriptLimits) -> Self {
         Self {
             worker,
             size: size.max(1),
-            pool: tokio::sync::Mutex::new(None),
+            limits,
+            state: tokio::sync::Mutex::new(PoolState::Idle),
         }
     }
 
-    /// The pool, started now if it is not running.
+    /// Starts the pool in the background (`serve`'s start-up).
+    pub(crate) fn warm(self: &Arc<Self>) {
+        let scripts = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = scripts.pool().await;
+        });
+    }
+
+    /// The pool: the running one, the one being started, or a new start
+    /// when the last failed and its backoff is over.
     async fn pool(&self) -> Result<WorkerPool, ModelError> {
-        let mut pool = self.pool.lock().await;
-        if let Some(pool) = pool.as_ref() {
-            return Ok(pool.clone());
-        }
+        let mut state = self.state.lock().await;
+        let retry = match &*state {
+            PoolState::Ready(pool) => return Ok(pool.clone()),
+            PoolState::Failed { at, retry } if at.elapsed() < *retry => {
+                return Err(unavailable());
+            }
+            PoolState::Failed { retry, .. } => Some(*retry),
+            PoolState::Idle => None,
+        };
         match WorkerPool::start(Sandbox::new(&self.worker), self.size).await {
             Ok(started) => {
                 tracing::info!(workers = self.size, "the script sandbox is ready");
-                *pool = Some(started.clone());
+                *state = PoolState::Ready(started.clone());
                 Ok(started)
             }
             Err(error) => {
-                tracing::warn!(error = %error, "the script sandbox could not start");
-                Err(ModelError::new(
-                    ErrorCode::ExecutorUnavailable,
-                    "callgate cannot run scripts here.",
-                    "The script sandbox could not start on this machine.",
-                    "Make each call with `call_tool` instead.",
-                ))
+                match retry {
+                    // Said once; a later failure is the same news.
+                    None => tracing::warn!(error = %error, "the script sandbox could not start"),
+                    Some(_) => {
+                        tracing::debug!(error = %error, "the script sandbox still cannot start");
+                    }
+                }
+                let retry = retry.map_or(FIRST_RETRY, |last| (last * 2).min(MAX_RETRY));
+                *state = PoolState::Failed {
+                    at: Instant::now(),
+                    retry,
+                };
+                Err(unavailable())
             }
         }
     }
@@ -100,17 +149,44 @@ impl Scripts {
         };
         let run_id = calls.start_script(conversation, from).await;
         let (stubs, names) = calls.script_tools().await;
-        let request = RunRequest::new(&run_id, Language::Python, code).tools(stubs, names);
+        let request = self
+            .limits
+            .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
         let host = Host {
             calls,
             run_id: &run_id,
             summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
         };
         let outcome = pool.run(request, &host).await;
-        let summary = host
+        let mut summary = host
             .summary
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A call still in flight when the run ended was dropped mid-way (the
+        // wall time ran out): it gets an end, so no journaled call is left
+        // without an outcome, and a late answer is never recorded.
+        let in_flight = host
+            .in_flight
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reason = match &outcome {
+            Ok(RunOutcome::Failed {
+                limit: Some(LimitKind::WallTime),
+                ..
+            }) => "run_wall_time",
+            _ => "run_ended",
+        };
+        for (seq, tool) in in_flight {
+            calls.abandoned(&run_id, seq, reason).await;
+            summary.push(Summary {
+                seq,
+                tool,
+                status: "abandoned",
+                error_code: None,
+            });
+        }
+        summary.sort_by_key(|call| call.seq);
         let (answer, end) = match outcome {
             Ok(RunOutcome::Done { output, value, .. }) => {
                 (done(&run_id, output, &value, &summary), RunEnd::Done)
@@ -148,11 +224,25 @@ impl Scripts {
                 message,
                 line,
                 partial_output,
+                limit,
                 ..
-            }) => (
-                failed(&run_id, kind, &message, line, &partial_output, &summary),
-                RunEnd::Failed,
-            ),
+            }) => {
+                let failure = Failure {
+                    kind,
+                    message: &message,
+                    line,
+                    partial_output: &partial_output,
+                    limit,
+                };
+                let answer = failed(&run_id, &failure, &self.limits, &summary);
+                if let Some(limit) = limit {
+                    calls
+                        .finish_on_limit(&run_id, &answer, limit.as_str())
+                        .await;
+                    return answer;
+                }
+                (answer, RunEnd::Failed)
+            }
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
                 (internal(&run_id, &summary, false), RunEnd::Failed)
@@ -200,6 +290,8 @@ struct Host<'a> {
     calls: &'a Calls,
     run_id: &'a str,
     summary: Mutex<Vec<Summary>>,
+    /// Calls made and not answered yet, by sequence number.
+    in_flight: Mutex<BTreeMap<u64, String>>,
 }
 
 impl Host<'_> {
@@ -240,6 +332,27 @@ impl ToolHost for Host<'_> {
         arguments: Map<String, Value>,
         _position: Position,
     ) -> ToolOutcome {
+        // Until it is answered; a call dropped mid-way stays in the map.
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq, tool.to_owned());
+        let outcome = self.answer(seq, tool, arguments).await;
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&seq);
+        outcome
+    }
+
+    fn output(&self, _stream: Stream, _chunk: &str) {
+        // What the script printed comes with its end (`done` or `failed`).
+    }
+}
+
+impl Host<'_> {
+    /// One tool call of the script, from its name to what the script gets.
+    async fn answer(&self, seq: u64, tool: &str, arguments: Map<String, Value>) -> ToolOutcome {
         let arguments = Value::Object(arguments);
         let calls = self.calls;
         let known = match tool.split_once('.') {
@@ -313,10 +426,123 @@ impl ToolHost for Host<'_> {
             }
         }
     }
+}
 
-    fn output(&self, _stream: Stream, _chunk: &str) {
-        // What the script printed comes with its end (`done` or `failed`).
+/// `executor_unavailable`.
+fn unavailable() -> ModelError {
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        "callgate cannot run scripts here.",
+        "The script sandbox could not start on this machine.",
+        "Make each call with `call_tool` instead.",
+    )
+}
+
+/// A script run's limits (`[execute.limits]` and `[limits] calls_per_run`;
+/// runtime.md, "Limits"), with the defaults for what the config leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScriptLimits {
+    pub(crate) wall_ms: u64,
+    pub(crate) cpu_ms: u64,
+    pub(crate) memory_mb: u64,
+    pub(crate) output_kb: u64,
+    pub(crate) recursion: u32,
+    pub(crate) calls_per_run: u32,
+}
+
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            wall_ms: 30_000,
+            cpu_ms: 30_000,
+            memory_mb: 256,
+            output_kb: 64,
+            recursion: 1000,
+            calls_per_run: 100,
+        }
     }
+}
+
+impl ScriptLimits {
+    /// The limits a config sets, over the defaults.
+    pub(crate) fn from_config(limits: &ExecuteLimits, calls_per_run: Option<u64>) -> Self {
+        let defaults = Self::default();
+        Self {
+            wall_ms: limits.wall_ms.unwrap_or(defaults.wall_ms),
+            cpu_ms: limits.cpu_ms.unwrap_or(defaults.cpu_ms),
+            memory_mb: limits.memory_mb.unwrap_or(defaults.memory_mb),
+            output_kb: limits.output_kb.unwrap_or(defaults.output_kb),
+            recursion: limits.recursion.unwrap_or(defaults.recursion),
+            calls_per_run: calls_per_run.map_or(defaults.calls_per_run, |n| {
+                u32::try_from(n).unwrap_or(u32::MAX)
+            }),
+        }
+    }
+
+    /// `request` with these limits.
+    fn apply(&self, request: RunRequest) -> RunRequest {
+        request
+            .limits(Limits {
+                memory_bytes: self.memory_mb.saturating_mul(1024 * 1024),
+                recursion_depth: self.recursion,
+                duration_ms: self.wall_ms,
+                // Lookups and refused operations suspend too; the call limit
+                // is the one a script meets.
+                suspensions: self.calls_per_run.saturating_add(1000),
+            })
+            .max_calls(self.calls_per_run)
+            .cpu_ms(self.cpu_ms)
+    }
+
+    /// What hitting `limit` means, naming the configured value.
+    fn text(&self, limit: LimitKind) -> String {
+        match limit {
+            LimitKind::WallTime => format!(
+                "it ran longer than {} ms (`wall_ms`), tool calls included.",
+                self.wall_ms
+            ),
+            LimitKind::CpuTime => format!(
+                "it used more than {} ms of CPU time (`cpu_ms`).",
+                self.cpu_ms
+            ),
+            LimitKind::Memory => {
+                format!(
+                    "it used more than {} MiB of memory (`memory_mb`).",
+                    self.memory_mb
+                )
+            }
+            LimitKind::ToolCalls => format!(
+                "it tried to make more than {} tool calls (`calls_per_run`); the call past the \
+                 limit was not made.",
+                self.calls_per_run
+            ),
+            LimitKind::Output => {
+                "it printed more than 16 MiB, the hard cap on a run's output.".to_owned()
+            }
+            LimitKind::Recursion => {
+                format!(
+                    "its calls nested deeper than {} (`recursion`).",
+                    self.recursion
+                )
+            }
+            LimitKind::MessageSize => "a tool call's arguments, or its final value, are larger \
+                                       than the protocol's 8 MiB message limit; nothing was \
+                                       sent."
+                .to_owned(),
+        }
+    }
+}
+
+/// `text` cut to at most `max` bytes, at a character boundary.
+fn cut(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// The calls' lines and the run id, after the output.
@@ -368,22 +594,46 @@ fn done(run_id: &str, mut output: String, value: &Value, summary: &[Summary]) ->
     result
 }
 
+/// How a script failed, as the executor reported it.
+pub(crate) struct Failure<'a> {
+    kind: FailureKind,
+    message: &'a str,
+    line: Option<u32>,
+    partial_output: &'a str,
+    limit: Option<LimitKind>,
+}
+
 /// The answer to a script that failed: a DX-002 error, then what it printed
-/// before it failed.
+/// before it failed, cut at `output_kb`.
 fn failed(
     run_id: &str,
-    kind: FailureKind,
-    message: &str,
-    line: Option<u32>,
-    partial_output: &str,
+    failure: &Failure<'_>,
+    limits: &ScriptLimits,
     summary: &[Summary],
 ) -> CallToolResult {
+    let Failure {
+        kind,
+        message,
+        line,
+        partial_output,
+        limit,
+    } = *failure;
     let place = line.map_or_else(String::new, |line| format!(" at line {line}"));
     let (code, what, reason, next) = match kind {
         FailureKind::Limit => (
             ErrorCode::LimitExceeded,
-            format!("The script was stopped{place}: {}", stop(message)),
-            "It hit one of its run's limits, so callgate stopped it.".to_owned(),
+            match limit {
+                Some(limit) => format!("The script was stopped{place}: {}", limits.text(limit)),
+                None => format!("The script was stopped{place}: {}", stop(message)),
+            },
+            if limit == Some(LimitKind::Recursion) {
+                // CPython's behaviour, and Monty's: a script may catch it (#126).
+                "It called itself too deeply and did not catch the `RecursionError`.".to_owned()
+            } else {
+                "It hit one of its run's limits, so callgate stopped it; catching the error does \
+                 not save a run."
+                    .to_owned()
+            },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
         FailureKind::Syntax => (
@@ -415,8 +665,16 @@ fn failed(
     let error = ModelError::new(code, what, reason, next)
         .details(json!({"run_id": run_id, "line": line, "calls": calls}));
     let mut result = error_result(&error);
+    let max = usize::try_from(limits.output_kb.saturating_mul(1024)).unwrap_or(usize::MAX);
     let printed = if partial_output.is_empty() {
         "It printed nothing before it failed.".to_owned()
+    } else if partial_output.len() > max {
+        format!(
+            "What it printed before it failed (the first {} KB of {} bytes):\n{}",
+            limits.output_kb,
+            partial_output.len(),
+            cut(partial_output, max)
+        )
     } else {
         format!("What it printed before it failed:\n{partial_output}")
     };
@@ -494,33 +752,6 @@ fn shown_name(name: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A fake worker over the real protocol: an `sh` script that writes
-    /// `ready`, then `frames`, and reads stdin until the host closes it.
-    #[cfg(unix)]
-    fn fake_worker(dir: &std::path::Path, frames: &[u8]) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let ready = callgate_proto::WorkerMessage::Ready {
-            protocol: callgate_proto::PROTOCOL_VERSION,
-            engines: vec![Language::Python],
-        }
-        .encode()
-        .expect("ready");
-        let data = dir.join("frames.bin");
-        std::fs::write(&data, [ready.as_slice(), frames].concat()).expect("frames");
-        let script = dir.join("fake-worker");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\n/bin/cat '{}'\nexec /bin/cat > /dev/null\n",
-                data.display()
-            ),
-        )
-        .expect("script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        script
-    }
-
     /// `Calls` over no servers, a default-deny gate and an in-memory journal.
     fn calls() -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
         use std::sync::Arc;
@@ -545,39 +776,99 @@ mod tests {
         (calls, journal)
     }
 
+    /// The `callgate-worker` the nextest setup script `worker` built.
+    fn worker_path() -> PathBuf {
+        if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
+            return PathBuf::from(path);
+        }
+        let exe = std::env::current_exe().expect("the test executable");
+        exe.ancestors()
+            .skip(1)
+            .take(2)
+            .map(|dir| dir.join(format!("callgate-worker{}", std::env::consts::EXE_SUFFIX)))
+            .find(|path| path.is_file())
+            .expect("callgate-worker is built (cargo nextest run builds it)")
+    }
+
+    /// Pre-warming (decision 4 on #102): the pool starts in the background,
+    /// so the first script starts no worker and does not wait for one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exe_003_the_first_script_finds_the_pool_warm() {
+        let scripts = Arc::new(Scripts::new(worker_path(), 2, ScriptLimits::default()));
+        scripts.warm();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let warm = loop {
+            let ready = match &*scripts.state.lock().await {
+                PoolState::Ready(pool) => Some(pool.clone()),
+                _ => None,
+            };
+            if let Some(pool) = ready {
+                break pool;
+            }
+            assert!(Instant::now() < deadline, "the pool did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(warm.metrics().started, 2);
+
+        let (calls, _journal) = calls();
+        let begun = Instant::now();
+        let answer = scripts
+            .run(&calls, "print(1)", None, &CallContext::new())
+            .await;
+        let took = begun.elapsed();
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        assert_eq!(
+            warm.metrics().started,
+            2,
+            "the first script started a worker"
+        );
+        assert!(
+            took < Duration::from_secs(2),
+            "the first script took {took:?}"
+        );
+    }
+
+    /// A pool that cannot start is tried again only after its backoff: calls
+    /// meanwhile answer `executor_unavailable` at once.
+    #[tokio::test]
+    async fn exe_003_a_failed_pool_start_is_not_retried_on_every_call() {
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+        );
+        // Each guard is dropped before the next call takes the lock.
+        let failed = async |scripts: &Scripts| match &*scripts.state.lock().await {
+            PoolState::Failed { at, retry } => (*at, *retry),
+            _ => panic!("not failed"),
+        };
+        assert!(scripts.pool().await.is_err());
+        let (first, retry) = failed(&scripts).await;
+        assert_eq!(retry, FIRST_RETRY);
+        assert!(scripts.pool().await.is_err());
+        let (again, _) = failed(&scripts).await;
+        assert_eq!(again, first, "the second call started the pool again");
+    }
+
     /// A worker that breaks the protocol is killed, and the attempt is
     /// journaled as a rejected call (`protocol_violation`, with the kind and
     /// the name escaped and cut); the answer points at the journal entry.
-    #[cfg(unix)]
+    /// The worker is the testkit's native fake worker, so this runs under
+    /// Seatbelt too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn exe_002_a_protocol_violation_is_journaled() {
-        use callgate_proto::WorkerMessage;
-
-        let call = |seq: u64, tool: &str| {
-            WorkerMessage::Call {
-                seq,
-                tool: tool.to_owned(),
-                arguments: Map::new(),
-                position: Position { line: 1, column: 1 },
-            }
-            .encode()
-            .expect("call")
-        };
-        let hostile = format!("evil\u{1b}[31m{}", "x".repeat(300));
-        let oversized = u32::try_from(callgate_proto::MAX_MESSAGE_BYTES + 1)
-            .expect("length")
-            .to_be_bytes()
-            .to_vec();
-        let malformed = [5u32.to_be_bytes().as_slice(), b"nope!"].concat();
-        let cases: [(&str, Vec<u8>); 4] = [
-            ("unknown_name", call(1, &hostile)),
-            ("bad_seq", call(7, "repo.list_issues")),
-            ("oversized", oversized),
-            ("malformed", malformed),
+        let cases = [
+            ("unknown_name", "unknown-name"),
+            ("bad_seq", "bad-seq"),
+            ("oversized", "oversized"),
+            ("malformed", "malformed"),
         ];
-        for (kind, frames) in cases {
+        for (kind, mode) in cases {
             let dir = tempfile::tempdir().expect("dir");
-            let scripts = Scripts::new(fake_worker(dir.path(), &frames), 1);
+            let worker = callgate_testkit::fake_worker::install(mode, dir.path());
+            let scripts = Scripts::new(worker, 1, ScriptLimits::default());
             let (calls, journal) = calls();
             let answer = scripts
                 .run(&calls, "print(1)", None, &CallContext::new())
@@ -681,16 +972,32 @@ mod tests {
         assert!(texts(&answer)[0].starts_with("The script printed nothing."));
     }
 
+    /// A failure as the executor reports it.
+    fn failure<'a>(
+        kind: FailureKind,
+        message: &'a str,
+        line: Option<u32>,
+        printed: &'a str,
+    ) -> Failure<'a> {
+        Failure {
+            kind,
+            message,
+            line,
+            partial_output: printed,
+            limit: None,
+        }
+    }
+
     #[test]
     fn exe_002_a_failed_script_is_a_dx_002_error_with_its_partial_output() {
-        let answer = failed(
-            "run_1",
+        let limits = ScriptLimits::default();
+        let runtime = failure(
             FailureKind::Runtime,
             "ZeroDivisionError: division by zero",
             Some(2),
             "partial\n",
-            &summary()[..1],
         );
+        let answer = failed("run_1", &runtime, &limits, &summary()[..1]);
         assert_eq!(answer.is_error, Some(true));
         let structured = answer.structured_content.clone().expect("structured");
         assert_eq!(structured["code"], "script_error");
@@ -704,42 +1011,105 @@ mod tests {
         assert!(blocks[1].starts_with("What it printed before it failed:\npartial\n"));
 
         // A message that ends a sentence gets no second stop.
+        let message = "PermissionError: `open` is not available. Call tools instead.";
         let denied = failed(
             "run_1",
-            FailureKind::Runtime,
-            "PermissionError: `open` is not available. Call tools instead.",
-            Some(1),
-            "",
+            &failure(FailureKind::Runtime, message, Some(1), ""),
+            &limits,
             &[],
         );
         let denied = texts(&denied).join("\n");
         assert!(denied.contains("Call tools instead. It raised"), "{denied}");
         assert!(!denied.contains(".."), "{denied}");
 
-        let limit = failed(
-            "run_2",
-            FailureKind::Limit,
-            "the script ran longer than 500 ms",
-            None,
-            "",
-            &[],
-        );
-        assert_eq!(
-            limit.structured_content.expect("s")["code"],
-            "limit_exceeded"
-        );
-
         // The worker's own failure says nothing of the host.
         let internal = failed(
             "run_3",
-            FailureKind::Internal,
-            "worker stopped: /home/x",
-            None,
-            "",
+            &failure(FailureKind::Internal, "worker stopped: /home/x", None, ""),
+            &limits,
             &[],
         );
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// A script may catch `RecursionError` (#126), so its answer does not
+    /// claim that catching could not have saved the run.
+    #[test]
+    fn exe_003_a_recursion_limit_says_the_error_was_not_caught() {
+        let limits = ScriptLimits::default();
+        let recursion = Failure {
+            limit: Some(LimitKind::Recursion),
+            ..failure(
+                FailureKind::Limit,
+                "RecursionError: maximum recursion depth exceeded",
+                Some(2),
+                "",
+            )
+        };
+        let text = texts(&failed("run_1", &recursion, &limits, &[]))[0].clone();
+        assert!(
+            text.contains("nested deeper than 1000 (`recursion`)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("did not catch the `RecursionError`"),
+            "{text}"
+        );
+        assert!(!text.contains("does not save a run"), "{text}");
+        let memory = Failure {
+            limit: Some(LimitKind::Memory),
+            ..failure(FailureKind::Limit, "MemoryError", None, "")
+        };
+        let text = texts(&failed("run_1", &memory, &limits, &[]))[0].clone();
+        assert!(
+            text.contains("catching the error does not save a run"),
+            "{text}"
+        );
+    }
+
+    /// A limit's message names the configured value, and the partial output
+    /// is cut at `output_kb`.
+    #[test]
+    fn exe_003_a_limit_names_its_configured_value_and_cuts_the_output() {
+        let limits = ScriptLimits {
+            memory_mb: 64,
+            output_kb: 1,
+            ..ScriptLimits::default()
+        };
+        let printed = "é".repeat(2000);
+        let memory = Failure {
+            limit: Some(LimitKind::Memory),
+            ..failure(
+                FailureKind::Limit,
+                "MemoryError: memory limit exceeded",
+                Some(1),
+                &printed,
+            )
+        };
+        let answer = failed("run_1", &memory, &limits, &[]);
+        assert_eq!(
+            answer.structured_content.clone().expect("s")["code"],
+            "limit_exceeded"
+        );
+        let blocks = texts(&answer);
+        assert!(
+            blocks[0].contains("more than 64 MiB of memory (`memory_mb`)"),
+            "{}",
+            blocks[0]
+        );
+        assert!(
+            blocks[1].contains("the first 1 KB of 4000 bytes"),
+            "{}",
+            blocks[1]
+        );
+        assert!(blocks[1].len() < 1024 + 200, "{}", blocks[1].len());
+        let calls = Failure {
+            limit: Some(LimitKind::ToolCalls),
+            ..failure(FailureKind::Limit, "", None, "")
+        };
+        let answer = failed("run_2", &calls, &ScriptLimits::default(), &[]);
+        assert!(texts(&answer)[0].contains("more than 100 tool calls"));
     }
 }

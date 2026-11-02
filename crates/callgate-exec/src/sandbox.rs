@@ -361,6 +361,87 @@ impl Worker {
     pub(crate) fn stderr(&self) -> String {
         tail_text(&self.stderr)
     }
+
+    /// Lets the worker use `budget` more CPU time, from now: its
+    /// `RLIMIT_CPU` soft limit becomes what it has used, plus `budget`,
+    /// rounded up to whole seconds (the limit's unit). Past it the kernel
+    /// sends `SIGXCPU`, which ends the worker. Linux only; elsewhere wall time
+    /// bounds a run.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
+        use rustix::process::{Pid, Resource, Rlimit, prlimit};
+
+        let id = self
+            .child
+            .id()
+            .ok_or_else(|| std::io::Error::other("the worker has exited"))?;
+        let used = cpu_used(id)?;
+        let hard = cpu_hard_limit(id)?;
+        let soft = (used + budget).as_secs_f64().ceil();
+        // Seconds, never above the hard limit the worker set (if any).
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let soft = hard.map_or(soft as u64, |hard| (soft as u64).min(hard));
+        let pid = Pid::from_raw(i32::try_from(id).map_err(std::io::Error::other)?)
+            .ok_or_else(|| std::io::Error::other("no worker pid"))?;
+        prlimit(
+            Some(pid),
+            Resource::Cpu,
+            Rlimit {
+                current: Some(soft),
+                maximum: hard,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn limit_cpu(&self, _budget: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The CPU time process `pid` has used (user and system), from
+/// `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+fn cpu_used(pid: u32) -> std::io::Result<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // The command name is in parentheses and may hold spaces: the fields
+    // after the last `)` start with the state (field 3).
+    let rest = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| std::io::Error::other("no command name in /proc stat"))?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ticks = |index: usize| -> std::io::Result<u64> {
+        fields
+            .get(index)
+            .and_then(|field| field.parse().ok())
+            .ok_or_else(|| std::io::Error::other("a /proc stat field is missing"))
+    };
+    // utime and stime are fields 14 and 15: indexes 11 and 12 here.
+    let total = ticks(11)? + ticks(12)?;
+    let per_second = rustix::param::clock_ticks_per_second().max(1);
+    Ok(Duration::from_millis(total * 1000 / per_second))
+}
+
+/// The hard `RLIMIT_CPU` of process `pid`, in seconds (`None`: unlimited),
+/// from `/proc/<pid>/limits` (`prlimit` cannot only read another
+/// process's).
+#[cfg(target_os = "linux")]
+fn cpu_hard_limit(pid: u32) -> std::io::Result<Option<u64>> {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits"))?;
+    let hard = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max cpu time"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .ok_or_else(|| std::io::Error::other("no CPU limit in /proc limits"))?;
+    match hard {
+        "unlimited" => Ok(None),
+        seconds => seconds
+            .parse()
+            .map(Some)
+            .map_err(|_| std::io::Error::other("a CPU limit that is not a number")),
+    }
 }
 
 /// A forbidden operation a probe attempts (decision on #27).

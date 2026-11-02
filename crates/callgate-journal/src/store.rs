@@ -172,8 +172,11 @@ impl SqliteStore {
                 }
             }
         };
+        // All four connections are opened at once and kept, so the store's
+        // descriptors do not grow with load (a count that grows is a leak).
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
+            .min_connections(4)
             .connect_with(options)
             .await
             .map_err(sql)?;
