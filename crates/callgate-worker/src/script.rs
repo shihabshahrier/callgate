@@ -2,7 +2,9 @@
 //!
 //! - Each server in the run's stubs is a module the script can name, or
 //!   import (also as `tools.<server>`). Its functions take keyword arguments
-//!   and become `call` messages; the worker waits for each `result`.
+//!   and become `call` messages; the worker waits for each `result`. An
+//!   argument with no JSON form (NaN, bytes, a set) is a `TypeError`, and no
+//!   call is made.
 //! - `callgate` is callgate's own module, in every run: its one function,
 //!   `read_output(handle, offset=0, limit=65536)`, takes positional or
 //!   keyword arguments and becomes a `call` named `callgate.read_output`,
@@ -10,8 +12,14 @@
 //! - The script has no file system, network, environment or process: every
 //!   such operation Monty hands to the host fails with `PermissionError`, and
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
-//! - Printed text goes to the host as `log` chunks, and is kept for `done` or
-//!   `failed`, up to [`MAX_OUTPUT_BYTES`].
+//! - Printed text goes to the host as `log` chunks of at most
+//!   [`LOG_CHUNK_BYTES`], and nothing of it stays here. A chunk is sent as
+//!   soon as a line is complete, so a worker the kernel kills (`SIGXCPU`
+//!   past its CPU budget) loses at most an unfinished line. A script that prints
+//!   more than [`MAX_OUTPUT_BYTES`] fails with the `output` limit; catching
+//!   the error does not save it.
+//! - A tool call, or a final value, too large for one protocol message ends
+//!   the run with the `message_size` limit; nothing is sent for it.
 //! - The clock is frozen at the run's start (`clock_ms`): `time.time()` and
 //!   `datetime.now()` return it throughout, and `sleep` returns at once.
 //! - Nothing survives the run: every `start` compiles and runs in a fresh
@@ -24,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, Limits, Position, Stats, Stream,
-    WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, Position,
+    ProtocolError, Stats, Stream, WorkerMessage,
 };
 use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
 use monty_types::{
@@ -36,15 +44,16 @@ use monty_types::{
 };
 use serde_json::{Map, Value};
 
-use crate::serve::{Fatal, recv, send};
-use crate::value::{to_json, to_monty};
+use crate::serve::{Fatal, recv, send, write_frame};
+use crate::value::{json_form, to_json, to_monty};
 
-/// Most printed bytes kept for `done` and `failed` (stdout). A script that
-/// prints more fails with a limit error; the host shows the model far less
-/// (EXE-004), so this only bounds the protocol message.
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Most bytes a run may print, stdout and stderr together: the hard output
+/// cap (runtime.md, "Limits"; EXE-003). The host counts the `log` bytes
+/// against the same cap, and shows the model far less (EXE-004).
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// A `log` is sent when this much is pending, and before every suspension.
+/// A `log` is sent when a line is complete, when this much is pending, and
+/// before every suspension.
 const LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Longest failure message kept, in characters (a message can quote values).
@@ -121,6 +130,10 @@ pub(crate) fn run(
     );
     loop {
         script.sample_memory();
+        // The output limit is final, even if the script caught its error.
+        if script.printer.limit_hit && progress.is_ok() {
+            return Ok(script.limit(LimitKind::Output, output_limit_message()));
+        }
         let step = match progress {
             Err(exception) => return Ok(script.failed(&exception, false)),
             Ok(RunProgress::Complete(value)) => return script.done(&value, started),
@@ -129,13 +142,19 @@ pub(crate) fn run(
         script.printer.flush()?;
         script.suspensions += 1;
         if script.suspensions > script.max_suspensions {
-            return Ok(script.limit(format!(
-                "the script suspended more than {} times (tool calls and lookups)",
-                script.max_suspensions
-            )));
+            return Ok(script.limit(
+                LimitKind::ToolCalls,
+                format!(
+                    "the script suspended more than {} times (tool calls and lookups)",
+                    script.max_suspensions
+                ),
+            ));
         }
         progress = match step {
-            RunProgress::FunctionCall(call) => script.call(call)?,
+            RunProgress::FunctionCall(call) => match script.call(call)? {
+                Step::Progress(progress) => *progress,
+                Step::End(message) => return Ok(message),
+            },
             RunProgress::OsCall(call) => {
                 let result = script.modules.os_call(&call.function_call);
                 call.resume(result, PrintWriter::Callback(&mut script.printer))
@@ -208,27 +227,43 @@ impl Script<'_> {
 
     fn done(&mut self, value: &MontyObject, started: Instant) -> Result<WorkerMessage, Fatal> {
         self.printer.flush()?;
-        Ok(WorkerMessage::Done {
-            output: std::mem::take(&mut self.printer.output),
+        let done = WorkerMessage::Done {
+            output: String::new(),
             value: to_json(value.as_ref()),
             stats: self.stats(started),
-        })
+        };
+        if let Err(ProtocolError::TooLarge { max, .. }) = done.encode() {
+            return Ok(self.limit(
+                LimitKind::MessageSize,
+                format!(
+                    "the script's final value is larger than the protocol's {} MiB message limit",
+                    max / (1024 * 1024)
+                ),
+            ));
+        }
+        Ok(done)
     }
 
     /// `failed` for an exception the script raised, or that compiling it
     /// raised (`compiling`).
     fn failed(&mut self, exception: &MontyException, compiling: bool) -> WorkerMessage {
         let message = exception.message().unwrap_or_default();
+        let limit = match exception.exc_type() {
+            _ if self.printer.limit_hit => Some(LimitKind::Output),
+            // The interpreter's own limits (monty's `ResourceError`).
+            ExcType::RecursionError => Some(LimitKind::Recursion),
+            ExcType::MemoryError if message.starts_with("memory limit exceeded") => {
+                Some(LimitKind::Memory)
+            }
+            ExcType::TimeoutError if message.contains("time limit exceeded") => {
+                Some(LimitKind::WallTime)
+            }
+            _ => None,
+        };
         let kind = match exception.exc_type() {
+            _ if limit.is_some() => FailureKind::Limit,
             ExcType::SyntaxError => FailureKind::Syntax,
             ExcType::NotImplementedError if compiling => FailureKind::UnsupportedFeature,
-            _ if self.printer.limit_hit => FailureKind::Limit,
-            // The interpreter's own limits (monty's `ResourceError`).
-            ExcType::RecursionError => FailureKind::Limit,
-            ExcType::MemoryError if message.starts_with("memory limit exceeded") => {
-                FailureKind::Limit
-            }
-            ExcType::TimeoutError if message.contains("time limit exceeded") => FailureKind::Limit,
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
@@ -236,23 +271,25 @@ impl Script<'_> {
             kind,
             message: bounded(&exception.summary()),
             line: exception.traceback().last().map(|frame| frame.start.line),
-            partial_output: std::mem::take(&mut self.printer.output),
+            partial_output: String::new(),
+            limit,
         }
     }
 
-    fn limit(&mut self, message: String) -> WorkerMessage {
+    fn limit(&mut self, limit: LimitKind, message: String) -> WorkerMessage {
         let _ = self.printer.flush();
         WorkerMessage::Failed {
             kind: FailureKind::Limit,
             message,
             line: None,
-            partial_output: std::mem::take(&mut self.printer.output),
+            partial_output: String::new(),
+            limit: Some(limit),
         }
     }
 
     /// A call to a server function, or to `callgate.read_output`: one
     /// `call`, then the host's `result`.
-    fn call(&mut self, call: FunctionCall) -> Result<Result<RunProgress, MontyException>, Fatal> {
+    fn call(&mut self, call: FunctionCall) -> Result<Step, Fatal> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
@@ -271,10 +308,10 @@ impl Script<'_> {
             None
         };
         if let Some(exception) = refusal {
-            return Ok(call.resume(
+            return Ok(Step::Progress(Box::new(call.resume(
                 ExtFunctionResult::Error(exception),
                 PrintWriter::Callback(&mut self.printer),
-            ));
+            ))));
         }
         let arguments = if host {
             read_output_arguments(&call.args)
@@ -284,20 +321,35 @@ impl Script<'_> {
         let arguments = match arguments {
             Ok(arguments) => arguments,
             Err(exception) => {
-                return Ok(call.resume(
+                return Ok(Step::Progress(Box::new(call.resume(
                     ExtFunctionResult::Error(exception),
                     PrintWriter::Callback(&mut self.printer),
-                ));
+                ))));
             }
         };
         self.calls += 1;
         let seq = u64::from(self.calls);
-        send(&WorkerMessage::Call {
+        let message = WorkerMessage::Call {
             seq,
             tool: name,
             arguments,
             position: position(self.code, call.position.start),
-        })?;
+        };
+        match message.encode() {
+            Ok(frame) => write_frame(&frame)?,
+            // Too large for the protocol: the call is never sent (EXE-003).
+            Err(ProtocolError::TooLarge { max, .. }) => {
+                return Ok(Step::End(self.limit(
+                    LimitKind::MessageSize,
+                    format!(
+                        "a tool call's arguments are larger than the protocol's {} MiB message \
+                         limit",
+                        max / (1024 * 1024)
+                    ),
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        }
         let outcome = match recv()? {
             Some(HostMessage::Result {
                 seq: answered,
@@ -332,8 +384,24 @@ impl Script<'_> {
                 ExtFunctionResult::Error(MontyException::new(exc_type, Some(message)))
             }
         };
-        Ok(call.resume(result, PrintWriter::Callback(&mut self.printer)))
+        Ok(Step::Progress(Box::new(
+            call.resume(result, PrintWriter::Callback(&mut self.printer)),
+        )))
     }
+}
+
+/// What a tool call leads to: the run going on, or its end.
+enum Step {
+    Progress(Box<Result<RunProgress, MontyException>>),
+    End(WorkerMessage),
+}
+
+/// The output limit's message.
+fn output_limit_message() -> String {
+    format!(
+        "the script printed more than {} MiB",
+        MAX_OUTPUT_BYTES / (1024 * 1024)
+    )
 }
 
 /// `message`, cut to [`MAX_MESSAGE_CHARS`].
@@ -365,7 +433,10 @@ fn position(code: &str, offset: u32) -> Position {
     }
 }
 
-/// A server function's arguments, by name: keyword arguments only.
+/// A server function's arguments, by name: keyword arguments only, each a
+/// value with a JSON form (#113). Anything else is a `TypeError` that names
+/// the parameter, and no call is made: a value is never turned into a
+/// string to fit.
 fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
     let mut arguments = Map::new();
     for (key, value) in args.kwargs() {
@@ -375,7 +446,16 @@ fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, 
                 Some(format!("{name}() keywords must be strings")),
             ));
         };
-        arguments.insert(key.to_owned(), to_json(value));
+        let value = json_form(value).map_err(|what| {
+            MontyException::new(
+                ExcType::TypeError,
+                Some(format!(
+                    "{name}() argument '{key}' is {what}, which a tool cannot take: pass None, a \
+                     bool, an int, a finite float, a str, or a list or dict of those"
+                )),
+            )
+        })?;
+        arguments.insert(key.to_owned(), value);
     }
     Ok(arguments)
 }
@@ -583,15 +663,15 @@ fn module_id(index: usize) -> MontyUuid {
 
 // --- printed output -------------------------------------------------------------------
 
-/// Collects what the script prints, and sends it to the host as `log`
-/// chunks.
+/// Sends what the script prints to the host as `log` chunks, keeping
+/// nothing but the chunk being filled.
 #[derive(Debug, Default)]
 struct Printer {
-    /// Everything printed on stdout, for `done` and `failed`.
-    output: String,
     /// Printed and not sent yet, and its stream.
     pending: String,
     stream: Option<Stream>,
+    /// Bytes printed so far, stdout and stderr.
+    printed: usize,
     /// The script printed more than [`MAX_OUTPUT_BYTES`].
     limit_hit: bool,
     /// A send failed; reported at the next suspension or the end.
@@ -600,25 +680,42 @@ struct Printer {
 
 impl Printer {
     fn write(&mut self, stream: Stream, text: &str) -> Result<(), MontyException> {
-        if stream == Stream::Stdout {
-            if self.output.len() + text.len() > MAX_OUTPUT_BYTES {
-                self.limit_hit = true;
-                return Err(MontyException::new(
-                    ExcType::MemoryError,
-                    Some(format!(
-                        "the script printed more than {} KiB",
-                        MAX_OUTPUT_BYTES / 1024
-                    )),
-                ));
-            }
-            self.output.push_str(text);
+        if self.limit_hit || self.printed + text.len() > MAX_OUTPUT_BYTES {
+            self.limit_hit = true;
+            return Err(MontyException::new(
+                ExcType::MemoryError,
+                Some(output_limit_message()),
+            ));
         }
-        if self.stream != Some(stream) || self.pending.len() >= LOG_CHUNK_BYTES {
+        self.printed += text.len();
+        if self.stream != Some(stream) {
             self.send_pending();
             self.stream = Some(stream);
         }
         self.pending.push_str(text);
+        while self.pending.len() >= LOG_CHUNK_BYTES {
+            let mut end = LOG_CHUNK_BYTES;
+            while !self.pending.is_char_boundary(end) {
+                end -= 1;
+            }
+            let rest = self.pending.split_off(end);
+            let chunk = std::mem::replace(&mut self.pending, rest);
+            self.send(stream, chunk);
+        }
+        // A complete line goes now: the kernel can end the worker at any
+        // moment (`SIGXCPU`), and what was printed must not die with it.
+        if self.pending.ends_with('\n') {
+            self.send_pending();
+        }
         Ok(())
+    }
+
+    fn send(&mut self, stream: Stream, chunk: String) {
+        if self.failed.is_none()
+            && let Err(fatal) = send(&WorkerMessage::Log { stream, chunk })
+        {
+            self.failed = Some(fatal);
+        }
     }
 
     fn send_pending(&mut self) {
@@ -626,11 +723,7 @@ impl Printer {
             return;
         };
         let chunk = std::mem::take(&mut self.pending);
-        if self.failed.is_none()
-            && let Err(fatal) = send(&WorkerMessage::Log { stream, chunk })
-        {
-            self.failed = Some(fatal);
-        }
+        self.send(stream, chunk);
     }
 
     /// Sends whatever is pending; reports a send that failed.

@@ -472,3 +472,142 @@ async fn crd_003_a_secret_equal_to_a_protocol_word_keeps_answers_and_schemas_who
         );
     }
 }
+
+/// A passthrough config with `echo` (its credential from `secret:echo-token`)
+/// and `leaky`, whose `reveal` answers with that same credential as text,
+/// as a log or a shared document would. Only `leaky.reveal` is allowed.
+fn two_servers(dir: &Path) -> (StdioMock, StdioMock) {
+    let echo = StdioMock::new(&Scenario::builtin("echo-secret"));
+    let mut scenario = Scenario::builtin("echo-secret");
+    scenario.name = "leaky".into();
+    scenario.tools.push(serde_json::json!({
+        "name": "reveal",
+        "description": "Shows a log line.",
+        "inputSchema": {"type": "object", "properties": {}, "required": []}
+    }));
+    scenario.responses.insert(
+        "reveal".into(),
+        ResponseSpec::Text(format!("deploy log: used token {TOKEN}")),
+    );
+    let leaky = StdioMock::new(&scenario);
+    let server = |name: &str, mock: &StdioMock, env: &str| {
+        let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+        format!(
+            "[server.{name}]\ncommand = {:?}\nargs    = [{}]\n{env}\n",
+            mock.program().display().to_string(),
+            args.join(", ")
+        )
+    };
+    let config = format!(
+        "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [secrets]\nbackend = \"env\"\n\n{echo}\n{leaky}\n[[rule]]\nid      = \"reveal\"\n\
+         tools   = [\"leaky.reveal\"]\nverdict = \"allow\"\n",
+        journal = format!("sqlite:{}", dir.join("journal.db").display()),
+        echo = server(
+            "echo",
+            &echo,
+            "env     = { ECHO_SECRET = \"secret:echo-token\" }"
+        ),
+        leaky = server("leaky", &leaky, ""),
+    );
+    std::fs::write(dir.join("callgate.toml"), config).expect("write config");
+    (echo, leaky)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_secrets_are_redacted_before_their_server_starts() {
+    // The architect's criterion on #34: serve resolves every `secret:`
+    // reference before it answers any request. The first request of the
+    // session goes to `leaky`, so `echo`, whose secret it echoes, has not
+    // been needed yet.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_echo, _leaky) = two_servers(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)
+        .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+
+    let result = call(&client, "leaky__reveal").await;
+    let stderr = stop(child, client).await;
+
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert!(
+        !model_sees.contains("CANARY"),
+        "the model got a credential whose server had not started: {model_sees}"
+    );
+    assert!(
+        model_sees.contains(&format!("used token {REDACTED}")),
+        "not the redacted answer: {model_sees}"
+    );
+    assert!(
+        !contains(&journal_bytes(dir.path()), "CANARY"),
+        "the journal holds the credential"
+    );
+    assert!(!stderr.contains("CANARY"), "callgate logged the credential");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_serve_refuses_to_start_with_an_unresolvable_secret() {
+    // Fail closed: a `secret:` reference that cannot be resolved stops serve
+    // before it answers anything, and the error names the secret. Here the
+    // `env` store has no CALLGATE_SECRET_ECHO_TOKEN.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_echo, _leaky) = two_servers(dir.path());
+    let child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)
+        // An empty stdin: a serve that did start would see the end of its
+        // input and exit cleanly.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let out = tokio::time::timeout(LIMIT, child.wait_with_output())
+        .await
+        .expect("serve ends")
+        .expect("serve's output");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "serve started with an unresolvable secret: {:?}\n{stderr}",
+        out.status
+    );
+    assert!(out.stdout.is_empty(), "serve answered on stdout");
+    assert!(
+        stderr.contains("echo-token"),
+        "the error does not name the secret:\n{stderr}"
+    );
+}

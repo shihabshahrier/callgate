@@ -42,7 +42,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use store::{MemoryStore, SqliteStore, Store, StoreError};
+pub use store::{Durability, MemoryStore, SqliteStore, Store, StoreError};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -165,6 +165,7 @@ pub struct RejectedCall {
     code: String,
     arguments: Value,
     violation: Option<String>,
+    reason: Option<String>,
 }
 
 impl RejectedCall {
@@ -191,6 +192,7 @@ impl RejectedCall {
             code: code.into(),
             arguments,
             violation: None,
+            reason: None,
         }
     }
 
@@ -207,6 +209,14 @@ impl RejectedCall {
         self.violation = Some(kind.into());
         self
     }
+
+    /// What the call was checked against when it was refused: `schema` for
+    /// arguments its tool's input schema refuses, or a schema that does not
+    /// compile (#113).
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// How a call ended.
@@ -218,6 +228,9 @@ pub enum CallStatus {
     ToolError,
     /// The call did not complete (timeout, transport failure, ...).
     Failed,
+    /// The run ended while the call was in flight (its wall time ran out):
+    /// no result was received, and a late one is never recorded.
+    Abandoned,
 }
 
 impl CallStatus {
@@ -227,6 +240,7 @@ impl CallStatus {
             Self::Ok => "ok",
             Self::ToolError => "tool_error",
             Self::Failed => "failed",
+            Self::Abandoned => "abandoned",
         }
     }
 }
@@ -240,6 +254,8 @@ pub struct ResultRecord {
     result: Value,
     labels_added: Vec<String>,
     duration_ms: Option<u64>,
+    /// Why the call was abandoned, for [`CallStatus::Abandoned`].
+    reason: Option<String>,
 }
 
 impl ResultRecord {
@@ -257,6 +273,17 @@ impl ResultRecord {
             result,
             labels_added: Vec::new(),
             duration_ms: None,
+            reason: None,
+        }
+    }
+
+    /// The end of call `sequence` of `run_id`, abandoned in flight for
+    /// `reason` (`run_wall_time`): it has no result, so no size, hash or
+    /// MAC (decision on #107).
+    pub fn abandoned(run_id: impl Into<String>, sequence: u64, reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::new(run_id, sequence, CallStatus::Abandoned, Value::Null)
         }
     }
 
@@ -303,6 +330,7 @@ pub struct RunFinished {
     run_id: String,
     end: RunEnd,
     output_size: Option<u64>,
+    limit: Option<String>,
 }
 
 impl RunFinished {
@@ -312,12 +340,20 @@ impl RunFinished {
             run_id: run_id.into(),
             end,
             output_size: None,
+            limit: None,
         }
     }
 
     /// Bytes of output returned to the model.
     pub fn output_size(mut self, bytes: u64) -> Self {
         self.output_size = Some(bytes);
+        self
+    }
+
+    /// The limit the run hit (`wall_time`, `cpu_time`, `memory`,
+    /// `tool_calls`, `output`, `recursion` or `message_size`; EXE-003).
+    pub fn limit(mut self, limit: impl Into<String>) -> Self {
+        self.limit = Some(limit.into());
         self
     }
 }
@@ -1059,6 +1095,16 @@ impl Writer {
                     Some(done),
                 )
             }
+            Body::Result(result) if result.status == CallStatus::Abandoned => {
+                let data = json!({
+                    "sequence": result.sequence,
+                    "status": result.status.as_str(),
+                    "reason": result.reason,
+                    "duration_ms": result.duration_ms,
+                    "at_ms": at_ms,
+                });
+                (EntryKind::Result, data, None)
+            }
             Body::Result(result) => {
                 let canonical = canonical_json(&result.result);
                 let redacted = self
@@ -1118,15 +1164,15 @@ impl Writer {
             }
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
-                (
-                    EntryKind::RunFinished,
-                    json!({
-                        "state": finished.end.as_str(),
-                        "output_size": finished.output_size,
-                        "at_ms": at_ms,
-                    }),
-                    None,
-                )
+                let mut data = json!({
+                    "state": finished.end.as_str(),
+                    "output_size": finished.output_size,
+                    "at_ms": at_ms,
+                });
+                if let (Some(limit), Value::Object(fields)) = (&finished.limit, &mut data) {
+                    fields.insert("limit".into(), json!(limit));
+                }
+                (EntryKind::RunFinished, data, None)
             }
         })
     }
@@ -1215,6 +1261,9 @@ impl Writer {
         data.insert("code".into(), json!(call.code));
         if let Some(kind) = &call.violation {
             data.insert("violation".into(), json!(kind));
+        }
+        if let Some(reason) = &call.reason {
+            data.insert("reason".into(), json!(reason));
         }
         let (_, redacted) = self.redact_arguments(&call.arguments);
         if redacted {
@@ -1445,6 +1494,38 @@ mod tests {
     /// `rejected` and its code, the name as requested (bounded, without
     /// control characters) and the caller, and only the arguments' hash. It
     /// admits no decision.
+    #[tokio::test]
+    async fn gat_002_a_call_refused_by_its_schema_records_the_reason() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let args = json!({"name": 5});
+        journal
+            .rejected(
+                RejectedCall::new("run_1", 1, "svc.find", args.clone(), "invalid_arguments")
+                    .reason("schema"),
+            )
+            .await;
+        journal
+            .rejected(RejectedCall::new(
+                "run_1",
+                2,
+                "svc.nope",
+                json!({}),
+                "unknown_tool",
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        assert_eq!(entries[0].data["status"], "rejected");
+        assert_eq!(entries[0].data["code"], "invalid_arguments");
+        assert_eq!(entries[0].data["reason"], "schema");
+        assert_eq!(entries[0].data["args_hash"], args_hash(&args).to_string());
+        assert!(
+            entries[1].data.get("reason").is_none(),
+            "{}",
+            entries[1].data
+        );
+    }
+
     #[tokio::test]
     async fn jrn_001_a_rejected_call_keeps_the_name_and_hash_but_not_the_arguments() {
         let journal = Arc::new(Journal::new(

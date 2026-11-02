@@ -59,6 +59,7 @@ const SERVER_KEYS: &[&str] = &[
     "command",
     "args",
     "env",
+    "env_inherit",
     "url",
     "auth",
     "headers",
@@ -81,7 +82,16 @@ const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
-const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
+/// `[execute.limits]` (runtime.md, "Limits"; EXE-003), each from 1 to its
+/// hard maximum.
+const EXECUTE_LIMITS: &[(&str, i64)] = &[
+    ("wall_ms", 600_000),
+    ("cpu_ms", 600_000),
+    ("memory_mb", 4096),
+    ("output_kb", 1024),
+    ("recursion", 10_000),
+];
+const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "cpu_ms", "memory_mb", "output_kb", "recursion"];
 /// Keys that live elsewhere: where they are reported, the key, and where it
 /// belongs. Each setting has one home, so two copies cannot disagree.
 const MOVED_KEYS: &[(&str, &str, &str)] = &[(
@@ -167,7 +177,13 @@ const LIMITS_KEYS: &[&str] = &[
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
-const JOURNAL_KEYS: &[&str] = &["store", "redact", "queue_capacity", "write_timeout"];
+const JOURNAL_KEYS: &[&str] = &[
+    "store",
+    "redact",
+    "queue_capacity",
+    "write_timeout",
+    "durability",
+];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
@@ -473,6 +489,22 @@ impl ExposeMode {
     }
 }
 
+/// `[execute.limits]` (runtime.md, "Limits"; EXE-003). Each is from 1 to
+/// its hard maximum when set; `None` keeps the executor's default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecuteLimits {
+    /// Wall time of a run, tool calls included, in milliseconds.
+    pub wall_ms: Option<u64>,
+    /// CPU time of a run, in milliseconds.
+    pub cpu_ms: Option<u64>,
+    /// Interpreter memory, in MiB.
+    pub memory_mb: Option<u64>,
+    /// Output returned to the model, in KB.
+    pub output_kb: Option<u64>,
+    /// Deepest call stack.
+    pub recursion: Option<u32>,
+}
+
 /// The `[journal]` section, with what is not set left to the journal's
 /// defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -488,6 +520,8 @@ pub struct JournalSettings {
     pub queue_capacity: Option<usize>,
     /// `write_timeout`.
     pub write_timeout: Option<Duration>,
+    /// `durability`: `process` (the default) or `fsync`.
+    pub durability: callgate_journal::Durability,
 }
 
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
@@ -502,6 +536,10 @@ pub struct Loaded {
     pub expose: ExposeMode,
     /// `[journal]`.
     pub journal: JournalSettings,
+    /// `[execute.limits]`: what is not set keeps the executor's default.
+    pub execute_limits: ExecuteLimits,
+    /// `calls_per_run` in `[limits]`: most tool calls one run may make.
+    pub calls_per_run: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
@@ -572,7 +610,9 @@ pub fn load_with(
             };
             let name = name.get_ref().to_string();
             let mut server = if let Some(command) = text(entry, "command") {
-                let mut server = ServerConfig::stdio(&name, command).args(strings(entry, "args"));
+                let mut server = ServerConfig::stdio(&name, command)
+                    .args(strings(entry, "args"))
+                    .env_inherit(strings(entry, "env_inherit"));
                 if let Some(vars) = table(entry, "env") {
                     for (key, value) in vars.iter() {
                         if let Some(value) = value.get_ref().as_str() {
@@ -641,12 +681,34 @@ pub fn load_with(
             .and_then(|t| number(t, "queue_capacity"))
             .and_then(|n| usize::try_from(n).ok()),
         write_timeout: section.and_then(|t| duration(t, "write_timeout")),
+        durability: section
+            .and_then(|t| text(t, "durability"))
+            .and_then(|name| callgate_journal::Durability::parse(&name))
+            .unwrap_or_default(),
     };
+    let limits = table(root, "execute").and_then(|t| table(t, "limits"));
+    let limit = |key: &str| {
+        limits
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
+    let execute_limits = ExecuteLimits {
+        wall_ms: limit("wall_ms"),
+        cpu_ms: limit("cpu_ms"),
+        memory_mb: limit("memory_mb"),
+        output_kb: limit("output_kb"),
+        recursion: limit("recursion").and_then(|n| u32::try_from(n).ok()),
+    };
+    let calls_per_run = table(root, "limits")
+        .and_then(|t| number(t, "calls_per_run"))
+        .and_then(|n| u64::try_from(n).ok());
     Ok(Loaded {
         servers,
         policy,
         expose,
         journal,
+        execute_limits,
+        calls_per_run,
         secrets: secrets_settings(bytes),
         uses_secrets,
         warnings: summary.warnings,
@@ -1028,6 +1090,24 @@ impl Checker {
             if let Some(v) = table.get("write_timeout") {
                 self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
             }
+            if let Some(v) = table.get("durability")
+                && let Some(text) = self.string(v, "`durability` in [journal]")
+                && callgate_journal::Durability::parse(text).is_none()
+            {
+                let names: Vec<&str> = callgate_journal::Durability::ALL
+                    .iter()
+                    .map(|d| d.as_str())
+                    .collect();
+                self.error(
+                    Some(v.span()),
+                    format!("unknown durability `{text}` in [journal]"),
+                    Some(format!(
+                        "`durability` is {}: `process` survives a crash of callgate, `fsync` \
+                         also a power loss, at a disk sync per decision",
+                        list(&names)
+                    )),
+                );
+            }
         }
         if let Some(value) = root.get("telemetry")
             && let Some(table) = self.table(value, "`telemetry`")
@@ -1154,6 +1234,18 @@ impl Checker {
             if let Some(env) = table.get("env") {
                 self.env(env, &ctx);
             }
+            if let Some(inherit) = table.get("env_inherit") {
+                if url.is_some() {
+                    // The dispatcher refuses it too.
+                    self.error(
+                        Some(inherit.span()),
+                        format!("`env_inherit` in {ctx} applies to stdio servers"),
+                        None,
+                    );
+                } else {
+                    self.env_inherit(inherit, &ctx);
+                }
+            }
             if let Some(auth) = table.get("auth") {
                 if command.is_some() {
                     // The dispatcher refuses it too (#31: what passes check connects).
@@ -1224,6 +1316,41 @@ impl Checker {
             let what = format!("`env.{}` in {ctx}", name.get_ref());
             if let Some(text) = self.string(value, &what) {
                 self.secret_reference(text, value.span(), &what);
+            }
+        }
+    }
+
+    /// `env_inherit`: names of callgate's variables a stdio server also gets
+    /// (#114). Names only; never callgate's own `CALLGATE_*`.
+    fn env_inherit(&mut self, value: &Value<'_>, ctx: &str) {
+        let what = format!("`env_inherit` in {ctx}");
+        let Some(items) = self.array_of(value, &what, "an array of variable names") else {
+            return;
+        };
+        for item in items {
+            let Some(name) = self.string(item, &format!("each entry of {what}")) else {
+                continue;
+            };
+            if name.starts_with("CALLGATE_") {
+                self.error(
+                    Some(item.span()),
+                    format!("{what} names `{name}`, one of callgate's own variables"),
+                    Some(
+                        "callgate never passes `CALLGATE_*` to a server; give the server what it \
+                         needs through `env`"
+                            .into(),
+                    ),
+                );
+            } else if !callgate_mcp::inheritable(name) {
+                self.error(
+                    Some(item.span()),
+                    format!("{what} names `{name}`, which is not an environment variable name"),
+                    Some(
+                        "use upper-case letters, digits and `_`, not starting with a digit \
+                         (`[A-Z_][A-Z0-9_]*`)"
+                            .into(),
+                    ),
+                );
             }
         }
     }
@@ -1356,9 +1483,9 @@ impl Checker {
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
         {
             self.unknown_keys(limits, "in [execute.limits]", EXECUTE_LIMITS_KEYS);
-            for key in EXECUTE_LIMITS_KEYS {
+            for (key, max) in EXECUTE_LIMITS {
                 if let Some(v) = limits.get(*key) {
-                    self.count(v, &format!("`{key}` in [execute.limits]"), 1);
+                    self.bounded(v, &format!("`{key}` in [execute.limits]"), 1, *max);
                 }
             }
         }
@@ -2517,6 +2644,39 @@ mod tests {
     /// What passes `check` loads: servers with their settings, the mode,
     /// the journal, and whether any setting needs the secret store.
     #[test]
+    fn crd_002_env_inherit_names_variables_a_stdio_server_also_gets() {
+        let loaded = loaded(
+            "version = 1\n\n[server.svc]\ncommand = \"svc\"\nenv_inherit = [\"HTTPS_PROXY\", \"NO_PROXY\"]\n",
+        );
+        let expected = ServerConfig::stdio("svc", "svc").env_inherit(["HTTPS_PROXY", "NO_PROXY"]);
+        assert_eq!(format!("{:?}", loaded.servers[0]), format!("{expected:?}"));
+
+        let refused = |entry: &str, says: &str| {
+            let text = format!(
+                "version = 1\n\n[server.svc]\n{entry}\nenv_inherit = [\"OK_NAME\", {says}]\n"
+            );
+            let problems = check(Path::new("callgate.toml"), text.as_bytes()).expect_err("refused");
+            problems
+                .iter()
+                .find(|p| p.message.contains("env_inherit"))
+                .map(|p| (p.message.clone(), p.position.as_ref().map(|at| at.line)))
+                .unwrap_or_else(|| panic!("{entry} {says}: {problems:?}"))
+        };
+        let (message, line) = refused("command = \"svc\"", "\"CALLGATE_SECRET_X\"");
+        assert!(message.contains("one of callgate's own"), "{message}");
+        assert_eq!(line, Some(5));
+        let (message, _) = refused("command = \"svc\"", "\"https_proxy\"");
+        assert!(
+            message.contains("not an environment variable name"),
+            "{message}"
+        );
+        let (message, _) = refused("command = \"svc\"", "7");
+        assert!(message.contains("env_inherit"), "{message}");
+        let (message, _) = refused("url = \"https://svc.example/mcp\"", "\"X\"");
+        assert!(message.contains("applies to stdio servers"), "{message}");
+    }
+
+    #[test]
     fn exp_003_a_checked_config_loads() {
         let loaded = loaded(
             r#"version = 1
@@ -2529,6 +2689,7 @@ store = "sqlite:data/journal.db"
 redact = ["args.password"]
 queue_capacity = 500
 write_timeout = "5s"
+durability = "fsync"
 
 [server.repo]
 command = "repo-server"
@@ -2569,6 +2730,7 @@ verdict = "allow"
                 redact: vec!["args.password".into()],
                 queue_capacity: Some(500),
                 write_timeout: Some(Duration::from_secs(5)),
+                durability: callgate_journal::Durability::Fsync,
             }
         );
         assert_eq!(loaded.policy.canonical(), {
@@ -2585,6 +2747,38 @@ verdict = "allow"
              headers = { X-Api-Key = \"secret:crm-key\" }\n",
         );
         assert!(headers.uses_secrets, "a header is a secret reference");
+    }
+
+    #[test]
+    fn jrn_001_journal_durability_is_process_or_fsync() {
+        let durability = |line: &str| {
+            loaded(&format!(
+                "version = 1\n\n[journal]\nstore = \"sqlite:j.db\"\n{line}\n"
+            ))
+            .journal
+            .durability
+        };
+        assert_eq!(durability(""), callgate_journal::Durability::Process);
+        assert_eq!(
+            durability("durability = \"process\""),
+            callgate_journal::Durability::Process
+        );
+        assert_eq!(
+            durability("durability = \"fsync\""),
+            callgate_journal::Durability::Fsync
+        );
+        let problems = check(
+            Path::new("callgate.toml"),
+            b"version = 1\n\n[journal]\ndurability = \"full\"\n",
+        )
+        .expect_err("refused");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.message.contains("unknown durability `full`")
+                    && p.position.as_ref().map(|at| at.line) == Some(4)),
+            "{problems:?}"
+        );
     }
 
     fn loaded_default() -> Loaded {

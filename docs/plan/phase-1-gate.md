@@ -56,7 +56,7 @@ bbscenario run --config phase1 --mode code   --report out/phase1-code/
 
 - Gate overhead: criterion benchmark of `Gate::check` plus the dispatcher's own work for one call against an in-process mock (excluding downstream time); budget p50 < 1 ms, p99 < 5 ms.
 - Tier 0: `execute_code` with a trivial one-call script, minus the same call through passthrough; budget p50 < 50 ms with a warm pool.
-- Run on the dev box for the gate (the roadmap's measurement); the `nightly` workflow (run by hand, or on the box schedule once #83 exists) runs the same benchmarks against the budgets.
+- `cargo xtask bench-check` runs both (`crates/callgate/benches/`) in release mode against the budgets and writes `target/bench/phase1.json` (#119). Run it on the dev box at the gate's commit, from a clean tree, for the gate (the roadmap's measurement); the box nightly runs it every night.
 
 ### S6. Official MCP conformance (G8)
 
@@ -93,6 +93,8 @@ Found while writing this plan; decided on #76 and the linked issues.
 8. **Owner actions** (the manual client check, the real-model run with the owner's key) are on the owner checklist #1, scheduled for the gate run.
 
 ## The gate run
+
+`scripts/phase1-gate.sh` runs the part of the gate that lives in this repository, on one clean commit. It builds the release binaries and records their SHA-256, runs S1, G5, G6 on Linux and G8, and writes `target/phase1-gate/<commit>/report.md` (the table for the tracking issue) and `summary.json`. It reports every other item as "not run here", with what it needs, except G7, which it reads from `target/bench/phase1.json` when that file is of the same commit and a clean tree. `--require-all` fails the run while any item is not run. `scripts/phase1-gate.test.sh` tests it with a fake cargo, and CI runs that test.
 
 1. Freeze a callgate commit with every Phase 1 PR merged and CI green (S1, S4 Linux, S6).
 2. Build the release binaries at that commit; record the commit and the binary hashes.

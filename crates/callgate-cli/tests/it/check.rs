@@ -23,7 +23,7 @@ use std::path::Path;
 
 use crate::support::{
     assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings, callgate,
-    check_fixture, fixture_dir, names_position, run,
+    check_fixture, fixture_dir, names_position,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1290,6 +1290,52 @@ fn dx_001_check_execute_limits_without_calls_are_valid() {
 }
 
 #[test]
+fn exe_003_check_refuses_out_of_range_limits() {
+    // Zero, negative and non-integer values, and values over the hard
+    // maxima (wall and CPU 600,000 ms, memory 4,096 MiB, output 1,024 KB,
+    // recursion 10,000), each reported on its own line (#28).
+    let low = check_text(&config_with(
+        "[execute.limits]\nwall_ms = 0\ncpu_ms = -1\nmemory_mb = 1.5\noutput_kb = \"64\"\nrecursion = 0\n",
+    ));
+    let high = check_text(&config_with(
+        "[execute.limits]\nwall_ms = 600001\ncpu_ms = 600001\nmemory_mb = 4097\noutput_kb = 1025\nrecursion = 10001\n",
+    ));
+
+    for result in [&low, &high] {
+        assert_invalid(result, "callgate.toml", None);
+        for (line, key) in [
+            (7, "wall_ms"),
+            (8, "cpu_ms"),
+            (9, "memory_mb"),
+            (10, "output_kb"),
+            (11, "recursion"),
+        ] {
+            assert!(
+                names_position(&result.stderr, "callgate.toml", line),
+                "{key} on line {line} is not reported:\n{}",
+                result.stderr
+            );
+            assert_mentions(&result.stderr, &[key]);
+        }
+    }
+    insta::assert_snapshot!("exe_003_check_refuses_out_of_range_limits_low", low.stderr);
+    insta::assert_snapshot!(
+        "exe_003_check_refuses_out_of_range_limits_high",
+        high.stderr
+    );
+}
+
+#[test]
+fn exe_003_check_accepts_limits_from_1_to_the_hard_maxima() {
+    for body in [
+        "[execute.limits]\nwall_ms = 600000\ncpu_ms = 600000\nmemory_mb = 4096\noutput_kb = 1024\nrecursion = 10000\n",
+        "[execute.limits]\nwall_ms = 1\ncpu_ms = 1\nmemory_mb = 1\noutput_kb = 1\nrecursion = 1\n",
+    ] {
+        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+    }
+}
+
+#[test]
 fn dx_001_check_server_with_command_and_url_is_error() {
     let result = check_fixture("invalid", "server-with-command-and-url.toml");
 
@@ -1487,7 +1533,7 @@ fn dx_001_check_reads_at_most_the_size_limit() {
         env!("CARGO_BIN_EXE_callgate"),
     ]);
 
-    let result = run(&mut command, dir.path());
+    let result = crate::support::run(&mut command, dir.path());
 
     assert_invalid(&result, "/dev/zero", None);
 }
@@ -2119,6 +2165,63 @@ fn exp_002_check_refuses_servers_whose_script_names_collide() {
             result.stderr
         );
     }
+}
+
+#[test]
+fn jrn_001_check_accepts_only_known_durability_values() {
+    // `[journal] durability` is `process` or `fsync` (decision on #122);
+    // anything else, of any type or case, is an error naming the key.
+    for value in ["\"process\"", "\"fsync\""] {
+        assert_valid(
+            &check_text(&config_with_journal("durability", value)),
+            "callgate.toml",
+        );
+    }
+    let wrong = not_reported(
+        "durability",
+        &[
+            "\"eventually\"",
+            "\"FSYNC\"",
+            "\"Process\"",
+            "\"\"",
+            "\"fsync \"",
+            "\"full\"",
+            "1",
+            "true",
+            "[\"fsync\"]",
+        ],
+    );
+    assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn crd_002_check_env_inherit_takes_variable_names_only() {
+    // `env_inherit` names more of serve's variables for a stdio server to
+    // get: names only, `[A-Z_][A-Z0-9_]*`, and never a `CALLGATE_*` one
+    // (decision on #114).
+    for value in ["[]", "[\"HTTPS_PROXY\", \"NO_PROXY\"]", "[\"_X1\"]"] {
+        assert_valid(
+            &check_text(&config_with_server_key("env_inherit", value)),
+            "callgate.toml",
+        );
+    }
+    let wrong = server_key_not_reported(
+        "env_inherit",
+        &[
+            "[\"CALLGATE_SECRET_GITHUB\"]",
+            "[\"CALLGATE_LOG\"]",
+            "[\"https_proxy\"]",
+            "[\"1ABC\"]",
+            "[\"A-B\"]",
+            "[\"\"]",
+            "[\"HTTPS_PROXY=http://proxy\"]",
+            "[\"HTTPS PROXY\"]",
+            "[1]",
+            "\"HTTPS_PROXY\"",
+            "{ HTTPS_PROXY = \"x\" }",
+        ],
+    );
+    assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
 }
 
 #[test]

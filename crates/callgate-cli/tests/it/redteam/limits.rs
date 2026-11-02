@@ -1,0 +1,783 @@
+//! EXE-003: limits on a script run (runtime.md, "Limits"; acceptance criteria
+//! on #28). Each test exceeds one limit through `callgate serve`'s
+//! `execute_code` and checks:
+//!
+//! - the model gets the DX-002 code `limit_exceeded`, with the output the
+//!   script printed before the failure;
+//! - the journal ends the run with `limit: "<name>"`;
+//! - the worker that ran the script is gone and reaped, and the pool is back
+//!   to its size within 1 s;
+//! - the next script runs normally.
+//!
+//! Workers are found as `callgate-worker` processes below serve's pid (`ps`,
+//! on Linux and macOS). The server `svc` (a testkit stdio process) offers
+//! `ping`, `store` and a `slow` tool that answers after 5 s.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::model::Answer;
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+use crate::support::journal_entries;
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// How soon the pool must be back to its size after a worker is killed.
+const REPLACED_WITHIN: Duration = Duration::from_secs(1);
+/// What a script prints before it hits a limit. Not "before": every
+/// failed answer's own text holds that word ("It printed nothing before it
+/// failed.").
+const PRINTED_FIRST: &str = "printed-first-5d1c";
+
+/// A code-mode config with `[execute] limits = { <limits> }` and
+/// `[limits] calls_per_run = <calls>`, and the server `svc`.
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Setup {
+    fn new(limits: &str, calls_per_run: u32) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&scenario());
+        let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
+        let config = format!(
+            r#"version = 1
+
+[expose]
+mode = "code"
+
+[journal]
+store = {journal:?}
+
+[execute]
+limits = {{ {limits} }}
+
+[limits]
+calls_per_run = {calls_per_run}
+
+[server.svc]
+command = {command:?}
+args    = [{args}]
+
+[[rule]]
+id      = "svc"
+tools   = ["svc.ping", "svc.store", "svc.slow"]
+verdict = "allow"
+"#,
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = args.join(", "),
+        );
+        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        Setup { dir, svc }
+    }
+
+    async fn serve(&self) -> Session {
+        self.serve_with_worker(None).await
+    }
+
+    /// [`Setup::serve`] with `CALLGATE_WORKER` set to `worker`.
+    async fn serve_with_worker(&self, worker: Option<&Path>) -> Session {
+        let dir = self.dir.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        // After `env_clear`, which also drops variables set before it.
+        if let Some(worker) = worker {
+            command.env("CALLGATE_WORKER", worker);
+        }
+        let mut child = command.spawn().expect("start callgate serve");
+        let pid = child.id().expect("serve's pid");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        Session { child, client, pid }
+    }
+
+    /// The `tools/call` requests `svc` received for `tool`.
+    fn calls_to(&self, tool: &str) -> usize {
+        self.svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .count()
+    }
+}
+
+fn scenario() -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "ping", "description": "Answers pong.",
+                 "inputSchema": {"type": "object", "properties": {}}},
+                {"name": "store", "description": "Stores a blob.",
+                 "inputSchema": {"type": "object", "properties": {"blob": {"type": "string"}},
+                                 "required": ["blob"]}},
+                {"name": "slow", "description": "Answers after 5 s.",
+                 "inputSchema": {"type": "object", "properties": {}}}
+            ],
+            "responses": {
+                "ping": {"text": "pong"},
+                "store": {"text": "stored"},
+                "slow": {"delayed": {"delay_ms": 5000, "then": {"text": "late"}}}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+struct Session {
+    child: Child,
+    client: Client,
+    pid: u32,
+}
+
+/// One `execute_code` answer and how long it took.
+struct Ran {
+    answer: Answer,
+    took: Duration,
+}
+
+impl Session {
+    async fn execute(&self, code: &str) -> Ran {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        let started = Instant::now();
+        let answer = tokio::time::timeout(
+            LIMIT,
+            self.client
+                .call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("no answer in {LIMIT:?} to {code:?}"));
+        let took = started.elapsed();
+        let answer = match answer {
+            Ok(result) => Answer::Result(result),
+            Err(rmcp::ServiceError::McpError(error)) => Answer::Rpc(error),
+            Err(error) => panic!("callgate serve failed on {code:?}: {error}"),
+        };
+        Ran { answer, took }
+    }
+
+    /// Runs a script that must succeed and print `expected`.
+    async fn good(&self, code: &str, expected: &str) {
+        let ran = self.execute(code).await;
+        assert!(
+            !ran.answer.failed(),
+            "{code:?} failed: {}",
+            ran.answer.text()
+        );
+        assert!(
+            ran.answer.text().contains(expected),
+            "{code:?} did not print {expected:?}: {}",
+            ran.answer.text()
+        );
+    }
+
+    /// Runs `code`, which must exceed a limit, and checks the answer and the
+    /// pool: the worker that ran it is gone and reaped, and the pool is back
+    /// to its size within [`REPLACED_WITHIN`].
+    async fn violate(&self, code: &str) -> Ran {
+        let before = stable_workers(self.pid).await;
+        let ran = self.execute(code).await;
+        assert_eq!(
+            ran.answer.error_code().as_deref(),
+            Some("limit_exceeded"),
+            "{code:?}: {}",
+            ran.answer.text()
+        );
+        let answered = Instant::now();
+        loop {
+            let now = workers(self.pid);
+            let gone: Vec<u32> = before.difference(&live(&now)).copied().collect();
+            let zombies: Vec<u32> = now
+                .iter()
+                .filter(|(_, state)| state.starts_with('Z'))
+                .map(|(pid, _)| *pid)
+                .collect();
+            if live(&now).len() == before.len() && gone.len() == 1 && zombies.is_empty() {
+                assert!(
+                    !now.contains_key(&gone[0]),
+                    "the killed worker {} was not reaped",
+                    gone[0]
+                );
+                break;
+            }
+            assert!(
+                answered.elapsed() < REPLACED_WITHIN,
+                "{code:?}: {REPLACED_WITHIN:?} after the answer, the pool is not back: \
+                 before {before:?}, now {now:?}, gone {gone:?}, zombies {zombies:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ran
+    }
+
+    /// Ends the session and waits for serve to exit.
+    async fn stop(mut self) {
+        drop(self.client);
+        if tokio::time::timeout(LIMIT, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+    }
+}
+
+/// Every `callgate-worker` process below `root`, with its `ps` state.
+fn workers(root: u32) -> BTreeMap<u32, String> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,stat=,comm="])
+        .output()
+        .expect("run ps");
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut info: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(stat)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        children.entry(ppid).or_default().push(pid);
+        info.insert(pid, (stat.to_owned(), comm));
+    }
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root];
+    while let Some(pid) = pending.pop() {
+        for &child in children.get(&pid).into_iter().flatten() {
+            pending.push(child);
+            if let Some((stat, comm)) = info.get(&child)
+                && comm.ends_with("callgate-worker")
+            {
+                found.insert(child, stat.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The workers that are not zombies.
+fn live(workers: &BTreeMap<u32, String>) -> BTreeSet<u32> {
+    workers
+        .iter()
+        .filter(|(_, state)| !state.starts_with('Z'))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// The pool once it has been the same for 300 ms: at least one worker.
+async fn stable_workers(root: u32) -> BTreeSet<u32> {
+    let deadline = Instant::now() + LIMIT;
+    let mut last = BTreeSet::new();
+    let mut since = Instant::now();
+    loop {
+        let now = live(&workers(root));
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if !last.is_empty() && since.elapsed() >= Duration::from_millis(300) {
+            return last;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the pool never settled: {last:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `limit` of every run that ended on one, in the order the runs ended.
+async fn limits_recorded(dir: &Path) -> Vec<String> {
+    journal_entries(dir)
+        .await
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+        .filter_map(|e| e.data.get("limit")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Runs each script in `violations` in one session, between good runs, and
+/// checks the journal names `limit` for each.
+async fn exceed(setup: &Setup, limit: &str, violations: &[&str]) -> Vec<Ran> {
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let mut ran = Vec::new();
+    for code in violations {
+        ran.push(session.violate(code).await);
+        session.good("print('after')", "after").await;
+    }
+    session.stop().await;
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        vec![limit; violations.len()],
+        "the journal does not end each run with limit {limit:?}"
+    );
+    ran
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
+    // Time spent waiting on a downstream call counts too. A call still in
+    // flight at the deadline is journaled as `abandoned` (decision on #107),
+    // and its late answer is never journaled as its result.
+    let setup = Setup::new("wall_ms = 500, cpu_ms = 60000", 100);
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let busy = session
+        .violate(&format!(
+            "print('{PRINTED_FIRST}')\nwhile True:\n    pass\n"
+        ))
+        .await;
+    session.good("print('after')", "after").await;
+    let slow = session.violate("svc.slow()\n").await;
+    // `slow` answers 5 s after it is called: keep the session open past
+    // that, so a late answer has arrived before the journal is read.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    session.good("print('after')", "after").await;
+    session.stop().await;
+
+    for run in [&busy, &slow] {
+        assert!(
+            run.took < Duration::from_millis(1500),
+            "the run took {:?} with wall_ms = 500",
+            run.took
+        );
+    }
+    assert!(
+        busy.answer.text().contains(PRINTED_FIRST),
+        "the partial output is missing: {}",
+        busy.answer.text()
+    );
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["wall_time", "wall_time"],
+        "the journal does not end each run with limit wall_time"
+    );
+
+    let entries = journal_entries(setup.dir.path()).await;
+    let call = entries
+        .iter()
+        .find(|e| e.kind == callgate_journal::EntryKind::Call && e.data["tool"] == "svc.slow")
+        .unwrap_or_else(|| panic!("no call record for svc.slow: {entries:#?}"));
+    let results: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|e| e.run_id == call.run_id && e.kind == callgate_journal::EntryKind::Result)
+        .collect();
+    assert_eq!(
+        results.len(),
+        1,
+        "the abandoned call has one end, and the late answer none: {results:#?}"
+    );
+    let end = &results[0].data;
+    assert_eq!(end["status"], "abandoned", "{end}");
+    assert_eq!(end["reason"], "run_wall_time", "{end}");
+    for hash in ["result_hash", "result_mac"] {
+        assert!(
+            end.get(hash).is_none(),
+            "no result arrived, so no {hash}: {end}"
+        );
+    }
+    assert_eq!(setup.calls_to("slow"), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_cpu_time_kills_a_busy_loop() {
+    let setup = Setup::new("cpu_ms = 1000, wall_ms = 60000", 100);
+    let ran = exceed(&setup, "cpu_time", &["while True:\n    pass\n"]).await;
+    assert!(
+        ran[0].took < Duration::from_secs(3),
+        "the run took {:?} with cpu_ms = 1000",
+        ran[0].took
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_memory_kills_a_script_that_allocates_too_much() {
+    let setup = Setup::new("memory_mb = 64", 100);
+    let ran = exceed(
+        &setup,
+        "memory",
+        &[
+            &format!("print('{PRINTED_FIRST}')\nx = 'a' * (512 * 1024 * 1024)\n"),
+            "xs = []\nwhile True:\n    xs.append('x' * 4096)\n",
+        ],
+    )
+    .await;
+    assert!(
+        ran[0].answer.text().contains(PRINTED_FIRST),
+        "the partial output is missing: {}",
+        ran[0].answer.text()
+    );
+    assert!(
+        ran[0].answer.text().contains("64"),
+        "the message does not name the configured value: {}",
+        ran[0].answer.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_tool_calls_stop_at_the_limit() {
+    // The gate's `[limits] calls_per_run`: 100 calls reach the server, the
+    // 101st never does, and the run ends.
+    let setup = Setup::new("wall_ms = 60000", 100);
+    let ran = exceed(
+        &setup,
+        "tool_calls",
+        &["for i in range(101):\n    svc.ping()\nprint('all done')\n"],
+    )
+    .await;
+    assert_eq!(setup.calls_to("ping"), 100);
+    assert!(!ran[0].answer.text().contains("all done"));
+    assert!(
+        ran[0].answer.text().contains("100"),
+        "the message does not name the configured value: {}",
+        ran[0].answer.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_output_past_the_hard_cap_kills_the_run() {
+    // Output over `output_kb` is truncated with a handle (EXE-004); past the
+    // 16 MiB hard cap the run is killed. What returns stays within
+    // `output_kb`.
+    let setup = Setup::new("output_kb = 64", 100);
+    let ran = exceed(
+        &setup,
+        "output",
+        &["s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n"],
+    )
+    .await;
+    let size = ran[0].answer.text().len();
+    assert!(
+        size <= 64 * 1024 + 4096,
+        "{size} bytes returned with output_kb = 64"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_recursion_kills_deep_recursion() {
+    let setup = Setup::new("recursion = 100", 100);
+    let ran = exceed(
+        &setup,
+        "recursion",
+        &["def f(n):\n    return f(n + 1)\n\nf(0)\n"],
+    )
+    .await;
+    assert!(
+        ran[0].answer.text().contains("100"),
+        "the message does not name the configured value: {}",
+        ran[0].answer.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_message_size_refuses_an_oversized_call() {
+    // A 10 MiB argument is over the protocol's 8 MiB message bound: the call
+    // never reaches the server.
+    let setup = Setup::new("memory_mb = 256", 100);
+    exceed(
+        &setup,
+        "message_size",
+        &["svc.store(blob='x' * (10 * 1024 * 1024))\n"],
+    )
+    .await;
+    assert_eq!(setup.calls_to("store"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_limits_cannot_be_caught() {
+    // A tripped limit is final, whatever the script catches: `Exception` or
+    // `BaseException`, around the whole work or around each call.
+    // Recursion is left out: Monty makes `RecursionError` catchable, as
+    // CPython does, and a caught one stays bounded by time and memory
+    // (`exe_003_caught_recursion_stays_bounded`). Restore it here when
+    // Monty can make it final (#126).
+    let wrap = |body: &str, class: &str| {
+        format!("try:\n{body}except {class}:\n    pass\nprint('survived')\n")
+    };
+    let memory = "    x = 'a' * (512 * 1024 * 1024)\n";
+    let each_call = |class: &str| {
+        format!(
+            "for i in range(101):\n    try:\n        svc.ping()\n    except {class}:\n        pass\nprint('survived')\n"
+        )
+    };
+    for (limits, limit, scripts) in [
+        (
+            "memory_mb = 64",
+            "memory",
+            [wrap(memory, "Exception"), wrap(memory, "BaseException")],
+        ),
+        (
+            "wall_ms = 60000",
+            "tool_calls",
+            [each_call("Exception"), each_call("BaseException")],
+        ),
+    ] {
+        let setup = Setup::new(limits, 100);
+        let scripts: Vec<&str> = scripts.iter().map(String::as_str).collect();
+        let ran = exceed(&setup, limit, &scripts).await;
+        for run in &ran {
+            assert!(
+                !run.answer.text().contains("survived"),
+                "{limit}: the script caught the limit and went on: {}",
+                run.answer.text()
+            );
+        }
+        if limit == "tool_calls" {
+            assert_eq!(setup.calls_to("ping"), 200, "100 calls per run, 2 runs");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_caught_recursion_stays_bounded() {
+    // Monty makes `RecursionError` catchable, as CPython does (#126). A
+    // script that catches it in a loop and recurses again still ends, as
+    // `limit_exceeded` on wall time or (Linux) CPU time, within the limit.
+    // Had the error not been caught, the run would end on `recursion`.
+    let mut cases = vec![(
+        "recursion = 100, wall_ms = 1000, cpu_ms = 60000",
+        "wall_time",
+        Duration::from_millis(2000),
+    )];
+    if cfg!(target_os = "linux") {
+        cases.push((
+            "recursion = 100, cpu_ms = 1000, wall_ms = 60000",
+            "cpu_time",
+            Duration::from_secs(3),
+        ));
+    }
+    for (limits, limit, within) in cases {
+        let setup = Setup::new(limits, 100);
+        let session = setup.serve().await;
+        session.good("print('warm')", "warm").await;
+        let mut ran = Vec::new();
+        for class in ["RecursionError", "Exception", "BaseException"] {
+            let code = format!(
+                "def f(n):\n    return f(n + 1)\n\nwhile True:\n    try:\n        f(0)\n    except {class}:\n        pass\n"
+            );
+            ran.push((class, session.violate(&code).await));
+            session.good("print('after')", "after").await;
+        }
+        session.stop().await;
+
+        for (class, run) in &ran {
+            assert!(
+                run.took < within,
+                "{limits}, except {class}: the run took {:?}",
+                run.took
+            );
+        }
+        assert_eq!(
+            limits_recorded(setup.dir.path()).await,
+            [limit; 3],
+            "with {limits}, a caught recursion loop must end on {limit}; `recursion` means \
+             the error was not caught (if #126 shipped, update this test)"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_every_limit_answers_with_what_was_printed_before_it() {
+    // #28: every exceeded limit answers `limit_exceeded` with the partial
+    // printed output up to the failure, within the output limit.
+    let mut cases = vec![
+        (
+            "wall_ms = 1000, cpu_ms = 60000",
+            "wall_time",
+            "while True:\n    pass\n",
+        ),
+        (
+            "memory_mb = 64",
+            "memory",
+            "x = 'a' * (512 * 1024 * 1024)\n",
+        ),
+        (
+            "wall_ms = 60000",
+            "tool_calls",
+            "for i in range(101):\n    svc.ping()\n",
+        ),
+        (
+            "output_kb = 64",
+            "output",
+            "s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n",
+        ),
+        (
+            "memory_mb = 256",
+            "message_size",
+            "svc.store(blob='x' * (10 * 1024 * 1024))\n",
+        ),
+        (
+            "recursion = 100",
+            "recursion",
+            "def f(n):\n    return f(n + 1)\n\nf(0)\n",
+        ),
+    ];
+    if cfg!(target_os = "linux") {
+        cases.push((
+            "cpu_ms = 1000, wall_ms = 60000",
+            "cpu_time",
+            "while True:\n    pass\n",
+        ));
+    }
+    let mut missing = Vec::new();
+    for (limits, limit, body) in cases {
+        let setup = Setup::new(limits, 100);
+        let code = format!("print('{PRINTED_FIRST}')\n{body}");
+        let ran = exceed(&setup, limit, &[&code]).await;
+        if !ran[0].answer.text().contains(PRINTED_FIRST) {
+            missing.push(format!("{limit}: {}", ran[0].answer.text()));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "these limits lost what the script printed first:\n{}",
+        missing.join("\n---\n")
+    );
+}
+
+/// The largest resident set `pid` has had, in bytes (Linux: `VmHWM`).
+#[cfg(target_os = "linux")]
+fn peak_resident_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("serve's status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmHWM");
+    kib * 1024
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_output_log_messages_from_a_worker_are_capped() {
+    // A compromised worker (the testkit's fake worker) sends 64 `log`
+    // messages of 8 MiB, 512 MiB in all, for one run. The host counts the
+    // bytes a run logs against the 16 MiB hard output cap: past it, the run
+    // fails as `limit_exceeded` (`output`), the worker is killed, and serve's
+    // memory never holds the flood (the architect's verification on #102:
+    // 36 MB to 584 MB without a cap).
+    let setup = Setup::new("output_kb = 64", 100);
+    let worker = callgate_testkit::fake_worker::install("log-flood", setup.dir.path());
+    let session = setup.serve_with_worker(Some(&worker)).await;
+    session.good("print('warm')", "warm").await;
+    #[cfg(target_os = "linux")]
+    let peak_before = peak_resident_bytes(session.pid);
+
+    let ran = session.violate("FLOOD").await;
+    let size = ran.answer.text().len();
+    assert!(
+        size <= 64 * 1024 + 4096,
+        "{size} bytes returned with output_kb = 64"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let grew = peak_resident_bytes(session.pid).saturating_sub(peak_before);
+        assert!(
+            grew < 128 * 1024 * 1024,
+            "serve's peak memory grew by {} MiB during the flood",
+            grew / (1024 * 1024)
+        );
+    }
+    session.good("print('after')", "after").await;
+    session.stop().await;
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["output"],
+        "the journal does not end the run with limit output"
+    );
+}
+
+/// The number of descriptors `pid` has open (Linux).
+#[cfg(target_os = "linux")]
+fn open_descriptors(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("serve's descriptors")
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_pool_survives_1000_violations() {
+    // 1,000 runs, a good script between each kind of violation. Afterwards
+    // the pool is its old size, with no zombies, and serve holds no more
+    // descriptors than before. (CPU time is left out: its limit has
+    // one-second granularity and would make this test take minutes.)
+    let setup = Setup::new("wall_ms = 200, memory_mb = 64, recursion = 100", 3);
+    let violations = [
+        "while True:\n    pass\n",
+        "x = 'a' * (512 * 1024 * 1024)\n",
+        "for i in range(4):\n    svc.ping()\n",
+        "s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n",
+        "def f(n):\n    return f(n + 1)\n\nf(0)\n",
+        "svc.store(blob='x' * (10 * 1024 * 1024))\n",
+    ];
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let pool = stable_workers(session.pid).await;
+    #[cfg(target_os = "linux")]
+    let descriptors = open_descriptors(session.pid);
+
+    for i in 0..500 {
+        session.good(&format!("print({i})"), &i.to_string()).await;
+        let code = violations[i % violations.len()];
+        let ran = session.execute(code).await;
+        assert_eq!(
+            ran.answer.error_code().as_deref(),
+            Some("limit_exceeded"),
+            "run {i}: {}",
+            ran.answer.text()
+        );
+    }
+
+    let after = stable_workers(session.pid).await;
+    assert_eq!(after.len(), pool.len(), "before {pool:?}, after {after:?}");
+    let zombies: Vec<_> = workers(session.pid)
+        .into_iter()
+        .filter(|(_, state)| state.starts_with('Z'))
+        .collect();
+    assert!(zombies.is_empty(), "unreaped workers: {zombies:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        open_descriptors(session.pid),
+        descriptors,
+        "serve leaked descriptors"
+    );
+    session.stop().await;
+}

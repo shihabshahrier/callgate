@@ -69,6 +69,20 @@ case "$1 ${2:-}" in
         touch "$corpus/input-$target"
         echo "Done 1234 runs in 5 second(s)"
         ;;
+    "xtask bench-check")
+        mkdir -p target/bench
+        if [ "${FAKE_BENCH:-pass}" = fail ]; then
+            echo "  FAIL gate_overhead: p50 9.700 ms (budget < 1 ms), p99 14.000 ms (budget < 5 ms)"
+            echo "  info gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget)"
+            echo "  ok   tier0_latency: p50 1.200 ms (budget < 50 ms)"
+            echo '{"schema": 1, "pass": false}' > target/bench/phase1.json
+            exit 1
+        fi
+        echo "  ok   gate_overhead: p50 0.600 ms (budget < 1 ms), p99 2.000 ms (budget < 5 ms)"
+        echo "  info gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget)"
+        echo "  ok   tier0_latency: p50 1.200 ms (budget < 50 ms)"
+        echo '{"schema": 1, "pass": true}' > target/bench/phase1.json
+        ;;
     "nextest run")
         if [ "${FAKE_REDTEAM:-pass}" = fail ]; then
             echo "        FAIL [   0.1s] callgate-exec::it redteam::escape_by_symlink"
@@ -154,12 +168,17 @@ check "the summary is schema 1" is "$(q "$c" .schema)" 1
 check "the summary names the commit" is "$(q "$c" .commit)" "$head_sha"
 check "the summary names the workflow's nightly" is "$(q "$c" .nightly)" nightly-2026-10-31
 check "the summary lists the checks in order" \
-    is "$(q "$c" '[.checks[].name] | join(",")')" "red team,fuzz alpha,fuzz beta,fuzz gamma"
+    is "$(q "$c" '[.checks[].name] | join(",")')" "red team,benchmarks,fuzz alpha,fuzz beta,fuzz gamma"
 check "every check passed" is "$(q "$c" '[.checks[].result] | unique | join(",")')" ok
 check "the red-team details are nextest's summary" \
     is "$(q "$c" '.checks[0].details')" "3 tests run: 3 passed, 0 skipped"
 check "each target has its runs and corpus" \
-    is "$(q "$c" '.checks[3].details')" "1234 runs in 5 s; corpus of 1 inputs"
+    is "$(q "$c" '.checks[4].details')" "1234 runs in 5 s; corpus of 1 inputs"
+check "the benchmarks run bench-check" has "$c/cargo.log" "xtask bench-check"
+check "the benchmark details are bench-check's lines" \
+    is "$(q "$c" '.checks[1].details')" \
+    "gate_overhead: p50 0.600 ms (budget < 1 ms), p99 2.000 ms (budget < 5 ms); gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget); tier0_latency: p50 1.200 ms (budget < 50 ms)"
+check "phase1.json goes with the run" has "$(dirname "$(summary "$c")")/phase1.json" '"pass": true'
 check "there are no crashes" is "$(q "$c" '.crashes | length')" 0
 check "every target is fuzzed, with CI's flags" [ "$(lines "$c/fuzz-run.log" " -- -max_total_time=5 -rss_limit_mb=2048")" = 3 ]
 check "the corpus lives outside the clone" has "$c/fuzz-run.log" "fuzz run beta $c/home/corpus/beta --"
@@ -184,8 +203,8 @@ check "the crash input is saved in the run" is "$(cat "$(dirname "$(summary "$c"
 check "the crash log is from the panic, without clone paths" \
     is "$(q "$c" '.crashes[0].log | split("\n")[0]')" "thread '<unnamed>' panicked at crates/callgate-proto/src/sandbox.rs:42:9:"
 check "the target's check names the crash" \
-    is "$(q "$c" '.checks[2] | .result + ": " + .details')" "fail: crash at crates/callgate-proto/src/sandbox.rs:42:9"
-check "the other targets still pass" is "$(q "$c" '.checks[1].result')" ok
+    is "$(q "$c" '.checks[3] | .result + ": " + .details')" "fail: crash at crates/callgate-proto/src/sandbox.rs:42:9"
+check "the other targets still pass" is "$(q "$c" '.checks[2].result')" ok
 
 check "the reporter accepts what the run wrote" \
     env BOX_NIGHTLY_OUT="$c/out" BOX_NIGHTLY_STATE="$c/report-state" \
@@ -265,13 +284,22 @@ check "another cargo-nextest version is replaced, with ci.yml's version" has "$c
 
 c=$(new_case)
 run "$c" FAKE_BUILD_STATUS=101
-check "a failed fuzz build is reported" is "$(q "$c" '.checks[1] | .name + ": " + .result')" "fuzz build: fail"
+check "a failed fuzz build is reported" is "$(q "$c" '.checks[2] | .name + ": " + .result')" "fuzz build: fail"
 check "a failed fuzz build still reports the red team" is "$(q "$c" '.checks[0].result')" ok
 check "a failed fuzz build runs no target" [ ! -e "$c/fuzz-run.log" ]
 
 c=$(new_case)
 run "$c" FAKE_TARGETS=
-check "no fuzz targets is a failure" is "$(q "$c" '.checks[1].details')" "cargo fuzz list found no targets"
+check "no fuzz targets is a failure" is "$(q "$c" '.checks[2].details')" "cargo fuzz list found no targets"
+
+c=$(new_case)
+run "$c" FAKE_BENCH=fail
+check "a benchmark over budget fails the night" is "$status" 1
+check "the benchmark check says which" \
+    is "$(q "$c" '.checks[1] | .result + ": " + .details')" \
+    "fail: exit 1; gate_overhead: p50 9.700 ms (budget < 1 ms), p99 14.000 ms (budget < 5 ms); gate_overhead_fsync: p50 10.100 ms, p99 20.000 ms (reported, no budget); tier0_latency: p50 1.200 ms (budget < 50 ms)"
+check "the fuzz targets still run after it" is "$(q "$c" '.checks[2].result')" ok
+check "the failing phase1.json goes with the run" has "$(dirname "$(summary "$c")")/phase1.json" '"pass": false'
 
 c=$(new_case)
 run "$c" BOX_NIGHTLY_JOBS=1

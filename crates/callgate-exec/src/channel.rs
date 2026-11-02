@@ -126,6 +126,8 @@ where
     /// on the pipe, after which the worker must be stopped.
     pub async fn send(&mut self, message: &HostMessage) -> Result<(), ExecError> {
         let frame = message.encode()?;
+        #[cfg(feature = "test-hooks")]
+        protocol_log::record("host", serde_json::to_value(message));
         self.writer.write_all(&frame).await?;
         self.writer.flush().await?;
         Ok(())
@@ -136,6 +138,8 @@ where
         loop {
             if let Some((message, used)) = decode_worker_message(&self.buffer)? {
                 self.buffer.drain(..used);
+                #[cfg(feature = "test-hooks")]
+                protocol_log::record("worker", serde_json::to_value(&message));
                 return Ok(message);
             }
             // Read into the scratch chunk and append only what arrived: a
@@ -151,6 +155,39 @@ where
                     }
                 });
             }
+        }
+    }
+}
+
+/// The protocol log of test builds (`test-hooks`, CRD-002): with
+/// `CALLGATE_TEST_PROTOCOL_LOG=<file>` set, every message sent or received
+/// is appended to the file as one JSON line, `{"from": "host" | "worker",
+/// "message": <the message>}`, so a test can check what crossed the
+/// boundary. Release builds have no such code.
+#[cfg(feature = "test-hooks")]
+mod protocol_log {
+    use std::io::Write as _;
+    use std::sync::Mutex;
+
+    /// One writer at a time, so lines from several workers never interleave.
+    static LOG: Mutex<()> = Mutex::new(());
+
+    pub(super) fn record(from: &str, message: serde_json::Result<serde_json::Value>) {
+        let Some(path) = std::env::var_os("CALLGATE_TEST_PROTOCOL_LOG") else {
+            return;
+        };
+        let Ok(message) = message else {
+            return;
+        };
+        let mut line = serde_json::json!({"from": from, "message": message}).to_string();
+        line.push('\n');
+        let _guard = LOG.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(line.as_bytes());
         }
     }
 }

@@ -29,7 +29,9 @@ use crate::stderr::LineRedactor;
 /// The environment variables a stdio server inherits from callgate, when
 /// they are set. Everything else is withheld, so one server never sees
 /// another's credentials or callgate's own; a server gets more only through
-/// [`ServerConfig::env`]. The lists are the MCP SDKs' defaults.
+/// [`ServerConfig::env`] and [`ServerConfig::env_inherit`]. The lists are the
+/// MCP SDKs' defaults, which servers started with `npx` or `uvx` rely on,
+/// and, outside Windows, `LANG` and `TMPDIR` (decision on #114).
 pub const INHERITED_ENV: &[&str] = if cfg!(windows) {
     &[
         "APPDATA",
@@ -46,7 +48,9 @@ pub const INHERITED_ENV: &[&str] = if cfg!(windows) {
         "PROGRAMFILES",
     ]
 } else {
-    &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+    &[
+        "HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "USER",
+    ]
 };
 
 /// A stdio process that ends this soon after it started (or fails to start)
@@ -355,12 +359,18 @@ async fn connect(config: &ServerConfig, start: Start<'_>) -> Result<Client, Disp
     let Start { secrets, stderr } = start;
     let name = config.name.as_str();
     let started = match &config.transport {
-        Transport::Stdio { command, args, env } => {
+        Transport::Stdio {
+            command,
+            args,
+            env,
+            inherit,
+        } => {
             let mut process = tokio::process::Command::new(command);
             process
                 .args(args)
                 .env_clear()
                 .envs(inherited_env())
+                .envs(set_env(inherit.iter().map(String::as_str)))
                 .kill_on_drop(true);
             for (key, value) in env {
                 match value.strip_prefix(SECRET_PREFIX) {
@@ -446,7 +456,13 @@ fn client_config() -> ClientConfig {
 /// The [`INHERITED_ENV`] variables that are set, without shell functions
 /// (values starting with `()`).
 fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {
-    INHERITED_ENV.iter().filter_map(|&name| {
+    set_env(INHERITED_ENV.iter().copied())
+}
+
+/// The variables of `names` that are set in callgate's environment, without
+/// shell functions (values starting with `()`).
+fn set_env<'n>(names: impl Iterator<Item = &'n str>) -> impl Iterator<Item = (&'n str, OsString)> {
+    names.filter_map(|name| {
         let value = std::env::var_os(name)?;
         (!value.as_encoded_bytes().starts_with(b"()")).then_some((name, value))
     })

@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::connection::SECRET_PREFIX;
+
 /// Default for [`ServerConfig::timeout`].
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default for [`ServerConfig::concurrency`].
@@ -28,6 +30,8 @@ pub(crate) enum Transport {
         command: PathBuf,
         args: Vec<String>,
         env: Vec<(String, String)>,
+        /// Names of more of callgate's variables to pass on (`env_inherit`).
+        inherit: Vec<String>,
     },
     Http {
         url: String,
@@ -48,6 +52,7 @@ impl ServerConfig {
                 command: command.into(),
                 args: Vec::new(),
                 env: Vec::new(),
+                inherit: Vec::new(),
             },
             timeout: DEFAULT_TIMEOUT,
             concurrency: DEFAULT_CONCURRENCY,
@@ -87,6 +92,19 @@ impl ServerConfig {
         match &mut self.transport {
             Transport::Stdio { env, .. } => env.push((key.into(), value.into())),
             Transport::Http { .. } => self.misplaced_setting = Some("env"),
+        }
+        self
+    }
+
+    /// Names of more of callgate's environment variables a stdio server's
+    /// process gets, when they are set (`[server.<name>] env_inherit`, for
+    /// example `HTTPS_PROXY`): names only, never values. Each must be an
+    /// environment variable name (`[A-Z_][A-Z0-9_]*`) and not `CALLGATE_*`;
+    /// [`Dispatcher::new`](crate::Dispatcher::new) refuses anything else.
+    pub fn env_inherit(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        match &mut self.transport {
+            Transport::Stdio { inherit, .. } => inherit.extend(names.into_iter().map(Into::into)),
+            Transport::Http { .. } => self.misplaced_setting = Some("env_inherit"),
         }
         self
     }
@@ -135,6 +153,33 @@ impl ServerConfig {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// The name of every secret the server's settings refer to, in the
+    /// order they are set, as the connection resolves them: an `env` or
+    /// `auth` value `secret:<name>`, and every header value (with or
+    /// without the prefix). A caller can resolve them all before the server
+    /// starts (CRD-003).
+    pub fn secret_references(&self) -> Vec<&str> {
+        fn reference(value: &str) -> Option<&str> {
+            value.strip_prefix(SECRET_PREFIX)
+        }
+        match &self.transport {
+            Transport::Stdio { env, .. } => env
+                .iter()
+                .filter_map(|(_, value)| reference(value))
+                .collect(),
+            Transport::Http { auth, headers, .. } => auth
+                .as_deref()
+                .and_then(reference)
+                .into_iter()
+                .chain(
+                    headers
+                        .iter()
+                        .map(|(_, value)| reference(value).unwrap_or(value)),
+                )
+                .collect(),
+        }
+    }
 }
 
 /// Letters, digits, `_` and `-`, as `callgate check` requires.
@@ -143,4 +188,24 @@ pub(crate) fn is_server_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crd_003_a_server_names_every_secret_it_refers_to() {
+        let stdio = ServerConfig::stdio("a", "a")
+            .env("PLAIN", "value")
+            .env("TOKEN", "secret:a-token")
+            .env("OTHER", "secret:a-other");
+        assert_eq!(stdio.secret_references(), ["a-token", "a-other"]);
+        let http = ServerConfig::http("b", "https://b.example")
+            .auth("secret:b-token")
+            .header("X-Key", "secret:b-key")
+            .header("X-Bare", "b-bare");
+        assert_eq!(http.secret_references(), ["b-token", "b-key", "b-bare"]);
+        assert!(ServerConfig::stdio("c", "c").secret_references().is_empty());
+    }
 }

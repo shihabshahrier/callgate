@@ -37,8 +37,17 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `serve`'s re-exec without its env-backend secrets (#111): the pipe that
+# hands them over, and its close-on-exec flags, without unsafe code.
+nix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 assert_cmd.workspace = true
+# The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
+callgate-gate.workspace = true
+# The encodings a CRD-002 leak check looks for.
+base64.workspace = true
 # Path only, no version: cargo strips such dev-dependencies when publishing,
 # and the test kit is never published.
 callgate-testkit = { path = "../callgate-testkit" }
@@ -48,6 +57,7 @@ callgate = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 # EXP-002: the meta-tools' schemas are valid JSON Schema.
 jsonschema.workspace = true
+proptest.workspace = true
 # EXP-003's decision records, read from the journal `callgate serve` wrote.
 callgate-journal.workspace = true
 sqlx.workspace = true

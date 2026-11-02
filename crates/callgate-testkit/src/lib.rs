@@ -9,6 +9,8 @@
 //!   that starts its own servers over stdio or connects over HTTP.
 //! - Scenario servers ([`stdio::Scenario::builtin`]): `mail`, `repo`, `crm`, `db`,
 //!   `echo-secret`, `rug-pull`, `slow`, `flaky` and `huge`.
+//! - [`fake_worker`]: a scripted stand-in for `callgate-worker` that
+//!   misbehaves on purpose (a compromised worker).
 //! - [`model`]: the scripted fake model, which plays the model's side of an
 //!   MCP session from a script file.
 
@@ -16,6 +18,7 @@
 
 pub mod balancer;
 mod capture;
+pub mod fake_worker;
 mod mock;
 pub mod model;
 mod recorder;

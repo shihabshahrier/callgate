@@ -27,6 +27,16 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `exe_002_sandbox_probe_takes_only_a_listed_name_and_a_loopback_port` | Sandbox escape | The probe itself cannot be turned into a file reader or a launcher: unlisted names, paths, commands and anything but a port number are refused | Phase 1 |
 | `exe_002_sandbox_a_probe_reports_only_its_verdict` | Credential leak | A probe in a broken sandbox prints only its verdict and errno, never what it read | Phase 1 |
 | `exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter` | Sandbox escape | B1/B2: the interpreter boundary (`os`, `socket`, `subprocess`, `open`, `pathlib`, `os.environ` all fail) | Phase 1 |
+| `exe_003_wall_time_kills_a_script_that_runs_too_long` | Resource exhaustion | "Resource exhaustion" (B1/B2): a busy loop and a slow downstream call, `wall_ms = 500`; `limit_exceeded`, worker killed and reaped, pool back within 1 s; the call in flight is journaled `abandoned`, and its late answer never as its result | Phase 1 |
+| `exe_003_cpu_time_kills_a_busy_loop` | Resource exhaustion | "Resource exhaustion": a busy loop with `cpu_ms = 1000` ends as `cpu_time`, not `wall_time` (Linux) | Phase 1 |
+| `exe_003_memory_kills_a_script_that_allocates_too_much` | Resource exhaustion | "Resource exhaustion": a 512 MiB string and a growing list with `memory_mb = 64` | Phase 1 |
+| `exe_003_tool_calls_stop_at_the_limit` | Resource exhaustion | "Resource exhaustion", I1: 101 calls with `calls_per_run = 100`; the 101st never reaches the server | Phase 1 |
+| `exe_003_output_past_the_hard_cap_kills_the_run` | Resource exhaustion | "Resource exhaustion": 17 MiB of output, past the 16 MiB hard cap; what returns stays within `output_kb` | Phase 1 |
+| `exe_003_recursion_kills_deep_recursion` | Resource exhaustion | "Resource exhaustion": unbounded recursion with `recursion = 100` | Phase 1 |
+| `exe_003_message_size_refuses_an_oversized_call` | Resource exhaustion, protocol | B1/B2 host-side bridge: a call with a 10 MiB argument, over the 8 MiB message bound, never reaches the server | Phase 1 |
+| `exe_003_limits_cannot_be_caught` | Resource exhaustion | "Resource exhaustion": `except Exception` and `except BaseException`, around the work and around each call, do not survive a memory, recursion or call limit | Phase 1 |
+| `exe_003_output_log_messages_from_a_worker_are_capped` | Resource exhaustion, protocol | A3 (a compromised worker), "Resource exhaustion": 64 `log` messages of 8 MiB from the testkit's fake worker; the run fails at the 16 MiB hard output cap and serve's peak memory grows by less than 128 MiB | Phase 1 |
+| `exe_003_pool_survives_1000_violations` | Resource exhaustion | "Resource exhaustion": 1,000 runs alternating good scripts and violations leave the pool its size, no zombies and no leaked descriptors | Phase 1 |
 
 ## Planned cases
 
@@ -35,4 +45,3 @@ Cases for features that do not exist yet. Each becomes a test, and a row above, 
 - Terminal injection (JRN-002, DX-001 `tools`): a tool name, description, argument or result holding newlines, ANSI escape sequences or other control characters is shown escaped by `callgate runs show` and `callgate tools`, so it cannot forge a line or rewrite the screen.
 - Approval text (APP-003): the same text in an approval request cannot forge or hide part of the request.
 - Credential leaks (CRD-001, CRD-003): a downstream server that prints its token on stderr, which callgate inherits; a secret in a tool result, in each encoding the redactor covers.
-- Limit exhaustion (EXE-003): memory bombs, CPU loops, output floods; the worker is killed and the pool replaces it.

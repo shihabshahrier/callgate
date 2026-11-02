@@ -62,7 +62,7 @@ Out of scope: an attacker who already controls the host operating system or the 
 - What it reads leaves only through the gated protocol: printed output, which reaches the model, and tool calls, each decided by the gate. A policy that allows a public sink lets data out (a script could put what it read into an allowed `post_message`); GAT-004's taint labels (Phase 2) are what limit that.
 - The redactor knows only callgate's own loaded secrets. Another process's tokens would reach the model unredacted.
 
-Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment (#111). Keep secrets in the keychain, not in environment variables.
+Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment: it re-execs itself once without them and takes their values over a pipe (#111; cli.md, `serve`). Keep secrets in the keychain, not in environment variables.
 
 ### B3: downstream servers
 
@@ -98,6 +98,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 |---|---|---|
 | Tampered suspended run or resume token | Snapshots and resume tokens are authenticated (HMAC or AEAD) and bound to run and user; each is resumed at most once | APP-006, invariant I7 |
 | Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
+| Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |
 
 ### B6: team mode

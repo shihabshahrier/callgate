@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use callgate_proto::errors::ErrorCode;
 use callgate_proto::python::READ_OUTPUT;
 use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, ProtocolError, Stats,
-    Stream, WorkerMessage,
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, PROTOCOL_VERSION,
+    ProtocolError, Stats, Stream, WorkerMessage,
 };
 use tokio::sync::Notify;
 
@@ -38,6 +38,10 @@ pub const MAX_RUNS: u32 = 50;
 /// to report a script it stopped itself (the interpreter enforces the same
 /// limit on its own running time) before it kills the worker.
 const REPORT_GRACE: Duration = Duration::from_millis(250);
+
+/// Most bytes a run may log, stdout and stderr together: the hard output
+/// cap (runtime.md, "Limits"), as the worker counts it too.
+const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// The exit status a worker over its hard memory ceiling ends with
 /// (`monty_types::OOM_EXIT_CODE`).
@@ -329,7 +333,9 @@ impl Executor for WorkerPool {
         let mut run = Run {
             request: &request,
             calls: 0,
+            tool_calls: 0,
             output: String::new(),
+            logged: 0,
             started: Instant::now(),
         };
         let outcome = run.drive(&mut pooled, host).await;
@@ -368,10 +374,15 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
 /// One run on one worker.
 struct Run<'r> {
     request: &'r RunRequest,
-    /// Calls made so far.
+    /// Requests made so far: tool calls and `callgate.read_output`, which
+    /// share the run's `seq` numbering.
     calls: u32,
+    /// Tool calls made so far, which `max_calls` bounds.
+    tool_calls: u32,
     /// What the script printed on stdout, from its `log` chunks.
     output: String,
+    /// Bytes logged so far, stdout and stderr.
+    logged: usize,
     started: Instant,
 }
 
@@ -383,6 +394,8 @@ enum Broken {
     Protocol(Violation, String),
     /// The worker ran past the run's wall time.
     Timeout,
+    /// The run hit a limit the host enforces (tool calls, logged bytes).
+    Limit(LimitKind, String),
 }
 
 impl From<ExecError> for Broken {
@@ -417,7 +430,7 @@ impl Run<'_> {
                 pooled.discard(match broken {
                     Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
-                    Broken::Timeout => Kill::Limit,
+                    Broken::Timeout | Broken::Limit(..) => Kill::Limit,
                 });
                 self.broken(pooled.worker(), broken).await
             }
@@ -446,6 +459,10 @@ impl Run<'_> {
         let deadline = tokio::time::Instant::from_std(self.started)
             + Duration::from_millis(request.limits.duration_ms);
         let kill_at = deadline + REPORT_GRACE;
+        // Fail closed: a run whose CPU budget cannot be set does not start.
+        worker
+            .limit_cpu(Duration::from_millis(request.cpu_ms))
+            .map_err(|error| Broken::Exited(format!("could not set the CPU limit: {error}")))?;
         tokio::time::timeout_at(kill_at, worker.channel.send(&start))
             .await
             .map_err(|_| Broken::Timeout)?
@@ -457,6 +474,18 @@ impl Run<'_> {
                 .map_err(Broken::from)?;
             match message {
                 WorkerMessage::Log { stream, chunk } => {
+                    // A compromised worker could log without end: the bytes
+                    // count against the hard output cap (EXE-003).
+                    self.logged += chunk.len();
+                    if self.logged > MAX_LOG_BYTES {
+                        return Err(Broken::Limit(
+                            LimitKind::Output,
+                            format!(
+                                "the script printed more than {} MiB",
+                                MAX_LOG_BYTES / (1024 * 1024)
+                            ),
+                        ));
+                    }
                     if stream == Stream::Stdout {
                         self.output.push_str(&chunk);
                     }
@@ -517,7 +546,16 @@ impl Run<'_> {
                             "a call to a name the run's stubs do not offer".to_owned(),
                         ));
                     };
+                    // `[limits] calls_per_run`: the call past it is never
+                    // made, and the run ends (EXE-003).
+                    if self.tool_calls >= request.max_calls {
+                        return Err(Broken::Limit(
+                            LimitKind::ToolCalls,
+                            format!("the script made more than {} tool calls", request.max_calls),
+                        ));
+                    }
                     self.calls += 1;
+                    self.tool_calls += 1;
                     let outcome = tokio::time::timeout_at(
                         deadline,
                         host.call(seq, name, arguments, position),
@@ -533,13 +571,17 @@ impl Run<'_> {
                         .map_err(|_| Broken::Timeout)?
                         .map_err(Broken::from)?;
                 }
+                // The output is the `log` chunks, then what the worker
+                // printed after the last one.
                 WorkerMessage::Done {
                     output,
                     value,
                     stats,
                 } => {
+                    let mut printed = std::mem::take(&mut self.output);
+                    printed.push_str(&output);
                     return Ok(RunOutcome::Done {
-                        output,
+                        output: printed,
                         value,
                         stats: self.stats(Some(stats)),
                     });
@@ -549,14 +591,18 @@ impl Run<'_> {
                     message,
                     line,
                     partial_output,
+                    limit,
                 } => {
+                    let mut printed = std::mem::take(&mut self.output);
+                    printed.push_str(&partial_output);
                     return Ok(RunOutcome::Failed {
                         kind,
                         message,
                         line,
-                        partial_output,
+                        partial_output: printed,
                         stats: self.stats(None),
                         violation: None,
+                        limit,
                     });
                 }
                 other => {
@@ -572,14 +618,22 @@ impl Run<'_> {
     /// The outcome of a run whose worker stopped answering as it should.
     async fn broken(&mut self, worker: &mut Worker, broken: Broken) -> RunOutcome {
         let mut violation = None;
+        let mut limit = None;
         let (kind, message) = match broken {
-            Broken::Timeout => (
-                FailureKind::Limit,
-                format!(
-                    "the script ran longer than {} ms",
-                    self.request.limits.duration_ms
-                ),
-            ),
+            Broken::Timeout => {
+                limit = Some(LimitKind::WallTime);
+                (
+                    FailureKind::Limit,
+                    format!(
+                        "the script ran longer than {} ms",
+                        self.request.limits.duration_ms
+                    ),
+                )
+            }
+            Broken::Limit(hit, message) => {
+                limit = Some(hit);
+                (FailureKind::Limit, message)
+            }
             Broken::Protocol(broke, reason) => {
                 violation = Some(broke);
                 (
@@ -588,17 +642,26 @@ impl Run<'_> {
                 )
             }
             Broken::Exited(reason) => match worker.exit_status().await {
-                Some(status) if status.code() == Some(OOM_EXIT_CODE) => (
-                    FailureKind::Limit,
-                    format!(
-                        "the script used more than {} bytes of memory",
-                        self.request.limits.memory_bytes
-                    ),
-                ),
-                Some(status) if status.signal() == Some(libc::SIGXCPU) => (
-                    FailureKind::Limit,
-                    "the worker ran out of CPU time".to_owned(),
-                ),
+                Some(status) if status.code() == Some(OOM_EXIT_CODE) => {
+                    limit = Some(LimitKind::Memory);
+                    (
+                        FailureKind::Limit,
+                        format!(
+                            "the script used more than {} bytes of memory",
+                            self.request.limits.memory_bytes
+                        ),
+                    )
+                }
+                Some(status) if status.signal() == Some(libc::SIGXCPU) => {
+                    limit = Some(LimitKind::CpuTime);
+                    (
+                        FailureKind::Limit,
+                        format!(
+                            "the script used more than {} ms of CPU time",
+                            self.request.cpu_ms
+                        ),
+                    )
+                }
                 Some(status) => (
                     FailureKind::Internal,
                     format!(
@@ -619,6 +682,7 @@ impl Run<'_> {
             partial_output: std::mem::take(&mut self.output),
             stats: self.stats(None),
             violation,
+            limit,
         }
     }
 
@@ -791,6 +855,24 @@ mod tests {
             host.calls.lock().expect("calls").is_empty(),
             "a read became a tool call"
         );
+    }
+
+    #[tokio::test]
+    async fn exe_004_reads_do_not_count_against_max_calls() {
+        let (pool, _root) = pool(1).await;
+        let host = Reader::default();
+        let code = "for _ in range(5):\n    callgate.read_output('out_a')\n\
+                    try:\n    repo.list_issues(owner='o')\n\
+                    except PermissionError:\n    print('called')\n";
+        let request = RunRequest::new("run-m", Language::Python, code)
+            .tools(STUBS, names())
+            .max_calls(1);
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Done { output, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "called\n");
+        assert_eq!(host.reads.lock().expect("reads").len(), 5);
     }
 
     #[test]

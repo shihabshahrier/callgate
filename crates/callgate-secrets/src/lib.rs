@@ -13,7 +13,7 @@ mod keychain;
 mod name;
 mod redact;
 
-pub use env::{ENV_PREFIX, EnvStore, env_var_name};
+pub use env::{ENV_PREFIX, EnvStore, env_var_name, hand_over_env_secrets};
 pub use error::SecretError;
 pub use file::FileStore;
 pub use keychain::{KEYCHAIN_SERVICE, KeychainStore};

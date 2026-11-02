@@ -5,9 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod bench;
 mod changelog;
 mod ci;
 mod package;
+mod reconcile;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -20,6 +22,9 @@ const SKIP_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
+  bench-check                            run the G7 benches (gate overhead, Tier 0 latency)
+                                         in release mode against overview.md's budgets,
+                                         write target/bench/phase1.json; fails on any miss
   ci [--base <rev>]                      run every check .github/workflows/ci.yml runs on a
                                          pull request (base: origin/main) and print a report
                                          headed by the commit, to post on the pull request
@@ -31,6 +36,9 @@ commands:
                                          in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
+  reconcile --journal <db> --calls <jsonl> [--server <name>]
+                                         pair a gate run's downstream calls (BikroyBuddy's
+                                         export-calls) with callgate's allow decisions (I1)
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
@@ -41,6 +49,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        ["bench-check"] => bench::check(&workspace_root()),
         ["ci"] => ci::run(&workspace_root(), ci::DEFAULT_BASE),
         ["ci", "--base", base] => ci::run(&workspace_root(), base),
         ["changelog", "--check"] => changelog::check(&workspace_root(), None),
@@ -51,6 +60,7 @@ fn main() -> ExitCode {
         }
         ["disk"] => disk(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
+        ["reconcile", rest @ ..] => reconcile::run(rest),
         ["version"] => {
             println!("{}", package::VERSION);
             ExitCode::SUCCESS
