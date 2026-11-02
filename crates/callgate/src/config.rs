@@ -565,6 +565,14 @@ pub fn load_with(
                     uses_secrets |= auth.starts_with("secret:");
                     server = server.auth(auth);
                 }
+                if let Some(headers) = table(entry, "headers") {
+                    for (header, value) in headers.iter() {
+                        if let Some(value) = value.get_ref().as_str() {
+                            uses_secrets |= value.starts_with("secret:");
+                            server = server.header(header.get_ref().to_string(), value);
+                        }
+                    }
+                }
                 server
             } else {
                 continue;
@@ -2476,6 +2484,7 @@ concurrency = 3
 
 [server.crm]
 url = "https://crm.example.com/mcp"
+headers = { X-Api-Key = "secret:crm-key" }
 
 [[rule]]
 id = "read"
@@ -2494,6 +2503,9 @@ verdict = "allow"
             .timeout(Duration::from_secs(90))
             .concurrency(3);
         assert_eq!(format!("{:?}", loaded.servers[0]), format!("{expected:?}"));
+        let crm = ServerConfig::http("crm", "https://crm.example.com/mcp")
+            .header("X-Api-Key", "secret:crm-key");
+        assert_eq!(format!("{:?}", loaded.servers[1]), format!("{crm:?}"));
         assert!(loaded.uses_secrets);
         assert_eq!(
             loaded.journal,
@@ -2513,6 +2525,11 @@ verdict = "allow"
         let plain = loaded_default();
         assert_eq!(plain.expose, ExposeMode::Code);
         assert!(!plain.uses_secrets);
+        let headers = self::loaded(
+            "version = 1\n\n[server.crm]\nurl = \"https://crm.example.com/mcp\"\n\
+             headers = { X-Api-Key = \"secret:crm-key\" }\n",
+        );
+        assert!(headers.uses_secrets, "a header is a secret reference");
     }
 
     fn loaded_default() -> Loaded {
