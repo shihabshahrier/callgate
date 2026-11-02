@@ -18,6 +18,13 @@ allow = [
     # unicode-ident (via proc-macro2, so every proc-macro crate) is
     # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
     "Unicode-3.0",
+    # TLS for HTTP servers (CON-001): rustls-webpki and untrusted are ISC, and
+    # aws-lc-rs / aws-lc-sys (rustls's crypto provider, decisions.md) combine ISC
+    # with Apache-2.0, MIT and BSD-3-Clause. ISC is a permissive OSI license.
+    "ISC",
+    # webpki-root-certs (Mozilla's root certificates, as data) via
+    # rustls-platform-verifier; a permissive data license.
+    "CDLA-Permissive-2.0",
     # borrow-or-share (via fluent-uri and referencing, in jsonschema) is MIT-0, the
     # MIT licence without its attribution clause: permissive and OSI approved.
     "MIT-0",
@@ -56,6 +63,8 @@ skip = [
     { crate = "bit-vec@0.8", reason = "via bit-set 0.8 in fancy-regex 0.19 (jsonschema)" },
 ]
 wildcards = "deny"
+# Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

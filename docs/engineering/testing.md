@@ -78,6 +78,55 @@ A non-published crate that every test layer uses.
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
 
+## Box nightly
+
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+
+`callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
+
+1. `callgate-nightly-mirror.service` (as `ubuntu`, with ubuntu's git login) fetches `main` into the box's mirror, `/srv/git/callgate.git`. `ghrunner` can read the mirror but not write it. If the fetch fails, the run still tests the mirror's last `main`, and the summary names that commit.
+2. `callgate-nightly.service` (as `ghrunner`) runs `scripts/box-nightly.sh`. It runs behind the runners' firewall (`ghrunner-firewall.service`, which covers `ghrunner` too), with the runners' limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`), and can write only its own directories and the toolchains. The run:
+   1. Stops if a GitHub credential is reachable: a token variable, a logged-in `gh`, or a readable `hosts.yml` or `.git-credentials`.
+   2. Stops if less than 8 GB is free.
+   3. Fetches `main` from the mirror into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
+   4. Installs whatever is missing of the toolchains the checkout names: the workspace toolchain (`rust-toolchain.toml`), the nightly and cargo-fuzz (`.github/workflows/nightly.yml`), and cargo-nextest (`.github/workflows/ci.yml`). So the box runs what CI would, and a wiped `~/.cargo` heals by itself.
+   5. Runs `cargo nextest run --profile redteam`.
+   6. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+   7. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
+3. `callgate-nightly-report.service` (as `ubuntu`, started when the run unit ends, whether it passed or failed) runs `scripts/box-nightly-report.py`. It treats the run directory as untrusted data:
+   - it executes nothing from it;
+   - it opens every path component without following symlinks;
+   - it checks `summary.json` against schema 1: exact fields, sizes and character sets;
+   - it puts every text from the run in a code span or a code block.
+
+   It then posts, with ubuntu's `gh` login:
+   - a `[box-nightly]` summary on the pinned tracking issue, #85, with the commit, each check's result, and for each target its runs and corpus size, or its crash;
+   - an issue (labels `bug` and `area/tru`) for each new crash, with the input (in base64, up to 4 KiB), the command that reproduces it, and the log.
+
+   A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
+
+**Before the repository goes public**, crash issues must move to private security advisories (or a private tracker): they carry reproducers for parsers of untrusted input, so a public issue would disclose a possible vulnerability before its fix.
+
+Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
+
+Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
+
+```sh
+sudo scripts/box-nightly-install.sh 85                      # installs, checks isolation as ghrunner, enables the timer
+sudo systemctl start --no-block callgate-nightly.service    # a run now
+journalctl -u callgate-nightly.service -u callgate-nightly-report.service
+systemctl list-timers callgate-nightly.timer                # the next run
+sudo systemctl disable --now callgate-nightly.timer         # stop the nightly runs
+```
+
+The installer also installs `ghrunner`'s rustup, if it is missing, from `static.rust-lang.org`, checked against its published sha256. It then installs the toolchains, so the first night does not start cold. It refuses to enable the timer unless, as `ghrunner`, `gh auth status` fails, ubuntu's gh login is unreadable, and the mirror is readable but not writable.
+
+To run by hand without posting anything:
+- the run side: `BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_REPO=<a clone> BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`, from a shell where `gh` is not logged in;
+- the report side: `BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_STATE=/tmp/nightly-state python3 -I scripts/box-nightly-report.py --dry-run`.
+
+Each script's header lists its settings. `scripts/box-nightly.test.sh` tests whole runs against a fixture repository with fake cargo, rustup and gh, and hands one run's output to the reporter. `scripts/box-nightly-report.test.py` tests the reporter against hostile run directories with a fake gh. The `dco` job runs both, with shellcheck.
+
 ## Build hygiene on the box
 
 The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
@@ -107,7 +156,7 @@ debug = false
 
 The repository is private until launch, so Actions minutes are limited (the free plan's quota counts macOS minutes 10× and Windows 2×, and every job is rounded up to a whole minute). The quota ran out on 2026-11-02, so until launch:
 
-- `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only, on the **self-hosted runner on the dev box** (label `letx-devbox`), which uses no Actions minutes. The runner runs as the unprivileged user `ghrunner` (no sudo, not in the `docker` group, no access to `/home/ubuntu`), and a firewall (`ghrunner-firewall.service`) blocks it from the instance metadata service (the box's AWS role) and from the box's local services (other projects' databases, Redis, sccache, SSH, remote desktop). Its systemd units are capped at 4 CPUs and 12 GB at low priority. Dependabot pull requests never run on it (a dependency's build script would execute on the box); the tester runs their checks by hand.
+- `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only, on the **self-hosted runner on the dev box** (label `letx-devbox`), which uses no Actions minutes. Each repository has its own runner user (`ghr-callgate`, `ghr-bb`; the nightly uses `ghrunner`), with no sudo, no `docker` group and no access to other users' homes; the runner installation is owned by root and only `_work`/`_diag` are writable by the job user. The firewall (`ghrunner-firewall.service`) gives these users a **default deny** to loopback, private, link-local and CGNAT addresses (so no metadata service, no Docker bridge networks, no local services), allowing only the DNS stub, the loopback ephemeral port range that tests bind themselves, and BikroyBuddy's CI database for `ghr-bb`. A job-started hook refuses to run under 8 GB free disk. Pull requests from Dependabot, from `dependabot/` branches or from forks never run automatically; a maintainer may dispatch the workflow on a Dependabot branch after reviewing its diff, and it then runs under the isolated runner user, never as `ubuntu`. **Before the repository goes public**, the self-hosted runner is removed or restricted to non-fork events (owner checklist #1).
 - macOS and Windows test runs, the packaging build and the fuzz workflow run only when dispatched by hand.
 - The dev box runs the same checks locally (`cargo xtask ci`); fuzzing and the heavy suites run by hand on the box until its nightly schedule exists (#83); a pull request's evidence of green checks may be a `cargo xtask ci` run on the box, posted on the pull request with its commit, when GitHub Actions cannot run.
 
@@ -125,6 +174,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ## Commands
 
 ```sh
+cargo xtask ci                                # every check ci.yml runs on a pull request (base origin/main)
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
 cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
 cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
@@ -135,3 +185,13 @@ cargo xtask fuzz <target> --time 300          # one fuzz target
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
+
+`cargo xtask ci [--base <rev>]` runs the `ci` workflow's pull-request checks on this machine, in its job order: no committed pending snapshots, fmt, clippy, `cargo insta test` with the nextest `ci` profile (tests, doctests and snapshots), cargo-deny, the bench harness tests and lint, zizmor, the DCO script's lint and tests and the DCO check of `<rev>..HEAD`, and both changelog checks. It runs every step even after one fails. For each step it prints `ok` or `FAIL`, the command and the time, and for a failing step the end of its output. The full output of each step is in `target/xtask-ci/`. It exits non-zero if any step failed or the tree has uncommitted or untracked changes.
+
+The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. To keep the report equal to what CI would say:
+
+- **Commands.** A unit test in `xtask/src/ci.rs` reads `.github/workflows/ci.yml`. It fails if the workflow runs a command the xtask does not run, or the other way round. The only exceptions are the commands on its short list that only set up a GitHub runner (`rustup toolchain install`).
+- **Timeouts.** Each step stops at its job's `timeout-minutes` and is reported as `FAIL (timed out after N min)`. The step's whole process tree is stopped. The nextest `ci` profile also kills a single test after 5 minutes, naming it.
+- **Environment.** Each step runs without the variables that would change its result and that CI does not set: `INSTA_*`, `NEXTEST_*`, `CALLGATE_*` and extra compiler flags (`RUSTFLAGS`, `RUSTDOCFLAGS`, `CARGO_BUILD_RUSTFLAGS` and the like). The header lists the names it removed.
+- **Base.** The default base is `origin/main`. The header shows when the base was committed and last fetched, and warns when the fetch is over an hour old. Run `git fetch origin` first. For a stacked pull request, pass its base branch (`--base origin/<base branch>`), so the DCO and changelog checks cover only that pull request's commits.
+- **zizmor** runs offline unless `GH_TOKEN` or `GITHUB_TOKEN` is set. The online audits CI runs, such as impostor commits and known-vulnerable action versions, then do not run, and the report shows `--offline`.
