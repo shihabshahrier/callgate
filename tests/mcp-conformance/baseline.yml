@@ -12,17 +12,24 @@
 
 server:
   # Prompts and resources are not forwarded in Phase 1 (#16). Removed by the
-  # phase that forwards them.
+  # phase that forwards them. callgate declares neither capability, so their
+  # methods answer -32601, as for any capability a server does not declare.
+  - prompts-list
   - prompts-get-simple
   - prompts-get-with-args
   - prompts-get-embedded-resource
   - prompts-get-with-image
+  - resources-list
   - resources-read-text
   - resources-read-binary
   - resources-templates-read
   - resources-subscribe
   - resources-unsubscribe
   - input-required-result-non-tool-request
+  # Caching hints on the lists of prompts and resources (SEP-2549, 2026-07-28).
+  - caching:sep-2549-prompts-list-caching-hints
+  - caching:sep-2549-resources-list-caching-hints
+  - caching:sep-2549-resources-templates-list-caching-hints
   # SHOULD checks (warnings) on reading a resource that does not exist: with
   # resources not forwarded, callgate answers -32601 (no such method).
   - sep-2164-resource-not-found:sep-2164-error-code
@@ -30,13 +37,15 @@ server:
 
   # Fixture tools of the conformance suite's own test server
   # (`test_image_content`, `test_audio_content`, `test_tool_with_progress`,
-  # `test_sampling`, `test_elicitation`, `json_schema_2020_12_tool`, ...).
+  # `test_tool_with_logging`, `test_sampling`, `test_elicitation`,
+  # `json_schema_2020_12_tool`, ...).
   # callgate fronts the reference everything server, whose tools have other
   # names and are namespaced `everything__<tool>` in passthrough.
   - tools-call-image
   - tools-call-audio
   - tools-call-embedded-resource
   - tools-call-mixed-content
+  - tools-call-with-logging
   - tools-call-with-progress
   - tools-call-sampling
   - tools-call-elicitation
