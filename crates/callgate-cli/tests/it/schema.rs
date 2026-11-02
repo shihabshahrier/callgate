@@ -371,8 +371,10 @@ async fn gat_002_scripts_validate_arguments_against_the_input_schema() {
             answer.text()
         );
         assert!(
-            answer.value().is_none_or(|v| v["calls"] == json!([])
-                && v["details"]["calls"].as_array().is_none_or(Vec::is_empty)),
+            answer
+                .value()
+                .is_none_or(|v| v.get("calls").is_none_or(|calls| calls == &json!([]))
+                    && v["details"]["calls"].as_array().is_none_or(Vec::is_empty)),
             "{code:?}: a call was made: {}",
             answer.text()
         );
