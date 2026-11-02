@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use callgate_proto::errors::{ErrorCode, ModelError};
-use callgate_proto::{CallErrorKind, CallOutcome, FailureKind, Language, Limits, Position, Stream};
+use callgate_proto::errors::ModelError;
+use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use serde_json::{Map, Value};
 
 use crate::ExecError;
@@ -128,27 +128,6 @@ pub enum ToolOutcome {
     Result(Value),
     /// No result; the script sees an exception.
     Error(ModelError),
-}
-
-impl ToolOutcome {
-    /// The outcome as the worker sees it: a value, or an error of one of the
-    /// wire's kinds with the error's rendered text (runtime.md).
-    pub(crate) fn into_wire(self) -> CallOutcome {
-        match self {
-            Self::Result(value) => CallOutcome::Value(value),
-            Self::Error(error) => {
-                let kind = match error.code() {
-                    ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
-                    ErrorCode::Timeout => CallErrorKind::Timeout,
-                    _ => CallErrorKind::ToolError,
-                };
-                CallOutcome::Error {
-                    kind,
-                    message: error.text(),
-                }
-            }
-        }
-    }
 }
 
 /// How a run ended.

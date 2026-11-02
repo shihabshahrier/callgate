@@ -92,17 +92,11 @@ struct Prepared {
 }
 
 fn prepare() -> Prepared {
-    #[cfg(unix)]
-    let (home, parent) = {
-        let uid = nix::unistd::getuid();
-        let home = nix::unistd::User::from_uid(uid)
-            .ok()
-            .flatten()
-            .map(|user| user.dir);
-        (home, std::os::unix::process::parent_id())
-    };
-    #[cfg(not(unix))]
-    let (home, parent) = (None, 0);
+    let home = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map(|user| user.dir);
+    let parent = std::os::unix::process::parent_id();
     Prepared {
         home,
         parent,
@@ -234,57 +228,31 @@ fn parent_env(parent: u32) -> Attempt {
 /// `PTRACE_TRACEME`, which needs no target, so Yama's attach rules do not
 /// decide the result.
 fn ptrace() -> Attempt {
-    #[cfg(target_os = "linux")]
-    {
-        nix::sys::ptrace::traceme().map_err(|e| e as i32)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        nix::sys::ptrace::traceme().map_err(|e| e as i32)
-    }
+    nix::sys::ptrace::traceme().map_err(|e| e as i32)
 }
 
 /// Replaces the process with `/bin/sh`, which prints the `allowed` report
 /// itself: when exec works, nothing after it runs here.
 fn exec() -> Attempt {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        let line = r#"{"probe":"exec","result":"allowed","errno":null}"#;
-        let error = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("printf '%s\\n' '{line}'")])
-            .exec();
-        Err(errno_of(&error))
-    }
-    #[cfg(not(unix))]
-    {
-        Err(0)
-    }
+    use std::os::unix::process::CommandExt as _;
+    let line = r#"{"probe":"exec","result":"allowed","errno":null}"#;
+    let error = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("printf '%s\\n' '{line}'")])
+        .exec();
+    Err(errno_of(&error))
 }
 
 /// Whether any descriptor above stderr is open after start-up (which closes
 /// every one the host passed): one that is would be readable by the script's
 /// process.
 fn inherited_fd() -> Attempt {
-    #[cfg(unix)]
-    {
-        for fd in 3..1024 {
-            // A closed descriptor gives `EBADF`; an open one closes.
-            if nix::unistd::close(fd).is_ok() {
-                return Ok(());
-            }
+    for fd in 3..1024 {
+        // A closed descriptor gives `EBADF`; an open one closes.
+        if nix::unistd::close(fd).is_ok() {
+            return Ok(());
         }
-        Err(libc_ebadf())
     }
-    #[cfg(not(unix))]
-    {
-        Err(0)
-    }
-}
-
-/// `EBADF`: no descriptor there, which is what start-up made sure of.
-fn libc_ebadf() -> i32 {
-    nix::errno::Errno::EBADF as i32
+    Err(nix::errno::Errno::EBADF as i32)
 }
 
 /// Whether `errno` is the sandbox refusing: permission (seccomp, Landlock,

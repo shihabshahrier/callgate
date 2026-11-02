@@ -16,11 +16,15 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use callgate_proto::{FailureKind, HostMessage, PROTOCOL_VERSION, Stats, Stream, WorkerMessage};
+use callgate_proto::errors::ErrorCode;
+use callgate_proto::{
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, Stats, Stream,
+    WorkerMessage,
+};
 use tokio::sync::Notify;
 
 use crate::ExecError;
-use crate::executor::{Executor, RunOutcome, RunRequest, RunStats, ToolHost};
+use crate::executor::{Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome};
 use crate::sandbox::{Sandbox, Worker};
 
 /// Runs a worker serves before it is replaced, by default (runtime.md).
@@ -338,6 +342,25 @@ impl Executor for WorkerPool {
     }
 }
 
+/// A call's outcome as the worker sees it: a value, or an error of one of
+/// the wire's kinds with the error's rendered text (runtime.md).
+fn wire(outcome: ToolOutcome) -> CallOutcome {
+    match outcome {
+        ToolOutcome::Result(value) => CallOutcome::Value(value),
+        ToolOutcome::Error(error) => {
+            let kind = match error.code() {
+                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                ErrorCode::Timeout => CallErrorKind::Timeout,
+                _ => CallErrorKind::ToolError,
+            };
+            CallOutcome::Error {
+                kind,
+                message: error.text(),
+            }
+        }
+    }
+}
+
 /// One run on one worker.
 struct Run<'r> {
     request: &'r RunRequest,
@@ -438,7 +461,7 @@ impl Run<'_> {
                     let outcome = host.call(seq, name, arguments, position).await;
                     let result = HostMessage::Result {
                         seq,
-                        outcome: outcome.into_wire(),
+                        outcome: wire(outcome),
                     };
                     worker.channel.send(&result).await.map_err(Broken::from)?;
                 }
@@ -543,7 +566,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use super::*;
-    use crate::executor::{DEFAULT_LIMITS, ToolOutcome};
+    use crate::executor::DEFAULT_LIMITS;
 
     /// The `callgate-worker` the nextest setup script `worker` built.
     fn worker_path() -> PathBuf {

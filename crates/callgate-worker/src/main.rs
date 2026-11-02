@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 mod confine;
+#[cfg(unix)]
 mod probe;
 mod script;
 mod serve;
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match args.split_first() {
         None => serve::main(),
+        #[cfg(unix)]
         Some((command, rest)) if command == "probe" => ExitCode::from(probe::main(rest)),
         Some(_) => {
             eprintln!("usage: callgate-worker [probe <name> [port]]");

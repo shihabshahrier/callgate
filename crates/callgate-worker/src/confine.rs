@@ -2,8 +2,9 @@
 //! ADR-007), before it reads any input:
 //!
 //! 1. every descriptor above stderr is closed, whatever the host passed;
-//! 2. resource limits: no new processes, no core files, no more than the
-//!    three standard descriptors, a bounded address space and CPU time;
+//! 2. resource limits: no new processes (not on macOS, where Seatbelt
+//!    denies them), no core files, no more than the three standard
+//!    descriptors, a bounded address space (not on macOS) and CPU time;
 //! 3. on Linux, `no_new_privs`, Landlock with every file-system and network
 //!    access handled and none allowed (and signals and abstract sockets
 //!    scoped), then a seccomp allowlist: reading stdin, writing stdout and
@@ -20,10 +21,12 @@ use std::fmt;
 
 /// The address space a worker may use: the interpreter's memory limit is
 /// enforced by its allocator (well below this); this bounds everything else.
+#[cfg(all(unix, not(target_os = "macos")))]
 const ADDRESS_SPACE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// CPU seconds over a worker's life (it serves at most a few dozen runs, and
 /// the host kills a run that outlives its wall-clock limit).
+#[cfg(unix)]
 const CPU_SECONDS: u64 = 3600;
 
 /// Why confinement failed.
@@ -36,6 +39,7 @@ impl fmt::Display for ConfineError {
     }
 }
 
+#[cfg(unix)]
 fn failed(what: &str, error: impl fmt::Display) -> ConfineError {
     ConfineError(format!("{what}: {error}"))
 }
@@ -102,9 +106,10 @@ fn limit_resources() -> Result<(), ConfineError> {
     set(Resource::RLIMIT_CPU, CPU_SECONDS, "RLIMIT_CPU")?;
     #[cfg(not(target_os = "macos"))]
     set(Resource::RLIMIT_AS, ADDRESS_SPACE_BYTES, "RLIMIT_AS")?;
-    #[cfg(target_os = "macos")]
-    let _ = ADDRESS_SPACE_BYTES;
     // No new processes (for a non-root user; seccomp covers root on Linux).
+    // nix has no RLIMIT_NPROC on macOS, where the Seatbelt profile denies
+    // `process-fork` instead.
+    #[cfg(not(target_os = "macos"))]
     set(Resource::RLIMIT_NPROC, 0, "RLIMIT_NPROC")?;
     Ok(())
 }
