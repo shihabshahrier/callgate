@@ -29,6 +29,8 @@ aho-corasick = "1.1.5"
 async-trait = "0.1.92"
 # Secret values held zeroized-on-drop, with redacting Debug (CRD-001).
 secrecy = "0.10.3"
+# Zeroing buffers that held a secret before they are freed (CRD-001).
+zeroize = "1.9.1"
 # The `keychain` secrets backend (CRD-001): keyring-core's store API, with one
 # platform store each: the macOS login keychain, the Windows Credential
 # Manager, and the Secret Service elsewhere on Unix. The Secret Service store is

@@ -157,7 +157,7 @@ debug = false
 The repository is private until launch, so Actions minutes are limited (the free plan's quota counts macOS minutes 10× and Windows 2×, and every job is rounded up to a whole minute). The quota ran out on 2026-11-02, so until launch:
 
 - `ci` runs only for pull requests that are ready for review (never for drafts) and for pushes to `main`, on Linux only, on the **self-hosted runner on the dev box** (label `letx-devbox`), which uses no Actions minutes. Each repository has its own runner user (`ghr-callgate`, `ghr-bb`; the nightly uses `ghrunner`), with no sudo, no `docker` group and no access to other users' homes; the runner installation is owned by root and only `_work`/`_diag` are writable by the job user. The firewall (`ghrunner-firewall.service`) gives these users a **default deny** to loopback, private, link-local and CGNAT addresses (so no metadata service, no Docker bridge networks, no local services), allowing only the DNS stub, the loopback ephemeral port range that tests bind themselves, and BikroyBuddy's CI database for `ghr-bb`. A job-started hook refuses to run under 8 GB free disk. Pull requests from Dependabot, from `dependabot/` branches or from forks never run automatically; a maintainer may dispatch the workflow on a Dependabot branch after reviewing its diff, and it then runs under the isolated runner user, never as `ubuntu`. **Before the repository goes public**, the self-hosted runner is removed or restricted to non-fork events (owner checklist #1).
-- macOS and Windows test runs, the packaging build and the fuzz workflow run only when dispatched by hand.
+- macOS and Windows test runs (a manual `ci` dispatch with `platforms: all`), the packaging build and the fuzz workflow run only when dispatched by hand.
 - The dev box runs the same checks locally (`cargo xtask ci`); fuzzing and the heavy suites run by hand on the box until its nightly schedule exists (#83); a pull request's evidence of green checks may be a `cargo xtask ci` run on the box, posted on the pull request with its commit, when GitHub Actions cannot run.
 
 After the repository is public, standard runners are free and every pull request runs the full matrix again.
@@ -165,7 +165,7 @@ After the repository is public, standard runners are free and every pull request
 | Pipeline | Trigger | Jobs |
 |---|---|---|
 | `ci` | Pull request, push to `main` | fmt, clippy (`-D warnings`), nextest (unit, property, integration, e2e, red team), doctests, `cargo insta test --check`, cargo-deny, zizmor, MCP conformance (both revisions), mutants `--in-diff` on policy and gate |
-| `ci` (dispatched) | Manual dispatch | The same jobs plus macOS arm64 and Windows x64 test runs |
+| `ci` (dispatched) | Manual dispatch; `platforms: all` adds macOS arm64 and Windows x64 (GitHub-hosted, uses Actions minutes) | The same jobs |
 | `nightly` | Manual dispatch while private; by hand on the box until the box schedule exists (#83) | Fuzz targets (30 min each), full mutation run (weekly), coverage, performance benchmarks against budgets |
 | `release` | Manual dispatch | See [release.md](release.md) |
 
