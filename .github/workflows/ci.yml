@@ -211,6 +211,7 @@ jobs:
           shellcheck scripts/*.sh
           scripts/box-nightly.test.sh
           python3 -I scripts/box-nightly-report.test.py
+          scripts/phase1-gate.test.sh
       - name: Every commit has a matching Signed-off-by
         run: .github/scripts/dco-check.sh "$BASE_SHA" "$HEAD_SHA"
         env:
