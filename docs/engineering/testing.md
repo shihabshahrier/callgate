@@ -78,6 +78,55 @@ A non-published crate that every test layer uses.
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
 
+## Box nightly
+
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+
+`callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
+
+1. `callgate-nightly-mirror.service` (as `ubuntu`, with ubuntu's git login) fetches `main` into the box's mirror, `/srv/git/callgate.git`. `ghrunner` can read the mirror but not write it. If the fetch fails, the run still tests the mirror's last `main`, and the summary names that commit.
+2. `callgate-nightly.service` (as `ghrunner`) runs `scripts/box-nightly.sh`. It runs behind the runners' firewall (`ghrunner-firewall.service`, which covers `ghrunner` too), with the runners' limits (`Nice=10`, `CPUQuota=400%`, `MemoryMax=12G`), and can write only its own directories and the toolchains. The run:
+   1. Stops if a GitHub credential is reachable: a token variable, a logged-in `gh`, or a readable `hosts.yml` or `.git-credentials`.
+   2. Stops if less than 8 GB is free.
+   3. Fetches `main` from the mirror into its own clone, `/home/ghrunner/nightly/callgate`, which keeps its build output between nights.
+   4. Installs whatever is missing of the toolchains the checkout names: the workspace toolchain (`rust-toolchain.toml`), the nightly and cargo-fuzz (`.github/workflows/nightly.yml`), and cargo-nextest (`.github/workflows/ci.yml`). So the box runs what CI would, and a wiped `~/.cargo` heals by itself.
+   5. Runs `cargo nextest run --profile redteam`.
+   6. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+   7. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
+3. `callgate-nightly-report.service` (as `ubuntu`, started when the run unit ends, whether it passed or failed) runs `scripts/box-nightly-report.py`. It treats the run directory as untrusted data:
+   - it executes nothing from it;
+   - it opens every path component without following symlinks;
+   - it checks `summary.json` against schema 1: exact fields, sizes and character sets;
+   - it puts every text from the run in a code span or a code block.
+
+   It then posts, with ubuntu's `gh` login:
+   - a `[box-nightly]` summary on the pinned tracking issue, #85, with the commit, each check's result, and for each target its runs and corpus size, or its crash;
+   - an issue (labels `bug` and `area/tru`) for each new crash, with the input (in base64, up to 4 KiB), the command that reproduces it, and the log.
+
+   A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
+
+**Before the repository goes public**, crash issues must move to private security advisories (or a private tracker): they carry reproducers for parsers of untrusted input, so a public issue would disclose a possible vulnerability before its fix.
+
+Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
+
+Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
+
+```sh
+sudo scripts/box-nightly-install.sh 85                      # installs, checks isolation as ghrunner, enables the timer
+sudo systemctl start --no-block callgate-nightly.service    # a run now
+journalctl -u callgate-nightly.service -u callgate-nightly-report.service
+systemctl list-timers callgate-nightly.timer                # the next run
+sudo systemctl disable --now callgate-nightly.timer         # stop the nightly runs
+```
+
+The installer also installs `ghrunner`'s rustup, if it is missing, from `static.rust-lang.org`, checked against its published sha256. It then installs the toolchains, so the first night does not start cold. It refuses to enable the timer unless, as `ghrunner`, `gh auth status` fails, ubuntu's gh login is unreadable, and the mirror is readable but not writable.
+
+To run by hand without posting anything:
+- the run side: `BOX_NIGHTLY_HOME=/tmp/nightly BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_REPO=<a clone> BOX_NIGHTLY_FUZZ_SECONDS=60 scripts/box-nightly.sh`, from a shell where `gh` is not logged in;
+- the report side: `BOX_NIGHTLY_OUT=/tmp/nightly-out BOX_NIGHTLY_STATE=/tmp/nightly-state python3 -I scripts/box-nightly-report.py --dry-run`.
+
+Each script's header lists its settings. `scripts/box-nightly.test.sh` tests whole runs against a fixture repository with fake cargo, rustup and gh, and hands one run's output to the reporter. `scripts/box-nightly-report.test.py` tests the reporter against hostile run directories with a fake gh. The `dco` job runs both, with shellcheck.
+
 ## Build hygiene on the box
 
 The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.

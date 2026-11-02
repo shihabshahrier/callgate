@@ -193,6 +193,13 @@ jobs:
         run: |
           shellcheck .github/scripts/*.sh
           .github/scripts/dco-check.test.sh
+      # The dev box's nightly scripts (testing.md, "Box nightly"), here because
+      # this job already has shellcheck and costs no extra runner minute.
+      - name: Lint and test the box scripts
+        run: |
+          shellcheck scripts/*.sh
+          scripts/box-nightly.test.sh
+          python3 -I scripts/box-nightly-report.test.py
       - name: Every commit has a matching Signed-off-by
         run: .github/scripts/dco-check.sh "$BASE_SHA" "$HEAD_SHA"
         env:
