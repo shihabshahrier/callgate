@@ -7,6 +7,16 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # zbus 5's helper crates were folded into zbus 6 (2026-10-16), so the
+    # standalone crates are marked unmaintained; no vulnerability is reported.
+    # They arrive through secret-service 5.2, which zbus-secret-service-keyring-store
+    # (the keychain backend on Linux, CRD-001) uses and which has no zbus 6
+    # release yet. Remove these when it does.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+]
 
 [licenses]
 version = 2
@@ -18,6 +28,13 @@ allow = [
     # unicode-ident (via proc-macro2, so every proc-macro crate) is
     # "(MIT OR Apache-2.0) AND Unicode-3.0"; the Unicode data license is permissive.
     "Unicode-3.0",
+    # TLS for HTTP servers (CON-001): rustls-webpki and untrusted are ISC, and
+    # aws-lc-rs / aws-lc-sys (rustls's crypto provider, decisions.md) combine ISC
+    # with Apache-2.0, MIT and BSD-3-Clause. ISC is a permissive OSI license.
+    "ISC",
+    # webpki-root-certs (Mozilla's root certificates, as data) via
+    # rustls-platform-verifier; a permissive data license.
+    "CDLA-Permissive-2.0",
     # borrow-or-share (via fluent-uri and referencing, in jsonschema) is MIT-0, the
     # MIT licence without its attribution clause: permissive and OSI approved.
     "MIT-0",

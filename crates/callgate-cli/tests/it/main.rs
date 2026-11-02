@@ -3,6 +3,7 @@
 
 mod check;
 mod passthrough;
+mod secrets;
 mod serve;
 mod smoke;
 mod support;

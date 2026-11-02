@@ -29,6 +29,19 @@ aho-corasick = "1.1.5"
 async-trait = "0.1.92"
 # Secret values held zeroized-on-drop, with redacting Debug (CRD-001).
 secrecy = "0.10.3"
+# The `keychain` secrets backend (CRD-001): keyring-core's store API, with one
+# platform store each: the macOS login keychain, the Windows Credential
+# Manager, and the Secret Service elsewhere on Unix. The Secret Service store is
+# pure Rust (zbus, with RustCrypto), on zbus's own executor, so it needs no
+# tokio context, no C library and no system headers. Not the libdbus store: its
+# `vendored` build links libdbus (AFL-2.1 or GPL-2.0) into the binary, and
+# without it every Linux binary needs libdbus-1 at run time.
+keyring-core = "1.0.1"
+apple-native-keyring-store = { version = "1.0.2", default-features = false, features = ["keychain"] }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
+zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-async-io-crypto-rust"] }
+# `callgate secrets set`'s no-echo prompt on a terminal (CRD-001).
+rpassword = "7.5.4"
 fs4 = { version = "1.1.0", default-features = false }
 # Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
 # numbers as the workspace's arbitrary-precision serde_json holds them.
