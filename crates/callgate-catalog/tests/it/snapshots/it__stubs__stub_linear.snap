@@ -1,0 +1,118 @@
+---
+source: crates/callgate-catalog/tests/it/stubs.rs
+expression: stub
+---
+# server: linear · 5 tools
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+def linear_create_issue(
+    *,
+    title: str,
+    teamId: str,
+    description: str | None = None,
+    priority: float | None = None,
+    status: str | None = None,
+) -> Any:
+    """Creates a new Linear issue with specified details. Use this to create tickets for tasks, bugs, or feature requests. Returns the created issue's identifier and URL. Required fields are title and teamId, with optional description, priority (0-4, where 0 is no priority and 1 is urgent), and status.
+
+    Calls `linear.linear_create_issue`.
+
+    Parameters:
+        title: Issue title
+        teamId: Team ID
+        description: Issue description
+        priority: Priority (0-4)
+        status: Issue status
+    """
+    ...
+
+
+def linear_update_issue(
+    *,
+    id: str,
+    description: str | None = None,
+    priority: float | None = None,
+    status: str | None = None,
+    title: str | None = None,
+) -> Any:
+    """Updates an existing Linear issue's properties. Use this to modify issue details like title, description, priority, or status. Requires the issue ID and accepts any combination of updatable fields. Returns the updated issue's identifier and URL.
+
+    Calls `linear.linear_update_issue`.
+
+    Parameters:
+        id: Issue ID
+        description: New description
+        priority: New priority (0-4)
+        status: New status
+        title: New title
+    """
+    ...
+
+
+def linear_search_issues(
+    *,
+    assigneeId: str | None = None,
+    estimate: float | None = None,
+    includeArchived: bool | None = None,
+    labels: list[str] | None = None,
+    limit: float | None = None,
+    priority: float | None = None,
+    query: str | None = None,
+    status: str | None = None,
+    teamId: str | None = None,
+) -> Any:
+    """Searches Linear issues using flexible criteria. Supports filtering by any combination of: title/description text, team, status, assignee, labels, priority (1=urgent, 2=high, 3=normal, 4=low), and estimate. Returns up to 10 issues by default (configurable via limit).
+
+    Calls `linear.linear_search_issues`.
+
+    Parameters:
+        assigneeId: Filter by assignee's user ID
+        estimate: Filter by estimate points
+        includeArchived: Include archived issues in results (default: false)
+        labels: Filter by label names
+        limit: Max results to return (default: 10)
+        priority: Filter by priority (1=urgent, 2=high, 3=normal, 4=low)
+        query: Optional text to search in title and description
+        status: Filter by status name (e.g., 'In Progress', 'Done')
+        teamId: Filter by team ID
+    """
+    ...
+
+
+def linear_get_user_issues(
+    *,
+    includeArchived: bool | None = None,
+    limit: float | None = None,
+    userId: str | None = None,
+) -> Any:
+    """Retrieves issues assigned to a specific user or the authenticated user if no userId is provided. Returns issues sorted by last updated, including priority, status, and other metadata. Useful for finding a user's workload or tracking assigned tasks.
+
+    Calls `linear.linear_get_user_issues`.
+
+    Parameters:
+        includeArchived: Include archived issues in results
+        limit: Maximum number of issues to return (default: 50)
+        userId: Optional user ID. If not provided, returns authenticated user's issues
+    """
+    ...
+
+
+def linear_add_comment(
+    *,
+    issueId: str,
+    body: str,
+    createAsUser: str | None = None,
+    displayIconUrl: str | None = None,
+) -> Any:
+    """Adds a comment to an existing Linear issue. Supports markdown formatting in the comment body. Can optionally specify a custom user name and avatar for the comment. Returns the created comment's details including its URL.
+
+    Calls `linear.linear_add_comment`.
+
+    Parameters:
+        issueId: ID of the issue to comment on
+        body: Comment text in markdown format
+        createAsUser: Optional custom username to show for the comment
+        displayIconUrl: Optional avatar URL for the comment
+    """
+    ...

@@ -5188,8 +5188,14 @@ dependencies = [
 name = "xtask"
 version = "0.0.1"
 dependencies = [
+ "callgate-gate",
+ "callgate-journal",
+ "callgate-policy",
  "fs4",
  "serde_json",
+ "sqlx",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

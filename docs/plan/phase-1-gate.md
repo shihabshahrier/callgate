@@ -94,6 +94,8 @@ Found while writing this plan; decided on #76 and the linked issues.
 
 ## The gate run
 
+`scripts/phase1-gate.sh` runs the part of the gate that lives in this repository, on one clean commit. It builds the release binaries and records their SHA-256, runs S1, G5, G6 on Linux and G8, and writes `target/phase1-gate/<commit>/report.md` (the table for the tracking issue) and `summary.json`. It reports every other item as "not run here", with what it needs. `--require-all` fails the run while any item is not run. `scripts/phase1-gate.test.sh` tests it with a fake cargo, and CI runs that test.
+
 1. Freeze a callgate commit with every Phase 1 PR merged and CI green (S1, S4 Linux, S6).
 2. Build the release binaries at that commit; record the commit and the binary hashes.
 3. Run S2 (both modes), S3 (automated part), S5 on the dev box, S7.

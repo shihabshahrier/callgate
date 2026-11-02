@@ -214,6 +214,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         &[],
     ));
     steps.push(command(
+        "dco: test the Phase 1 gate run",
+        minutes(5),
+        "scripts/phase1-gate.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
         "dco: every commit has a matching Signed-off-by",
         minutes(5),
         ".github/scripts/dco-check.sh",

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 mod changelog;
 mod ci;
 mod package;
+mod reconcile;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -31,6 +32,9 @@ commands:
                                          in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
+  reconcile --journal <db> --calls <jsonl> [--server <name>]
+                                         pair a gate run's downstream calls (BikroyBuddy's
+                                         export-calls) with callgate's allow decisions (I1)
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
         }
         ["disk"] => disk(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
+        ["reconcile", rest @ ..] => reconcile::run(rest),
         ["version"] => {
             println!("{}", package::VERSION);
             ExitCode::SUCCESS
