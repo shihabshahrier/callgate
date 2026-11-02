@@ -50,7 +50,18 @@ const TOP_LEVEL_KEYS: &[&str] = &[
 const SECRETS_KEYS: &[&str] = &["backend", "file"];
 /// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
 pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
-const SERVER_KEYS: &[&str] = &["command", "args", "env", "url", "auth", "trust_annotations"];
+const SERVER_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "env",
+    "url",
+    "auth",
+    "trust_annotations",
+    "timeout",
+    "concurrency",
+];
+/// Bounds of `[server.<name>] concurrency` (CON-003, #18).
+const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits"];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "memory_mb", "output_kb"];
@@ -97,6 +108,15 @@ const WRITE_TIMEOUT: DurationRule = DurationRule {
     max_ms: 10 * 60 * 1000,
     range: "1s to 10m",
     example: "write_timeout = \"30s\"",
+};
+
+/// `[server.<name>] timeout`: 1 second to 30 minutes (CON-003, #18).
+const SERVER_TIMEOUT: DurationRule = DurationRule {
+    millis: true,
+    min_ms: 1000,
+    max_ms: 30 * 60 * 1000,
+    range: "1s to 30m",
+    example: "timeout = \"60s\"",
 };
 
 /// The labels callgate knows (gate.md, "Concepts"). Any other label must be
@@ -244,6 +264,9 @@ pub struct SecretsSettings {
     /// home directory, or `callgate/secrets.toml` in the user config
     /// directory.
     pub file: Option<PathBuf>,
+    /// The user data directory, where the `keychain` backend keeps its names
+    /// index; `None` when no home directory is known.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// The `[secrets]` settings of `bytes`, a config [`check`] accepted. Missing
@@ -277,6 +300,26 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
     SecretsSettings {
         backend: text("backend").unwrap_or_else(|| "keychain".to_owned()),
         file,
+        data_dir: user_data_dir(&env),
+    }
+}
+
+/// The user data directory: `%APPDATA%` (or the roaming profile under the
+/// home directory) on Windows, `~/Library/Application Support` on macOS, and
+/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
+fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        set("APPDATA")
+            .or_else(|| set("USERPROFILE").map(|home| home.join("AppData").join("Roaming")))
+    } else if cfg!(target_os = "macos") {
+        set("HOME").map(|home| home.join("Library").join("Application Support"))
+    } else {
+        set("XDG_DATA_HOME").or_else(|| set("HOME").map(|home| home.join(".local").join("share")))
     }
 }
 
@@ -796,6 +839,13 @@ impl Checker {
                     Some("a server is either stdio (`command`) or HTTP (`url`), not both".into()),
                 ),
                 _ => {}
+            }
+            if let Some(timeout) = table.get("timeout") {
+                self.bounded_duration(timeout, &format!("`timeout` in {ctx}"), &SERVER_TIMEOUT);
+            }
+            if let Some(concurrency) = table.get("concurrency") {
+                let (min, max) = SERVER_CONCURRENCY_RANGE;
+                self.bounded(concurrency, &format!("`concurrency` in {ctx}"), min, max);
             }
             if let Some(args) = table.get("args") {
                 self.strings(args, &format!("`args` in {ctx}"));

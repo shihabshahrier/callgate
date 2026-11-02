@@ -5,6 +5,10 @@
 # default of failing when no test matches stays on: it catches a mistyped
 # `-E` filter. nextest has no config key for this; it is the `--no-tests` flag.
 
+# Setup scripts (`mock-server`, below) are still experimental in nextest
+# 0.9.150; the feature has been stable in use since 0.9.59.
+experimental = ["setup-scripts"]
+
 [profile.default]
 # Flaky tests are fixed or quarantined, not retried (docs/engineering/testing.md).
 retries = 0
@@ -24,3 +28,13 @@ path = "junit.xml"
 # Red-team tests only: every test in a module named `redteam`
 # (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
 default-filter = 'test(/(^|::)redteam::/)'
+
+# Builds the testkit's `mock-mcp-server` before the tests of any crate that
+# uses the testkit, so no test runs cargo itself and none starts a stale
+# binary (`callgate_testkit::stdio::mock_server_path`).
+[scripts.setup.mock-server]
+command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-server"
+
+[[profile.default.scripts]]
+filter = "rdeps(callgate-testkit)"
+setup = "mock-server"

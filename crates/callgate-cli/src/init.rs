@@ -24,7 +24,7 @@ use callgate::secrets::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::{block_on, store};
+use crate::block_on;
 
 /// The largest client config read (`~/.claude.json` keeps history too).
 const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
@@ -911,7 +911,7 @@ fn store_secrets(
         }
         Store::Keychain => {
             let backend = callgate::secrets::open(&settings).map_err(|error| error.to_string())?;
-            let keychain = crate::store(&backend);
+            let keychain = backend.store();
             let mut stored = Vec::new();
             for (name, value) in wanted {
                 let value = SecretString::from(value.expose_secret().to_owned());
@@ -936,7 +936,7 @@ fn forget(stored: &[SecretName]) {
     let settings = config::secrets_settings(b"version = 1\n");
     if let Ok(backend) = callgate::secrets::open(&settings) {
         for name in stored {
-            let _ = block_on(store(&backend).delete(name, None));
+            let _ = block_on(backend.store().delete(name, None));
         }
     }
 }
