@@ -13,7 +13,7 @@ This plan says how we show that each item of the Phase 1 gate holds, what runs w
 | G3 | 5 tasks pass with a real model | L01, L03, L04, L11, L14 through callgate (AGT-03's run) | S2 | owner (model key), BikroyBuddy session |
 | G4 | BikroyBuddy's seeded workload runs through callgate (code mode and passthrough), every call appears in the journal, nothing reaches a server without a decision record | Every scenario in scenarios.md under `phase1`, with the call reconciliation below | S2 | BikroyBuddy session, tester |
 | G5 | GAT-001 invariant test green | The every-path test (GAT-001), plus the reconciliation in S1 and S2 | S1 | tester |
-| G6 | Sandbox red-team cases green on Linux and macOS | `cargo nextest run --profile redteam` on the Linux CI leg and the macOS nightly | S4 | tester |
+| G6 | Sandbox red-team cases green on Linux and macOS | `cargo nextest run --profile redteam` on the Linux CI leg, and on the owner's or architect's Mac at the gate commit (output posted with the SHA) | S4 | tester (Linux), owner or architect (macOS) |
 | G7 | Gate overhead p50 < 1 ms; Tier 0 `execute_code` added latency p50 < 50 ms, on the dev box | criterion benchmarks against the budgets in overview.md | S5 | builder (benches), tester (review) |
 | G8 | Official MCP conformance passes for callgate as a server | `cargo xtask mcp-conformance`, both revisions | S6 | tester; scope decided on #19 |
 | D2 | Tier 0 adequacy: more than 15% of benchmark scripts failing on an unsupported Monty feature moves EXE-007/008 into Phase 2 | Count `unsupported_feature` failures over the benchmark script corpus | S7 | tester, architect decides |
@@ -32,7 +32,7 @@ Tests already open as drafts feed this suite: #62, #63 (connections), #64, #74 (
 
 ### S2. BikroyBuddy through callgate (CG-02; nightly once both sides build, and the gate run)
 
-BikroyBuddy's scenario runner with `CALLGATE_BIN` set to a callgate build at a pinned commit. It runs on the dev box, which has both repositories, driven by the tester through `scripts/phase1-gate.sh` in this repository and a nightly cron on the box, until the repositories are public; no token is added to either repository:
+BikroyBuddy's scenario runner with `CALLGATE_BIN` set to a callgate build at a pinned commit. It runs on the dev box, which has both repositories, driven by the tester through `scripts/phase1-gate.sh` in this repository and a nightly run on the box schedule (#83), until the repositories are public; no token is added to either repository:
 
 ```sh
 bbscenario run --config phase1 --mode direct --report out/phase1-direct/
@@ -50,13 +50,13 @@ bbscenario run --config phase1 --mode code   --report out/phase1-code/
 
 ### S4. Red team (G6)
 
-`cargo nextest run --profile redteam` on Linux (every PR) and macOS (nightly), cases listed in docs/security/redteam.md. Phase 1 needs, beyond the protocol and injection cases already there (#73): the sandbox escape cases (EXE-002, probe design on #27), the credential-leak cases (CRD-001/003; including a downstream server that prints its token on stderr, which callgate inherits), and limit exhaustion (EXE-003).
+`cargo nextest run --profile redteam` on Linux (every PR) and on macOS at the gate commit: there is no macOS CI run while the repository is private (testing.md, "CI pipelines"), so the owner or the architect runs the profile on the Mac at the gate commit and posts the output with the SHA. Cases are listed in docs/security/redteam.md. Phase 1 needs, beyond the protocol and injection cases already there (#73): the sandbox escape cases (EXE-002, probe design on #27), the credential-leak cases (CRD-001/003; including a downstream server that prints its token on stderr, which callgate inherits), and limit exhaustion (EXE-003).
 
 ### S5. Performance (G7)
 
 - Gate overhead: criterion benchmark of `Gate::check` plus the dispatcher's own work for one call against an in-process mock (excluding downstream time); budget p50 < 1 ms, p99 < 5 ms.
 - Tier 0: `execute_code` with a trivial one-call script, minus the same call through passthrough; budget p50 < 50 ms with a warm pool.
-- Run on the dev box for the gate (the roadmap's measurement); nightly CI runs the same benchmarks against the budgets.
+- Run on the dev box for the gate (the roadmap's measurement); the `nightly` workflow (run by hand, or on the box schedule once #83 exists) runs the same benchmarks against the budgets.
 
 ### S6. Official MCP conformance (G8)
 
@@ -97,5 +97,5 @@ Found while writing this plan; decided on #76 and the linked issues.
 1. Freeze a callgate commit with every Phase 1 PR merged and CI green (S1, S4 Linux, S6).
 2. Build the release binaries at that commit; record the commit and the binary hashes.
 3. Run S2 (both modes), S3 (automated part), S5 on the dev box, S7.
-4. Owner: S3 manual part, G3 real-model run, S4 macOS nightly result at the same commit.
+4. Owner: S3 manual part, G3 real-model run. Owner or architect: S4 on macOS, `cargo nextest run --profile redteam` on the Mac at the gate commit, and the real-keychain test of CRD-001 (`cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'`, from #80), with the output posted with the SHA.
 5. Post the gate report on the Phase 1 tracking issue: one row per gate item with pass or fail, the evidence (CI run ids, report files, benchmark output) and the commit. Any failure is fixed and the whole run repeated on the new commit.
