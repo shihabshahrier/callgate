@@ -39,9 +39,9 @@ pub struct Service {
 }
 
 #[derive(Debug)]
-struct Parts {
-    dispatcher: Arc<Dispatcher>,
-    journal: Arc<Journal>,
+pub(crate) struct Parts {
+    pub(crate) dispatcher: Arc<Dispatcher>,
+    pub(crate) journal: Arc<Journal>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -130,7 +130,10 @@ impl Service {
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
-async fn open(loaded: Loaded, seen: Redaction) -> Result<(Arc<Calls>, Parts), ServeError> {
+pub(crate) async fn open(
+    loaded: Loaded,
+    seen: Redaction,
+) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
     // Every secret value the store hands out joins `secrets_loaded`, so it is
@@ -176,7 +179,7 @@ async fn open(loaded: Loaded, seen: Redaction) -> Result<(Arc<Calls>, Parts), Se
                 .into(),
         )
     })?;
-    let store = open_store(path).await?;
+    let store = open_store(path, loaded.journal.durability).await?;
     let journal = Arc::new(Journal::new(Arc::new(store), config));
 
     let names = loaded
@@ -229,7 +232,10 @@ fn worker_path() -> PathBuf {
 
 /// Opens the journal database at `path`. Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
-async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
+async fn open_store(
+    path: &Path,
+    durability: callgate_journal::Durability,
+) -> Result<SqliteStore, ServeError> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -242,12 +248,14 @@ async fn open_store(path: &Path) -> Result<SqliteStore, ServeError> {
             ))
         })?;
     }
-    SqliteStore::open(path).await.map_err(|error| {
-        ServeError(format!(
-            "cannot open the journal at {}: {error}",
-            path.display()
-        ))
-    })
+    SqliteStore::open_with(path, durability)
+        .await
+        .map_err(|error| {
+            ServeError(format!(
+                "cannot open the journal at {}: {error}",
+                path.display()
+            ))
+        })
 }
 
 /// The journal MAC key from `store`. A missing key is generated and stored

@@ -9,6 +9,8 @@ rust-version.workspace = true
 readme = "README.md"
 keywords = ["mcp", "agents", "policy", "sandbox", "code-mode"]
 categories = ["development-tools", "config"]
+# The benches need dev-dependencies that publishing strips (G7, #119).
+exclude = ["benches/"]
 
 # The facade gains the gate, catalog, executor and journal crates as their
 # features land (crates.io needs every dependency published, so unused ones
@@ -43,14 +45,31 @@ tracing.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+# The benches (`benches/`, G7) use the facade's `bench` entry points.
+callgate = { path = ".", features = ["bench"] }
+# The G7 benchmarks (#119): gate overhead and Tier 0 latency.
+criterion.workspace = true
+# The benches' in-process downstream server. Path only, no version: cargo
+# strips such dev-dependencies when publishing.
+callgate-testkit = { path = "../callgate-testkit" }
 # A fake worker's frames, in a temporary directory (script.rs tests).
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[[bench]]
+name = "gate_overhead"
+harness = false
+
+[[bench]]
+name = "tier0_latency"
+harness = false
 
 [features]
 # The mock keychain for tests (#32) and the protocol log (CRD-002); see
 # callgate-secrets' and callgate-exec's `test-hooks`.
 test-hooks = ["callgate-secrets/test-hooks", "callgate-exec/test-hooks"]
+# Entry points for the G7 benchmarks (`benches/`, #119); not callgate's API.
+bench = []
 
 [lints]
 workspace = true

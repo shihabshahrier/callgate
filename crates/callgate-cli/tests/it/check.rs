@@ -2122,6 +2122,33 @@ fn exp_002_check_refuses_servers_whose_script_names_collide() {
 }
 
 #[test]
+fn jrn_001_check_accepts_only_known_durability_values() {
+    // `[journal] durability` is `process` or `fsync` (decision on #122);
+    // anything else, of any type or case, is an error naming the key.
+    for value in ["\"process\"", "\"fsync\""] {
+        assert_valid(
+            &check_text(&config_with_journal("durability", value)),
+            "callgate.toml",
+        );
+    }
+    let wrong = not_reported(
+        "durability",
+        &[
+            "\"eventually\"",
+            "\"FSYNC\"",
+            "\"Process\"",
+            "\"\"",
+            "\"fsync \"",
+            "\"full\"",
+            "1",
+            "true",
+            "[\"fsync\"]",
+        ],
+    );
+    assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn crd_002_check_env_inherit_takes_variable_names_only() {
     // `env_inherit` names more of serve's variables for a stdio server to
     // get: names only, `[A-Z_][A-Z0-9_]*`, and never a `CALLGATE_*` one

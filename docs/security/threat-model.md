@@ -97,6 +97,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 |---|---|---|
 | Tampered suspended run or resume token | Snapshots and resume tokens are authenticated (HMAC or AEAD) and bound to run and user; each is resumed at most once | APP-006, invariant I7 |
 | Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
+| Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |
 
 ### B6: team mode

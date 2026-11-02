@@ -23,6 +23,10 @@ pub mod config;
 
 pub mod serve;
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
+
 mod calls;
 mod code;
 mod passthrough;
