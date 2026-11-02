@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use callgate_proto::errors::ErrorCode;
+use callgate_proto::python::READ_OUTPUT;
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, PROTOCOL_VERSION, ProtocolError, Stats,
     Stream, WorkerMessage,
@@ -25,7 +26,8 @@ use tokio::sync::Notify;
 
 use crate::ExecError;
 use crate::executor::{
-    Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation, ViolationKind,
+    Executor, OutputRead, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation,
+    ViolationKind,
 };
 use crate::sandbox::{Sandbox, Worker};
 
@@ -476,6 +478,35 @@ impl Run<'_> {
                             format!("call {seq} after call {}", self.calls),
                         ));
                     }
+                    // callgate's own function: answered by the host, never a
+                    // tool (EXE-004).
+                    if tool == READ_OUTPUT {
+                        let Some(read) = OutputRead::from_arguments(&arguments) else {
+                            return Err(Broken::Protocol(
+                                Violation {
+                                    kind: ViolationKind::Malformed,
+                                    seq: Some(seq),
+                                    name: Some(tool),
+                                },
+                                "a `read_output` call with arguments the worker never sends"
+                                    .to_owned(),
+                            ));
+                        };
+                        self.calls += 1;
+                        let outcome =
+                            tokio::time::timeout_at(deadline, host.read_output(seq, read))
+                                .await
+                                .map_err(|_| Broken::Timeout)?;
+                        let result = HostMessage::Result {
+                            seq,
+                            outcome: wire(outcome),
+                        };
+                        tokio::time::timeout_at(kill_at, worker.channel.send(&result))
+                            .await
+                            .map_err(|_| Broken::Timeout)?
+                            .map_err(Broken::from)?;
+                        continue;
+                    }
                     let Some(name) = request.names.get(&tool) else {
                         return Err(Broken::Protocol(
                             Violation {
@@ -682,6 +713,103 @@ mod tests {
             ("repo.list_issues".into(), "repo.list-issues".into()),
             ("repo.delete_repo".into(), "repo.delete-repo".into()),
         ]
+    }
+
+    /// Stores one output, `out_a`, and answers `read_output` from it.
+    #[derive(Default)]
+    struct Reader {
+        reads: Mutex<Vec<(u64, OutputRead)>>,
+    }
+
+    impl ToolHost for Reader {
+        async fn call(
+            &self,
+            _: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            ToolOutcome::Error(ModelError::new(
+                ErrorCode::Denied,
+                format!("{tool} is denied."),
+                "Policy denies it.",
+                "Ask the user.",
+            ))
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+
+        async fn read_output(&self, seq: u64, read: OutputRead) -> ToolOutcome {
+            self.reads.lock().expect("reads").push((seq, read.clone()));
+            let text = "abcdefgh";
+            let start = usize::try_from(read.offset)
+                .unwrap_or(usize::MAX)
+                .min(text.len());
+            let end = start
+                .saturating_add(usize::try_from(read.limit).unwrap_or(usize::MAX))
+                .min(text.len());
+            ToolOutcome::Result(json!(&text[start..end]))
+        }
+    }
+
+    #[tokio::test]
+    async fn exe_004_read_output_is_answered_by_the_host() {
+        let (pool, _root) = pool(1).await;
+        let host = Reader::default();
+        let code = "import callgate\n\
+                    print(callgate.read_output('out_a', 2, limit=3))\n\
+                    print(callgate.read_output(handle='out_a'))\n\
+                    try:\n    repo.list_issues(owner='o')\n\
+                    except PermissionError:\n    print('denied')\n";
+        let request = RunRequest::new("run-r", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Done { output, stats, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "cde\nabcdefgh\ndenied\n");
+        // One sequence for reads and calls, as the worker numbers them.
+        assert_eq!(stats.calls, 3);
+        assert_eq!(
+            *host.reads.lock().expect("reads"),
+            [
+                (1, OutputRead::new("out_a", 2, 3)),
+                (2, OutputRead::new("out_a", 0, 65536)),
+            ]
+        );
+
+        // A host that stores no outputs answers `unknown_handle`.
+        let host = Host::default();
+        let code = "try:\n    callgate.read_output('out_a')\n\
+                    except RuntimeError as e:\n    print(str(e).split(':')[0])\n";
+        let request = RunRequest::new("run-u", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Done { output, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "unknown_handle\n");
+        assert!(
+            host.calls.lock().expect("calls").is_empty(),
+            "a read became a tool call"
+        );
+    }
+
+    #[test]
+    fn exe_004_a_read_request_has_exactly_its_three_arguments() {
+        let read = |value: Value| OutputRead::from_arguments(value.as_object().expect("object"));
+        assert_eq!(
+            read(json!({"handle": "out_a", "offset": 1, "limit": 2})),
+            Some(OutputRead::new("out_a", 1, 2))
+        );
+        for wrong in [
+            json!({"handle": "out_a", "offset": 1}),
+            json!({"handle": "out_a", "offset": 1, "limit": 2, "x": 3}),
+            json!({"handle": 7, "offset": 1, "limit": 2}),
+            json!({"handle": "out_a", "offset": -1, "limit": 2}),
+            json!({"handle": "out_a", "offset": 1, "limit": 2.5}),
+            json!({"handle": "h".repeat(129), "offset": 1, "limit": 2}),
+        ] {
+            assert_eq!(read(wrong.clone()), None, "{wrong}");
+        }
     }
 
     #[tokio::test]

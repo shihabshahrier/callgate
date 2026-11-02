@@ -43,6 +43,8 @@ tracing.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+# Answers checked against `execute_code`'s output schema (script.rs tests).
+jsonschema.workspace = true
 # A fake worker's frames, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }

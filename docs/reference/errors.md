@@ -103,6 +103,14 @@ The script hit one of its run's limits (EXE-003) and callgate stopped it. `detai
 limit_exceeded: The script was stopped at line 1: MemoryError: memory limit exceeded: 104899741 bytes > 67108864 bytes. It hit one of its run's limits, so callgate stopped it. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
+### unknown_handle
+
+A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (more than 64 MiB of outputs) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+
+```text
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session, and only for the session that made them. Run the script that printed it again.
+```
+
 ## Downstream servers
 
 ### server_unavailable

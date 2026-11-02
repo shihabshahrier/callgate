@@ -57,6 +57,9 @@ pub enum ErrorCode {
     /// The script hit one of its run's limits (time, memory, calls, output,
     /// recursion, message size) and was stopped.
     LimitExceeded,
+    /// A script asked `callgate.read_output` for an output this session no
+    /// longer holds: evicted, expired, from another session, or never made.
+    UnknownHandle,
     /// The tool's server could not be started or reached, or its connection
     /// closed during the call.
     ServerUnavailable,
@@ -88,6 +91,7 @@ impl ErrorCode {
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
         ErrorCode::LimitExceeded,
+        ErrorCode::UnknownHandle,
         ErrorCode::ServerUnavailable,
         ErrorCode::Timeout,
         ErrorCode::ProtocolError,
@@ -109,6 +113,7 @@ impl ErrorCode {
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",
             ErrorCode::LimitExceeded => "limit_exceeded",
+            ErrorCode::UnknownHandle => "unknown_handle",
             ErrorCode::ServerUnavailable => "server_unavailable",
             ErrorCode::Timeout => "timeout",
             ErrorCode::ProtocolError => "protocol_error",

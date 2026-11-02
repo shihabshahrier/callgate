@@ -3,6 +3,10 @@
 //! - Each server in the run's stubs is a module the script can name, or
 //!   import (also as `tools.<server>`). Its functions take keyword arguments
 //!   and become `call` messages; the worker waits for each `result`.
+//! - `callgate` is callgate's own module, in every run: its one function,
+//!   `read_output(handle, offset=0, limit=65536)`, takes positional or
+//!   keyword arguments and becomes a `call` named `callgate.read_output`,
+//!   which the host answers itself (EXE-004). A server cannot take the name.
 //! - The script has no file system, network, environment or process: every
 //!   such operation Monty hands to the host fails with `PermissionError`, and
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
@@ -18,19 +22,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::identifier;
+use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, Limits, Position, Stats, Stream,
     WorkerMessage,
 };
 use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
 use monty_types::{
-    CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY, MontyException,
-    MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy, PrintWriter,
-    PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits, ResourceTracker,
-    SleepMode, memory_limit_with_headroom,
+    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
+    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
+    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
+    ResourceTracker, SleepMode, memory_limit_with_headroom,
 };
-use serde_json::Map;
+use serde_json::{Map, Value};
 
 use crate::serve::{Fatal, recv, send};
 use crate::value::{to_json, to_monty};
@@ -51,6 +55,9 @@ const SCRIPT_NAME: &str = "main.py";
 
 /// The module that holds every server module (`import tools`).
 const TOOLS_MODULE: &str = "tools";
+
+/// `callgate.read_output`'s parameters, in order.
+const READ_OUTPUT_PARAMETERS: [&str; 3] = ["handle", "offset", "limit"];
 
 /// Runs one script before the worker confines itself, so whatever Monty
 /// sets up on first use is in place while it still may.
@@ -243,15 +250,17 @@ impl Script<'_> {
         }
     }
 
-    /// A call to a server function: one `call`, then the host's `result`.
+    /// A call to a server function, or to `callgate.read_output`: one
+    /// `call`, then the host's `result`.
     fn call(&mut self, call: FunctionCall) -> Result<Result<RunProgress, MontyException>, Fatal> {
         let name = call.function_name.clone();
-        let refusal = if !self.modules.is_function(&name) {
+        let host = name == READ_OUTPUT;
+        let refusal = if !host && !self.modules.is_function(&name) {
             Some(MontyException::new(
                 ExcType::NameError,
                 Some(format!("`{name}` is not a tool this script may call")),
             ))
-        } else if call.args.args().len() > 0 {
+        } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
                 ExcType::TypeError,
                 Some(format!(
@@ -267,25 +276,20 @@ impl Script<'_> {
                 PrintWriter::Callback(&mut self.printer),
             ));
         }
-        let mut arguments = Map::new();
-        let mut keys_are_strings = true;
-        for (key, value) in call.args.kwargs() {
-            match key.as_str().filter(|_| key.type_name() == "str") {
-                Some(key) => {
-                    arguments.insert(key.to_owned(), to_json(value));
-                }
-                None => keys_are_strings = false,
+        let arguments = if host {
+            read_output_arguments(&call.args)
+        } else {
+            keyword_arguments(&name, &call.args)
+        };
+        let arguments = match arguments {
+            Ok(arguments) => arguments,
+            Err(exception) => {
+                return Ok(call.resume(
+                    ExtFunctionResult::Error(exception),
+                    PrintWriter::Callback(&mut self.printer),
+                ));
             }
-        }
-        if !keys_are_strings {
-            return Ok(call.resume(
-                ExtFunctionResult::Error(MontyException::new(
-                    ExcType::TypeError,
-                    Some(format!("{name}() keywords must be strings")),
-                )),
-                PrintWriter::Callback(&mut self.printer),
-            ));
-        }
+        };
         self.calls += 1;
         let seq = u64::from(self.calls);
         send(&WorkerMessage::Call {
@@ -361,6 +365,87 @@ fn position(code: &str, offset: u32) -> Position {
     }
 }
 
+/// A server function's arguments, by name: keyword arguments only.
+fn keyword_arguments(name: &str, args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+    let mut arguments = Map::new();
+    for (key, value) in args.kwargs() {
+        let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+            return Err(MontyException::new(
+                ExcType::TypeError,
+                Some(format!("{name}() keywords must be strings")),
+            ));
+        };
+        arguments.insert(key.to_owned(), to_json(value));
+    }
+    Ok(arguments)
+}
+
+/// The arguments of `callgate.read_output(handle, offset=0, limit=65536)`,
+/// positional or keyword as in Python: `handle` a `str`, `offset` and
+/// `limit` whole numbers of bytes, 0 or more.
+fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyException> {
+    let type_error = |message: String| MontyException::new(ExcType::TypeError, Some(message));
+    if args.args().len() > READ_OUTPUT_PARAMETERS.len() {
+        return Err(type_error(format!(
+            "read_output() takes at most {} arguments ({} given)",
+            READ_OUTPUT_PARAMETERS.len(),
+            args.args().len()
+        )));
+    }
+    let mut given = [None, None, None];
+    for (slot, value) in given.iter_mut().zip(args.args()) {
+        *slot = Some(value);
+    }
+    for (key, value) in args.kwargs() {
+        let Some(key) = key.as_str().filter(|_| key.type_name() == "str") else {
+            return Err(type_error("read_output() keywords must be strings".into()));
+        };
+        let Some(index) = READ_OUTPUT_PARAMETERS.iter().position(|p| *p == key) else {
+            return Err(type_error(format!(
+                "read_output() got an unexpected keyword argument '{key}'"
+            )));
+        };
+        if given[index].replace(value).is_some() {
+            return Err(type_error(format!(
+                "read_output() got multiple values for argument '{key}'"
+            )));
+        }
+    }
+    let [handle, offset, limit] = given;
+    let handle = match handle {
+        Some(handle) if handle.type_name() == "str" => handle.as_str().unwrap_or("").to_owned(),
+        Some(_) => return Err(type_error("read_output() handle must be a str".into())),
+        None => {
+            return Err(type_error(
+                "read_output() missing required argument: 'handle'".into(),
+            ));
+        }
+    };
+    let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
+        None => Ok(default),
+        Some(value) if value.type_name() == "int" => value
+            .as_int()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| {
+                MontyException::new(
+                    ExcType::ValueError,
+                    Some(format!(
+                        "read_output() {name} must be from 0 to {}",
+                        i64::MAX
+                    )),
+                )
+            }),
+        Some(_) => Err(type_error(format!("read_output() {name} must be an int"))),
+    };
+    let offset = bytes("offset", offset, 0)?;
+    let limit = bytes("limit", limit, READ_OUTPUT_LIMIT)?;
+    let mut arguments = Map::new();
+    arguments.insert("handle".into(), Value::String(handle));
+    arguments.insert("offset".into(), Value::from(offset));
+    arguments.insert("limit".into(), Value::from(limit));
+    Ok(arguments)
+}
+
 // --- server modules -------------------------------------------------------------------
 
 /// The server modules a run's stubs declare: for each module name (the
@@ -395,6 +480,9 @@ impl Modules {
                 }
             }
         }
+        // The name is callgate's own module (`callgate check` refuses such a
+        // server); no stub takes it.
+        modules.remove(HOST_MODULE);
         Modules { modules }
     }
 
@@ -407,8 +495,19 @@ impl Modules {
         })
     }
 
-    /// The module `name` as an interpreter object.
+    /// The module `name` as an interpreter object: a server module, or
+    /// `callgate`.
     fn module(&self, name: &str) -> Option<MontyObject> {
+        if name == HOST_MODULE {
+            return Some(MontyObject::module(
+                HOST_MODULE,
+                module_id(HOST_MODULE_INDEX),
+                [(
+                    MontyObject::string("read_output".to_owned()),
+                    MontyObject::function(READ_OUTPUT.to_owned(), None),
+                )],
+            ));
+        }
         let (index, (_, functions)) = self
             .modules
             .iter()
@@ -473,6 +572,9 @@ impl Modules {
         }
     }
 }
+
+/// The `callgate` module's index for [`module_id`], past any server's.
+const HOST_MODULE_INDEX: usize = 0xffff_ffff;
 
 /// A module's interpreter identity: fixed per run, so runs replay.
 fn module_id(index: usize) -> MontyUuid {
@@ -609,6 +711,129 @@ def get_customer(*, id: str) -> Any: ...
         assert!(!modules.is_function("repo.get_customer"));
         assert!(!modules.is_function("os.system"));
         assert_eq!(Modules::parse(""), Modules::default());
+    }
+
+    #[test]
+    fn exe_004_callgate_is_the_host_module_and_no_server() {
+        let stubs =
+            format!("{STUBS}# server: callgate · 1 tool\n\ndef fake(*, x: str) -> Any: ...\n");
+        let modules = Modules::parse(&stubs);
+        assert!(
+            !modules.modules.contains_key(HOST_MODULE),
+            "a stub took `callgate`"
+        );
+        assert!(!modules.is_function("callgate.fake"));
+        let host = modules.module(HOST_MODULE).expect("the host module");
+        assert_eq!(host.type_name(), "module");
+        let tools = to_json(modules.tools().as_ref()).to_string();
+        assert!(
+            !tools.contains("read_output"),
+            "`tools` holds the host module: {tools}"
+        );
+    }
+
+    fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
+        let mut args = CallArgs::new();
+        for value in positional {
+            args.push_arg(value);
+        }
+        for (name, value) in keywords {
+            args.push_kwarg(name, value);
+        }
+        args
+    }
+
+    #[test]
+    fn exe_004_read_output_takes_positional_or_keyword_arguments() {
+        let handle = || MontyObject::string("out_x".to_owned());
+        let read = |positional, keywords| read_output_arguments(&args(positional, keywords));
+        let expect = |offset: u64, limit: u64| {
+            Value::Object(
+                [
+                    ("handle".to_owned(), Value::from("out_x")),
+                    ("offset".to_owned(), Value::from(offset)),
+                    ("limit".to_owned(), Value::from(limit)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+        let ok = |result: Result<Map<String, Value>, MontyException>| {
+            Value::Object(result.unwrap_or_else(|e| panic!("refused: {}", e.summary())))
+        };
+        assert_eq!(ok(read(vec![handle()], vec![])), expect(0, 65536));
+        assert_eq!(
+            ok(read(
+                vec![handle(), MontyObject::int(7)],
+                vec![("limit", MontyObject::int(9))]
+            )),
+            expect(7, 9)
+        );
+        assert_eq!(
+            ok(read(
+                vec![],
+                vec![("limit", MontyObject::int(0)), ("handle", handle())]
+            )),
+            expect(0, 0)
+        );
+        let refused = |positional, keywords, exc: ExcType, says: &str| {
+            let error = read(positional, keywords).expect_err("accepted");
+            assert_eq!(error.exc_type(), exc, "{}", error.summary());
+            assert!(error.summary().contains(says), "{}", error.summary());
+        };
+        refused(
+            vec![],
+            vec![],
+            ExcType::TypeError,
+            "missing required argument: 'handle'",
+        );
+        refused(
+            vec![MontyObject::int(1)],
+            vec![],
+            ExcType::TypeError,
+            "handle must be a str",
+        );
+        refused(
+            vec![handle()],
+            vec![("handle", handle())],
+            ExcType::TypeError,
+            "multiple values for argument 'handle'",
+        );
+        refused(
+            vec![handle()],
+            vec![("size", MontyObject::int(1))],
+            ExcType::TypeError,
+            "'size'",
+        );
+        refused(
+            vec![
+                handle(),
+                MontyObject::int(1),
+                MontyObject::int(2),
+                MontyObject::int(3),
+            ],
+            vec![],
+            ExcType::TypeError,
+            "at most 3 arguments (4 given)",
+        );
+        refused(
+            vec![handle(), MontyObject::int(-1)],
+            vec![],
+            ExcType::ValueError,
+            "offset",
+        );
+        refused(
+            vec![handle()],
+            vec![("limit", MontyObject::float(1.5))],
+            ExcType::TypeError,
+            "limit must be an int",
+        );
+        refused(
+            vec![handle()],
+            vec![("offset", MontyObject::bool(true))],
+            ExcType::TypeError,
+            "offset must be an int",
+        );
     }
 
     #[test]

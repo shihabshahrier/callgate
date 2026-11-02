@@ -15,14 +15,21 @@
 //! - What the model gets is what the script printed, its final value, the
 //!   run id and each call's status; a failed script also gets what it
 //!   printed before it failed (DX-002 `script_error` or `limit_exceeded`).
+//! - Output past [`OUTPUT_BYTES`] is cut on a character boundary, and the
+//!   whole of it kept under a handle that a later script of the session
+//!   reads with `callgate.read_output` (EXE-004, [`Outputs`]). A read is no
+//!   tool call: it is not gated, and the journal records it as a
+//!   `read_output` entry that names the output's run.
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use callgate_catalog::{Normalized, normalize};
-use callgate_exec::{Executor, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool};
-use callgate_journal::{RunEnd, SecretValues as _};
+use callgate_exec::{
+    Executor, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome, WorkerPool,
+};
+use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -31,6 +38,10 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
 use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
+use crate::outputs::{Outputs, Scope, floor_boundary};
+
+/// Most bytes of output the model is shown: the default `output_kb`, 64 KB.
+const OUTPUT_BYTES: usize = 64 * 1024;
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -40,6 +51,7 @@ pub(crate) struct Scripts {
     worker: PathBuf,
     size: usize,
     pool: tokio::sync::Mutex<Option<WorkerPool>>,
+    outputs: Outputs,
 }
 
 impl fmt::Debug for Scripts {
@@ -59,6 +71,7 @@ impl Scripts {
             worker,
             size: size.max(1),
             pool: tokio::sync::Mutex::new(None),
+            outputs: Outputs::default(),
         }
     }
 
@@ -101,20 +114,26 @@ impl Scripts {
         let run_id = calls.start_script(conversation, from).await;
         let (stubs, names) = calls.script_tools().await;
         let request = RunRequest::new(&run_id, Language::Python, code).tools(stubs, names);
+        let scope = Scope::of(from);
         let host = Host {
             calls,
             run_id: &run_id,
             summary: Mutex::new(Vec::new()),
+            outputs: &self.outputs,
+            scope: &scope,
         };
+        // The whole output, redacted, under a handle (EXE-004).
+        let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
         let outcome = pool.run(request, &host).await;
         let summary = host
             .summary
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (answer, end) = match outcome {
-            Ok(RunOutcome::Done { output, value, .. }) => {
-                (done(&run_id, output, &value, &summary), RunEnd::Done)
-            }
+            Ok(RunOutcome::Done { output, value, .. }) => (
+                done(&run_id, output, &value, &summary, calls.secrets(), keep),
+                RunEnd::Done,
+            ),
             Ok(RunOutcome::Failed {
                 violation: Some(violation),
                 stats,
@@ -150,7 +169,14 @@ impl Scripts {
                 partial_output,
                 ..
             }) => (
-                failed(&run_id, kind, &message, line, &partial_output, &summary),
+                failed(
+                    &run_id,
+                    kind,
+                    &message,
+                    line,
+                    show(calls.secrets().text(&partial_output), keep),
+                    &summary,
+                ),
                 RunEnd::Failed,
             ),
             Ok(other) => {
@@ -195,11 +221,14 @@ impl Summary {
     }
 }
 
-/// The script's side of the host: its tool calls, as calls of its run.
+/// The script's side of the host: its tool calls, as calls of its run, and
+/// its reads of the session's stored outputs.
 struct Host<'a> {
     calls: &'a Calls,
     run_id: &'a str,
     summary: Mutex<Vec<Summary>>,
+    outputs: &'a Outputs,
+    scope: &'a Scope,
 }
 
 impl Host<'_> {
@@ -313,6 +342,108 @@ impl ToolHost for Host<'_> {
     fn output(&self, _stream: Stream, _chunk: &str) {
         // What the script printed comes with its end (`done` or `failed`).
     }
+
+    async fn read_output(&self, seq: u64, read: OutputRead) -> ToolOutcome {
+        match self
+            .outputs
+            .read(self.scope, &read.handle, read.offset, read.limit)
+        {
+            Some(page) => {
+                let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
+                let record = ReadRecord::read(
+                    self.run_id,
+                    seq,
+                    &read.handle,
+                    &page.run_id,
+                    page.offset,
+                    bytes,
+                );
+                self.calls.read_output(record).await;
+                ToolOutcome::Result(Value::String(page.text))
+            }
+            None => {
+                let record = ReadRecord::unknown(self.run_id, seq, &read.handle);
+                self.calls.read_output(record).await;
+                ToolOutcome::Error(ModelError::new(
+                    ErrorCode::UnknownHandle,
+                    "This output is no longer available.",
+                    "Outputs are kept for 30 minutes after their last read, up to 64 MiB a \
+                     session, and only for the session that made them.",
+                    "Run the script that printed it again.",
+                ))
+            }
+        }
+    }
+}
+
+/// What the model is shown of a run's output: all of it, or, past
+/// [`OUTPUT_BYTES`], its start, with the whole kept under a handle.
+struct Shown {
+    text: String,
+    /// `false`, or the handle, the whole output's size and the size shown.
+    truncated: Value,
+    /// The line after the text when it was cut.
+    notice: Option<String>,
+}
+
+impl Shown {
+    /// The text, then the notice on a line of its own.
+    fn with_notice(&self) -> String {
+        match &self.notice {
+            None => self.text.clone(),
+            Some(notice) if self.text.is_empty() || self.text.ends_with('\n') => {
+                format!("{}{notice}\n", self.text)
+            }
+            Some(notice) => format!("{}\n{notice}\n", self.text),
+        }
+    }
+}
+
+/// `output` as the model is shown it. Past [`OUTPUT_BYTES`] it is cut at a
+/// character boundary, and `keep` stores the whole of it and returns its
+/// handle (`None`: it could not be kept).
+fn show(output: String, keep: impl FnOnce(String) -> Option<String>) -> Shown {
+    if output.len() <= OUTPUT_BYTES {
+        return Shown {
+            text: output,
+            truncated: json!(false),
+            notice: None,
+        };
+    }
+    let cut = floor_boundary(&output, OUTPUT_BYTES);
+    let total = output.len();
+    let text = output[..cut].to_owned();
+    let handle = keep(output);
+    let shown = format!("{} of {} shown", size(OUTPUT_BYTES), size(total));
+    let notice = match &handle {
+        Some(handle) => format!(
+            "[output truncated: {shown}. Read more in a script with \
+             callgate.read_output(\"{handle}\", offset={cut})]"
+        ),
+        None => format!("[output truncated: {shown}. The rest could not be kept.]"),
+    };
+    Shown {
+        text,
+        truncated: json!({"handle": handle, "total_bytes": total, "returned_bytes": cut}),
+        notice: Some(notice),
+    }
+}
+
+/// `bytes` for people: whole kilobytes as `64 KB`, else one decimal, in KB
+/// under a megabyte and MB from there (1 KB is 1,024 bytes, as `output_kb`).
+fn size(bytes: usize) -> String {
+    const KB: usize = 1024;
+    #[allow(clippy::cast_precision_loss)]
+    let float = bytes as f64;
+    if bytes < KB * KB {
+        if bytes.is_multiple_of(KB) {
+            format!("{} KB", bytes / KB)
+        } else {
+            format!("{:.1} KB", float / KB as f64)
+        }
+    } else {
+        format!("{:.1} MB", float / (KB * KB) as f64)
+    }
 }
 
 /// The calls' lines and the run id, after the output.
@@ -331,8 +462,15 @@ fn trailer(run_id: &str, summary: &[Summary]) -> String {
 
 /// The answer to a script that finished: what it printed, then its final
 /// value on a line of its own (a string as it is, anything else as JSON;
-/// `None` adds nothing).
-fn done(run_id: &str, mut output: String, value: &Value, summary: &[Summary]) -> CallToolResult {
+/// `None` adds nothing), redacted and shown as [`show`] cuts it.
+fn done(
+    run_id: &str,
+    mut output: String,
+    value: &Value,
+    summary: &[Summary],
+    secrets: &crate::redaction::LoadedSecrets,
+    keep: impl FnOnce(String) -> Option<String>,
+) -> CallToolResult {
     let shown = match value {
         Value::Null => None,
         Value::String(text) => Some(text.clone()),
@@ -345,33 +483,34 @@ fn done(run_id: &str, mut output: String, value: &Value, summary: &[Summary]) ->
         output.push_str(&shown);
         output.push('\n');
     }
+    let shown = show(secrets.text(&output), keep);
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
-    let text = if output.is_empty() {
+    let text = if shown.text.is_empty() {
         format!(
             "The script printed nothing.\n\n{}",
             trailer(run_id, summary)
         )
     } else {
-        format!("{output}\n{}", trailer(run_id, summary))
+        format!("{}\n{}", shown.with_notice(), trailer(run_id, summary))
     };
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(json!({
-        "output": output,
+        "output": shown.text,
         "run_id": run_id,
         "calls": calls,
-        "truncated": false,
+        "truncated": shown.truncated,
     }));
     result
 }
 
 /// The answer to a script that failed: a DX-002 error, then what it printed
-/// before it failed.
+/// before it failed, as [`show`] cut it.
 fn failed(
     run_id: &str,
     kind: FailureKind,
     message: &str,
     line: Option<u32>,
-    partial_output: &str,
+    partial_output: Shown,
     summary: &[Summary],
 ) -> CallToolResult {
     let place = line.map_or_else(String::new, |line| format!(" at line {line}"));
@@ -408,13 +547,20 @@ fn failed(
         FailureKind::Internal => return internal(run_id, summary, false),
     };
     let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
-    let error = ModelError::new(code, what, reason, next)
-        .details(json!({"run_id": run_id, "line": line, "calls": calls}));
+    let error = ModelError::new(code, what, reason, next).details(json!({
+        "run_id": run_id,
+        "line": line,
+        "calls": calls,
+        "truncated": partial_output.truncated,
+    }));
     let mut result = error_result(&error);
-    let printed = if partial_output.is_empty() {
+    let printed = if partial_output.text.is_empty() {
         "It printed nothing before it failed.".to_owned()
     } else {
-        format!("What it printed before it failed:\n{partial_output}")
+        format!(
+            "What it printed before it failed:\n{}",
+            partial_output.with_notice()
+        )
     };
     result.content.push(ContentBlock::text(format!(
         "{printed}\n\n{}",
@@ -643,9 +789,141 @@ mod tests {
             .collect()
     }
 
+    fn none() -> crate::redaction::LoadedSecrets {
+        crate::redaction::LoadedSecrets::default()
+    }
+
+    /// A `keep` for outputs that are never cut.
+    fn never(_: String) -> Option<String> {
+        panic!("a short output was kept")
+    }
+
+    #[tokio::test]
+    async fn exe_004_a_long_output_is_cut_and_kept_redacted() {
+        use callgate_secrets::{EnvStore, SecretName, SecretStore as _};
+
+        let loaded = std::sync::Arc::new(crate::redaction::LoadedSecrets::default());
+        let store = crate::redaction::Recording::new(
+            std::sync::Arc::new(EnvStore::from_vars([(
+                "CALLGATE_SECRET_SVC_TOKEN".to_owned(),
+                "tok-CANARY-7".to_owned(),
+            )])),
+            loaded.clone(),
+        );
+        store
+            .get(&SecretName::parse("svc-token").expect("name"), None)
+            .await
+            .expect("the secret");
+        let printed = format!("x{}\ntok-CANARY-7\n", "é".repeat(40_000));
+        let kept = Mutex::new(None);
+        let answer = done("run_1", printed, &Value::Null, &[], &loaded, |whole| {
+            *kept.lock().expect("kept") = Some(whole);
+            Some("out_TEST".to_owned())
+        });
+        let whole = kept
+            .into_inner()
+            .expect("kept")
+            .expect("the output was kept");
+        assert!(whole.ends_with("[REDACTED:svc-token]\n"), "kept unredacted");
+        let structured = answer.structured_content.clone().expect("structured");
+        // Byte 65,536 falls inside a character: the cut moves down to 65,535.
+        assert_eq!(
+            structured["truncated"],
+            json!({"handle": "out_TEST", "total_bytes": whole.len(), "returned_bytes": 65_535})
+        );
+        let output = structured["output"].as_str().expect("output");
+        assert_eq!(output, &whole[..65_535]);
+        let text = texts(&answer).join("\n");
+        let notice = format!(
+            "\n[output truncated: 64 KB of {:.1} KB shown. Read more in a script with \
+             callgate.read_output(\"out_TEST\", offset=65535)]\n",
+            whole.len() as f64 / 1024.0
+        );
+        assert!(text.contains(&notice), "{text}");
+
+        // Not kept: said so, with no handle.
+        let answer = done(
+            "run_2",
+            "y".repeat(70_000),
+            &Value::Null,
+            &[],
+            &none(),
+            |_| None,
+        );
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["truncated"]["handle"], Value::Null);
+        assert!(
+            texts(&answer)[0].contains(
+                "[output truncated: 64 KB of 68.4 KB shown. The rest could not be kept.]"
+            ),
+            "{:?}",
+            texts(&answer)
+        );
+
+        // A failed script's partial output is cut the same way.
+        let answer = failed(
+            "run_3",
+            FailureKind::Runtime,
+            "ValueError: no",
+            Some(3),
+            show("z".repeat(70_000), |_| Some("out_PART".to_owned())),
+            &[],
+        );
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["details"]["truncated"]["handle"], "out_PART");
+        assert_eq!(structured["details"]["truncated"]["returned_bytes"], 65_536);
+        assert!(texts(&answer)[1].contains("callgate.read_output(\"out_PART\", offset=65536)"));
+    }
+
+    #[test]
+    fn exe_004_answers_match_the_declared_output_schema() {
+        let tool = crate::code::meta_tools()
+            .into_iter()
+            .find(|tool| tool.name == "execute_code")
+            .expect("execute_code");
+        let schema = Value::Object(tool.output_schema.as_deref().cloned().expect("schema"));
+        let validator = jsonschema::validator_for(&schema).expect("a valid schema");
+        let long = || "y".repeat(70_000);
+        for answer in [
+            done(
+                "run_1",
+                "short\n".into(),
+                &json!(1),
+                &summary(),
+                &none(),
+                never,
+            ),
+            done("run_2", long(), &Value::Null, &[], &none(), |_| {
+                Some("out_TEST".to_owned())
+            }),
+            done("run_3", long(), &Value::Null, &[], &none(), |_| None),
+        ] {
+            let structured = answer.structured_content.expect("structured");
+            let errors: Vec<String> = validator
+                .iter_errors(&structured)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{structured}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn exe_004_sizes_read_in_kb_and_mb() {
+        assert_eq!(size(64 * 1024), "64 KB");
+        assert_eq!(size(200_002), "195.3 KB");
+        assert_eq!(size(5_000_000), "4.8 MB");
+    }
+
     #[test]
     fn exe_002_a_finished_script_returns_its_output_value_and_calls() {
-        let answer = done("run_1", "hello\n".into(), &json!("done"), &summary());
+        let answer = done(
+            "run_1",
+            "hello\n".into(),
+            &json!("done"),
+            &summary(),
+            &none(),
+            never,
+        );
         let structured = answer.structured_content.clone().expect("structured");
         assert_eq!(structured["output"], "hello\ndone\n");
         assert_eq!(structured["run_id"], "run_1");
@@ -667,12 +945,12 @@ mod tests {
         );
 
         // Not a string: JSON on its own line; None: nothing; no output.
-        let answer = done("run_2", "n".into(), &json!({"a": [1]}), &[]);
+        let answer = done("run_2", "n".into(), &json!({"a": [1]}), &[], &none(), never);
         assert_eq!(
             answer.structured_content.expect("s")["output"],
             "n\n{\"a\":[1]}\n"
         );
-        let answer = done("run_3", String::new(), &Value::Null, &[]);
+        let answer = done("run_3", String::new(), &Value::Null, &[], &none(), never);
         assert_eq!(answer.structured_content.clone().expect("s")["output"], "");
         assert!(texts(&answer)[0].starts_with("The script printed nothing."));
     }
@@ -684,7 +962,7 @@ mod tests {
             FailureKind::Runtime,
             "ZeroDivisionError: division by zero",
             Some(2),
-            "partial\n",
+            show("partial\n".into(), never),
             &summary()[..1],
         );
         assert_eq!(answer.is_error, Some(true));
@@ -705,7 +983,7 @@ mod tests {
             FailureKind::Runtime,
             "PermissionError: `open` is not available. Call tools instead.",
             Some(1),
-            "",
+            show(String::new(), never),
             &[],
         );
         let denied = texts(&denied).join("\n");
@@ -717,7 +995,7 @@ mod tests {
             FailureKind::Limit,
             "the script ran longer than 500 ms",
             None,
-            "",
+            show(String::new(), never),
             &[],
         );
         assert_eq!(
@@ -731,7 +1009,7 @@ mod tests {
             FailureKind::Internal,
             "worker stopped: /home/x",
             None,
-            "",
+            show(String::new(), never),
             &[],
         );
         let shown = serde_json::to_string(&internal).expect("json");
