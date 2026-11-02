@@ -655,6 +655,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "toml",
  "zeroize",
 ]
 

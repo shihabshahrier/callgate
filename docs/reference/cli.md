@@ -31,6 +31,31 @@ With `--json`:
 - `file` in a problem is the included file it is in, or the main file.
 - `line` and `column` are `null` for a problem about the whole file, for example a file that cannot be read.
 
+## `callgate init [--dry-run] [--client <CLIENT>] [--secrets <STORE>] [--config <FILE>] [--undo]`
+
+Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, `./.mcp.json`) and Cursor (`~/.cursor/mcp.json`, `./.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate (CON-002).
+
+- **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed.
+- **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired.
+- **`--undo`** puts the original servers back from the backups and leaves the rest of each file as it is now, then deletes the backups. If the servers in a file changed since `init`, it changes nothing and names the backup. `callgate.toml` stays.
+- **`--dry-run`** prints the servers, secrets and files, and changes nothing.
+
+With `--json`:
+
+```json
+{"dry_run": false, "config": "/work/callgate.toml",
+ "servers": [{"name": "notes", "original": "notes", "client": "claude-code", "scope": "user scope", "file": "/home/u/.claude.json", "transport": "stdio", "secrets": [{"setting": "TOKEN", "secret": "notes-token"}], "literal": []}],
+ "secrets": {"store": "keychain", "names": ["notes-token"], "stored": true},
+ "files": [{"file": "/home/u/.claude.json", "backup": "/home/u/.claude.json.callgate-20261102T054132Z.bak"}]}
+{"undo": true, "restored": [{"file": "/home/u/.claude.json", "backup": "/home/u/.claude.json.callgate-20261102T054132Z.bak"}]}
+```
+
+- With `--dry-run`, each `files` entry has `"backup": null`.
+- `warnings` (a list of strings) appears when there are warnings, such as a legacy-SSE server. Warnings are also printed on stderr.
+- On failure the document has `"error": {"message": "..."}` next to whatever was known by then.
+
+Exit status: `0` imported (or nothing changed with `--dry-run`, or restored with `--undo`); `1` nothing to import, the config exists, a secret is missing from the `env` or `file` store, a file could not be changed, or `--undo` found the servers changed; `2` usage error.
+
 ## `callgate serve [--stdio | --http <ADDR>]`
 
 Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp-surface)). The config is found in the discovery order above, and `serve` refuses to start if `callgate check` would refuse it.
