@@ -692,12 +692,12 @@ mod tests {
         assert_eq!(structured["code"], "script_error");
         assert_eq!(structured["details"]["line"], 2);
         assert_eq!(structured["details"]["run_id"], "run_1");
-        let texts = texts(&answer);
-        assert_eq!(texts.len(), 2);
-        assert!(texts[0].starts_with(
+        let blocks = texts(&answer);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].starts_with(
             "script_error: The script failed at line 2: ZeroDivisionError: division by zero."
         ));
-        assert!(texts[1].starts_with("What it printed before it failed:\npartial\n"));
+        assert!(blocks[1].starts_with("What it printed before it failed:\npartial\n"));
 
         // A message that ends a sentence gets no second stop.
         let denied = failed(
