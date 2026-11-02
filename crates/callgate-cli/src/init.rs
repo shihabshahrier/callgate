@@ -728,6 +728,8 @@ fn secret_names(secrets: &[&Setting]) -> String {
         .join(", ")
 }
 
+/// Per file and scope, each server with its transport, and which of its
+/// values became secrets and which stayed literal, by name only (#17).
 fn print_plan(files: &[ClientFile], servers: &[Server]) {
     for (index, file) in files.iter().enumerate() {
         for (_, scope) in &file.places {
@@ -740,19 +742,45 @@ fn print_plan(files: &[ClientFile], servers: &[Server]) {
                 .iter()
                 .filter(|s| s.file == index && s.scope == *scope)
             {
-                let (transport, secrets) = match &server.transport {
-                    Transport::Stdio { env, .. } => {
-                        ("stdio", env.iter().map(|(_, s)| s).collect::<Vec<_>>())
-                    }
-                    Transport::Http { auth, .. } => ("http", auth.iter().collect()),
+                let (transport, settings): (&str, Vec<(&str, &Setting)>) = match &server.transport {
+                    Transport::Stdio { env, .. } => (
+                        "stdio",
+                        env.iter()
+                            .map(|(key, setting)| (key.as_str(), setting))
+                            .collect(),
+                    ),
+                    Transport::Http { auth, .. } => (
+                        "http",
+                        auth.iter()
+                            .map(|setting| ("Authorization", setting))
+                            .collect(),
+                    ),
                 };
                 let mut line = format!("  {} ({transport})", server.name);
                 if server.name != server.original {
                     let _ = write!(line, ", from `{}`", server.original);
                 }
-                let names = secret_names(&secrets);
-                if !names.is_empty() {
-                    let _ = write!(line, ", secrets: {names}");
+                let secrets: Vec<String> = settings
+                    .iter()
+                    .filter_map(|(key, setting)| match setting {
+                        Setting::Secret { name, .. } => Some(format!("{key} as {name}")),
+                        Setting::Literal(_) => None,
+                    })
+                    .collect();
+                let literals: Vec<&str> = settings
+                    .iter()
+                    .filter(|(_, setting)| matches!(setting, Setting::Literal(_)))
+                    .map(|(key, _)| *key)
+                    .collect();
+                if !secrets.is_empty() {
+                    let _ = write!(line, "; secrets: {}", secrets.join(", "));
+                }
+                if !literals.is_empty() {
+                    let _ = write!(
+                        line,
+                        "; kept literal (under {MIN_SECRET_CHARS} characters, not credentials): {}",
+                        literals.join(", ")
+                    );
                 }
                 println!("{line}");
             }
