@@ -1,0 +1,463 @@
+//! One downstream server's connection (CON-003): started on first use,
+//! replaced once it has closed, held back when a stdio server crashes in a
+//! loop, and checked for health.
+
+use std::ffi::OsString;
+use std::time::{Duration, Instant};
+
+use rmcp::model::{
+    ClientCapabilities, ClientConfig, ClientRequest, Implementation, PingRequest, ProtocolVersion,
+    RequestMetaObject,
+};
+use rmcp::service::{
+    ClientCacheConfig, ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, RunningService,
+    ServiceError,
+};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
+
+use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
+
+use crate::error::{DispatchError, bounded, init_error, unavailable};
+use crate::server::{ServerConfig, Transport};
+
+/// The environment variables a stdio server inherits from callgate, when
+/// they are set. Everything else is withheld, so one server never sees
+/// another's credentials or callgate's own; a server gets more only through
+/// [`ServerConfig::env`]. The lists are the MCP SDKs' defaults.
+pub const INHERITED_ENV: &[&str] = if cfg!(windows) {
+    &[
+        "APPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LOCALAPPDATA",
+        "PATH",
+        "PROCESSOR_ARCHITECTURE",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "USERNAME",
+        "USERPROFILE",
+        "PROGRAMFILES",
+    ]
+} else {
+    &["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+};
+
+/// A stdio process that ends this soon after it started (or fails to start)
+/// counts toward a crash loop.
+const QUICK_EXIT: Duration = Duration::from_secs(10);
+/// Quick exits in a row that make a crash loop.
+const CRASH_LOOP_EXITS: u32 = 3;
+/// How long a crash loop holds starts back at first; it doubles with each
+/// further quick exit, up to [`MAX_BACKOFF`].
+const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// A running MCP client for one server.
+type Client = RunningService<RoleClient, ClientConfig>;
+
+/// A server's health, as [`Dispatcher::health`](crate::Dispatcher::health)
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    /// Nothing has needed the server yet, so it has not been started.
+    NotStarted,
+    /// The server answered a health check.
+    Healthy,
+    /// The server did not answer a health check in time, or is not running.
+    /// The next request starts it again.
+    Unhealthy {
+        /// Why, for `callgate doctor` and logs.
+        reason: String,
+    },
+}
+
+/// One server, with its limits and its connection.
+pub(crate) struct Server {
+    config: ServerConfig,
+    /// One permit per request in flight ([`ServerConfig::concurrency`]).
+    slots: Semaphore,
+    state: Mutex<State>,
+}
+
+struct State {
+    connection: Option<Connection>,
+    /// Whether the server was ever started ([`Health::NotStarted`]).
+    started: bool,
+    /// Why the server last stopped, for health reports.
+    stopped_because: Option<String>,
+    /// stdio processes in a row that ended within [`QUICK_EXIT`] of starting,
+    /// or failed to start.
+    quick_exits: u32,
+    /// The hold-back the next crash-loop exit sets.
+    backoff: Duration,
+    /// Starts are refused until then.
+    held_until: Option<Instant>,
+    /// Numbers connections, so a health check replaces only the one it checked.
+    generation: u64,
+}
+
+struct Connection {
+    client: Client,
+    started_at: Instant,
+    generation: u64,
+}
+
+/// What one request holds: a handle to the server, and a concurrency slot.
+pub(crate) struct Lease<'s> {
+    pub(crate) peer: Peer<RoleClient>,
+    _slot: SemaphorePermit<'s>,
+}
+
+impl Server {
+    pub(crate) fn new(config: ServerConfig) -> Self {
+        Self {
+            slots: Semaphore::new(config.concurrency),
+            config,
+            state: Mutex::new(State {
+                connection: None,
+                started: false,
+                stopped_because: None,
+                quick_exits: 0,
+                backoff: FIRST_BACKOFF,
+                held_until: None,
+                generation: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.config.timeout
+    }
+
+    pub(crate) fn is_stdio(&self) -> bool {
+        matches!(self.config.transport, Transport::Stdio { .. })
+    }
+
+    /// Waits for a concurrency slot, then for the server to be running.
+    pub(crate) async fn lease(
+        &self,
+        secrets: Option<&dyn SecretStore>,
+    ) -> Result<Lease<'_>, DispatchError> {
+        let slot = self
+            .slots
+            .acquire()
+            .await
+            .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
+        let peer = self.peer(secrets).await?;
+        Ok(Lease { peer, _slot: slot })
+    }
+
+    /// A handle for requests, starting the server first if it is not running.
+    async fn peer(
+        &self,
+        secrets: Option<&dyn SecretStore>,
+    ) -> Result<Peer<RoleClient>, DispatchError> {
+        let mut state = self.state.lock().await;
+        if let Some(connection) = &state.connection
+            && !is_closed(&connection.client)
+        {
+            return Ok(connection.client.peer().clone());
+        }
+        if let Some(closed) = state.connection.take() {
+            let lived = closed.started_at.elapsed();
+            state.ended(self.is_stdio(), lived);
+            state.stopped_because = Some("the connection closed".into());
+            // Its transport is gone; cancelling reaps a stdio child.
+            tokio::spawn(closed.client.cancel());
+        }
+        state.may_start(self.name())?;
+
+        state.started = true;
+        let started_at = Instant::now();
+        // The timeout bounds the start too: a server that never answers its
+        // handshake must not hold this caller, or the callers queued behind
+        // it on the state lock, for longer.
+        let limit = self.config.timeout;
+        let started = match tokio::time::timeout(limit, connect(&self.config, secrets)).await {
+            Ok(started) => started,
+            Err(_) => Err(DispatchError::new(
+                "timeout",
+                Some(self.name()),
+                format!("it did not finish starting within {} ms", limit.as_millis()),
+            )),
+        };
+        match started {
+            Ok(client) => {
+                let peer = client.peer().clone();
+                state.generation += 1;
+                state.connection = Some(Connection {
+                    client,
+                    started_at,
+                    generation: state.generation,
+                });
+                state.stopped_because = None;
+                Ok(peer)
+            }
+            Err(error) => {
+                state.ended(self.is_stdio(), Duration::ZERO);
+                state.stopped_because = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether the server has a connection now.
+    pub(crate) async fn is_running(&self) -> bool {
+        self.state.lock().await.connection.is_some()
+    }
+
+    /// One health check. A server that does not answer in time has its
+    /// connection closed (a stdio process is stopped), so the next request
+    /// starts it again. A server that was never started is not started.
+    pub(crate) async fn health(&self) -> Health {
+        let (peer, generation) = {
+            let state = self.state.lock().await;
+            match &state.connection {
+                None if !state.started => return Health::NotStarted,
+                None => {
+                    return Health::Unhealthy {
+                        reason: state
+                            .stopped_because
+                            .clone()
+                            .unwrap_or_else(|| "it is not running".into()),
+                    };
+                }
+                Some(connection) if is_closed(&connection.client) => {
+                    return Health::Unhealthy {
+                        reason: "the connection closed".into(),
+                    };
+                }
+                Some(connection) => (connection.client.peer().clone(), connection.generation),
+            }
+        };
+        let reason = match tokio::time::timeout(self.config.timeout, probe(&peer)).await {
+            Ok(Ok(())) => return Health::Healthy,
+            // A JSON-RPC error is an answer: the server reads and replies.
+            Ok(Err(ServiceError::McpError(_))) => return Health::Healthy,
+            Ok(Err(error)) => format!("the health check failed: {}", bounded(&error.to_string())),
+            Err(_) => format!(
+                "no answer to a health check within {} ms",
+                self.config.timeout.as_millis()
+            ),
+        };
+        self.stop_if(generation, &reason).await;
+        Health::Unhealthy { reason }
+    }
+
+    /// Closes connection `generation`, if it is still the current one.
+    async fn stop_if(&self, generation: u64, reason: &str) {
+        let mut state = self.state.lock().await;
+        if state
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.generation == generation)
+            && let Some(connection) = state.connection.take()
+        {
+            tokio::spawn(connection.client.cancel());
+            state.stopped_because = Some(reason.to_owned());
+        }
+    }
+
+    /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown).
+    pub(crate) async fn take_for_shutdown(&self) -> Option<Client> {
+        let mut state = self.state.lock().await;
+        let connection = state.connection.take()?;
+        state.stopped_because = Some("callgate shut it down".into());
+        Some(connection.client)
+    }
+}
+
+impl State {
+    /// Notes that a connection (or a start) ended after `lived`. For stdio,
+    /// quick ends in a row hold starts back with a doubling backoff; one that
+    /// ran long enough clears it.
+    fn ended(&mut self, stdio: bool, lived: Duration) {
+        if !stdio {
+            return;
+        }
+        if lived >= QUICK_EXIT {
+            self.quick_exits = 0;
+            self.backoff = FIRST_BACKOFF;
+            self.held_until = None;
+            return;
+        }
+        self.quick_exits += 1;
+        if self.quick_exits >= CRASH_LOOP_EXITS {
+            self.held_until = Some(Instant::now() + self.backoff);
+            self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// `Err(server_unavailable)` while a crash loop holds starts back.
+    fn may_start(&self, name: &str) -> Result<(), DispatchError> {
+        let Some(until) = self.held_until else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        if now >= until {
+            return Ok(());
+        }
+        let wait = (until - now).as_millis().div_ceil(1000);
+        Err(unavailable(
+            name,
+            format!(
+                "it ended {} times in a row within {} s of starting; callgate starts it \
+                 again in {wait} s",
+                self.quick_exits,
+                QUICK_EXIT.as_secs()
+            ),
+        ))
+    }
+}
+
+/// Whether `client` can no longer send: cancelled, or its service loop
+/// ended because the transport closed (a stdio process exited).
+fn is_closed(client: &Client) -> bool {
+    client.is_closed() || client.peer().is_transport_closed()
+}
+
+/// `ping` on a 2025-era connection; `server/discover` on a 2026-07-28 one,
+/// which has no `ping`.
+async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
+    let stateless = peer
+        .peer_info()
+        .is_some_and(|info| info.protocol_version == ProtocolVersion::V_2026_07_28);
+    if stateless {
+        peer.discover(RequestMetaObject::default()).await.map(drop)
+    } else {
+        peer.send_request(ClientRequest::PingRequest(PingRequest::default()))
+            .await
+            .map(drop)
+    }
+}
+
+/// Starts `config`'s server and sets up the MCP lifecycle.
+/// `secret:` references are resolved here, in this process only (#16).
+async fn connect(
+    config: &ServerConfig,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<Client, DispatchError> {
+    let name = config.name.as_str();
+    let started = match &config.transport {
+        Transport::Stdio { command, args, env } => {
+            let mut process = tokio::process::Command::new(command);
+            process
+                .args(args)
+                .env_clear()
+                .envs(inherited_env())
+                .kill_on_drop(true);
+            for (key, value) in env {
+                match value.strip_prefix(SECRET_PREFIX) {
+                    Some(reference) => {
+                        let secret = resolve(name, reference, secrets).await?;
+                        process.env(key, secret.expose_secret());
+                    }
+                    None => {
+                        process.env(key, value);
+                    }
+                }
+            }
+            let transport = TokioChildProcess::new(process).map_err(|error| {
+                unavailable(
+                    name,
+                    format!("could not start `{}`: {error}", command.display()),
+                )
+            })?;
+            client_config()
+                .serve_with_lifecycle(transport, lifecycle())
+                .await
+        }
+        Transport::Http { url, auth } => {
+            let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
+            if let Some(reference) = auth.as_deref().and_then(|a| a.strip_prefix(SECRET_PREFIX)) {
+                let token = resolve(name, reference, secrets).await?;
+                // reqwest drops `Authorization` when a redirect goes to another
+                // host, so a redirecting server cannot pass the token on. Keep
+                // that in mind before swapping in another HTTP client.
+                transport_config = transport_config.auth_header(token.expose_secret().to_owned());
+            }
+            let transport = StreamableHttpClientTransport::from_config(transport_config);
+            client_config()
+                .serve_with_lifecycle(transport, lifecycle())
+                .await
+        }
+    };
+    let running = started.map_err(|error| init_error(name, error))?;
+    // rmcp caches listings and serves stale ones on error; the catalog has
+    // its own cache (CON-005), so the dispatcher always asks the server.
+    running
+        .peer()
+        .set_response_cache_config(ClientCacheConfig::disabled())
+        .await;
+    Ok(running)
+}
+
+/// Probe with `server/discover` (2026-07-28); a server that refuses it gets
+/// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
+fn lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Auto {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+    }
+}
+
+/// callgate as an MCP client: no client capabilities (no sampling, roots or
+/// elicitation are offered to downstream servers).
+fn client_config() -> ClientConfig {
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("callgate", env!("CARGO_PKG_VERSION")),
+    )
+}
+
+/// The [`INHERITED_ENV`] variables that are set, without shell functions
+/// (values starting with `()`).
+fn inherited_env() -> impl Iterator<Item = (&'static str, OsString)> {
+    INHERITED_ENV.iter().filter_map(|&name| {
+        let value = std::env::var_os(name)?;
+        (!value.as_encoded_bytes().starts_with(b"()")).then_some((name, value))
+    })
+}
+
+/// The prefix of a reference to a secret in a server setting.
+pub(crate) const SECRET_PREFIX: &str = "secret:";
+
+/// The value of secret `reference` from `secrets`. The error names the secret
+/// and the store's backend, never a value; its code is the store's
+/// (`secret_missing`, `value_too_short`, ...).
+async fn resolve(
+    server: &str,
+    reference: &str,
+    secrets: Option<&dyn SecretStore>,
+) -> Result<SecretString, DispatchError> {
+    let Some(store) = secrets else {
+        return Err(DispatchError::new(
+            "secret_missing",
+            Some(server),
+            format!(
+                "it needs secret `{reference}`, and no secret store is configured to resolve it"
+            ),
+        ));
+    };
+    let name = SecretName::parse(reference).map_err(|error| {
+        DispatchError::new(
+            "invalid_config",
+            Some(server),
+            format!("`secret:{reference}`: {error}"),
+        )
+    })?;
+    store.get(&name, None).await.map_err(|error| {
+        DispatchError::new(
+            error.code(),
+            Some(server),
+            format!("it needs a secret that is not available: {error}"),
+        )
+    })
+}
