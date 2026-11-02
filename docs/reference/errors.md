@@ -1,6 +1,6 @@
 # Error catalog
 
-Every error that reaches a model is a tool result with `isError: true` (DX-002). Its only text block is the rendering below, and its `structuredContent` is:
+Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed), and its `structuredContent` is:
 
 ```json
 {"code": "denied", "message": "What failed.", "reason": "Why.", "next": "What to try instead.", "details": {}}
@@ -55,12 +55,52 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 ## Tools
 
+### invalid_arguments
+
+A meta-tool's arguments do not match its input schema: an unknown key, a wrong type, a missing required argument or a value out of range.
+
+```text
+invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
+```
+
 ### unknown_tool
 
 No connected server offers a tool by that name.
 
 ```text
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
+```
+
+### tool_error
+
+The tool ran and reported an error (`isError: true`). The reason is the tool's own message, at most 2,000 characters before the 1,024-byte bound.
+
+```text
+tool_error: `repo.list_issues` reported an error. Repository acme/site not found. Check the arguments against the tool's stub (`get_tool`), or try another tool.
+```
+
+### executor_unavailable
+
+callgate cannot run scripts here: the script sandbox could not start on this machine (no `callgate-worker`, or no sandbox the worker can confine itself with). A `warn` event says why.
+
+```text
+executor_unavailable: callgate cannot run scripts here. The script sandbox could not start on this machine. Make each call with `call_tool` instead.
+```
+
+### script_error
+
+The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`) and `calls`, and the answer has a second text block with what the script printed before it failed.
+
+```text
+script_error: The script failed at line 2: ZeroDivisionError: division by zero. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
+```
+
+### limit_exceeded
+
+The script hit one of its run's limits (EXE-003) and callgate stopped it. `details` and the second text block are as for `script_error`.
+
+```text
+limit_exceeded: The script was stopped at line 1: MemoryError: memory limit exceeded: 104899741 bytes > 67108864 bytes. It hit one of its run's limits, so callgate stopped it. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
 ## Downstream servers

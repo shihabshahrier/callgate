@@ -16,7 +16,8 @@ mod sandbox;
 
 pub use channel::{ExecError, WorkerChannel};
 pub use executor::{
-    DEFAULT_LIMITS, Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome,
+    DEFAULT_LIMITS, Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation,
+    ViolationKind,
 };
 #[cfg(unix)]
 pub use pool::{MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};

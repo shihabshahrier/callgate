@@ -1,0 +1,535 @@
+//! Code mode (EXP-002; interface.md, "Meta-tools"): `callgate serve` offers
+//! `search_tools`, `get_tool`, `call_tool` and `execute_code` instead of the
+//! downstream tools.
+//!
+//! - `search_tools` ranks every server's tools (DIS-001) and describes the
+//!   hits at a detail level (DIS-002).
+//! - `get_tool` gives one tool's Python stub (DIS-003).
+//! - `call_tool` makes one call, as a run of its own with mode `direct`
+//!   (#36), through the gate and the journal ([`Calls`]), and returns the
+//!   tool's normalized result (TYP-003).
+//! - `execute_code` runs a script in the Tier 0 sandbox (EXE-002) as a run
+//!   of its own, each of its calls through the gate ([`Scripts`]).
+//!
+//! Each meta-tool's input schema is closed, and the arguments are checked
+//! here, so a mistake comes back as a DX-002 `invalid_arguments` result the
+//! model can read, not as a protocol error.
+
+use std::fmt;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize, python_tool_stub};
+use callgate_mcp::{CallContext, Surface, error_result};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use rmcp::ErrorData;
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
+use serde_json::{Value, json};
+
+use crate::calls::{Calls, dispatch_error, unknown_tool};
+use crate::script::Scripts;
+
+/// The run mode of a `call_tool` call (#36).
+const MODE: &str = "direct";
+
+/// `search_tools`'s `limit` when none is given.
+const DEFAULT_LIMIT: u64 = 10;
+
+/// Longest `search_tools` query, in characters.
+const MAX_QUERY_CHARS: usize = 500;
+
+/// Longest query repeated back in a message, in characters.
+const MAX_ECHO_CHARS: usize = 100;
+
+/// What to do instead of naming a tool that is not offered.
+const NEXT: &str = "Find the tool with `search_tools`, then call it by its `server.tool` name.";
+
+const SEARCH_TOOLS: &str = "search_tools";
+const GET_TOOL: &str = "get_tool";
+const CALL_TOOL: &str = "call_tool";
+const EXECUTE_CODE: &str = "execute_code";
+
+/// The code-mode surface.
+pub(crate) struct CodeMode {
+    calls: Arc<Calls>,
+    scripts: Scripts,
+    tools: Vec<Tool>,
+}
+
+impl fmt::Debug for CodeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodeMode")
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CodeMode {
+    pub(crate) fn new(calls: Arc<Calls>, scripts: Scripts) -> Self {
+        Self {
+            calls,
+            scripts,
+            tools: meta_tools(),
+        }
+    }
+
+    async fn search_tools(&self, arguments: &JsonObject) -> Result<CallToolResult, ModelError> {
+        let args = Args::of(
+            SEARCH_TOOLS,
+            arguments,
+            &["query", "servers", "detail", "limit"],
+        )?;
+        let query = args.string("query")?.ok_or_else(|| args.missing("query"))?;
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(args.invalid(&format!(
+                "`query` must be at most {MAX_QUERY_CHARS} characters; say what the tool does in a \
+                 few words."
+            )));
+        }
+        let servers = args.strings("servers")?;
+        let detail = match args.string("detail")? {
+            None => Detail::Signature,
+            Some(text) => Detail::parse(text)
+                .ok_or_else(|| args.invalid("`detail` must be `name`, `signature` or `full`."))?,
+        };
+        // Above MAX_RESULTS, the catalog caps it (DIS-001).
+        let limit = match arguments.get("limit") {
+            None => DEFAULT_LIMIT,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| args.invalid("`limit` must be a positive integer."))?,
+        };
+        let limit = usize::try_from(limit).unwrap_or(MAX_RESULTS);
+
+        let catalog = self.calls.catalog().await;
+        let filter: Option<Vec<&str>> = servers
+            .as_ref()
+            .map(|names| names.iter().map(String::as_str).collect());
+        let hits = catalog.search(query, filter.as_deref(), limit);
+        if hits.is_empty() {
+            let shown: String = query.chars().take(MAX_ECHO_CHARS).collect();
+            return Ok(text_result(format!(
+                "No tool matches {shown:?}. Try other words, such as what the tool acts on."
+            )));
+        }
+        let names: Vec<&str> = hits.iter().map(|hit| hit.tool.as_str()).collect();
+        Ok(text_result(catalog.describe(&names, detail)))
+    }
+
+    async fn get_tool(&self, arguments: &JsonObject) -> Result<CallToolResult, ModelError> {
+        let args = Args::of(GET_TOOL, arguments, &["name", "language"])?;
+        let name = args.string("name")?.ok_or_else(|| args.missing("name"))?;
+        args.language()?;
+        let Some((server, tool)) = self.route(name) else {
+            return Err(unknown_tool(
+                name,
+                "Tool names have the form `server.tool`, with a server callgate knows.",
+                NEXT,
+            ));
+        };
+        match self.calls.lookup(server, tool).await {
+            // The stub is written from the redacted tool (CRD-003).
+            Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
+                Some(shown) => Ok(text_result(python_tool_stub(server, &shown))),
+                None => Err(unknown_tool(
+                    name,
+                    &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
+                    NEXT,
+                )),
+            },
+            Ok(None) => Err(unknown_tool(
+                name,
+                &format!("Server `{server}` does not list a tool `{tool}`."),
+                NEXT,
+            )),
+            Err(error) => Err(dispatch_error(name, &error)),
+        }
+    }
+
+    async fn call_tool(&self, arguments: &JsonObject, from: &CallContext) -> CallToolResult {
+        let args = match Args::of(CALL_TOOL, arguments, &["tool", "arguments"]) {
+            Ok(args) => args,
+            Err(error) => return error_result(&error),
+        };
+        let name = match args.string("tool") {
+            Ok(Some(name)) => name,
+            Ok(None) => return error_result(&args.missing("tool")),
+            Err(error) => return error_result(&error),
+        };
+        let call_arguments = match arguments.get("arguments") {
+            None => Value::Object(JsonObject::new()),
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(_) => return error_result(&args.invalid("`arguments` must be an object.")),
+        };
+        let calls = &self.calls;
+        let Some((server, tool)) = self.route(name) else {
+            let error = unknown_tool(
+                name,
+                "Tool names have the form `server.tool`, with a server callgate knows.",
+                NEXT,
+            );
+            return calls.reject(MODE, name, call_arguments, &error, from).await;
+        };
+        let found = match calls.lookup(server, tool).await {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                let error = unknown_tool(
+                    name,
+                    &format!("Server `{server}` does not list a tool `{tool}`."),
+                    NEXT,
+                );
+                return calls.reject(MODE, name, call_arguments, &error, from).await;
+            }
+            Err(error) => {
+                let error = dispatch_error(name, &error);
+                return calls.reject(MODE, name, call_arguments, &error, from).await;
+            }
+        };
+        let output_schema = found
+            .output_schema
+            .as_ref()
+            .map(|schema| Value::Object((**schema).clone()));
+        calls
+            .run(MODE, name, server, &found, call_arguments, from, |result| {
+                normalized(name, &result, output_schema.as_ref())
+            })
+            .await
+    }
+
+    async fn execute_code(
+        &self,
+        arguments: &JsonObject,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ModelError> {
+        let args = Args::of(
+            EXECUTE_CODE,
+            arguments,
+            &["code", "language", "conversation_id"],
+        )?;
+        let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
+        args.language()?;
+        let conversation = args.string("conversation_id")?;
+        Ok(self
+            .scripts
+            .run(&self.calls, code, conversation, from)
+            .await)
+    }
+
+    /// `server.tool`, split at the first dot, when the server is known.
+    fn route<'n>(&self, name: &'n str) -> Option<(&'n str, &'n str)> {
+        let (server, tool) = name.split_once('.')?;
+        (!tool.is_empty() && self.calls.servers().iter().any(|known| known == server))
+            .then_some((server, tool))
+    }
+}
+
+#[async_trait]
+impl Surface for CodeMode {
+    async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+        Ok(self.tools.clone())
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData> {
+        let arguments = request.arguments.clone().unwrap_or_default();
+        let answer = match request.name.as_ref() {
+            SEARCH_TOOLS => self.search_tools(&arguments).await,
+            GET_TOOL => self.get_tool(&arguments).await,
+            CALL_TOOL => Ok(self.call_tool(&arguments, from).await),
+            EXECUTE_CODE => self.execute_code(&arguments, from).await,
+            other => Err(unknown_tool(
+                other,
+                "In code mode, callgate offers only `search_tools`, `get_tool`, `call_tool` \
+                 and `execute_code`.",
+                "Call a server's tool through `call_tool`, or in a script with `execute_code`.",
+            )),
+        };
+        // Whatever the answer (search results, stubs, a tool's result or an
+        // error), a loaded secret in it does not reach the model (CRD-003).
+        let answer = answer.unwrap_or_else(|error| error_result(&error));
+        Ok(self.calls.secrets().result(answer))
+    }
+}
+
+/// A result with one text block.
+fn text_result(text: String) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(text)])
+}
+
+/// What `call_tool` gives the model: the tool's result normalized
+/// (TYP-003), a string as it is and anything else as JSON; a tool's error as
+/// a DX-002 `tool_error`.
+fn normalized(
+    name: &str,
+    result: &CallToolResult,
+    output_schema: Option<&Value>,
+) -> CallToolResult {
+    match normalize(result, output_schema) {
+        Normalized::Value(Value::String(text)) => text_result(text),
+        Normalized::Value(value) => text_result(value.to_string()),
+        Normalized::ToolError { message } => error_result(&ModelError::new(
+            ErrorCode::ToolError,
+            format!("`{name}` reported an error."),
+            message,
+            "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+        )),
+    }
+}
+
+/// A meta-tool's arguments, checked against its closed schema.
+struct Args<'a> {
+    tool: &'static str,
+    map: &'a JsonObject,
+}
+
+impl<'a> Args<'a> {
+    /// `map`, if it has no keys but `allowed`.
+    fn of(tool: &'static str, map: &'a JsonObject, allowed: &[&str]) -> Result<Self, ModelError> {
+        let args = Self { tool, map };
+        if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+            let key: String = key.chars().take(MAX_ECHO_CHARS).collect();
+            return Err(args.invalid(&format!(
+                "`{tool}` has no argument {key:?}; it takes {}.",
+                allowed
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(args)
+    }
+
+    fn invalid(&self, reason: &str) -> ModelError {
+        ModelError::new(
+            ErrorCode::InvalidArguments,
+            format!("`{}` got arguments it cannot use.", self.tool),
+            reason,
+            "Call it again with arguments that match its input schema.",
+        )
+    }
+
+    fn missing(&self, key: &str) -> ModelError {
+        self.invalid(&format!("`{key}` is required."))
+    }
+
+    /// The string argument `key`, when given.
+    fn string(&self, key: &str) -> Result<Option<&'a str>, ModelError> {
+        match self.map.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(_) => Err(self.invalid(&format!("`{key}` must be a string."))),
+        }
+    }
+
+    /// The list-of-strings argument `key`, when given.
+    fn strings(&self, key: &str) -> Result<Option<Vec<String>>, ModelError> {
+        match self.map.get(key) {
+            None => Ok(None),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .map(Some)
+                .ok_or_else(|| self.invalid(&format!("`{key}` must be a list of strings."))),
+            Some(_) => Err(self.invalid(&format!("`{key}` must be a list of strings."))),
+        }
+    }
+
+    /// `language`, which can only be `python` until the JavaScript tier
+    /// (EXE-009).
+    fn language(&self) -> Result<(), ModelError> {
+        match self.string("language")? {
+            None | Some("python") => Ok(()),
+            Some(_) => Err(self.invalid("`language` must be `python`.")),
+        }
+    }
+}
+
+/// The four meta-tools, with their closed input schemas and the descriptions
+/// that tell the model when to use each (EXP-008).
+fn meta_tools() -> Vec<Tool> {
+    [
+        json!({
+            "name": SEARCH_TOOLS,
+            "description": "Find tools by what they do, across every connected server. Returns \
+                the best matches, each as `server.tool` with its Python signature by default. \
+                Use it first when you do not know a tool's exact name; then call the tool with \
+                `call_tool` or from a script with `execute_code`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "maxLength": MAX_QUERY_CHARS,
+                        "description": "What the tool should do, in a few words, such as `list open issues`."
+                    },
+                    "servers": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Search only these servers' tools."
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["name", "signature", "full"],
+                        "default": "signature",
+                        "description": "`name`: `server.tool` only. `signature`: one line of Python per tool. `full`: each tool's whole stub with its types."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": DEFAULT_LIMIT,
+                        "description": "The most tools to return; at most 50 are."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": GET_TOOL,
+            "description": "Get one tool's Python stub: its parameters and their types, its \
+                return type and its description. Use it before calling a tool whose \
+                signature you have not seen.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "The tool, as `server.tool`."
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["python"],
+                        "default": "python",
+                        "description": "The stub's language."
+                    }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": CALL_TOOL,
+            "description": "Call one tool and get its result. Use it for a single call. For \
+                loops, filtering, joining results or more than two calls, write a script \
+                with `execute_code` instead: only what it prints comes back. Every call is \
+                checked against the user's policy, and a refused call says why.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": {
+                        "type": "string",
+                        "description": "The tool, as `server.tool`."
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "The tool's arguments, as its stub names them."
+                    }
+                },
+                "required": ["tool"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": EXECUTE_CODE,
+            "description": "Run a Python script that calls tools as functions, \
+                `server.tool(name=value)` (each server is a module; see `get_tool`), and \
+                prints what you need. Use it for loops, filtering, joining results or more \
+                than two calls: large results stay in the script, and only what it prints \
+                comes back, with the run id and each call's status. Every call in the script \
+                is checked against the user's policy. The clock is frozen at the run's start.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The Python script."
+                    },
+                    "language": {
+                        "type": "string",
+                        "enum": ["python"],
+                        "default": "python",
+                        "description": "The script's language."
+                    },
+                    "conversation_id": {
+                        "type": "string",
+                        "description": "The conversation this run belongs to, if the client tracks one."
+                    }
+                },
+                "required": ["code"],
+                "additionalProperties": false
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "output": {
+                        "type": "string",
+                        "description": "What the script printed, and its final value."
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "description": "The run, for `resume_run` and the journal."
+                    },
+                    "calls": {
+                        "type": "array",
+                        "description": "Each tool call the script made, in order.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "seq": {"type": "integer"},
+                                "tool": {"type": "string"},
+                                "status": {"type": "string"},
+                                "error_code": {"type": "string"}
+                            },
+                            "required": ["seq", "tool", "status"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "truncated": {
+                        "type": "boolean",
+                        "description": "Whether the output was cut at its limit."
+                    }
+                },
+                "required": ["output", "run_id", "calls", "truncated"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+    .into_iter()
+    .map(|wire| serde_json::from_value(wire).expect("the meta-tools are valid tools"))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exp_002_the_meta_tools_are_valid_tools() {
+        let names: Vec<String> = meta_tools().iter().map(|t| t.name.to_string()).collect();
+        assert_eq!(names, [SEARCH_TOOLS, GET_TOOL, CALL_TOOL, EXECUTE_CODE]);
+    }
+
+    #[test]
+    fn exp_002_arguments_are_checked_against_the_closed_schema() {
+        let map = |value: Value| value.as_object().cloned().expect("object");
+        let extra = map(json!({"query": "x", "verbose": true}));
+        let error = Args::of(SEARCH_TOOLS, &extra, &["query"])
+            .err()
+            .expect("an unknown key");
+        assert_eq!(error.code(), ErrorCode::InvalidArguments);
+        assert!(error.reason().contains("\"verbose\""), "{}", error.reason());
+
+        let typed = map(json!({"query": 3}));
+        let args = Args::of(SEARCH_TOOLS, &typed, &["query"]).expect("known keys");
+        assert!(args.string("query").is_err());
+        let servers = map(json!({"servers": ["a", 1]}));
+        let args = Args::of(SEARCH_TOOLS, &servers, &["servers"]).expect("known keys");
+        assert!(args.strings("servers").is_err());
+    }
+}

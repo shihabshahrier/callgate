@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: tool.description.as_deref().unwrap_or_default()
+---
+Get one tool's Python stub: its parameters and their types, its return type and its description. Use it before calling a tool whose signature you have not seen.
