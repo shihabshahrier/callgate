@@ -5,7 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use callgate_testkit::{
-    Channel, Client, MockServer, MockTool, Outcome, Response, Revision, connect_http,
+    Channel, Client, Heard, MockServer, MockTool, Notice, Outcome, Response, Revision,
+    call_tool_tracked, connect_http, connect_http_listening,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResponse, ErrorCode, InputRequiredResult};
 use rstest::rstest;
@@ -672,4 +673,84 @@ async fn tools_and_responses_can_change_while_serving() {
     );
     assert_eq!(created.is_error, Some(true));
     assert!(removed.is_err());
+}
+
+/// A `Notify` response sends progress under the call's own token, and log
+/// messages, before it answers; a `Listener` client keeps both, in order,
+/// and `call_tool_tracked` names the token the client sent.
+#[rstest]
+#[case::session(Revision::V2025_11_25)]
+#[case::stateless(Revision::V2026_07_28)]
+#[tokio::test]
+async fn a_notify_response_sends_progress_under_the_calls_token(#[case] revision: Revision) {
+    let server = MockServer::builder("svc")
+        .tool(MockTool::new("steps").respond(Response::notify(
+            [
+                Notice::Progress {
+                    progress: 1.0,
+                    total: Some(2.0),
+                    message: Some("step one".into()),
+                    message_env: None,
+                    message_suffix: None,
+                },
+                Notice::Wait(20),
+                Notice::Log {
+                    level: "info".into(),
+                    data: "LOG-MARK".into(),
+                },
+                Notice::Progress {
+                    progress: 2.0,
+                    total: Some(2.0),
+                    message: Some("home is ".into()),
+                    message_env: Some("CALLGATE_TESTKIT_UNSET_VARIABLE".into()),
+                    message_suffix: Some(".".into()),
+                },
+            ],
+            Response::text("done"),
+        )))
+        .build();
+    let http = server.serve_http().await.expect("serve http");
+    let (client, listener) = connect_http_listening(http.url(), revision)
+        .await
+        .expect("connect");
+
+    for _ in 0..2 {
+        let before = listener.heard().len();
+        let (token, result) = call_tool_tracked(&client, CallToolRequestParams::new("steps"))
+            .await
+            .expect("call");
+        assert_eq!(
+            result.content[0].as_text().map(|t| t.text.as_str()),
+            Some("done")
+        );
+        let heard = listener.heard()[before..].to_vec();
+        let progress: Vec<_> = heard
+            .iter()
+            .filter_map(|h| match h {
+                Heard::Progress(p) => Some(p.clone()),
+                Heard::Log { .. } => None,
+            })
+            .collect();
+        assert_eq!(progress.len(), 2, "{heard:?}");
+        for (n, p) in progress.iter().enumerate() {
+            assert_eq!(p.progress_token, token, "{heard:?}");
+            assert_eq!(p.progress, f64::from(u8::try_from(n + 1).expect("small")));
+            assert_eq!(p.total, Some(2.0));
+        }
+        assert_eq!(progress[0].message.as_deref(), Some("step one"));
+        assert_eq!(
+            progress[1].message.as_deref(),
+            Some("home is CALLGATE_TESTKIT_UNSET_VARIABLE is not set.")
+        );
+        assert!(
+            heard.contains(&Heard::Log {
+                level: "info".into(),
+                data: json!("LOG-MARK"),
+            }),
+            "{heard:?}"
+        );
+    }
+
+    drop(client);
+    http.shutdown().await;
 }

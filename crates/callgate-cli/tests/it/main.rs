@@ -12,6 +12,7 @@ mod isolation;
 mod meta_tools;
 mod output;
 mod passthrough;
+mod progress;
 mod redteam;
 mod schema;
 mod secrets;
