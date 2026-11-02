@@ -79,8 +79,14 @@ verdict = "allow"
     }
 
     async fn serve(&self) -> Session {
+        self.serve_with_worker(None).await
+    }
+
+    /// [`Setup::serve`] with `CALLGATE_WORKER` set to `worker`.
+    async fn serve_with_worker(&self, worker: Option<&Path>) -> Session {
         let dir = self.dir.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
             .args(["serve", "--stdio"])
             .current_dir(dir)
             .env_clear()
@@ -91,9 +97,12 @@ verdict = "allow"
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start callgate serve");
+            .kill_on_drop(true);
+        // After `env_clear`, which also drops variables set before it.
+        if let Some(worker) = worker {
+            command.env("CALLGATE_WORKER", worker);
+        }
+        let mut child = command.spawn().expect("start callgate serve");
         let pid = child.id().expect("serve's pid");
         let transport =
             IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
@@ -555,6 +564,57 @@ async fn exe_003_limits_cannot_be_caught() {
             assert_eq!(setup.calls_to("ping"), 200, "100 calls per run, 2 runs");
         }
     }
+}
+
+/// The largest resident set `pid` has had, in bytes (Linux: `VmHWM`).
+#[cfg(target_os = "linux")]
+fn peak_resident_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("serve's status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmHWM");
+    kib * 1024
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_output_log_messages_from_a_worker_are_capped() {
+    // A compromised worker (the testkit's fake worker) sends 64 `log`
+    // messages of 8 MiB, 512 MiB in all, for one run. The host counts the
+    // bytes a run logs against the 16 MiB hard output cap: past it, the run
+    // fails as `limit_exceeded` (`output`), the worker is killed, and serve's
+    // memory never holds the flood (the architect's verification on #102:
+    // 36 MB to 584 MB without a cap).
+    let setup = Setup::new("output_kb = 64", 100);
+    let worker = callgate_testkit::fake_worker::install("log-flood", setup.dir.path());
+    let session = setup.serve_with_worker(Some(&worker)).await;
+    session.good("print('warm')", "warm").await;
+    #[cfg(target_os = "linux")]
+    let peak_before = peak_resident_bytes(session.pid);
+
+    let ran = session.violate("FLOOD").await;
+    let size = ran.answer.text().len();
+    assert!(
+        size <= 64 * 1024 + 4096,
+        "{size} bytes returned with output_kb = 64"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let grew = peak_resident_bytes(session.pid).saturating_sub(peak_before);
+        assert!(
+            grew < 128 * 1024 * 1024,
+            "serve's peak memory grew by {} MiB during the flood",
+            grew / (1024 * 1024)
+        );
+    }
+    session.good("print('after')", "after").await;
+    session.stop().await;
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["output"],
+        "the journal does not end the run with limit output"
+    );
 }
 
 /// The number of descriptors `pid` has open (Linux).
