@@ -15,6 +15,7 @@
 //!   values), wrong types, bad base64 and trailing bytes are errors.
 
 pub mod errors;
+pub mod python;
 
 use std::fmt;
 

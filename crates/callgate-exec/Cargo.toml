@@ -12,7 +12,16 @@ publish = false
 [dependencies]
 callgate-gate.workspace = true
 callgate-proto.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+# Tool arguments and results, and probe reports.
+serde_json.workspace = true
+# A fresh scratch working directory per worker (runtime.md, "Start-up
+# sequence"), removed with the worker.
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+# Signal numbers: SIGSYS (a seccomp kill) and SIGXCPU (RLIMIT_CPU).
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

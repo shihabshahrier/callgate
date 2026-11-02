@@ -11,6 +11,28 @@ publish = false
 
 [dependencies]
 callgate-proto.workspace = true
+# The Tier 0 Python interpreter (EXE-002; runtime.md).
+monty.workspace = true
+monty-types.workspace = true
+# The global allocator, so Monty's memory limit holds; over the hard
+# ceiling the worker exits with OOM_EXIT_CODE, which the host reads.
+monty-alloc = { workspace = true, features = ["exit-code"] }
+# Integers of any size between JSON and the interpreter.
+num-bigint.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Closing inherited descriptors, rlimits, and the probes (ptrace, the home
+# directory from the user database), without unsafe code.
+nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "signal", "user"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Syscall numbers for the seccomp allowlist.
+libc.workspace = true
+# Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
+# allowlist.
+landlock.workspace = true
+seccompiler.workspace = true
 
 [lints]
 workspace = true

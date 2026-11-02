@@ -1,8 +1,24 @@
 //! Executor trait, worker pool, OS sandbox setup and tier drivers.
 //!
-//! EXE-001 provides the host's end of the sandbox protocol: [`WorkerChannel`],
-//! which every executor uses to talk to its worker over the worker's pipes.
+//! - EXE-001: the host's end of the sandbox protocol, [`WorkerChannel`],
+//!   which every executor uses to talk to its worker over the worker's pipes.
+//! - EXE-002: Tier 0 Python. [`Sandbox`] starts confined `callgate-worker`
+//!   processes, [`WorkerPool`] keeps them warm and runs scripts on them
+//!   behind the [`Executor`] trait, and [`Sandbox::probe`] checks the
+//!   confinement from inside a worker.
 
 mod channel;
+mod executor;
+#[cfg(unix)]
+mod pool;
+#[cfg(unix)]
+mod sandbox;
 
 pub use channel::{ExecError, WorkerChannel};
+pub use executor::{
+    DEFAULT_LIMITS, Executor, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome,
+};
+#[cfg(unix)]
+pub use pool::{MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
+#[cfg(unix)]
+pub use sandbox::{Probe, ProbeReport, ProbeResult, Sandbox};

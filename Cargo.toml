@@ -77,6 +77,22 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 
+# The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
+monty = { version = "1.4.0", default-features = false }
+monty-types = { version = "1.4.0", default-features = false }
+# Integers of any size between JSON and the interpreter (the worker).
+num-bigint = "0.4.8"
+# The worker's global allocator, so Monty's memory limit holds (EXE-003).
+monty-alloc = { version = "1.4.0", default-features = false }
+# Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
+# deny-all.
+seccompiler = { version = "0.5.0", default-features = false }
+landlock = { version = "0.4.7", default-features = false }
+# Raw-descriptor and ptrace calls the worker's start-up and probes need,
+# without unsafe code.
+nix = { version = "0.31.3", default-features = false }
+libc = "0.2.191"
+
 # Test-only crates (dev-dependencies). Versions from docs/engineering/testing.md where listed.
 assert_cmd = "2.2.2"
 insta = "1.49.0"
