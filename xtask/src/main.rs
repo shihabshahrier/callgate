@@ -39,7 +39,8 @@ commands:
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
-                                         (for example linux-x64) with <binary> in it
+                                         (for example linux-x64) with <binary> and the
+                                         callgate-worker beside it in it
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt

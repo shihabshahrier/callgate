@@ -18,8 +18,17 @@ path = "src/main.rs"
 # The library crate `callgate` documents to the same path.
 doc = false
 
+# The sandboxed worker `callgate serve` runs scripts in, installed beside
+# `callgate`, where serve finds it (decision on #112).
+[[bin]]
+name = "callgate-worker"
+path = "src/worker.rs"
+doc = false
+
 [dependencies]
 callgate.workspace = true
+# The worker's code, for the `callgate-worker` binary (#112).
+callgate-worker.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true
