@@ -34,6 +34,7 @@ pub mod secrets {
     pub use callgate_secrets::{
         ENV_PREFIX, EnvStore, ExposeSecret, FileStore, KEYCHAIN_SERVICE, KeychainStore,
         MIN_SECRET_CHARS, SecretError, SecretName, SecretStore, SecretString, UserId, env_var_name,
+        hand_over_env_secrets,
     };
 
     use crate::config::SecretsSettings;

@@ -61,7 +61,7 @@ Out of scope: an attacker who already controls the host operating system or the 
 - What it reads leaves only through the gated protocol: printed output, which reaches the model, and tool calls, each decided by the gate. A policy that allows a public sink lets data out (a script could put what it read into an allowed `post_message`); GAT-004's taint labels (Phase 2) are what limit that.
 - The redactor knows only callgate's own loaded secrets. Another process's tokens would reach the model unredacted.
 
-Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment (#111). Keep secrets in the keychain, not in environment variables.
+Linux is not affected: Landlock and the seccomp filter refuse every way to another process's environment (`/proc/<pid>/environ` and the like). On macOS, `callgate doctor` warns about it (DX-005), and `serve` keeps no `env`-backend secret in its own exec-time environment: it re-execs itself once without them and takes their values over a pipe (#111; cli.md, `serve`). Keep secrets in the keychain, not in environment variables.
 
 ### B3: downstream servers
 
