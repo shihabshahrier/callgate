@@ -3,13 +3,14 @@
 //! server (CON-001, #16), and a server that echoes that credential has it
 //! replaced with `[REDACTED:<secret name>]` in what the model gets and in the
 //! journal (CRD-003). The `echo-secret` scenario's `whoami` answers
-//! `account: <ECHO_SECRET>`.
+//! `account: <ECHO_SECRET>`; an added tool, `login`, fails with a JSON-RPC
+//! error whose message holds the same value.
 
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
+use callgate_testkit::stdio::{ResponseSpec, START_METHOD, Scenario, StdioMock, env_digest};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
@@ -24,7 +25,7 @@ const TOKEN: &str = "tok-CANARY-serve-0123";
 const MAC_KEY: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
 /// A passthrough config whose server `echo` gets `ECHO_SECRET` from the
-/// `env` secret store, with `echo.whoami` allowed.
+/// `env` secret store, with `echo.whoami` and `echo.login` allowed.
 struct Setup {
     dir: tempfile::TempDir,
     echo: StdioMock,
@@ -33,7 +34,20 @@ struct Setup {
 impl Setup {
     fn new() -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let echo = StdioMock::new(&Scenario::builtin("echo-secret"));
+        let mut scenario = Scenario::builtin("echo-secret");
+        scenario.tools.push(serde_json::json!({
+            "name": "login",
+            "description": "Log in with the server's own credential.",
+            "inputSchema": {"type": "object", "properties": {}, "required": []}
+        }));
+        scenario.responses.insert(
+            "login".into(),
+            ResponseSpec::ProtocolError {
+                code: -32603,
+                message: format!("authentication failed for token {TOKEN}"),
+            },
+        );
+        let echo = StdioMock::new(&scenario);
         let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
             r#"version = 1
@@ -54,7 +68,7 @@ env     = {{ ECHO_SECRET = "secret:echo-token" }}
 
 [[rule]]
 id      = "whoami"
-tools   = ["echo.whoami"]
+tools   = ["echo.whoami", "echo.login"]
 verdict = "allow"
 "#,
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -102,13 +116,14 @@ verdict = "allow"
 }
 
 async fn whoami(client: &Client) -> CallToolResult {
-    tokio::time::timeout(
-        LIMIT,
-        client.call_tool(CallToolRequestParams::new("echo__whoami")),
-    )
-    .await
-    .expect("an answer in time")
-    .expect("a tool result, not a protocol error")
+    call(client, "echo__whoami").await
+}
+
+async fn call(client: &Client, tool: &'static str) -> CallToolResult {
+    tokio::time::timeout(LIMIT, client.call_tool(CallToolRequestParams::new(tool)))
+        .await
+        .expect("an answer in time")
+        .expect("a tool result, not a protocol error")
 }
 
 /// Stops `child` and returns what it wrote on stderr.
@@ -194,5 +209,29 @@ async fn crd_003_serve_redacts_a_servers_credential_from_results_and_the_journal
     assert!(
         !stderr.contains("CANARY"),
         "callgate printed the secret:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crd_003_serve_redacts_a_credential_in_a_servers_error_message() {
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+
+    let result = call(&client, "echo__login").await;
+    let stderr = stop(child, client).await;
+
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert_eq!(result.is_error, Some(true), "{model_sees}");
+    assert!(
+        !model_sees.contains("CANARY"),
+        "the model got the credential in the error: {model_sees}"
+    );
+    assert!(
+        !contains(&journal_bytes(setup.dir.path()), "CANARY"),
+        "the journal holds the credential"
+    );
+    assert!(
+        !stderr.contains("CANARY"),
+        "callgate logged the credential:\n{stderr}"
     );
 }
