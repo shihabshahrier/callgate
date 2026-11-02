@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use crate::calls::{CallEnd, Calls, Dispatch};
 use crate::code::CodeMode;
 use crate::config::Loaded;
+use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::script::{ScriptLimits, Scripts};
 use crate::serve::{Parts, Redaction, open};
@@ -46,12 +47,16 @@ impl Bench {
     /// run in one `worker` process.
     pub async fn open(loaded: Loaded, worker: PathBuf) -> Result<Self, String> {
         let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
+        let outputs = Outputs::from_config(loaded.output_store_mb);
         let (calls, parts) = open(loaded, Redaction::default())
             .await
             .map_err(|error| error.to_string())?;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
-            code: CodeMode::new(calls.clone(), Arc::new(Scripts::new(worker, 1, limits))),
+            code: CodeMode::new(
+                calls.clone(),
+                Arc::new(Scripts::new(worker, 1, limits, outputs)),
+            ),
             calls,
             parts,
         })
