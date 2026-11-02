@@ -89,14 +89,20 @@ impl fmt::Debug for Scripts {
 
 impl Scripts {
     /// Scripts run in `callgate-worker` processes started from `worker`,
-    /// `size` of them kept warm.
-    pub(crate) fn new(worker: PathBuf, size: usize, limits: ScriptLimits) -> Self {
+    /// `size` of them kept warm, with what they print past `output_kb` kept
+    /// in `outputs`.
+    pub(crate) fn new(
+        worker: PathBuf,
+        size: usize,
+        limits: ScriptLimits,
+        outputs: Outputs,
+    ) -> Self {
         Self {
             worker,
             size: size.max(1),
             limits,
             state: tokio::sync::Mutex::new(PoolState::Idle),
-            outputs: Outputs::default(),
+            outputs,
         }
     }
 
@@ -402,8 +408,12 @@ impl ToolHost for Host<'_> {
                 ToolOutcome::Error(ModelError::new(
                     ErrorCode::UnknownHandle,
                     "This output is no longer available.",
-                    "Outputs are kept for 30 minutes after their last read, up to 64 MiB a \
-                     session, and only for the session that made them.",
+                    format!(
+                        "Outputs are kept for 30 minutes after their last read, up to 64 MiB \
+                         a session and {} MiB for all sessions together, and only for the \
+                         session that made them.",
+                        self.outputs.budget() / (1024 * 1024)
+                    ),
                     "Run the script that printed it again.",
                 ))
             }
@@ -937,7 +947,12 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exe_003_the_first_script_finds_the_pool_warm() {
-        let scripts = Arc::new(Scripts::new(worker_path(), 2, ScriptLimits::default()));
+        let scripts = Arc::new(Scripts::new(
+            worker_path(),
+            2,
+            ScriptLimits::default(),
+            Outputs::default(),
+        ));
         scripts.warm();
         let deadline = Instant::now() + Duration::from_secs(20);
         let warm = loop {
@@ -979,6 +994,7 @@ mod tests {
             PathBuf::from("/nonexistent/callgate-worker"),
             1,
             ScriptLimits::default(),
+            Outputs::default(),
         );
         // Each guard is dropped before the next call takes the lock.
         let failed = async |scripts: &Scripts| match &*scripts.state.lock().await {
@@ -1010,7 +1026,7 @@ mod tests {
         for (kind, mode) in cases {
             let dir = tempfile::tempdir().expect("dir");
             let worker = callgate_testkit::fake_worker::install(mode, dir.path());
-            let scripts = Scripts::new(worker, 1, ScriptLimits::default());
+            let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
             let (calls, journal) = calls();
             let answer = scripts
                 .run(&calls, "print(1)", None, &CallContext::new())

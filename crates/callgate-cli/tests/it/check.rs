@@ -2195,6 +2195,32 @@ fn jrn_001_check_accepts_only_known_durability_values() {
 }
 
 #[test]
+fn exe_004_check_output_store_mb_is_1_to_4096() {
+    // `[execute] output_store_mb`: the most MiB of stored outputs the
+    // process keeps, across every session (decision on #109). It is an
+    // integer from 1 to 4,096; anything else is an error on its line that
+    // names the key.
+    let config = |value: &str| config_with(&format!("[execute]\noutput_store_mb = {value}\n"));
+    for value in ["1", "256", "4096"] {
+        assert_valid(&check_text(&config(value)), "callgate.toml");
+    }
+    let mut wrong = Vec::new();
+    for value in ["0", "-1", "4097", "1.5", "\"256\"", "true", "[256]"] {
+        let result = check_text(&config(value));
+        let reported = result.code == Some(1)
+            && crate::support::names_position(&result.stderr, "callgate.toml", 7)
+            && crate::support::mentions(&result.stderr, "output_store_mb");
+        if !reported {
+            wrong.push(format!(
+                "{value}: exit {:?}\n{}",
+                result.code, result.stderr
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn crd_002_check_env_inherit_takes_variable_names_only() {
     // `env_inherit` names more of serve's variables for a stdio server to
     // get: names only, `[A-Z_][A-Z0-9_]*`, and never a `CALLGATE_*` one
