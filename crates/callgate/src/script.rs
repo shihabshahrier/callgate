@@ -402,3 +402,122 @@ fn internal(run_id: &str, summary: &[Summary]) -> CallToolResult {
     .details(json!({"run_id": run_id, "calls": calls}));
     error_result(&error)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary() -> Vec<Summary> {
+        vec![
+            Summary {
+                seq: 1,
+                tool: "repo.list_issues".into(),
+                status: "ok",
+                error_code: None,
+            },
+            Summary {
+                seq: 2,
+                tool: "repo.delete".into(),
+                status: "denied",
+                error_code: Some("denied"),
+            },
+            Summary {
+                seq: 3,
+                tool: "repo.slow".into(),
+                status: "failed",
+                error_code: Some("timeout"),
+            },
+        ]
+    }
+
+    fn texts(result: &CallToolResult) -> Vec<String> {
+        result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|t| t.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn exe_002_a_finished_script_returns_its_output_value_and_calls() {
+        let answer = done("run_1", "hello\n".into(), &json!("done"), &summary());
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["output"], "hello\ndone\n");
+        assert_eq!(structured["run_id"], "run_1");
+        assert_eq!(structured["truncated"], false);
+        assert_eq!(
+            structured["calls"],
+            json!([
+                {"seq": 1, "tool": "repo.list_issues", "status": "ok"},
+                {"seq": 2, "tool": "repo.delete", "status": "denied", "error_code": "denied"},
+                {"seq": 3, "tool": "repo.slow", "status": "failed", "error_code": "timeout"}
+            ])
+        );
+        assert_eq!(
+            texts(&answer),
+            [
+                "hello\ndone\n\nrun run_1: 3 tool calls\n#1 repo.list_issues ok\n\
+              #2 repo.delete denied\n#3 repo.slow failed (timeout)"
+            ]
+        );
+
+        // Not a string: JSON on its own line; None: nothing; no output.
+        let answer = done("run_2", "n".into(), &json!({"a": [1]}), &[]);
+        assert_eq!(
+            answer.structured_content.expect("s")["output"],
+            "n\n{\"a\":[1]}\n"
+        );
+        let answer = done("run_3", String::new(), &Value::Null, &[]);
+        assert_eq!(answer.structured_content.clone().expect("s")["output"], "");
+        assert!(texts(&answer)[0].starts_with("The script printed nothing."));
+    }
+
+    #[test]
+    fn exe_002_a_failed_script_is_a_dx_002_error_with_its_partial_output() {
+        let answer = failed(
+            "run_1",
+            FailureKind::Runtime,
+            "ZeroDivisionError: division by zero",
+            Some(2),
+            "partial\n",
+            &summary()[..1],
+        );
+        assert_eq!(answer.is_error, Some(true));
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["code"], "script_error");
+        assert_eq!(structured["details"]["line"], 2);
+        assert_eq!(structured["details"]["run_id"], "run_1");
+        let texts = texts(&answer);
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].starts_with(
+            "script_error: The script failed at line 2: ZeroDivisionError: division by zero."
+        ));
+        assert!(texts[1].starts_with("What it printed before it failed:\npartial\n"));
+
+        let limit = failed(
+            "run_2",
+            FailureKind::Limit,
+            "the script ran longer than 500 ms",
+            None,
+            "",
+            &[],
+        );
+        assert_eq!(
+            limit.structured_content.expect("s")["code"],
+            "limit_exceeded"
+        );
+
+        // The worker's own failure says nothing of the host.
+        let internal = failed(
+            "run_3",
+            FailureKind::Internal,
+            "worker stopped: /home/x",
+            None,
+            "",
+            &[],
+        );
+        let shown = serde_json::to_string(&internal).expect("json");
+        assert!(shown.contains("internal_error"), "{shown}");
+        assert!(!shown.contains("/home/"), "{shown}");
+    }
+}
