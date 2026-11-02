@@ -341,15 +341,24 @@ async fn exceed(setup: &Setup, limit: &str, violations: &[&str]) -> Vec<Ran> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
-    // Time spent waiting on a downstream call counts too.
+    // Time spent waiting on a downstream call counts too. A call still in
+    // flight at the deadline is journaled as `abandoned` (decision on #107),
+    // and its late answer is never journaled as its result.
     let setup = Setup::new("wall_ms = 500, cpu_ms = 60000", 100);
-    let ran = exceed(
-        &setup,
-        "wall_time",
-        &["print('before')\nwhile True:\n    pass\n", "svc.slow()\n"],
-    )
-    .await;
-    for run in &ran {
+    let session = setup.serve().await;
+    session.good("print('warm')", "warm").await;
+    let busy = session
+        .violate("print('before')\nwhile True:\n    pass\n")
+        .await;
+    session.good("print('after')", "after").await;
+    let slow = session.violate("svc.slow()\n").await;
+    // `slow` answers 5 s after it is called: keep the session open past
+    // that, so a late answer has arrived before the journal is read.
+    tokio::time::sleep(Duration::from_millis(5500)).await;
+    session.good("print('after')", "after").await;
+    session.stop().await;
+
+    for run in [&busy, &slow] {
         assert!(
             run.took < Duration::from_millis(1500),
             "the run took {:?} with wall_ms = 500",
@@ -357,10 +366,40 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
         );
     }
     assert!(
-        ran[0].answer.text().contains("before"),
+        busy.answer.text().contains("before"),
         "the partial output is missing: {}",
-        ran[0].answer.text()
+        busy.answer.text()
     );
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        ["wall_time", "wall_time"],
+        "the journal does not end each run with limit wall_time"
+    );
+
+    let entries = journal_entries(setup.dir.path()).await;
+    let call = entries
+        .iter()
+        .find(|e| e.kind == callgate_journal::EntryKind::Call && e.data["tool"] == "svc.slow")
+        .unwrap_or_else(|| panic!("no call record for svc.slow: {entries:#?}"));
+    let results: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|e| e.run_id == call.run_id && e.kind == callgate_journal::EntryKind::Result)
+        .collect();
+    assert_eq!(
+        results.len(),
+        1,
+        "the abandoned call has one end, and the late answer none: {results:#?}"
+    );
+    let end = &results[0].data;
+    assert_eq!(end["status"], "abandoned", "{end}");
+    assert_eq!(end["reason"], "run_wall_time", "{end}");
+    for hash in ["result_hash", "result_mac"] {
+        assert!(
+            end.get(hash).is_none(),
+            "no result arrived, so no {hash}: {end}"
+        );
+    }
+    assert_eq!(setup.calls_to("slow"), 1);
 }
 
 #[cfg(target_os = "linux")]

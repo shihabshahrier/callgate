@@ -118,6 +118,8 @@ The journal MAC key is the secret `callgate.journal-mac` (32 random bytes, base6
 
 A call refused before the gate (a name that is no offered tool, or a tool that could not be looked up) is a call record with `status: rejected` and its code: the name as requested (control characters dropped, at most 256 characters), the caller, and only the hash of its arguments (their MAC when redaction applies), never the arguments. It admits no decision, and its run ends `rejected`.
 
+A call still waiting for its answer when its run reaches the wall-time deadline (EXE-003) gets a result record with `status: abandoned` and `reason: run_wall_time`, and no result hash, because no result arrived. If the server's answer comes later, it is dropped and never journaled as that call's result (decision on #107). So every call that has a decision also has an outcome.
+
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 
 ### Canonical arguments
