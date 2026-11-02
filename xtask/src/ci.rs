@@ -188,6 +188,31 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         None,
         &[],
     ));
+    // The dev box's nightly scripts (#86), in the same job.
+    steps.push(command(
+        "dco: lint the box scripts",
+        minutes(5),
+        "shellcheck",
+        &["scripts/*.sh"],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the box nightly's run side",
+        minutes(5),
+        "scripts/box-nightly.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the box nightly's reporter",
+        minutes(5),
+        "python3",
+        &["-I", "scripts/box-nightly-report.test.py"],
+        None,
+        &[],
+    ));
     steps.push(command(
         "dco: every commit has a matching Signed-off-by",
         minutes(5),
