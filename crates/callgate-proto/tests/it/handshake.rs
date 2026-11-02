@@ -62,6 +62,7 @@ fn start(protocol: u32) -> HostMessage {
             suspensions: 1000,
         },
         seed: 1,
+        clock_ms: 0,
     }
 }
 

@@ -77,6 +77,7 @@ async fn exe_001_handshake_then_call_and_result() {
             suspensions: 1000,
         },
         seed: 7,
+        clock_ms: 1_793_606_400_000,
     };
     channel.send(&start).await.expect("send start");
     assert_eq!(worker_reads(&mut worker).await, start);
