@@ -174,7 +174,51 @@ pub enum RunOutcome {
         partial_output: String,
         /// What the run used.
         stats: RunStats,
+        /// How the worker broke the sandbox protocol, when it did (the run
+        /// is then `internal`, and the worker killed).
+        violation: Option<Violation>,
     },
+}
+
+/// A way a worker broke the sandbox protocol: the clearest sign that a
+/// script escaped the interpreter (threat model A3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Violation {
+    /// What it did.
+    pub kind: ViolationKind,
+    /// The call's sequence number, for a `call` that broke it.
+    pub seq: Option<u64>,
+    /// The name the worker asked for, for a `call` that broke it. It comes
+    /// from the worker: unchecked, unbounded and possibly hostile.
+    pub name: Option<String>,
+}
+
+/// What kind of protocol violation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ViolationKind {
+    /// A `call` for a name the run's stubs do not offer.
+    UnknownName,
+    /// A `call` whose sequence number is not the next one.
+    BadSeq,
+    /// A frame larger than the protocol allows.
+    Oversized,
+    /// A frame that is not a valid message, or a message that is not
+    /// allowed at that point.
+    Malformed,
+}
+
+impl ViolationKind {
+    /// `unknown_name`, `bad_seq`, `oversized` or `malformed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownName => "unknown_name",
+            Self::BadSeq => "bad_seq",
+            Self::Oversized => "oversized",
+            Self::Malformed => "malformed",
+        }
+    }
 }
 
 /// What a run used.

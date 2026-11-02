@@ -1,0 +1,21 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: schema
+---
+{
+  "additionalProperties": false,
+  "properties": {
+    "arguments": {
+      "description": "The tool's arguments, as its stub names them.",
+      "type": "object"
+    },
+    "tool": {
+      "description": "The tool, as `server.tool`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "tool"
+  ],
+  "type": "object"
+}

@@ -12,4 +12,4 @@ mod stubs;
 
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize};
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
-pub use stubs::{MAX_DEPTH, python_stub, python_tool_stub};
+pub use stubs::{MAX_DEPTH, python_functions, python_stub, python_tool_stub};
