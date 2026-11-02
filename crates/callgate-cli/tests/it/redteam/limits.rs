@@ -33,6 +33,10 @@ use crate::support::journal_entries;
 const LIMIT: Duration = Duration::from_secs(60);
 /// How soon the pool must be back to its size after a worker is killed.
 const REPLACED_WITHIN: Duration = Duration::from_secs(1);
+/// What a script prints before it hits a limit. Not "before": every
+/// failed answer's own text holds that word ("It printed nothing before it
+/// failed.").
+const PRINTED_FIRST: &str = "printed-first-5d1c";
 
 /// A code-mode config with `[execute] limits = { <limits> }` and
 /// `[limits] calls_per_run = <calls>`, and the server `svc`.
@@ -357,7 +361,9 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let busy = session
-        .violate("print('before')\nwhile True:\n    pass\n")
+        .violate(&format!(
+            "print('{PRINTED_FIRST}')\nwhile True:\n    pass\n"
+        ))
         .await;
     session.good("print('after')", "after").await;
     let slow = session.violate("svc.slow()\n").await;
@@ -375,7 +381,7 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
         );
     }
     assert!(
-        busy.answer.text().contains("before"),
+        busy.answer.text().contains(PRINTED_FIRST),
         "the partial output is missing: {}",
         busy.answer.text()
     );
@@ -430,14 +436,14 @@ async fn exe_003_memory_kills_a_script_that_allocates_too_much() {
         &setup,
         "memory",
         &[
-            "print('before')\nx = 'a' * (512 * 1024 * 1024)\n",
+            &format!("print('{PRINTED_FIRST}')\nx = 'a' * (512 * 1024 * 1024)\n"),
             "xs = []\nwhile True:\n    xs.append('x' * 4096)\n",
         ],
     )
     .await;
     assert!(
-        ran[0].answer.text().contains("before"),
-        "{}",
+        ran[0].answer.text().contains(PRINTED_FIRST),
+        "the partial output is missing: {}",
         ran[0].answer.text()
     );
     assert!(
@@ -520,11 +526,14 @@ async fn exe_003_message_size_refuses_an_oversized_call() {
 async fn exe_003_limits_cannot_be_caught() {
     // A tripped limit is final, whatever the script catches: `Exception` or
     // `BaseException`, around the whole work or around each call.
+    // Recursion is left out: Monty makes `RecursionError` catchable, as
+    // CPython does, and a caught one stays bounded by time and memory
+    // (`exe_003_caught_recursion_stays_bounded`). Restore it here when
+    // Monty can make it final (#126).
     let wrap = |body: &str, class: &str| {
         format!("try:\n{body}except {class}:\n    pass\nprint('survived')\n")
     };
     let memory = "    x = 'a' * (512 * 1024 * 1024)\n";
-    let recursion = "    def f(n):\n        return f(n + 1)\n    f(0)\n";
     let each_call = |class: &str| {
         format!(
             "for i in range(101):\n    try:\n        svc.ping()\n    except {class}:\n        pass\nprint('survived')\n"
@@ -535,14 +544,6 @@ async fn exe_003_limits_cannot_be_caught() {
             "memory_mb = 64",
             "memory",
             [wrap(memory, "Exception"), wrap(memory, "BaseException")],
-        ),
-        (
-            "recursion = 100",
-            "recursion",
-            [
-                wrap(recursion, "Exception"),
-                wrap(recursion, "BaseException"),
-            ],
         ),
         (
             "wall_ms = 60000",
@@ -564,6 +565,113 @@ async fn exe_003_limits_cannot_be_caught() {
             assert_eq!(setup.calls_to("ping"), 200, "100 calls per run, 2 runs");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_caught_recursion_stays_bounded() {
+    // Monty makes `RecursionError` catchable, as CPython does (#126). A
+    // script that catches it in a loop and recurses again still ends, as
+    // `limit_exceeded` on wall time or (Linux) CPU time, within the limit.
+    // Had the error not been caught, the run would end on `recursion`.
+    let mut cases = vec![(
+        "recursion = 100, wall_ms = 1000, cpu_ms = 60000",
+        "wall_time",
+        Duration::from_millis(2000),
+    )];
+    if cfg!(target_os = "linux") {
+        cases.push((
+            "recursion = 100, cpu_ms = 1000, wall_ms = 60000",
+            "cpu_time",
+            Duration::from_secs(3),
+        ));
+    }
+    for (limits, limit, within) in cases {
+        let setup = Setup::new(limits, 100);
+        let session = setup.serve().await;
+        session.good("print('warm')", "warm").await;
+        let mut ran = Vec::new();
+        for class in ["RecursionError", "Exception", "BaseException"] {
+            let code = format!(
+                "def f(n):\n    return f(n + 1)\n\nwhile True:\n    try:\n        f(0)\n    except {class}:\n        pass\n"
+            );
+            ran.push((class, session.violate(&code).await));
+            session.good("print('after')", "after").await;
+        }
+        session.stop().await;
+
+        for (class, run) in &ran {
+            assert!(
+                run.took < within,
+                "{limits}, except {class}: the run took {:?}",
+                run.took
+            );
+        }
+        assert_eq!(
+            limits_recorded(setup.dir.path()).await,
+            [limit; 3],
+            "with {limits}, a caught recursion loop must end on {limit}; `recursion` means \
+             the error was not caught (if #126 shipped, update this test)"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_every_limit_answers_with_what_was_printed_before_it() {
+    // #28: every exceeded limit answers `limit_exceeded` with the partial
+    // printed output up to the failure, within the output limit.
+    let mut cases = vec![
+        (
+            "wall_ms = 1000, cpu_ms = 60000",
+            "wall_time",
+            "while True:\n    pass\n",
+        ),
+        (
+            "memory_mb = 64",
+            "memory",
+            "x = 'a' * (512 * 1024 * 1024)\n",
+        ),
+        (
+            "wall_ms = 60000",
+            "tool_calls",
+            "for i in range(101):\n    svc.ping()\n",
+        ),
+        (
+            "output_kb = 64",
+            "output",
+            "s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n",
+        ),
+        (
+            "memory_mb = 256",
+            "message_size",
+            "svc.store(blob='x' * (10 * 1024 * 1024))\n",
+        ),
+        (
+            "recursion = 100",
+            "recursion",
+            "def f(n):\n    return f(n + 1)\n\nf(0)\n",
+        ),
+    ];
+    if cfg!(target_os = "linux") {
+        cases.push((
+            "cpu_ms = 1000, wall_ms = 60000",
+            "cpu_time",
+            "while True:\n    pass\n",
+        ));
+    }
+    let mut missing = Vec::new();
+    for (limits, limit, body) in cases {
+        let setup = Setup::new(limits, 100);
+        let code = format!("print('{PRINTED_FIRST}')\n{body}");
+        let ran = exceed(&setup, limit, &[&code]).await;
+        if !ran[0].answer.text().contains(PRINTED_FIRST) {
+            missing.push(format!("{limit}: {}", ran[0].answer.text()));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "these limits lost what the script printed first:\n{}",
+        missing.join("\n---\n")
+    );
 }
 
 /// The largest resident set `pid` has had, in bytes (Linux: `VmHWM`).

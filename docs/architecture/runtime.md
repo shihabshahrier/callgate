@@ -56,7 +56,7 @@ Length-prefixed (u32, big-endian) JSON messages on the worker's stdin and stdout
 | worker → host | `snapshot` | opaque bytes (sealed by the host before storage) |
 | host → worker | `restore` | snapshot bytes (after the host verified the seal) |
 | worker → host | `done` | printed output, final value, interpreter stats |
-| worker → host | `failed` | error kind, message, line, partial stdout |
+| worker → host | `failed` | error kind, message, line, partial stdout, and the limit hit: set exactly when the kind is `limit` (a `failed` with any other pairing is a protocol violation, `malformed`) |
 
 The worker never receives host objects; only JSON values cross the boundary. Tool arguments are validated against the tool's input schema on the host before the gate sees them.
 
@@ -73,7 +73,7 @@ What the Tier 0 worker binds (EXE-002):
 - **Calls.** Functions take keyword arguments only, as the stubs declare them; a positional argument raises `TypeError` without a call. The worker's `call` names the function as the script does (`module.function`); the executor maps it to `server.tool` with the run request's table (`RunRequest::tools(stubs, names)`, built with the stubs), and a name the table lacks is a protocol error.
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
 - **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
-- **Output.** Printed text, stdout and stderr, goes to the host as `log` chunks of at most 16 KiB, sent before every suspension and at the end; the worker keeps none of it. `done.output` and `failed.partial_output` carry only what was printed after the last chunk, which for this worker is nothing, and the host joins the chunks and that text into the run's output. A run that prints more than 16 MiB fails with the `output` limit ("Limits").
+- **Output.** Printed text, stdout and stderr, goes to the host as `log` chunks of at most 16 KiB, sent as soon as a line is complete, before every suspension and at the end; the worker keeps none of it. So a worker the kernel ends for its CPU time (`SIGXCPU`), which can say nothing more, loses at most an unfinished last line, and every limit's answer carries what was printed before it (EXE-003). `done.output` and `failed.partial_output` carry only what was printed after the last chunk, which for this worker is nothing, and the host joins the chunks and that text into the run's output. A run that prints more than 16 MiB fails with the `output` limit ("Limits").
 - **Awaiting several calls at once** (`asyncio.gather`, EXE-006) is not supported yet and fails with `NotImplementedError`.
 
 Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
@@ -158,7 +158,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
-| Recursion depth | 1,000 | Monty |
+| Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | 1,000 | Monty and host |
 
 All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`) and can be tightened per tool or user by policy. Each is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `callgate check` refuses anything else. The 16 MiB output cap and the 8 MiB message size are fixed.
@@ -171,7 +171,7 @@ How each limit ends a run:
 - **Tool calls.** The executor counts the worker's `call` messages; the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
-- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls (`recursion`).
+- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty 1.4 makes it catchable on purpose, and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
 
 The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`. The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 

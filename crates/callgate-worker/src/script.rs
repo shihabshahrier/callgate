@@ -7,7 +7,9 @@
 //!   such operation Monty hands to the host fails with `PermissionError`, and
 //!   any import that is not a server or Monty's own is `ModuleNotFoundError`.
 //! - Printed text goes to the host as `log` chunks of at most
-//!   [`LOG_CHUNK_BYTES`], and nothing of it stays here. A script that prints
+//!   [`LOG_CHUNK_BYTES`], and nothing of it stays here. A chunk is sent as
+//!   soon as a line is complete, so a worker the kernel kills (`SIGXCPU`
+//!   past its CPU budget) loses at most an unfinished line. A script that prints
 //!   more than [`MAX_OUTPUT_BYTES`] fails with the `output` limit; catching
 //!   the error does not save it.
 //! - A tool call, or a final value, too large for one protocol message ends
@@ -44,7 +46,8 @@ use crate::value::{to_json, to_monty};
 /// against the same cap, and shows the model far less (EXE-004).
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// A `log` is sent when this much is pending, and before every suspension.
+/// A `log` is sent when a line is complete, when this much is pending, and
+/// before every suspension.
 const LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Longest failure message kept, in characters (a message can quote values).
@@ -582,6 +585,11 @@ impl Printer {
             let rest = self.pending.split_off(end);
             let chunk = std::mem::replace(&mut self.pending, rest);
             self.send(stream, chunk);
+        }
+        // A complete line goes now: the kernel can end the worker at any
+        // moment (`SIGXCPU`), and what was printed must not die with it.
+        if self.pending.ends_with('\n') {
+            self.send_pending();
         }
         Ok(())
     }

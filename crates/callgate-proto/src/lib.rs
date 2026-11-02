@@ -374,6 +374,27 @@ impl WorkerMessage {
         encode(self)
     }
 
+    /// What the schema cannot say, checked on what the host receives: a
+    /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003).
+    /// The worker is untrusted, so a mismatch would let it record a limit
+    /// that was never hit, or hide which one was.
+    fn check(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Failed { kind, limit, .. }
+                if (*kind == FailureKind::Limit) != limit.is_some() =>
+            {
+                Err(ProtocolError::Malformed {
+                    reason: if limit.is_some() {
+                        "a `failed` names a `limit`, but its kind is not `limit`".into()
+                    } else {
+                        "a `failed` of kind `limit` names no `limit`".into()
+                    },
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The message's `"type"`.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -409,7 +430,11 @@ impl HostMessage {
 /// `Ok(None)` while the frame is incomplete; `Ok(Some((message, bytes
 /// used)))` for a complete one.
 pub fn decode_worker_message(buf: &[u8]) -> Result<Option<(WorkerMessage, usize)>, ProtocolError> {
-    decode(buf)
+    let decoded: Option<(WorkerMessage, usize)> = decode(buf)?;
+    if let Some((message, _)) = &decoded {
+        message.check()?;
+    }
+    Ok(decoded)
 }
 
 /// Decodes one host message from the start of `buf` (the worker side).
