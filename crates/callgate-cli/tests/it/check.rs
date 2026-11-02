@@ -23,7 +23,7 @@ use std::path::Path;
 
 use crate::support::{
     assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings, callgate,
-    check_fixture, fixture_dir, names_position, run,
+    check_fixture, fixture_dir, names_position,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1487,7 +1487,7 @@ fn dx_001_check_reads_at_most_the_size_limit() {
         env!("CARGO_BIN_EXE_callgate"),
     ]);
 
-    let result = run(&mut command, dir.path());
+    let result = crate::support::run(&mut command, dir.path());
 
     assert_invalid(&result, "/dev/zero", None);
 }
