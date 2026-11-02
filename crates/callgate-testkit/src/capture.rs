@@ -13,7 +13,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use rmcp::RoleServer;
-use rmcp::model::{GetExtensions, JsonRpcMessage};
+use rmcp::model::{ErrorCode, GetExtensions, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use serde_json::Value;
@@ -39,7 +39,11 @@ struct Pending {
     initialize: bool,
 }
 
-/// Wraps the server end of the pipe transport and records every message.
+/// Called with the number of `tools/call` requests received so far, right
+/// after each one is recorded and before the server handles it.
+pub(crate) type CallHook = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Wraps the server end of a transport and records every message.
 pub(crate) struct RecordingTransport<T> {
     inner: T,
     recorder: Recorder,
@@ -47,16 +51,44 @@ pub(crate) struct RecordingTransport<T> {
     /// The version `initialize` negotiated on this connection, for requests
     /// that carry no version of their own.
     session_protocol: Option<String>,
+    calls: u64,
+    on_call: Option<CallHook>,
+    /// Answer `server/discover` as a 2025-era server does: method not found.
+    legacy_only: bool,
+    /// Stop reading when a call arrives after this many calls.
+    freeze_after_calls: Option<u64>,
+    /// Set once frozen. rmcp may drop a pending `receive` and call it again,
+    /// so the freeze has to outlive the future that started it.
+    frozen: bool,
 }
 
 impl<T> RecordingTransport<T> {
-    pub(crate) fn new(inner: T, recorder: Recorder) -> Self {
+    pub(crate) fn new(inner: T, recorder: Recorder, on_call: Option<CallHook>) -> Self {
         Self {
             inner,
             recorder,
             pending: HashMap::new(),
             session_protocol: None,
+            calls: 0,
+            on_call,
+            legacy_only: false,
+            freeze_after_calls: None,
+            frozen: false,
         }
+    }
+
+    /// Makes the transport stop reading for good when a `tools/call` arrives
+    /// after `calls` calls: the server hangs, answering nothing more.
+    pub(crate) fn freeze_after_calls(mut self, calls: Option<u64>) -> Self {
+        self.freeze_after_calls = calls;
+        self
+    }
+
+    /// Makes the transport answer `server/discover` itself with "method not
+    /// found", as a server written before 2026-07-28 does.
+    pub(crate) fn legacy_only(mut self, legacy_only: bool) -> Self {
+        self.legacy_only = legacy_only;
+        self
     }
 
     fn observe_incoming(&mut self, message: &mut RxJsonRpcMessage<RoleServer>) {
@@ -84,6 +116,12 @@ impl<T> RecordingTransport<T> {
                     },
                 );
                 request.request.extensions_mut().insert(RecordId(index));
+                if method == "tools/call" {
+                    self.calls += 1;
+                    if let Some(hook) = &self.on_call {
+                        hook(self.calls);
+                    }
+                }
             }
             JsonRpcMessage::Notification(_) => {
                 let mut recorded = Request::from_message(method, params, true);
@@ -128,9 +166,35 @@ where
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let mut message = self.inner.receive().await?;
-        self.observe_incoming(&mut message);
-        Some(message)
+        loop {
+            if self.frozen {
+                std::future::pending::<()>().await;
+            }
+            let mut message = self.inner.receive().await?;
+            self.observe_incoming(&mut message);
+            let JsonRpcMessage::Request(request) = &message else {
+                return Some(message);
+            };
+            if request.request.method() == "tools/call"
+                && self
+                    .freeze_after_calls
+                    .is_some_and(|limit| self.calls > limit)
+            {
+                self.frozen = true;
+                continue;
+            }
+            if !self.legacy_only || request.request.method() != "server/discover" {
+                return Some(message);
+            }
+            let refusal = ServerJsonRpcMessage::error(
+                rmcp::ErrorData::new(ErrorCode::METHOD_NOT_FOUND, "Method not found", None),
+                Some(request.id.clone()),
+            );
+            self.observe_outgoing(&refusal);
+            if self.inner.send(refusal).await.is_err() {
+                return None;
+            }
+        }
     }
 
     fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
@@ -334,6 +398,43 @@ pub(crate) async fn record_http(
         }
     }
     Response::from_parts(response_parts, Body::from(response_bytes))
+}
+
+/// axum middleware for a 2025-era-only server: a POST without a session that
+/// is not `initialize` (so also `server/discover` and stateless 2026-07-28
+/// requests) gets HTTP 400, worded as the TypeScript SDK words it.
+pub(crate) async fn legacy_http(request: axum::extract::Request, next: Next) -> Response {
+    if request.method() != Method::POST || request.headers().contains_key("mcp-session-id") {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let messages = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Array(items)) => items,
+        Ok(item) => vec![item],
+        Err(_) => Vec::new(),
+    };
+    let initialize = messages
+        .iter()
+        .any(|m| m.get("method").and_then(Value::as_str) == Some("initialize"));
+    if initialize || messages.is_empty() {
+        return next
+            .run(axum::extract::Request::from_parts(parts, Body::from(bytes)))
+            .await;
+    }
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {"code": -32000, "message": "Bad Request: No valid session ID provided"},
+        "id": null
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// For requests that still have no outcome: an error from an error status.
