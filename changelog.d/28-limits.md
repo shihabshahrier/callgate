@@ -6,7 +6,8 @@
   on its own line.
 - Scripts run under their limits (EXE-003): wall time, CPU time (`RLIMIT_CPU`, set at checkout
   on Linux), memory, tool calls per run (`[limits] calls_per_run`), a fixed 16 MiB cap on what a
-  run prints, the 8 MiB protocol message size, and recursion depth. A run that hits one fails
+  run prints, the 8 MiB protocol message size, recursion depth, and suspensions
+  (`calls_per_run` + 1000 tool calls, reads of outputs and lookups together). A run that hits one fails
   with `limit_exceeded`, naming the limit and its configured value, and catching the error in
   the script does not save the run.
 - The journal's `run_finished` record names the limit that ended a run in `limit`, and a call
