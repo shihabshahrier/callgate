@@ -801,16 +801,24 @@ fn typ_002_without_an_output_schema_the_return_type_is_any() {
     assert_eq!(stub.returns("ping"), "Any");
 }
 
+/// GitHub's output schemas are not all plain objects: some are nullable
+/// (`["null", "object"]`), some arrays and some `oneOf`s. Each maps as any
+/// schema does (`X | None`, `list[X]`, `X | X2`), so the return type names
+/// at least one class of the stub rather than being exactly one.
 #[test]
 fn typ_002_real_world_output_schemas_give_classes() {
     let tools = fixture("github");
     let stub = Stub::of(python_stub("github", &tools));
+    let classes: Vec<&str> = stub.classes().iter().map(|c| c.name.as_str()).collect();
 
     for tool in tools.iter().filter(|t| t.output_schema.is_some()) {
         let returns = stub.returns(&tool.name);
+        let named = returns
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| classes.contains(&word));
         assert!(
-            stub.classes().iter().any(|c| c.name.as_str() == returns),
-            "{}: returns `{returns}`, which is not a class of the stub",
+            named,
+            "{}: returns `{returns}`, which names no class of the stub",
             tool.name
         );
     }
