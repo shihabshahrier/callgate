@@ -1,0 +1,25 @@
+---
+source: crates/callgate-cli/tests/it/meta_tools.rs
+expression: schema
+---
+{
+  "additionalProperties": false,
+  "properties": {
+    "language": {
+      "default": "python",
+      "description": "The stub's language.",
+      "enum": [
+        "python"
+      ],
+      "type": "string"
+    },
+    "name": {
+      "description": "The tool, as `server.tool`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "type": "object"
+}

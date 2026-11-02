@@ -4,8 +4,8 @@
   HTTP (`--http <addr>`, which prints `listening <url>`). It serves 2026-07-28 clients
   statelessly and falls back to a session for 2025-11-25 clients. Stdout carries only
   protocol messages. It finds its config through `--config`, `CALLGATE_CONFIG`,
-  `./callgate.toml` or the user config directory, and refuses an invalid one. Code mode
-  exposes no tools yet (EXP-002 adds them).
+  `./callgate.toml` or the user config directory, and refuses an invalid one. Code mode's
+  meta-tools come with EXP-002.
 
 ### Security
 

@@ -119,7 +119,7 @@ The journal MAC key is the secret `callgate.journal-mac` (32 random bytes, base6
 | Approval | id, request, items, approver, response, latency, channel |
 | Result | call, status, result hash, size, labels added, duration |
 
-A call refused before the gate (a name that is no offered tool, or a tool that could not be looked up) is a call record with `status: rejected` and its code: the name as requested (control characters dropped, at most 256 characters), the caller, and only the hash of its arguments (their MAC when redaction applies), never the arguments. It admits no decision, and its run ends `rejected`.
+A call refused before the gate (a name that is no offered tool, or a tool that could not be looked up) is a call record with `status: rejected` and its code: the name as requested (control characters dropped, at most 256 characters), the caller, and only the hash of its arguments (their MAC when redaction applies), never the arguments. It admits no decision, and its run ends `rejected`. A script's worker that breaks the sandbox protocol (threat model A3) leaves one such record in its run, with code `protocol_violation`, `violation` (`unknown_name`, `bad_seq`, `oversized` or `malformed`) and, for a call, the name it asked for (redacted, control characters escaped, cut at 128 characters); the run ends `failed`.
 
 A call still waiting for its answer when its run reaches the wall-time deadline (EXE-003) gets a result record with `status: abandoned` and `reason: run_wall_time`, and no result hash, because no result arrived. If the server's answer comes later, it is dropped and never journaled as that call's result (decision on #107). So every call that has a decision also has an outcome.
 

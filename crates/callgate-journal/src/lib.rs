@@ -164,6 +164,7 @@ pub struct RejectedCall {
     caller: Caller,
     code: String,
     arguments: Value,
+    violation: Option<String>,
 }
 
 impl RejectedCall {
@@ -189,12 +190,21 @@ impl RejectedCall {
             caller: Caller::Direct,
             code: code.into(),
             arguments,
+            violation: None,
         }
     }
 
     /// Who made the call (default: [`Caller::Direct`]).
     pub fn caller(mut self, caller: Caller) -> Self {
         self.caller = caller;
+        self
+    }
+
+    /// How the worker that sent the call broke the sandbox protocol
+    /// (`unknown_name`, `bad_seq`, `oversized` or `malformed`), for a call
+    /// refused with `protocol_violation`.
+    pub fn violation(mut self, kind: impl Into<String>) -> Self {
+        self.violation = Some(kind.into());
         self
     }
 }
@@ -1104,6 +1114,9 @@ impl Writer {
         data.insert("caller".into(), json!(call.caller.as_str()));
         data.insert("status".into(), json!("rejected"));
         data.insert("code".into(), json!(call.code));
+        if let Some(kind) = &call.violation {
+            data.insert("violation".into(), json!(kind));
+        }
         let (_, redacted) = self.redact_arguments(&call.arguments);
         if redacted {
             data.insert("redacted".into(), json!(true));
