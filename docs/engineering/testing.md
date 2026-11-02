@@ -89,15 +89,15 @@ Each run:
 3. Installs the nightly toolchain and the cargo-fuzz version that `.github/workflows/nightly.yml` names, so the box fuzzes with what CI would use.
 4. Runs `cargo nextest run --profile redteam`.
 5. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
-6. Posts a `[box-nightly]` summary on the pinned tracking issue: the commit, each check's result, and for each target its runs and corpus size, or its crash.
+6. Posts a `[box-nightly]` summary on the pinned tracking issue, #85: the commit, each check's result, and for each target its runs and corpus size, or its crash.
 7. Opens an issue (labels `bug` and `area/tru`) for each new crash. The issue has the input (in base64, up to 4 KiB), the command that reproduces it, and the log. A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it.
 
 Logs, summaries and crash inputs stay in `/home/ghrunner/nightly/runs/<time>/` for 30 days. The service exits non-zero when a check fails, so `systemctl --failed` shows a bad night.
 
-The service runs a root-owned copy of the script, so a run cannot change what runs the next night. Install it, or update it after these files change on `main`, from a checkout of `main`:
+The service runs a root-owned copy of the script, so a run cannot change what runs the next night. Installing it needs root, so it is an owner action. Install it, or update it after these files change on `main`, from a checkout of `main`:
 
 ```sh
-sudo scripts/box-nightly-install.sh <tracking issue>                # installs; enables the timer once the token is there
+sudo scripts/box-nightly-install.sh 85                              # installs; enables the timer once the token is there
 sudo sh -c 'umask 077; cat > /etc/callgate-nightly/github-token'    # paste the token, then Ctrl-D
 sudo systemctl start --no-block callgate-nightly.service            # a run now
 journalctl -u callgate-nightly.service                              # its output
