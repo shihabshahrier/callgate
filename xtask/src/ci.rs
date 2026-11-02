@@ -561,14 +561,23 @@ fi"#;
     /// command). The event's revisions read `<base>` and `<head>`.
     fn ci_yml_commands() -> Vec<CiCommand> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
-        let text = std::fs::read_to_string(path).expect("read ci.yml");
+        parse_ci_yml(&std::fs::read_to_string(path).expect("read ci.yml"))
+    }
+
+    /// The commands of `text`, a `ci.yml`, that run on the Linux pull-request
+    /// checks: a step whose `if:` limits it to another `runner.os` (the macOS
+    /// real-keychain step, for example) is left out, as this xtask runs on
+    /// Linux.
+    fn parse_ci_yml(text: &str) -> Vec<CiCommand> {
         let mut commands = Vec::new();
         let mut in_jobs = false;
         let mut job = String::new();
         // GitHub's default when a job sets none.
         let mut timeout = minutes(360);
+        let mut step = 0;
+        let mut other_os = std::collections::BTreeSet::new();
         let mut block: Option<(usize, Vec<String>)> = None;
-        let mut push = |job: &str, timeout, lines: Vec<String>| {
+        let mut push = |job: &str, timeout, step, lines: Vec<String>| {
             let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
             let commands_of_block = if lines.join("\n") == PENDING_SNAPSHOT_BLOCK {
                 vec!["git ls-files '*.snap.new' '*.pending-snap'".to_owned()]
@@ -576,13 +585,16 @@ fi"#;
                 lines
             };
             for command in commands_of_block {
-                commands.push(CiCommand {
-                    job: job.to_owned(),
-                    timeout,
-                    command: command
-                        .replace("\"$BASE_SHA\"", "<base>")
-                        .replace("\"$HEAD_SHA\"", "<head>"),
-                });
+                commands.push((
+                    step,
+                    CiCommand {
+                        job: job.to_owned(),
+                        timeout,
+                        command: command
+                            .replace("\"$BASE_SHA\"", "<base>")
+                            .replace("\"$HEAD_SHA\"", "<head>"),
+                    },
+                ));
             }
         };
         for line in text.lines() {
@@ -594,7 +606,7 @@ fi"#;
                     continue;
                 }
                 let (_, lines) = block.take().expect("in a block");
-                push(&job, timeout, lines);
+                push(&job, timeout, step, lines);
             }
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -606,27 +618,66 @@ fi"#;
             if !in_jobs {
                 continue;
             }
+            // A step is a list item under a job's `steps:`.
+            if indent >= 6 && trimmed.starts_with("- ") {
+                step += 1;
+            }
+            let key = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            if indent >= 6
+                && let Some(condition) = key.strip_prefix("if:")
+                && condition.contains("runner.os")
+                && !condition.contains("'Linux'")
+            {
+                other_os.insert(step);
+            }
             if indent == 2 && trimmed.ends_with(':') {
                 job = trimmed.trim_end_matches(':').to_owned();
                 timeout = minutes(360);
             } else if let (4, Some(value)) = (indent, trimmed.strip_prefix("timeout-minutes:")) {
                 timeout = minutes(value.trim().parse().expect("timeout-minutes is a number"));
-            } else if let Some(value) = trimmed
-                .strip_prefix("- run:")
-                .or_else(|| trimmed.strip_prefix("run:"))
-            {
+            } else if let Some(value) = key.strip_prefix("run:") {
                 let value = value.trim();
                 if value == "|" {
                     block = Some((indent, Vec::new()));
                 } else {
-                    push(&job, timeout, vec![value.to_owned()]);
+                    push(&job, timeout, step, vec![value.to_owned()]);
                 }
             }
         }
         if let Some((_, lines)) = block {
-            push(&job, timeout, lines);
+            push(&job, timeout, step, lines);
         }
         commands
+            .into_iter()
+            .filter(|(step, _)| !other_os.contains(step))
+            .map(|(_, command)| command)
+            .collect()
+    }
+
+    #[test]
+    fn steps_for_another_runner_os_are_left_out() {
+        let text = "\
+jobs:
+  test:
+    timeout-minutes: 30
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    steps:
+      - run: cargo fmt --all --check
+      - name: macOS only
+        if: runner.os == 'macOS'
+        run: cargo nextest run --run-ignored only
+      - if: runner.os == 'Linux'
+        run: cargo deny --locked check
+      - name: after a run before its if
+        run: |
+          windows-only-tool
+        if: runner.os == 'Windows'
+";
+        let commands: Vec<String> = parse_ci_yml(text).into_iter().map(|c| c.command).collect();
+        assert_eq!(
+            commands,
+            ["cargo fmt --all --check", "cargo deny --locked check"]
+        );
     }
 
     /// How this machine runs a `ci.yml` command: zizmor through `uvx`, with

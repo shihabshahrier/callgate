@@ -9,3 +9,11 @@
   names only.
 - `callgate check` validates `[secrets]` (`backend`, `file`) and applies the secret-name rule
   to every `secret:` reference.
+- The `keychain` backend, the default: the macOS login keychain, the Windows Credential
+  Manager, or the Secret Service on Linux and other Unix systems, through keyring-core. It
+  stores and removes secrets, refuses values below 4 characters before storing them, and keeps
+  the names it holds in `callgate/keychain-names` in the user data directory for `secrets list`.
+- `callgate secrets set` asks for the value without echoing it when stdin is a terminal, and
+  refuses an empty value.
+- `callgate secrets set` and `rm` take `--json`, and with `--json` all three print one JSON
+  document even on failure, with an error code (docs/reference/cli.md).

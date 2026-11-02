@@ -22,8 +22,8 @@ pub mod config;
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
     pub use callgate_secrets::{
-        ENV_PREFIX, EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretError, SecretName,
-        SecretStore, SecretString, UserId, env_var_name,
+        ENV_PREFIX, EnvStore, ExposeSecret, FileStore, KEYCHAIN_SERVICE, KeychainStore,
+        MIN_SECRET_CHARS, SecretError, SecretName, SecretStore, SecretString, UserId, env_var_name,
     };
 
     use crate::config::SecretsSettings;
@@ -31,16 +31,35 @@ pub mod secrets {
     /// An opened secrets backend.
     #[derive(Debug)]
     pub enum Backend {
+        /// The OS keychain.
+        Keychain(KeychainStore),
         /// `CALLGATE_SECRET_*` variables of this process.
         Env(EnvStore),
         /// The secrets file.
         File(FileStore),
     }
 
-    /// Opens the backend `settings` names. The `keychain` backend arrives with
-    /// CRD-001's second part (#32).
+    impl Backend {
+        /// The backend as a [`SecretStore`].
+        pub fn store(&self) -> &dyn SecretStore {
+            match self {
+                Backend::Keychain(store) => store,
+                Backend::Env(store) => store,
+                Backend::File(store) => store,
+            }
+        }
+    }
+
+    /// Opens the backend `settings` names.
     pub fn open(settings: &SecretsSettings) -> Result<Backend, SecretError> {
         match settings.backend.as_str() {
+            "keychain" => match &settings.data_dir {
+                Some(dir) => KeychainStore::open(dir).map(Backend::Keychain),
+                None => Err(SecretError::unavailable(
+                    "the `keychain` backend keeps its names index in the user data directory, \
+                     and none was found (HOME is not set)",
+                )),
+            },
             "env" => Ok(Backend::Env(EnvStore::from_process())),
             "file" => match &settings.file {
                 Some(path) => FileStore::open(path).map(Backend::File),
@@ -50,8 +69,7 @@ pub mod secrets {
                 )),
             },
             other => Err(SecretError::unavailable(format!(
-                "the `{other}` secrets backend is not available in this build yet; use \
-                 `backend = \"env\"` or `backend = \"file\"` in [secrets]"
+                "unknown secrets backend `{other}`; use `keychain`, `env` or `file` in [secrets]"
             ))),
         }
     }

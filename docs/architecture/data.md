@@ -30,6 +30,14 @@ For each call it:
 - **Secret references (#16).** `secret:<name>` in a server's `env`, and in an HTTP server's `auth` (sent as `Authorization: Bearer`), is resolved from the CRD-001 store when the server starts, in callgate's process only. The resolved value is never stored in the configuration or the dispatcher, and never appears in an error. A secret that cannot be resolved fails the start with the store's code (for example `secret_missing`), naming the secret and the backend. A reference whose name is not a valid secret name, an `auth` that is not a reference, and `auth` on a stdio server are refused when the dispatcher is built.
 - A stdio server's process starts with an almost empty environment: only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (on Windows `APPDATA`, `HOMEDRIVE`, `HOMEPATH`, `LOCALAPPDATA`, `PATH`, `PROCESSOR_ARCHITECTURE`, `SYSTEMDRIVE`, `SYSTEMROOT`, `TEMP`, `USERNAME`, `USERPROFILE` and `PROGRAMFILES`) are inherited, as in the MCP SDKs, plus the server's own `env`. So no server sees callgate's environment or another server's credentials.
 - Both transports use `Auto`. A server that cannot be started or reached is `server_unavailable`, a JSON-RPC error from it is `protocol_error`, and a tool that answers `isError: true` is a result, not an error. The dispatcher asks the server on every `tools/list`: rmcp's response cache is off, because the catalog has its own (CON-005).
+- Connection manager (CON-003), per server:
+  - **Lazy start.** Nothing starts before the first request that needs the server. One process (or HTTP session) then serves every later request.
+  - **Timeout** (default 60 s). It bounds one request (starting the server, a tool call, one page of `tools/list`, a health check) from when it is sent. Waiting for a concurrency slot does not count. A server that never finishes its handshake fails with `timeout`, and the next request tries again.
+  - **On timeout.** The call fails with `timeout`, naming the server and the limit, and the request is cancelled (`notifications/cancelled`). The process is kept: one hung tool does not prove the server is dead.
+  - **Concurrency limit** (default 8). Requests beyond it wait for a slot, in order; they do not fail.
+  - **Restart.** A stdio process that exits is restarted by the next request. The call that was in flight fails with `server_unavailable` and is never sent again, because its outcome is unknown.
+  - **Crash loop.** After 3 processes in a row end (or fail to start) within 10 s of starting, starts are held back: 1 s at first, doubling with each further quick exit up to 60 s. Requests meanwhile fail at once with `server_unavailable`. A process that runs 10 s clears the count.
+  - **Health checks.** Every 30 s, each running stdio server gets `ping` on a 2025-era connection, or `server/discover` on a 2026-07-28 one, which has no `ping`. Any answer, including a JSON-RPC error, is healthy. No answer within the server's timeout stops the process, and the next request starts a new one. `Dispatcher::health` runs one check on demand (for `callgate doctor`): `NotStarted`, `Healthy` or `Unhealthy { reason }`. It never starts a server.
 - The proxy uses `call_tool_once`, which returns `Complete`, `InputRequired` or `Task`, so a downstream server's own `input_required` can be passed up to the client instead of being answered by callgate.
 - 2025-era servers may send server-to-client requests (elicitation) in the middle of a call. callgate turns these into an upstream `input_required` while it holds the downstream call open (rmcp's client handler callbacks are async). Sampling requests are refused; sampling is deprecated in the 2026-07-28 spec.
 - The legacy HTTP+SSE transport (protocol 2024-11-05) is not supported by rmcp 3.x; supporting it is P2 and would need a small client of our own.
@@ -49,7 +57,7 @@ pub trait SecretStore: Send + Sync {
 
 | Backend | Crate | Use | Phase |
 |---|---|---|---|
-| OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service or kernel keyutils) | `keyring-core` 1.0 plus per-platform store crates | Laptops | 1 |
+| OS keychain (macOS login keychain, Windows Credential Manager, Secret Service on Linux and other Unix) | `keyring-core` 1.0 with `apple-native-keyring-store`, `windows-native-keyring-store` and `zbus-secret-service-keyring-store` | Laptops | 1 |
 | Environment and file | std | Development, CI, containers | 1 |
 | HashiCorp Vault | `vaultrs` 0.8 | Teams | 4 |
 | AWS Secrets Manager | `aws-sdk-secretsmanager` | Teams on AWS | 4 |
@@ -59,10 +67,12 @@ Secret values are held as `secrecy::SecretString` and zeroized on drop. Config f
 How the store is chosen and what the backends accept (CRD-001):
 - **Configuration.** `[secrets] backend` is `keychain` (the default), `env` or `file`. `file = "<path>"` sets the `file` backend's file, where `~/` is the home directory; the default is `callgate/secrets.toml` in the user config directory. `callgate check` validates both keys.
 - **Names** match `^[a-z0-9][a-z0-9_.-]{0,63}$`. `callgate check` applies the same rule (`SecretName::parse`) to every `secret:` reference.
+- **`keychain`** stores each secret as one entry with service `callgate` and the secret's name as its account (`<name>/<user>` for a user's copy in team mode). The Secret Service store is pure Rust (zbus), so a Linux binary needs no C library; a machine without a Secret Service (a headless server) gets `backend_unavailable`, naming `env` and `file` as the alternatives. The platform stores cannot all list their entries, so the backend keeps the names it stores in `callgate/keychain-names` in the user data directory (`~/Library/Application Support` on macOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` or `~/.local/share` elsewhere), one per line, updated under a lock. Names are not secret. Keychain calls block, so they run on tokio's blocking pool. Errors from the store never carry the stored bytes: they are overwritten before they are dropped.
+- **Tests** use a mock keychain kept in a file under the test's home, selected by `CALLGATE_TEST_KEYCHAIN=mock` only in builds with the `test-hooks` feature, which only dev-dependencies enable. `cargo xtask package --check` fails if a release binary contains `CALLGATE_TEST_`. The macOS CI job also runs the backend against the real login keychain.
 - **`env`** reads `CALLGATE_SECRET_<NAME>`: the name in upper case, with `-` and `.` as `_`, so `callgate.journal-mac` is `CALLGATE_SECRET_CALLGATE_JOURNAL_MAC`. Variables without the prefix are ignored. It is read-only.
 - **`file`** is a TOML file of `name = "value"` pairs. It is refused unless only its owner can access it (no group or other bits; the fix is `chmod 600`). A malformed file is refused with the file and the line, never quoting a value. It is read-only.
 - **Short values.** A value shorter than 4 characters is refused when it is loaded, with an error that names the secret and never the value.
-- **`callgate secrets set <name>`** reads the value from stdin, never from the command line. **`list`** shows names (for `env`, the variable names), never values.
+- **`callgate secrets set <name>`** (the flags, `--json` output and error codes are in [cli.md](../reference/cli.md#callgate-secrets)) reads the value from stdin, never from the command line; when stdin is a terminal it asks for the value without echoing it. An empty value is refused, and so is a short one (above). **`list`** shows names (for `env`, the variable names), never values.
 
 ### OAuth to downstream servers (CRD-004)
 
