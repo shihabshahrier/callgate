@@ -82,6 +82,12 @@ assert_cmd = "2.2.2"
 insta = "1.49.0"
 proptest = "1.12.0"
 rstest = "0.28.0"
+# Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
+# tests check that generated stubs parse and define what they should
+# (TYP-001). Internal Astral crates, so exact versions.
+ruff_python_ast = "=0.0.14"
+ruff_python_parser = "=0.0.14"
+ruff_text_size = "=0.0.14"
 tempfile = "3.27.0"
 trybuild = "1.0.122"
 
