@@ -70,7 +70,7 @@ jobs:
   test:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
     name: test (${{ matrix.os }})
-    # macOS and Windows only on manual dispatch while the repository is private.
+    # macOS and Windows only on a manual dispatch with `platforms: all` while the repository is private.
     strategy:
       fail-fast: false
       matrix:
