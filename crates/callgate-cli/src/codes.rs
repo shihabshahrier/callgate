@@ -1,0 +1,109 @@
+//! The codes of the CLI's `--json` failures (DX-001, decision on #108): the
+//! `code` of `{"error": {"code", "message"}}`. They are the CLI's own, for
+//! scripts and operators, and apart from the model-facing catalog
+//! (docs/reference/errors.md): none is one of its codes.
+//! docs/reference/cli.md lists them per command.
+
+/// Shared: the config is not valid.
+pub(crate) const CONFIG_INVALID: &str = "config_invalid";
+/// Shared: a file or directory callgate needs cannot be read, or one of its
+/// own files cannot be written.
+pub(crate) const IO_ERROR: &str = "io_error";
+
+/// `init`: no client server to import.
+pub(crate) const NOTHING_TO_IMPORT: &str = "nothing_to_import";
+/// `init`: the config it would write exists.
+pub(crate) const CONFIG_EXISTS: &str = "config_exists";
+/// `init`, and the secret store: a secret is missing (from the `env` or
+/// `file` store, for `init`).
+pub(crate) const SECRET_MISSING: &str = "secret_missing";
+/// `init`: a client file could not be backed up, changed or restored.
+pub(crate) const FILE_CHANGED: &str = "file_changed";
+/// `init`: a client file's servers changed since `init` read them.
+pub(crate) const SERVERS_CHANGED: &str = "servers_changed";
+/// `init`: a client's server entry cannot be imported as it is.
+pub(crate) const INVALID_SERVER: &str = "invalid_server";
+/// `init`: a client file, or its backup, is not JSON callgate can use.
+pub(crate) const INVALID_CLIENT_FILE: &str = "invalid_client_file";
+/// `init --undo`: no `init` changed a client file here.
+pub(crate) const NOTHING_TO_UNDO: &str = "nothing_to_undo";
+
+/// `secrets`: a value was given on the command line.
+pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
+/// `secrets set`: the value read is empty.
+pub(crate) const EMPTY_VALUE: &str = "empty_value";
+/// `secrets set`: the value could not be read.
+pub(crate) const UNREADABLE_VALUE: &str = "unreadable_value";
+
+/// The secret store's own (`SecretError::code`), which `secrets` and
+/// `init` pass on.
+#[cfg(test)]
+pub(crate) const STORE: &[&str] = &[
+    "invalid_name",
+    SECRET_MISSING,
+    "value_too_short",
+    "read_only",
+    "insecure_file",
+    "invalid_file",
+    "unreadable_file",
+    "invalid_entry",
+    "backend_unavailable",
+];
+
+/// Every code a command can fail with, each once.
+#[cfg(test)]
+pub(crate) const ALL: &[&str] = &[
+    CONFIG_INVALID,
+    IO_ERROR,
+    NOTHING_TO_IMPORT,
+    CONFIG_EXISTS,
+    FILE_CHANGED,
+    SERVERS_CHANGED,
+    INVALID_SERVER,
+    INVALID_CLIENT_FILE,
+    NOTHING_TO_UNDO,
+    VALUE_ON_COMMAND_LINE,
+    EMPTY_VALUE,
+    UNREADABLE_VALUE,
+    "invalid_name",
+    SECRET_MISSING,
+    "value_too_short",
+    "read_only",
+    "insecure_file",
+    "invalid_file",
+    "unreadable_file",
+    "invalid_entry",
+    "backend_unavailable",
+];
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use callgate_proto::errors::ErrorCode;
+
+    use super::*;
+
+    /// Decision on #108: a CLI code never collides with a model-facing one.
+    #[test]
+    fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
+        let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
+        let shared: Vec<&&str> = ALL.iter().filter(|code| model.contains(**code)).collect();
+        assert!(shared.is_empty(), "model-facing codes: {shared:?}");
+    }
+
+    #[test]
+    fn dx_001_cli_codes_are_snake_case_listed_once_and_cover_the_store() {
+        let mut seen = BTreeSet::new();
+        for code in ALL {
+            assert!(
+                !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{code}"
+            );
+            assert!(seen.insert(*code), "{code} is listed twice");
+        }
+        for code in STORE {
+            assert!(seen.contains(code), "the store's {code} is not in ALL");
+        }
+    }
+}

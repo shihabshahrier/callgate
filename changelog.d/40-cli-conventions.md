@@ -9,6 +9,11 @@
   next to its own fields. The codes are the CLI's own, apart from the model-facing catalog,
   and `docs/reference/cli.md` lists them per command (#108).
 
+### Changed
+
+- `callgate secrets --json` reports an invalid config as `config_invalid`, the code every
+  command shares, instead of `invalid_config` (#108).
+
 ### Fixed
 
 - The command-line tests build without warnings on macOS: helpers used only by Linux-only
