@@ -107,6 +107,56 @@ pub enum Response {
     /// `HUGE-END-<bytes>`, so a test can tell a whole result from a cut one
     /// (a size below the marker's length gets the marker's first bytes).
     Huge(usize),
+    /// Writes these lines to the server process's stderr, then answers with
+    /// the inner response: a server that talks on stderr, for tests of how
+    /// callgate reads a downstream server's stderr (#103). The writes block
+    /// while the pipe is full, so a client that never drains stderr gets no
+    /// answer. Write errors (a closed pipe) are ignored.
+    Stderr(Vec<StderrLine>, Box<Response>),
+}
+
+/// One or more lines a [`Response::Stderr`] writes, each ending in `\n`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum StderrLine {
+    /// This text, as one line.
+    Text(String),
+    /// `prefix` followed by the value of this environment variable of the
+    /// process: a server that prints its own credential. When the variable
+    /// is unset or not UTF-8, `prefix` followed by `<name> is not set`, so a
+    /// redaction check can tell a credential that was never injected.
+    Env {
+        /// Text before the value.
+        prefix: String,
+        /// The variable.
+        name: String,
+    },
+    /// `count` lines, `<text> <n>` for `n` from 1 to `count`, as fast as the
+    /// pipe takes them.
+    Numbered {
+        /// Text before each line's number.
+        text: String,
+        /// How many lines.
+        count: u64,
+    },
+}
+
+impl StderrLine {
+    fn write(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
+        match self {
+            StderrLine::Text(text) => writeln!(out, "{text}"),
+            StderrLine::Env { prefix, name } => match std::env::var(name) {
+                Ok(value) => writeln!(out, "{prefix}{value}"),
+                Err(_) => writeln!(out, "{prefix}{name} is not set"),
+            },
+            StderrLine::Numbered { text, count } => {
+                for n in 1..=*count {
+                    writeln!(out, "{text} {n}")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Response {
@@ -152,6 +202,11 @@ impl Response {
     /// A text result of exactly `bytes` bytes.
     pub fn huge(bytes: usize) -> Self {
         Self::Huge(bytes)
+    }
+
+    /// `lines` on the process's stderr, then `response`.
+    pub fn stderr(lines: impl IntoIterator<Item = StderrLine>, response: Response) -> Self {
+        Self::Stderr(lines.into_iter().collect(), Box::new(response))
     }
 
     /// One response per call, in order; the last one repeats. Panics if empty.
@@ -756,6 +811,17 @@ impl ServerHandler for MockServer {
                 Response::Huge(bytes) => {
                     let text = huge_text(bytes);
                     return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+                }
+                Response::Stderr(lines, inner) => {
+                    let mut err = std::io::stderr().lock();
+                    for line in &lines {
+                        if line.write(&mut err).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = std::io::Write::flush(&mut err);
+                    drop(err);
+                    response = *inner;
                 }
                 Response::Sequence(_) => return Err(misconfigured("nested")),
             }

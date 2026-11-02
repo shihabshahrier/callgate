@@ -32,6 +32,10 @@ sha2.workspace = true
 # The runtime for `callgate serve` and its stop signals; the secret stores'
 # async operations run on it too.
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
+# `callgate serve`'s logs on stderr (#103): the start line, and the
+# subscriber every crate's lines go through.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
