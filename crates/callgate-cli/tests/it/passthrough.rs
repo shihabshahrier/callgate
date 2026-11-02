@@ -1,7 +1,7 @@
 //! EXP-003: passthrough mode. `callgate serve` exposes each downstream tool
-//! unchanged, namespaced `server__tool` (interface.md), plus `search_tools`,
-//! and still gates every call. Plan and questions on #21. Checking that every
-//! call leaves a decision record waits on how runs are read (#36).
+//! unchanged, namespaced `server__tool` (interface.md), and still gates every
+//! call. Plan and questions on #21. `search_tools` joins the listing with
+//! DIS-001, whose tests require it there.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -160,7 +160,7 @@ fn tool_schema(scenario: &Scenario, name: &str) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exp_003_tools_list_shows_every_downstream_tool_namespaced_plus_search_tools() {
+async fn exp_003_tools_list_shows_every_downstream_tool_namespaced() {
     let setup = Setup::new();
     let (_child, client) = setup.serve().await;
 
@@ -177,12 +177,17 @@ async fn exp_003_tools_list_shows_every_downstream_tool_namespaced_plus_search_t
         "crm__get_customer",
         "crm__update_customer",
         "crm__list_customers",
-        "search_tools",
     ]
     .into_iter()
     .map(String::from)
     .collect();
-    assert_eq!(names, expected);
+    // `search_tools` may be listed too (DIS-001); nothing else may.
+    let downstream: BTreeSet<String> = names
+        .iter()
+        .filter(|name| *name != "search_tools")
+        .cloned()
+        .collect();
+    assert_eq!(downstream, expected);
     let repo = Scenario::builtin("repo");
     let listed = tools
         .iter()
