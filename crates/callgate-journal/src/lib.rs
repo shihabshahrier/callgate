@@ -358,6 +358,69 @@ impl RunFinished {
     }
 }
 
+/// Longest handle an [`OutputRead`] keeps, in characters.
+const MAX_HANDLE_CHARS: usize = 128;
+
+/// A script's `callgate.read_output` (EXE-004): a page of an output an
+/// earlier run stored. It is a host function, not a call, so it has no
+/// decision or result; the record links the reading run to the run that
+/// printed the output, for the taint that will follow it (GAT-004). The
+/// handle is the script's: control characters are dropped and it is cut at
+/// 128 characters, ending with `…`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputRead {
+    run_id: String,
+    sequence: u64,
+    handle: String,
+    found: Option<Found>,
+}
+
+/// What a read found: the output's run, and the byte range returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    source_run_id: String,
+    offset: u64,
+    bytes: u64,
+}
+
+impl OutputRead {
+    /// Run `run_id`'s request `sequence` read `handle`, which named no
+    /// output it may read (`unknown_handle`).
+    pub fn unknown(run_id: impl Into<String>, sequence: u64, handle: &str) -> Self {
+        let mut kept: String = handle.chars().filter(|c| !c.is_control()).collect();
+        if kept.chars().count() > MAX_HANDLE_CHARS {
+            kept = kept.chars().take(MAX_HANDLE_CHARS - 1).collect();
+            kept.push('…');
+        }
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            handle: kept,
+            found: None,
+        }
+    }
+
+    /// Run `run_id`'s request `sequence` read `bytes` bytes from `offset` of
+    /// `handle`, an output of run `source_run_id`.
+    pub fn read(
+        run_id: impl Into<String>,
+        sequence: u64,
+        handle: &str,
+        source_run_id: impl Into<String>,
+        offset: u64,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            found: Some(Found {
+                source_run_id: source_run_id.into(),
+                offset,
+                bytes,
+            }),
+            ..Self::unknown(run_id, sequence, handle)
+        }
+    }
+}
+
 // --- entries ---------------------------------------------------------------------
 
 /// One stored journal entry: a record, its place in its run's chain, and the
@@ -391,10 +454,13 @@ pub enum EntryKind {
     Result,
     /// A run ended.
     RunFinished,
+    /// A script read a stored output (`callgate.read_output`).
+    ReadOutput,
 }
 
 impl EntryKind {
-    /// The kind as stored: `run_started`, `call`, `decision`, `result` or `run_finished`.
+    /// The kind as stored: `run_started`, `call`, `decision`, `result`,
+    /// `run_finished` or `read_output`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -402,6 +468,7 @@ impl EntryKind {
             Self::Decision => "decision",
             Self::Result => "result",
             Self::RunFinished => "run_finished",
+            Self::ReadOutput => "read_output",
         }
     }
 }
@@ -416,6 +483,7 @@ impl FromStr for EntryKind {
             "decision" => Self::Decision,
             "result" => Self::Result,
             "run_finished" => Self::RunFinished,
+            "read_output" => Self::ReadOutput,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -601,6 +669,7 @@ enum Body {
     Rejected(RejectedCall),
     Result(ResultRecord),
     RunFinished(RunFinished),
+    ReadOutput(OutputRead),
     Decision(Box<Decision>, Stored),
 }
 
@@ -683,6 +752,13 @@ impl Journal {
     pub async fn run_finished(&self, finished: RunFinished) {
         let run_id = finished.run_id.clone();
         self.enqueue(run_id, Body::RunFinished(finished)).await;
+    }
+
+    /// Records a script's `callgate.read_output`. Does not wait for the
+    /// store; waits only while the queue is full.
+    pub async fn read_output(&self, read: OutputRead) {
+        let run_id = read.run_id.clone();
+        self.enqueue(run_id, Body::ReadOutput(read)).await;
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1063,6 +1139,28 @@ impl Writer {
                     }
                 }
                 (EntryKind::Result, data, None)
+            }
+            Body::ReadOutput(read) => {
+                let mut data = json!({
+                    "sequence": read.sequence,
+                    "function": "callgate.read_output",
+                    "handle": read.handle,
+                    "at_ms": at_ms,
+                });
+                if let Value::Object(fields) = &mut data {
+                    match read.found {
+                        Some(found) => {
+                            fields.insert("status".into(), json!("ok"));
+                            fields.insert("source_run_id".into(), json!(found.source_run_id));
+                            fields.insert("offset".into(), json!(found.offset));
+                            fields.insert("bytes".into(), json!(found.bytes));
+                        }
+                        None => {
+                            fields.insert("status".into(), json!("unknown_handle"));
+                        }
+                    }
+                }
+                (EntryKind::ReadOutput, data, None)
             }
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
@@ -1472,6 +1570,43 @@ mod tests {
             .check(&Call::new(tool, args.clone()), &RunState::new("run_1"))
             .await;
         assert!(matches!(outcome, Outcome::Denied(_)), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn exe_004_a_read_output_links_the_reading_run_to_the_output_s_run() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        journal
+            .read_output(OutputRead::read(
+                "run_2", 1, "out_abc", "run_1", 65535, 4096,
+            ))
+            .await;
+        let made_up = format!("out_\u{1b}[31m{}", "x".repeat(200));
+        journal
+            .read_output(OutputRead::unknown("run_2", 2, &made_up))
+            .await;
+        journal.flush().await.expect("flush");
+
+        let entries = journal.entries("run_2").await.expect("entries");
+        assert_eq!(entries[0].kind, EntryKind::ReadOutput);
+        assert_eq!(
+            EntryKind::from_str("read_output"),
+            Ok(EntryKind::ReadOutput)
+        );
+        let read = &entries[0].data;
+        assert_eq!(read["function"], "callgate.read_output");
+        assert_eq!(read["sequence"], 1);
+        assert_eq!(read["handle"], "out_abc");
+        assert_eq!(read["status"], "ok");
+        assert_eq!(read["source_run_id"], "run_1");
+        assert_eq!(read["offset"], 65535);
+        assert_eq!(read["bytes"], 4096);
+        let unknown = &entries[1].data;
+        assert_eq!(unknown["status"], "unknown_handle");
+        assert!(unknown.get("source_run_id").is_none(), "{unknown}");
+        let handle = unknown["handle"].as_str().expect("handle");
+        assert!(handle.starts_with("out_[31m"), "{handle}");
+        assert_eq!(handle.chars().count(), MAX_HANDLE_CHARS);
+        assert!(handle.ends_with('…'));
     }
 
     /// A run without a script (one passthrough call, #36) records its mode,

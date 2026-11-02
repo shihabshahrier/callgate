@@ -2223,3 +2223,18 @@ fn crd_002_check_env_inherit_takes_variable_names_only() {
     );
     assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn exe_004_check_refuses_a_server_named_callgate() {
+    // `callgate` is the module scripts use for `callgate.read_output` (#29),
+    // so no server may take its name.
+    let result = check_text("version = 1\n\n[server.callgate]\ncommand = \"g\"\n");
+
+    assert_invalid(&result, "callgate.toml", Some(3));
+    assert_mentions(&result.stderr, &["callgate"]);
+    assert!(
+        result.stderr.contains("reserved"),
+        "the message says why:\n{}",
+        result.stderr
+    );
+}

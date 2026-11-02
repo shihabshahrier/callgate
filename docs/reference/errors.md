@@ -109,10 +109,18 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap or the 8 MiB message size). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+### unknown_handle
+
+A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (more than 64 MiB of outputs) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+
+```text
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session, and only for the session that made them. Run the script that printed it again.
 ```
 
 ## Downstream servers

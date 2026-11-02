@@ -9,6 +9,7 @@ mod headers;
 mod init;
 mod isolation;
 mod meta_tools;
+mod output;
 mod passthrough;
 mod redteam;
 mod schema;

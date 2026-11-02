@@ -5,6 +5,20 @@
 /// Longest generated identifier, in characters.
 pub const MAX_IDENTIFIER_CHARS: usize = 64;
 
+/// The module of callgate's own functions in scripts (EXE-004). It is no
+/// server: no server may take its name, and the worker binds it in every run.
+pub const HOST_MODULE: &str = "callgate";
+
+/// `callgate.read_output(handle, offset=0, limit=65536) -> str`: a page of
+/// an output an earlier script in the session printed past its `output_kb`
+/// (EXE-004). The worker sends it as a `call` with this name and the
+/// arguments `handle`, `offset` and `limit`; the host answers it, and it is
+/// no tool call.
+pub const READ_OUTPUT: &str = "callgate.read_output";
+
+/// `read_output`'s default `limit`, in bytes.
+pub const READ_OUTPUT_LIMIT: u64 = 64 * 1024;
+
 /// Python's keywords (soft keywords such as `type` and `match` are valid
 /// names).
 pub const KEYWORDS: &[&str] = &[
