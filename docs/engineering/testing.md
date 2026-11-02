@@ -26,7 +26,7 @@ callgate is a security product. Its tests are the specification we can run. Ever
 | End to end | The real `callgate` binary with mock servers and the scripted fake model, over stdio and HTTP | assert_cmd, testkit | `crates/callgate-cli/tests/it/` | Every PR |
 | MCP conformance | callgate as an MCP server, both protocol revisions | `@modelcontextprotocol/conformance` | `tests/mcp-conformance/` | Every PR (Linux) |
 | Red team | Sandbox escape attempts, credential leak probes, injection scenarios, approval forgery | nextest profile `redteam` | A `redteam` module in a crate's `tests/it/`, starting with `crates/callgate-exec/tests/it/redteam/` | Every PR (Linux, box runner); macOS by manual dispatch or on the Mac at the gate commit |
-| Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | Nightly, 30 min per target |
+| Fuzz | Parsers of untrusted input | cargo-fuzz (nightly toolchain) | `fuzz/` (outside the workspace) | 30 min per target, by hand until the box nightly schedule exists (#83) |
 | Mutation | Whether tests notice broken logic in critical crates | cargo-mutants | `callgate-policy`, `callgate-gate` | PRs with `--in-diff`; full run weekly |
 | Performance | Budgets | criterion (CI regression), divan (micro) | `crates/<crate>/benches/` | Nightly; PRs touching hot paths |
 | Coverage | Untested code | cargo-llvm-cov | — | Nightly report |
