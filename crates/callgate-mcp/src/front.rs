@@ -23,6 +23,8 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::progress::{ClientProgress, ProgressSink};
+
 /// The path of the Streamable HTTP endpoint.
 pub const HTTP_PATH: &str = "/mcp";
 
@@ -43,10 +45,21 @@ pub enum Session {
 }
 
 /// What the front end knows about who sent a call.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct CallContext {
     client: Option<String>,
     session: Option<Session>,
+    progress: Option<Arc<dyn ProgressSink>>,
+}
+
+impl fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallContext")
+            .field("client", &self.client)
+            .field("session", &self.session)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
 }
 
 impl CallContext {
@@ -84,6 +97,19 @@ impl CallContext {
     /// request, which has no session.
     pub fn session(&self) -> Option<&Session> {
         self.session.as_ref()
+    }
+
+    /// A call whose client asked for its progress (`_meta.progressToken`),
+    /// which goes to `sink`.
+    pub fn with_progress(mut self, sink: Arc<dyn ProgressSink>) -> Self {
+        self.progress = Some(sink);
+        self
+    }
+
+    /// Where the call's progress goes, when its client asked for it. Only
+    /// passthrough forwards a server's progress (decision on #19).
+    pub fn progress(&self) -> Option<&dyn ProgressSink> {
+        self.progress.as_deref()
     }
 }
 
@@ -327,6 +353,9 @@ impl ServerHandler for FrontEnd {
         }
         if let Some(session) = session_of(&context.extensions) {
             from = from.with_session(session);
+        }
+        if let Some(token) = context.meta.get_progress_token() {
+            from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
         }
         self.surface.call_tool(request, &from).await.map(Into::into)
     }

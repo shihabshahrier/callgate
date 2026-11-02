@@ -6,6 +6,10 @@
   protocol messages. It finds its config through `--config`, `CALLGATE_CONFIG`,
   `./callgate.toml` or the user config directory, and refuses an invalid one. Code mode's
   meta-tools come with EXP-002.
+- In passthrough, a server's `notifications/progress` for a call reach the client under the
+  client's own `progressToken`, when it sent one: at most 10 a second per call, the excess
+  dropped, each message redacted, its control characters escaped and cut at 200 characters.
+  Code mode forwards no server's progress, and no server's log messages are forwarded.
 
 ### Security
 
