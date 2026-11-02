@@ -184,3 +184,87 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// The one JSON document on `run`'s stdout (DX-001: `--json` prints one
+/// document, on success and on failure).
+fn document(run: &Run) -> serde_json::Value {
+    let mut documents =
+        serde_json::Deserializer::from_str(&run.stdout).into_iter::<serde_json::Value>();
+    let first = documents
+        .next()
+        .unwrap_or_else(|| panic!("no JSON document on stdout:\n{}", run.stdout))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", run.stdout));
+    assert!(
+        documents.next().is_none(),
+        "more than one document:\n{}",
+        run.stdout
+    );
+    first
+}
+
+#[test]
+fn crd_001_set_and_rm_print_one_json_document_with_json() {
+    let b = Box_::keychain();
+
+    let set = callgate_with_stdin(
+        b.project.path(),
+        b.home.path(),
+        &[MOCK],
+        &["secrets", "set", "github-readonly", "--json"],
+        "ghp-CANARY-json-1\n",
+    );
+    let listed = b.listed();
+    let rm = b.run(&["secrets", "rm", "github-readonly", "--json"]);
+
+    assert_eq!(set.code, Some(0), "{}", set.stderr);
+    assert_eq!(
+        document(&set),
+        serde_json::json!({"backend": "keychain", "name": "github-readonly", "action": "stored"})
+    );
+    never_printed(&set, "CANARY");
+    assert!(
+        listed.to_string().contains("github-readonly"),
+        "`--json` after the name is the flag, not a value: {listed}"
+    );
+    assert_eq!(rm.code, Some(0), "{}", rm.stderr);
+    assert_eq!(
+        document(&rm),
+        serde_json::json!({"backend": "keychain", "name": "github-readonly", "action": "removed"})
+    );
+}
+
+#[test]
+fn crd_001_set_and_rm_failures_with_json_are_one_json_document() {
+    let b = Box_::keychain();
+
+    let short = callgate_with_stdin(
+        b.project.path(),
+        b.home.path(),
+        &[MOCK],
+        &["secrets", "set", "github-readonly", "--json"],
+        "zq9\n",
+    );
+    let missing = b.run(&["secrets", "rm", "ghost", "--json"]);
+
+    for (run, name, code) in [
+        (&short, "github-readonly", "value_too_short"),
+        (&missing, "ghost", "secret_missing"),
+    ] {
+        assert_eq!(run.code, Some(1), "{name}: {}", run.stderr);
+        let document = document(run);
+        assert_eq!(document["backend"], "keychain", "{document}");
+        assert_eq!(document["name"], name, "{document}");
+        assert_eq!(document["error"]["code"], code, "{document}");
+        assert!(
+            document["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(name)),
+            "the message names the secret: {document}"
+        );
+        assert!(
+            !run.stderr.is_empty(),
+            "{name}: the message for people stays on stderr"
+        );
+    }
+    never_printed(&short, "zq9");
+}
