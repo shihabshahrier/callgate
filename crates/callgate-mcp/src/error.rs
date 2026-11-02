@@ -57,6 +57,12 @@ impl DispatchError {
     pub fn server(&self) -> Option<&str> {
         self.server.as_deref()
     }
+
+    /// What went wrong, for an operator: it can name host paths, commands
+    /// and secret names, so it is not for a model as it is.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl fmt::Display for DispatchError {

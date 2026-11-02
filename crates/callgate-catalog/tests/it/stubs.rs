@@ -899,3 +899,56 @@ proptest! {
         prop_assert_eq!(source, python_stub("any server", &tools));
     }
 }
+
+#[test]
+fn typ_001_hostile_property_names_stay_inside_string_keys() {
+    // Keys that are not identifiers are kept as string keys of a
+    // functional TypedDict, so they reach the stub as Python strings.
+    let stub = stub_of(&[with_params(
+        "probe",
+        json!({
+            "card": {
+                "type": "object",
+                "properties": {
+                    "a\"b": {"type": "string"},
+                    "x\ny": {"type": "string"},
+                    "\"}); import os #": {"type": "string"},
+                    "back\\slash": {"type": "string"},
+                    "rtl\u{202E}\u{200B}": {"type": "string"},
+                    "nul\u{0}": {"type": "string"}
+                }
+            }
+        }),
+        &["card"],
+    )]);
+
+    assert_eq!(stub.function_names(), ["probe"]);
+    for stmt in &stub.module.body {
+        match stmt {
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) | Stmt::Assign(_) => {}
+            Stmt::ImportFrom(import) => assert!(
+                import
+                    .module
+                    .as_ref()
+                    .is_some_and(|m| m.as_str() == "typing"),
+                "an import other than typing: {}",
+                stub.text(stmt)
+            ),
+            other => {
+                assert!(
+                    docstring(std::slice::from_ref(other)).is_some(),
+                    "unexpected top-level statement: {}",
+                    stub.text(stmt)
+                );
+            }
+        }
+    }
+    for bad in ['\u{0}', '\u{202E}', '\u{200B}'] {
+        assert!(
+            !stub.source.contains(bad),
+            "U+{:04X} written as it is:\n{}",
+            u32::from(bad),
+            stub.source
+        );
+    }
+}

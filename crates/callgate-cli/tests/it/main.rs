@@ -4,6 +4,7 @@
 mod check;
 mod conventions;
 mod headers;
+mod passthrough;
 mod secrets;
 mod serve;
 mod smoke;

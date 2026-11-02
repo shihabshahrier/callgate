@@ -34,6 +34,19 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `passthrough` | Every downstream tool, namespaced `server__tool`, plus `search_tools` | Clients that want only the gate (EXP-003) |
 | `hybrid` | Meta-tools plus tools marked `direct` in config | Frequent single-call tools stay one hop away (EXP-004) |
 
+Until EXP-004, `callgate serve` refuses to start in `hybrid` mode.
+
+### Passthrough mode (EXP-003)
+
+- **Listing.** `tools/list` asks every server at once and returns their tools in config order, each named `<server>__<tool>`, with its description, schemas and annotations unchanged. A server that cannot be listed is left out of that answer and logged, so one broken server does not hide the others. A downstream tool whose name is not 1 to 128 characters of letters, digits, `_`, `-` and `.`, or repeats an earlier name of the same server, is left out.
+- **Routing.** A call's name is split at the first `__`: `repo__release__notes` is the tool `release__notes` on the server `repo`. A server name therefore may not contain `__`. `callgate check` refuses one in every mode, so that switching the mode never changes what a config means.
+- **Unknown tools.** A name with no `__`, an unknown server, or a tool the server does not list (callgate lists the server again before it decides this) is refused with `unknown_tool`, before the gate: no server receives it and nothing is decided. A call whose server cannot be listed is refused the same way, with the server's error. The attempt is still journaled, as a run whose one call is `rejected` ([data.md](data.md#what-is-recorded)), because probing for tools is an attack signal (threat model A3).
+- **Calls.** Every other call is a run of its own, with `mode: passthrough` and the client's `clientInfo.name` (#36). In order: callgate journals the run and the call, the gate decides (caller `direct`) and journals its decision, and only an allowed call is dispatched, with its permit. The tool's result goes back unchanged. A call without `arguments` is a call with `{}`.
+- **Refusals** reach the model as DX-002 errors ([errors.md](../reference/errors.md)):
+  - `denied` names the rule that decided and its `reason`, and no other part of the policy;
+  - the gate's other refusals are `approval_unavailable` and `decision_log_unavailable`, and a run whose journal failed gets `journal_error`;
+  - a call that did not complete is `server_unavailable`, `timeout`, `protocol_error`, `unsupported_response` or `credentials_unavailable`. Only a server's own protocol error text is passed on; callgate's messages, which can name host paths and secrets, go to the log.
+
 ### Meta-tools
 
 | Tool | Input | Output |

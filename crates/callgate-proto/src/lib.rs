@@ -14,6 +14,8 @@
 //! - unknown, missing or duplicate fields (also inside tool arguments and
 //!   values), wrong types, bad base64 and trailing bytes are errors.
 
+pub mod errors;
+
 use std::fmt;
 
 use base64::engine::general_purpose::STANDARD as BASE64;

@@ -575,10 +575,20 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 name = "callgate"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "callgate-gate",
+ "callgate-journal",
  "callgate-mcp",
  "callgate-policy",
+ "callgate-proto",
  "callgate-secrets",
+ "getrandom 0.4.3",
+ "rmcp",
+ "serde_json",
+ "tokio",
  "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -605,6 +615,7 @@ version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "callgate",
+ "callgate-journal",
  "callgate-testkit",
  "clap",
  "insta",
@@ -612,6 +623,8 @@ dependencies = [
  "rpassword",
  "rstest",
  "serde_json",
+ "sha2 0.11.1",
+ "sqlx",
  "tempfile",
  "tokio",
  "zeroize",
@@ -661,9 +674,11 @@ dependencies = [
 name = "callgate-mcp"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "callgate-gate",
  "callgate-policy",
+ "callgate-proto",
  "callgate-secrets",
  "callgate-testkit",
  "futures-util",
@@ -723,6 +738,7 @@ name = "callgate-testkit"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "insta",
  "proptest",

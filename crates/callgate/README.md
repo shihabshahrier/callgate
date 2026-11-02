@@ -1,6 +1,6 @@
 # callgate
 
-> **Pre-alpha.** This is version 0.0.1. It contains the configuration check and the MCP front end, which exposes no tools yet. Do not use it to protect anything.
+> **Pre-alpha.** This is version 0.0.1. It contains the configuration check and the MCP front end, with passthrough mode: every downstream tool through the gate and the journal. Code mode is not there yet. Do not use it to protect anything.
 
 The library behind [callgate](https://github.com/shihabshahrier/callgate). callgate is a model-neutral MCP proxy. It gives agents code mode, and passes every tool call through one gate: default-deny policy, human approvals, a credential vault and an append-only journal.
 
