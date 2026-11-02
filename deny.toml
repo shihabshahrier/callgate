@@ -7,6 +7,16 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # zbus 5's helper crates were folded into zbus 6 (2026-10-16), so the
+    # standalone crates are marked unmaintained; no vulnerability is reported.
+    # They arrive through secret-service 5.2, which zbus-secret-service-keyring-store
+    # (the keychain backend on Linux, CRD-001) uses and which has no zbus 6
+    # release yet. Remove these when it does.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+]
 
 [licenses]
 version = 2

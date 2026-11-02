@@ -8,11 +8,13 @@
 mod env;
 mod error;
 mod file;
+mod keychain;
 mod name;
 
 pub use env::{ENV_PREFIX, EnvStore, env_var_name};
 pub use error::SecretError;
 pub use file::FileStore;
+pub use keychain::{KEYCHAIN_SERVICE, KeychainStore};
 pub use name::{SecretName, UserId};
 pub use secrecy::{ExposeSecret, SecretString};
 

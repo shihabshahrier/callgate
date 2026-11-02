@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use callgate::config::{self, Diagnostic, SecretsSettings};
-use callgate::secrets::{Backend, SecretName, SecretStore, SecretString};
+use callgate::secrets::{Backend, ExposeSecret, SecretName, SecretString};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 
 /// The file `callgate check` reads when no FILE is given.
@@ -177,15 +177,12 @@ fn secrets(args: &ArgMatches) -> ExitCode {
         }
     };
     let result = match (command, name) {
-        ("list", _) => {
-            print_secrets(&backend, sub.get_flag("json"));
-            Ok(())
-        }
-        ("set", Some(name)) => read_secret_value().and_then(|value| {
-            block_on(store(&backend).put(&name, None, value)).map_err(|e| e.to_string())
+        ("list", _) => print_secrets(&backend, sub.get_flag("json")),
+        ("set", Some(name)) => read_secret_value(&name).and_then(|value| {
+            block_on(backend.store().put(&name, None, value)).map_err(|e| e.to_string())
         }),
         ("rm", Some(name)) => {
-            block_on(store(&backend).delete(&name, None)).map_err(|e| e.to_string())
+            block_on(backend.store().delete(&name, None)).map_err(|e| e.to_string())
         }
         _ => unreachable!("clap requires NAME for set and rm"),
     };
@@ -221,20 +218,22 @@ fn secrets_settings(flag: Option<&Path>) -> Option<SecretsSettings> {
     }
 }
 
-fn store(backend: &Backend) -> &dyn SecretStore {
-    match backend {
-        Backend::Env(store) => store,
-        Backend::File(store) => store,
-    }
-}
-
 /// The secrets of `backend`, by name (or variable, for `env`), never values.
-fn print_secrets(backend: &Backend, json: bool) {
+fn print_secrets(backend: &Backend, json: bool) -> Result<(), String> {
     let (kind, entries): (&str, Vec<String>) = match backend {
+        Backend::Keychain(keychain) => (
+            "name",
+            keychain
+                .names()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        ),
         Backend::Env(env) => ("variable", env.variables().map(str::to_owned).collect()),
         Backend::File(file) => ("name", file.names().map(ToString::to_string).collect()),
     };
-    let backend_name = store(backend).backend();
+    let backend_name = backend.store().backend();
     if json {
         let secrets: Vec<serde_json::Value> = entries
             .iter()
@@ -249,18 +248,19 @@ fn print_secrets(backend: &Backend, json: bool) {
             println!("{entry}\t{backend_name}");
         }
     }
+    Ok(())
 }
 
-/// The value piped on stdin, without its final newline. A terminal is
-/// refused: the value would be echoed as it is typed.
-fn read_secret_value() -> Result<SecretString, String> {
+/// The value for `name`: asked for without echo when stdin is a terminal,
+/// otherwise read from stdin without its final newline. An empty value is
+/// refused.
+fn read_secret_value(name: &SecretName) -> Result<SecretString, String> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
-        return Err(
-            "stdin is a terminal, which would show the value as you type it; pipe it in \
-             instead: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`"
-                .into(),
-        );
+        let value = rpassword::prompt_password(format!("value for secret `{name}` (not shown): "))
+            .map(SecretString::from)
+            .map_err(|error| format!("cannot read the value from the terminal: {error}"))?;
+        return refuse_empty(value);
     }
     let mut bytes = Vec::new();
     stdin
@@ -279,7 +279,14 @@ fn read_secret_value() -> Result<SecretString, String> {
             value.pop();
         }
     }
-    Ok(SecretString::from(value))
+    refuse_empty(SecretString::from(value))
+}
+
+fn refuse_empty(value: SecretString) -> Result<SecretString, String> {
+    if value.expose_secret().is_empty() {
+        return Err("the value is empty".into());
+    }
+    Ok(value)
 }
 
 /// Runs a store operation to completion on a small runtime.

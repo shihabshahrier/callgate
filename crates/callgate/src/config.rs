@@ -244,6 +244,9 @@ pub struct SecretsSettings {
     /// home directory, or `callgate/secrets.toml` in the user config
     /// directory.
     pub file: Option<PathBuf>,
+    /// The user data directory, where the `keychain` backend keeps its names
+    /// index; `None` when no home directory is known.
+    pub data_dir: Option<PathBuf>,
 }
 
 /// The `[secrets]` settings of `bytes`, a config [`check`] accepted. Missing
@@ -277,6 +280,26 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
     SecretsSettings {
         backend: text("backend").unwrap_or_else(|| "keychain".to_owned()),
         file,
+        data_dir: user_data_dir(&env),
+    }
+}
+
+/// The user data directory: `%APPDATA%` (or the roaming profile under the
+/// home directory) on Windows, `~/Library/Application Support` on macOS, and
+/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
+fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| {
+        env(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        set("APPDATA")
+            .or_else(|| set("USERPROFILE").map(|home| home.join("AppData").join("Roaming")))
+    } else if cfg!(target_os = "macos") {
+        set("HOME").map(|home| home.join("Library").join("Application Support"))
+    } else {
+        set("XDG_DATA_HOME").or_else(|| set("HOME").map(|home| home.join(".local").join("share")))
     }
 }
 

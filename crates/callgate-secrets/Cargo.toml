@@ -13,8 +13,26 @@ include = ["src/**/*", "README.md"]
 
 [dependencies]
 async-trait.workspace = true
+keyring-core.workspace = true
 secrecy.workspace = true
+# The keychain's blocking calls run on tokio's blocking pool.
+tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store.workspace = true
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
+[features]
+# The file-backed mock keychain that `CALLGATE_TEST_KEYCHAIN=mock` selects (#32).
+# Only test builds enable it (through dev-dependencies); a release binary has
+# no `CALLGATE_TEST_` string (`cargo xtask package --check` checks).
+test-hooks = []
 
 [dev-dependencies]
 rstest.workspace = true
