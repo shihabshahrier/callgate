@@ -407,15 +407,18 @@ async fn gat_001_every_code_mode_path_has_a_single_dispatch_point() {
     }
     stop(child, client).await;
 
-    // A compromised worker: the fake worker sends its own `call`s, the last
-    // for a name its run never offered (a protocol violation).
-    let messages: Vec<Value> = four(60)
-        .iter()
-        .enumerate()
-        .map(|(i, (n, tool, _))| {
-            json!({"type": "call", "seq": i + 1, "tool": tool, "arguments": {"n": n},
-                   "position": {"line": i + 1, "column": 1}})
-        })
+    // A compromised worker: the fake worker sends its own `call`s. The first
+    // is `callgate.read_output` (EXE-004), which the host answers itself:
+    // it reaches no server and is no gate decision. The last is for a name
+    // its run never offered (a protocol violation).
+    let read = json!({"type": "call", "seq": 1, "tool": "callgate.read_output",
+                      "arguments": {"handle": "out_none", "offset": 0, "limit": 16},
+                      "position": {"line": 1, "column": 1}});
+    let messages: Vec<Value> = std::iter::once(read)
+        .chain(four(60).iter().enumerate().map(|(i, (n, tool, _))| {
+            json!({"type": "call", "seq": i + 2, "tool": tool, "arguments": {"n": n},
+                   "position": {"line": i + 2, "column": 1}})
+        }))
         .collect();
     let worker = callgate_testkit::fake_worker::install_scripted(setup.dir.path(), &messages);
     let (child, client) = setup.stdio(Some(&worker)).await;
@@ -429,6 +432,26 @@ async fn gat_001_every_code_mode_path_has_a_single_dispatch_point() {
         expected.insert(n, (tool, expect));
     }
     stop(child, client).await;
+
+    // The worker's own read never left the host.
+    let entries = journal_entries(setup.dir.path()).await;
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.kind == callgate_journal::EntryKind::Decision
+                && e.data["tool"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("read_output"))),
+        "a read_output was decided by the gate"
+    );
+    assert!(
+        !setup
+            .svc
+            .requests()
+            .iter()
+            .any(|r| r.tool.as_deref().is_some_and(|t| t.contains("read_output"))),
+        "a read_output reached the server"
+    );
 
     assert_single_dispatch_point(&setup, &expected).await;
 }
