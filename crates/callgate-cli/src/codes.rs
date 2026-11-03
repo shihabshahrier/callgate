@@ -92,6 +92,41 @@ mod tests {
         assert!(shared.is_empty(), "model-facing codes: {shared:?}");
     }
 
+    /// The codes docs/reference/cli.md's failure tables list: each word in
+    /// backticks in the first cell of a row that starts with one.
+    fn documented() -> BTreeSet<String> {
+        let cli = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md"),
+        )
+        .expect("cli.md");
+        cli.lines()
+            .filter(|line| line.starts_with("| `"))
+            .filter_map(|line| line.trim_start_matches('|').split('|').next())
+            .flat_map(|cell| {
+                cell.split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Every code is documented, and every documented code is one a command
+    /// can fail with (#130).
+    #[test]
+    fn dx_001_cli_codes_and_cli_md_list_the_same_codes() {
+        let documented = documented();
+        let all: BTreeSet<String> = ALL.iter().map(|code| (*code).to_owned()).collect();
+        let undocumented: Vec<&String> = all.difference(&documented).collect();
+        assert!(undocumented.is_empty(), "not in cli.md: {undocumented:?}");
+        let unknown: Vec<&String> = documented.difference(&all).collect();
+        assert!(
+            unknown.is_empty(),
+            "in cli.md, not in codes::ALL: {unknown:?}"
+        );
+    }
+
     #[test]
     fn dx_001_cli_codes_are_snake_case_listed_once_and_cover_the_store() {
         let mut seen = BTreeSet::new();
