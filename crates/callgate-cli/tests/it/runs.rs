@@ -1649,3 +1649,373 @@ async fn jrn_002_a_newline_in_a_single_line_field_forges_no_line() {
         );
     }
 }
+
+/// One single-line field of the journal, put on a line of its own if a view
+/// printed it raw: the entry kind and the data key it is in, and how the
+/// forged value is written there.
+struct Field {
+    name: &'static str,
+    kind: &'static str,
+    key: &'static str,
+    /// Whether `runs list` shows it too.
+    listed: bool,
+    value: fn(&str) -> Value,
+}
+
+fn forged(field: &str) -> String {
+    format!("x\nFORGED-{field} ok")
+}
+
+const FIELDS: &[Field] = &[
+    Field {
+        name: "client",
+        kind: "run_started",
+        key: "client",
+        listed: true,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "mode",
+        kind: "run_started",
+        key: "mode",
+        listed: true,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "language",
+        kind: "run_started",
+        key: "language",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "script_hash",
+        kind: "run_started",
+        key: "script_hash",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "tool",
+        kind: "call",
+        key: "tool",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "caller",
+        kind: "call",
+        key: "caller",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "arguments",
+        kind: "call",
+        key: "arguments",
+        listed: false,
+        value: |f| json!({"text": forged(f)}),
+    },
+    Field {
+        name: "verdict",
+        kind: "decision",
+        key: "verdict",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "rules",
+        kind: "decision",
+        key: "rules",
+        listed: false,
+        value: |f| json!([forged(f)]),
+    },
+    Field {
+        name: "decision_code",
+        kind: "decision",
+        key: "code",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "labels",
+        kind: "decision",
+        key: "labels",
+        listed: false,
+        value: |f| json!([forged(f)]),
+    },
+    Field {
+        name: "result_status",
+        kind: "result",
+        key: "status",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "error_code",
+        kind: "result",
+        key: "error_code",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+    Field {
+        name: "limit",
+        kind: "run_finished",
+        key: "limit",
+        listed: false,
+        value: |f| json!(forged(f)),
+    },
+];
+
+/// A copy at `copy` of the SQLite journal at `pristine`, with `key` in the
+/// first `kind` entry of `run_id` set to `value` and every entry from there
+/// re-chained, as a crafted journal would be. (The journal refuses updates,
+/// so the copy is written afresh, entry by entry.)
+async fn crafted_copy(
+    pristine: &Path,
+    copy: &Path,
+    run_id: &str,
+    kind: &str,
+    key: &str,
+    value: Value,
+) {
+    type Row = (String, i64, String, String, Option<String>, String);
+    let source = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(pristine)
+                .read_only(true),
+        )
+        .await
+        .expect("open the journal");
+    let mut rows: Vec<Row> = sqlx::query_as(
+        "SELECT run_id, idx, kind, data, prev_hash, hash FROM journal_entries ORDER BY run_id, idx",
+    )
+    .fetch_all(&source)
+    .await
+    .expect("entries");
+    source.close().await;
+    let target = rows
+        .iter()
+        .position(|row| row.0 == run_id && row.2 == kind)
+        .unwrap_or_else(|| panic!("{run_id} has no {kind} entry"));
+    let mut prev = rows[target].4.clone();
+    for (n, row) in rows.iter_mut().enumerate().skip(target) {
+        if row.0 != run_id {
+            break;
+        }
+        let mut data: Value = serde_json::from_str(&row.3).expect("entry data");
+        if n == target {
+            data[key] = value.clone();
+        }
+        let covered = json!({"run_id": run_id, "index": row.1, "kind": row.2,
+                             "data": data, "prev_hash": prev});
+        let hash = callgate_gate::args_hash(&covered).to_string();
+        row.3 = data.to_string();
+        row.4.clone_from(&prev);
+        row.5.clone_from(&hash);
+        prev = Some(hash);
+    }
+    let out = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(copy)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("create the copy");
+    sqlx::query(
+        "CREATE TABLE journal_entries (run_id TEXT NOT NULL, idx INTEGER NOT NULL, \
+         kind TEXT NOT NULL, data TEXT NOT NULL, prev_hash TEXT, hash TEXT NOT NULL, \
+         PRIMARY KEY (run_id, idx))",
+    )
+    .execute(&out)
+    .await
+    .expect("schema");
+    for (run, index, kind, data, prev_hash, hash) in rows {
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(run)
+        .bind(index)
+        .bind(kind)
+        .bind(data)
+        .bind(prev_hash)
+        .bind(hash)
+        .execute(&out)
+        .await
+        .expect("insert");
+    }
+    out.close().await;
+}
+
+/// The lines of `text` that a forged value started.
+fn forged_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("FORGED-"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_no_single_line_field_forges_a_line() {
+    // Re-verification on #131 (follow-up): every value `runs list` and
+    // `runs show` print on one line escapes `\n` (`escape::line`), not only
+    // the client name. For each field, a copy of a real journal has that
+    // field set to `x\nFORGED-<field> ok`, its chain intact: no line of
+    // either view starts with `FORGED-`, and the value is shown escaped.
+    let setup = Setup::new();
+    let runs = fixture(&setup).await;
+    let pristine = setup.journal();
+    let mut problems = Vec::new();
+    for field in FIELDS {
+        let dir = tempfile::tempdir().expect("dir");
+        let copy = dir.path().join("journal.db");
+        crafted_copy(
+            &pristine,
+            &copy,
+            &runs.script_ok,
+            field.kind,
+            field.key,
+            (field.value)(field.name),
+        )
+        .await;
+        let store = format!("sqlite:{}", copy.display());
+        let mut views = vec![(
+            "runs show",
+            setup.callgate(&["runs", "show", &runs.script_ok, "--store", &store]),
+        )];
+        if field.listed {
+            views.push((
+                "runs list",
+                setup.callgate(&["runs", "list", "--store", &store]),
+            ));
+        }
+        for (view, run) in views {
+            if run.code != Some(0) {
+                problems.push(format!("{}: {view} failed: {}", field.name, run.stderr));
+                continue;
+            }
+            let lines = forged_lines(&run.stdout);
+            if !lines.is_empty() {
+                problems.push(format!("{}: {view} printed {lines:?}", field.name));
+            }
+            if !run.stdout.contains(&format!("\\nFORGED-{}", field.name)) {
+                problems.push(format!(
+                    "{}: {view} does not show the value escaped",
+                    field.name
+                ));
+            }
+        }
+    }
+    // The run id itself, written through the journal API.
+    let id = "run_01FORGEDID\nFORGED-id ok";
+    journal_with(&setup.journal(), id, "c", "s", "o").await;
+    for (view, run) in [
+        ("runs list", setup.callgate(&["runs", "list"])),
+        (
+            "runs show",
+            setup.callgate(&["runs", "show", "run_01FORGEDID"]),
+        ),
+    ] {
+        let lines = forged_lines(&run.stdout);
+        if !lines.is_empty() {
+            problems.push(format!("id: {view} printed {lines:?}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
+    // Re-verification on #131, item 3 (follow-up): `runs show` reads the
+    // run's summary and its entries in one read transaction, so a run that
+    // ends between the two reads is shown as it was: running, with no
+    // output. Not `running` beside the output.
+    //
+    // The test hook `CALLGATE_TEST_RUNS_SHOW_PAUSE=<dir>` (test-hooks builds
+    // only) makes `runs show` stop between the two reads: it creates
+    // `<dir>/paused`, then waits until `<dir>/resume` exists.
+    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01ONETRANSACTION0000000000";
+    let store = SqliteStore::open(&setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    journal
+        .run_started(
+            RunRecord::new(id, "python")
+                .mode("code")
+                .client("c")
+                .script("print(1)\n"),
+        )
+        .await;
+    journal.flush().await.expect("flush");
+
+    let hook = tempfile::tempdir().expect("hook dir");
+    let mut show = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["runs", "show", id, "--json"])
+        .current_dir(setup.project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", setup.home.path())
+        .env("CALLGATE_TEST_RUNS_SHOW_PAUSE", hook.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("runs show");
+    let paused = hook.path().join("paused");
+    let mut waited = Duration::ZERO;
+    while !paused.exists() && waited < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        waited += Duration::from_millis(20);
+    }
+    if !paused.exists() {
+        let _ = show.kill();
+        let output = show.wait_with_output().expect("runs show");
+        panic!(
+            "runs show never paused between its two reads (CALLGATE_TEST_RUNS_SHOW_PAUSE); it \
+             exited with {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    // The run ends while `runs show` is between its reads.
+    journal
+        .run_finished(
+            RunFinished::new(id, RunEnd::Done)
+                .output("late output\n")
+                .output_size(12),
+        )
+        .await;
+    journal.close().await.expect("close");
+    std::fs::write(hook.path().join("resume"), b"").expect("resume");
+    let output = tokio::task::spawn_blocking(move || show.wait_with_output())
+        .await
+        .expect("join")
+        .expect("runs show");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: Value = serde_json::from_str(&stdout).expect("one JSON document");
+    let status = document["run"]["status"].as_str().unwrap_or_default();
+    let output_shown = !document["output"].is_null() && document.get("output").is_some()
+        || stdout.contains("late output");
+    assert!(
+        !(status == "running" && output_shown),
+        "runs show mixed two states: status `running` beside the output written after it: \
+         {document}"
+    );
+    assert_eq!(
+        status, "running",
+        "the summary is not the one read first: {document}"
+    );
+    assert!(
+        !output_shown,
+        "the entries were read after the run ended: {document}"
+    );
+}
