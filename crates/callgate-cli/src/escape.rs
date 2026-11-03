@@ -18,14 +18,31 @@ fn unsafe_char(c: char) -> bool {
 
 /// `text` for a terminal: each control character but `\n` written as an
 /// escape (`\t`, `\r`, else `\u{1b}`), and each invisible one as `\u{…}`.
+/// For text that is shown on lines of its own: a script, an output.
 pub(crate) fn text(text: &str) -> String {
-    if !text.chars().any(|c| c != '\n' && unsafe_char(c)) {
+    escape(text, true)
+}
+
+/// `text` for one line of a terminal: as [`text`], and `\n` too (as `\n`),
+/// so a value cannot end its line and start one that looks like another
+/// row or field (#131, #133). For a table cell, a header field, a check's
+/// message.
+pub(crate) fn line(text: &str) -> String {
+    escape(text, false)
+}
+
+fn escape(text: &str, newlines: bool) -> String {
+    if !text
+        .chars()
+        .any(|c| !(newlines && c == '\n') && unsafe_char(c))
+    {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         match c {
-            '\n' => out.push('\n'),
+            '\n' if newlines => out.push('\n'),
+            '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             c if unsafe_char(c) => {
@@ -79,6 +96,21 @@ mod tests {
             "x\\u{202e}y\\u{200b}z\\u{2028}\\u{feff}\\u{e0041}"
         );
         assert_eq!(text("plain é 😀"), "plain é 😀");
+    }
+
+    #[test]
+    fn dx_001_line_escapes_newlines_too() {
+        assert_eq!(line("a\nb"), "a\\nb");
+        assert_eq!(
+            line("x\nrun_01FORGED  ok\r\u{202e}"),
+            "x\\nrun_01FORGED  ok\\r\\u{202e}"
+        );
+        assert_eq!(line("plain é 😀"), "plain é 😀");
+        for sample in ["a\nb", "\u{1b}[2J", "x\u{202e}y", "\t\r\n\u{85}"] {
+            let shown = line(sample);
+            assert!(!shown.chars().any(unsafe_char), "{shown:?}");
+            assert_eq!(text(&shown), shown, "already escaped");
+        }
     }
 
     #[test]

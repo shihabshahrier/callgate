@@ -272,7 +272,7 @@ impl Server {
     /// One health check. A server that does not answer in time has its
     /// connection closed (a stdio process is stopped), so the next request
     /// starts it again. A server that was never started is not started.
-    pub(crate) async fn health(&self) -> Health {
+    pub(crate) async fn health(&self, redactor: Option<&dyn LineRedactor>) -> Health {
         let (peer, generation) = {
             let state = self.state.lock().await;
             match &state.connection {
@@ -297,7 +297,10 @@ impl Server {
             Ok(Ok(())) => return Health::Healthy,
             // A JSON-RPC error is an answer: the server reads and replies.
             Ok(Err(ServiceError::McpError(_))) => return Health::Healthy,
-            Ok(Err(error)) => format!("the health check failed: {}", bounded(&error.to_string())),
+            Ok(Err(error)) => format!(
+                "the health check failed: {}",
+                bounded(&error.to_string(), redactor)
+            ),
             Err(_) => format!(
                 "no answer to a health check within {} ms",
                 self.config.timeout.as_millis()
@@ -493,7 +496,7 @@ async fn connect(
                 .await
         }
     };
-    let running = started.map_err(|error| init_error(name, error))?;
+    let running = started.map_err(|error| init_error(name, error, stderr.map(|r| r.as_ref())))?;
     // rmcp caches listings and serves stale ones on error; the catalog has
     // its own cache (CON-005), so the dispatcher always asks the server.
     running

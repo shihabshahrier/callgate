@@ -18,7 +18,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
 - **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
 - **Secret values are never printed**, in any mode and in no error message.
-- **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
+- **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. A value shown within one line (a table cell, a field, a check's message) shows a newline as `\n` too, so it cannot start a line that looks like another row. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
 - **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
@@ -112,9 +112,9 @@ Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` o
 | Check | What it does |
 |---|---|
 | `config` | Finds the config in the discovery order above and validates it as `callgate check` does. `fail` names the files looked in, or quotes the first problems. |
-| `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
+| `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend, and says that a stdio server's `env` secrets are in its environment whatever the backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
 | `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. |
-| `secrets` | Every `secret:` reference of a server is in the configured backend, checked by name. A missing one is `fail`, named with the backend's code. |
+| `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. |
 | `policy` | The rules compiled (the config check fails otherwise). A preset callgate does not have is `fail`. A known preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
 | `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
 
@@ -136,7 +136,7 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 - The checks always come in this order, all six, `skip` included.
 - A check has `name`, `status`, `message` and `details` (an object, perhaps empty), and `fix` only when it is `warn` or `fail`. No other field appears.
 - `details` is for people and tools to read; its fields may grow.
-- Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it.
+- Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. A message and a fix are each shown on one line, so a newline in them shows as `\n`. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it, before it is cut to 500 characters, so a cut never leaves part of a secret.
 - When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
 
 **Ctrl-C and SIGTERM** (#138). Every server doctor starts runs in a process group of its own, so a terminal's Ctrl-C reaches doctor only. Doctor then stops its checks, ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, or as the `--json` document. When doctor finishes or a server's start times out, the server is stopped the same way, so nothing it started (a wrapper's `npx` or `uvx` children) is left running.
@@ -144,6 +144,72 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 | Code | Exit | Meaning |
 |---|---|---|
 | `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
+
+## `callgate runs`
+
+Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/journal.db` in the user data directory, the journal a config without `[journal] store` uses. It is opened read-only: `runs` never creates a journal, never writes to one and never checkpoints it, and works while `serve` writes it. A journal is in WAL mode, which SQLite reads through two files next to it, `<journal>-wal` and `<journal>-shm`: if they are not there, the read creates them, and leaves them, empty of entries; the journal's own content is unchanged. So reading a journal needs write access to its directory: without it, `runs` fails with `io_error` and says so. (SQLite's `immutable` mode would need none, but could read a journal half-written while `serve` writes it.) Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
+
+Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
+- `ok`: it finished;
+- `error`: it failed, or its only call was refused before the gate (`rejected`);
+- `denied`: the gate denied it;
+- `waiting`: it waits for an approval (Phase 2);
+- `running`: it has not ended, and its wall-time limit and 60 s have not yet passed since it started; `duration_ms` is `null`;
+- `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
+
+A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
+
+### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--json]`
+
+Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default.
+
+Without `--json`, a header and one line per run: the id's shortest prefix of at least 16 characters (its time, and the start of its random part) that no other run in the journal has, as long for every run listed, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
+
+```json
+{"runs": [{"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 2, "denials": 0, "duration_ms": 41}]}
+```
+
+- `id` is the whole id; `started_at` is RFC 3339 in UTC, to the millisecond.
+- `client` is the name the MCP client gave (`clientInfo.name`), or `null`.
+- `calls` counts every call, refused ones included; `denials` the calls the gate did not allow.
+- No other field appears.
+
+### `callgate runs show <ID> [--store <URL>] [--json]`
+
+Shows one run in full. `ID` is the whole id or any prefix of it of at least 6 characters (letters, digits and `_`); a prefix that several runs share is exit 1, naming them (at most 20).
+
+Without `--json`: the run, its script (redacted), each call in order with its arguments (redacted), the gate's decision and its result, then the output and the status. Control characters in the script, the arguments, the output and the names are escaped.
+
+```json
+{"run": {"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 1, "denials": 0, "duration_ms": 41,
+         "language": "python", "tier": 0, "script_hash": "9f2c…", "script": "issue = github.get_issue(owner=\"acme\", issue_number=7)\nprint(issue[\"title\"])\n", "output_size": 441},
+ "calls": [{"seq": 1, "tool": "github.get_issue", "caller": "code", "arguments": {"owner": "acme", "issue_number": 7}, "redacted": false, "args_hash": "5b1e…",
+            "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "labels": [], "policy_hash": "c0de…"},
+            "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null}}],
+ "output": "Crash on start\n"}
+```
+
+- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the size in bytes of the whole script after redaction.
+- `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
+- A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
+- A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
+- `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
+- `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
+- `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
+- `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
+- `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `journal_missing` | 1 | No journal is at the path, or none is known (no config, no user data directory) |
+| `io_error` | 1 | The journal cannot be read, for example a file that is not a callgate journal |
+| `config_invalid` | 1 | The discovered config is not valid; `--store` reads a journal without it |
+| `run_not_found` | 1 | `show`: no run starts with the id |
+| `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
+
+A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
 
 ## `callgate secrets`
 

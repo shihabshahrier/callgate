@@ -29,6 +29,8 @@ struct Patterns {
     automaton: Option<AhoCorasick>,
     /// For each pattern, the marker that replaces it.
     markers: Vec<String>,
+    /// The patterns, for [`Redactor::partial_suffix`].
+    texts: Vec<String>,
     /// Bytes of the longest pattern, for streaming.
     longest: usize,
 }
@@ -68,9 +70,28 @@ impl Redactor {
             inner: Arc::new(Patterns {
                 automaton,
                 markers,
+                texts,
                 longest,
             }),
         }
+    }
+
+    /// How many bytes at the end of `text` are the start of a secret (of
+    /// any form matched), cut short: what a cut there would leave of one.
+    /// Dropping them before the cut leaves no partial secret (#133), as
+    /// [`RedactingStream`] holds such bytes back. The longest such suffix,
+    /// always on a character boundary; 0 when there is none.
+    pub fn partial_suffix(&self, text: &str) -> usize {
+        let mut longest = 0;
+        for pattern in &self.inner.texts {
+            for (start, _) in pattern.char_indices().skip(1) {
+                let prefix = &pattern[..start];
+                if prefix.len() > longest && text.ends_with(prefix) {
+                    longest = prefix.len();
+                }
+            }
+        }
+        longest
     }
 
     /// `text` with every secret replaced by its marker.
@@ -264,6 +285,26 @@ mod tests {
 
     fn entry(original: &str, shown: &str, value: &str) -> (String, String, Value) {
         (original.into(), shown.into(), json!(value))
+    }
+
+    #[test]
+    fn crd_003_partial_suffix_finds_the_start_of_a_secret_at_the_end() {
+        let redactor = Redactor::new([(
+            SecretName::parse("tok").expect("name"),
+            SecretString::from("tok-CANARY-straddle-0123456789abcdef"),
+        )]);
+        assert_eq!(redactor.partial_suffix("0000 tok-CANARY-stradd"), 17);
+        assert_eq!(redactor.partial_suffix("0000 t"), 1);
+        assert_eq!(redactor.partial_suffix("0000 tok-x"), 0);
+        // The whole value is a match, not a partial one.
+        assert_eq!(
+            redactor.partial_suffix("tok-CANARY-straddle-0123456789abcdef"),
+            0
+        );
+        // An encoded form counts too: the start of its base64.
+        let base64 = STANDARD.encode("tok-CANARY-straddle-0123456789abcdef");
+        assert_eq!(redactor.partial_suffix(&format!("x {}", &base64[..10])), 10);
+        assert_eq!(Redactor::new([]).partial_suffix("anything"), 0);
     }
 
     #[test]

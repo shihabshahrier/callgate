@@ -121,7 +121,7 @@ impl Service {
     }
 
     /// Stops the downstream servers, then waits until the journal has
-    /// stored every record.
+    /// stored every record, and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
         let Some(parts) = self.parts else {
             return Ok(());
@@ -129,7 +129,7 @@ impl Service {
         parts.dispatcher.shutdown().await;
         parts
             .journal
-            .flush()
+            .close()
             .await
             .map_err(|error| ServeError(format!("the journal did not store every record: {error}")))
     }

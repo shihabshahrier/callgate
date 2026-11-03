@@ -17,6 +17,7 @@ mod output;
 mod passthrough;
 mod progress;
 mod redteam;
+mod runs;
 mod schema;
 mod secrets;
 mod serve;
