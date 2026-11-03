@@ -191,6 +191,133 @@ fn sql(error: sqlx::Error) -> StoreError {
     StoreError::new(error.to_string())
 }
 
+/// `row` of `journal_entries` as an [`Entry`].
+fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
+    let index: i64 = row.try_get("idx").map_err(sql)?;
+    let kind: String = row.try_get("kind").map_err(sql)?;
+    let data: String = row.try_get("data").map_err(sql)?;
+    Ok(Entry {
+        run_id: row.try_get("run_id").map_err(sql)?,
+        index: u64::try_from(index).map_err(|_| StoreError::new("negative entry index"))?,
+        kind: EntryKind::from_str(&kind).map_err(StoreError::new)?,
+        data: serde_json::from_str(&data).map_err(|e| StoreError::new(e.to_string()))?,
+        prev_hash: row.try_get("prev_hash").map_err(sql)?,
+        hash: row.try_get("hash").map_err(sql)?,
+    })
+}
+
+/// A SQLite journal opened read-only (`callgate runs`, JRN-002). It never
+/// creates the database, writes to it or checkpoints it, and reads while
+/// `callgate serve` appends (WAL): each query sees the entries committed
+/// when it began.
+#[derive(Debug, Clone)]
+pub struct JournalReader {
+    pool: SqlitePool,
+}
+
+/// One run's summary: its first and last entries' data and its counts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRow {
+    /// The run.
+    pub run_id: String,
+    /// The `run_started` entry's data, if the run has one.
+    pub started: Option<serde_json::Value>,
+    /// The `run_finished` entry's data; `None` while the run has not ended.
+    pub finished: Option<serde_json::Value>,
+    /// Its call entries, rejected calls included.
+    pub calls: u64,
+    /// Its decisions that did not allow the call.
+    pub denials: u64,
+}
+
+impl JournalReader {
+    /// Opens the journal at `path` read-only. A file that does not exist is
+    /// an error, and is not created.
+    pub async fn open(path: impl AsRef<Path>) -> Result<JournalReader, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path.as_ref())
+            .read_only(true)
+            .create_if_missing(false);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(sql)?;
+        Ok(JournalReader { pool })
+    }
+
+    /// Every run, in no order, summarized in one pass over the journal.
+    pub async fn runs(&self) -> Result<Vec<RunRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id,
+                    MAX(CASE WHEN kind = 'run_started' THEN data END) AS started,
+                    MAX(CASE WHEN kind = 'run_finished' THEN data END) AS finished,
+                    SUM(kind = 'call') AS calls,
+                    SUM(kind = 'decision'
+                        AND json_extract(data, '$.verdict') IS NOT 'allow') AS denials
+             FROM journal_entries GROUP BY run_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)?;
+        let json = |row: &sqlx::sqlite::SqliteRow, column: &str| {
+            let text: Option<String> = row.try_get(column).map_err(sql)?;
+            text.map(|text| serde_json::from_str(&text))
+                .transpose()
+                .map_err(|e| StoreError::new(e.to_string()))
+        };
+        let count = |row: &sqlx::sqlite::SqliteRow, column: &str| {
+            let n: i64 = row.try_get(column).map_err(sql)?;
+            u64::try_from(n).map_err(|_| StoreError::new("negative count"))
+        };
+        rows.iter()
+            .map(|row| {
+                Ok(RunRow {
+                    run_id: row.try_get("run_id").map_err(sql)?,
+                    started: json(row, "started")?,
+                    finished: json(row, "finished")?,
+                    calls: count(row, "calls")?,
+                    denials: count(row, "denials")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Every entry of `run_id`, in index order.
+    pub async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, idx, kind, data, prev_hash, hash FROM journal_entries
+             WHERE run_id = ? ORDER BY idx",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)?;
+        rows.iter().map(entry).collect()
+    }
+
+    /// The runs whose id starts with `prefix`, sorted, at most `limit`.
+    pub async fn ids_with_prefix(
+        &self,
+        prefix: &str,
+        limit: u32,
+    ) -> Result<Vec<String>, StoreError> {
+        // `substr`, not `LIKE`: `_` is a wildcard there, and in every run id.
+        let length = i64::try_from(prefix.chars().count())
+            .map_err(|_| StoreError::new("prefix too long"))?;
+        sqlx::query_scalar(
+            "SELECT DISTINCT run_id FROM journal_entries
+             WHERE substr(run_id, 1, ?) = ? ORDER BY run_id LIMIT ?",
+        )
+        .bind(length)
+        .bind(prefix)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)
+    }
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
@@ -224,23 +351,7 @@ impl Store for SqliteStore {
         .fetch_all(&self.pool)
         .await
         .map_err(sql)?;
-        rows.iter()
-            .map(|row| {
-                let index: i64 = row.try_get("idx").map_err(sql)?;
-                let kind: String = row.try_get("kind").map_err(sql)?;
-                let data: String = row.try_get("data").map_err(sql)?;
-                Ok(Entry {
-                    run_id: row.try_get("run_id").map_err(sql)?,
-                    index: u64::try_from(index)
-                        .map_err(|_| StoreError::new("negative entry index"))?,
-                    kind: EntryKind::from_str(&kind).map_err(StoreError::new)?,
-                    data: serde_json::from_str(&data)
-                        .map_err(|e| StoreError::new(e.to_string()))?,
-                    prev_hash: row.try_get("prev_hash").map_err(sql)?,
-                    hash: row.try_get("hash").map_err(sql)?,
-                })
-            })
-            .collect()
+        rows.iter().map(entry).collect()
     }
 }
 
