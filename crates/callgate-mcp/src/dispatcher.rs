@@ -338,6 +338,11 @@ impl Dispatcher {
         })
     }
 
+    /// The request timeout of `server`, if there is such a server.
+    pub fn timeout(&self, server: &str) -> Option<Duration> {
+        self.inner.servers.get(server).map(Server::timeout)
+    }
+
     /// How many of the servers' progress notifications were dropped so far:
     /// past [`MAX_PER_SECOND`](crate::MAX_PER_SECOND) a second for their
     /// call, or while its queue was full.
