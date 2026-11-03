@@ -1,0 +1,790 @@
+//! `callgate doctor` (DX-005): what can be checked before `serve` runs.
+//! The config, the sandbox, the servers, the secrets and the policy, in
+//! that order; `callgate doctor` adds the clients' wiring. Each check is
+//! `ok`, `warn` or `fail`, with a fix for anything not ok, or `skip` when
+//! it needs a config that is missing or not valid (decision on #133).
+//! Secret values are never printed: a secret is checked by name.
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use callgate_exec::{
+    Executor, Probe, ProbeResult, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
+    WorkerPool,
+};
+use callgate_mcp::{Dispatcher, ServerConfig};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use callgate_proto::{Language, Position, Stream};
+use serde_json::{Map, Value, json};
+
+use crate::config::{self, Diagnostic, Loaded};
+use crate::script::ScriptLimits;
+
+/// How long each server has to start and answer, unless `--timeout` says.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest `--timeout`.
+pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
+/// The longest `--timeout`.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most problems of an invalid config the message quotes.
+const QUOTED_PROBLEMS: usize = 3;
+
+/// What one check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Nothing to fix.
+    Ok,
+    /// Works, but something should be fixed.
+    Warn,
+    /// Does not work.
+    Fail,
+    /// Not checked: it needs a config that is missing or not valid.
+    Skip,
+}
+
+impl Status {
+    /// `ok`, `warn`, `fail` or `skip`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+/// One check: its name, what it found and, when that is not ok, the fix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    /// `config`, `sandbox`, `servers`, `secrets`, `policy` or
+    /// `client_wiring`.
+    pub name: &'static str,
+    /// What it found.
+    pub status: Status,
+    /// What it found, for people.
+    pub message: String,
+    /// How to fix it, for a check that is `warn` or `fail`.
+    pub fix: Option<String>,
+    /// What it measured, as data.
+    pub details: Value,
+}
+
+impl Check {
+    /// A check that found `status`.
+    pub fn new(name: &'static str, status: Status, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            status,
+            message: message.into(),
+            fix: None,
+            details: json!({}),
+        }
+    }
+
+    /// With how to fix it.
+    #[must_use]
+    pub fn fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    /// With what it measured.
+    #[must_use]
+    pub fn details(mut self, details: Value) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// The check as `doctor --json` lists it: `name`, `status`, `message`,
+    /// `fix` when there is one, and `details`.
+    pub fn json(&self) -> Value {
+        let mut check = Map::new();
+        check.insert("name".into(), json!(self.name));
+        check.insert("status".into(), json!(self.status.as_str()));
+        check.insert("message".into(), json!(self.message));
+        if let Some(fix) = &self.fix {
+            check.insert("fix".into(), json!(fix));
+        }
+        check.insert("details".into(), self.details.clone());
+        Value::Object(check)
+    }
+}
+
+/// `path` as the user knows it: relative to `cwd` (`./callgate.toml`) when
+/// it is inside it.
+pub fn shown(path: &Path, cwd: &Path) -> String {
+    match path.strip_prefix(cwd) {
+        Ok(relative) if !relative.as_os_str().is_empty() => {
+            format!("./{}", relative.display())
+        }
+        _ => path.display().to_string(),
+    }
+}
+
+/// What the config check found, for the checks that need it.
+enum Config {
+    Loaded {
+        loaded: Box<Loaded>,
+        bytes: Vec<u8>,
+    },
+    /// Why the checks that need it are skipped.
+    Missing(String),
+}
+
+/// The config, sandbox, servers, secrets and policy checks, in order. The
+/// config is `flag`, or the one DX-001's discovery finds from `cwd`; each
+/// server has `timeout` to start and list its tools.
+pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<Check> {
+    let (check, config) = config_check(flag, cwd);
+    let mut checks = vec![check];
+    let limits = match &config {
+        Config::Loaded { loaded, .. } => {
+            ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
+        }
+        Config::Missing(_) => ScriptLimits::default(),
+    };
+    checks.push(sandbox_check(&limits).await);
+    match config {
+        Config::Loaded { loaded, bytes } => {
+            checks.push(servers_check(&loaded, timeout).await);
+            checks.push(secrets_check(&loaded).await);
+            checks.push(policy_check(&loaded, &bytes));
+        }
+        Config::Missing(why) => {
+            for name in ["servers", "secrets", "policy"] {
+                checks.push(Check::new(name, Status::Skip, why.clone()));
+            }
+        }
+    }
+    checks
+}
+
+/// Found in DX-001's order, and valid by `callgate check`'s validator.
+fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
+    let path = match config::discover(flag) {
+        Ok((path, _)) => path,
+        Err(looked) => {
+            let looked: Vec<String> = looked.iter().map(|p| shown(p, cwd)).collect();
+            let message = format!("no config found (looked in {})", looked.join(" and "));
+            let check = Check::new("config", Status::Fail, &message)
+                .fix("run `callgate init` to create one, or pass `--config <FILE>`")
+                .details(json!({"looked": looked}));
+            return (check, Config::Missing(message));
+        }
+    };
+    let name = shown(&path, cwd);
+    let bytes = match config::read_config(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let message = format!("cannot read {name}: {error}");
+            let check = Check::new("config", Status::Fail, &message)
+                .fix(format!("make {name} readable, or pass `--config <FILE>`"))
+                .details(json!({"file": name}));
+            return (check, Config::Missing(message));
+        }
+    };
+    match config::load(&path, &bytes) {
+        Ok(loaded) => {
+            let servers = loaded.servers.len();
+            let summary = config::check(&path, &bytes).ok();
+            let rules = summary.as_ref().map_or(0, |s| s.rules);
+            let warnings: Vec<String> = loaded.warnings.iter().map(problem).collect();
+            let mut message = format!(
+                "{name}: {}, {}",
+                count(servers, "server"),
+                count(rules, "rule")
+            );
+            let mut check = Check::new("config", Status::Ok, "");
+            if !warnings.is_empty() {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut message,
+                    format_args!("; {}: {}", count(warnings.len(), "warning"), warnings[0]),
+                );
+                check.status = Status::Warn;
+                check = check.fix(format!(
+                    "run `callgate check {name}` and fix what it warns about"
+                ));
+            }
+            check.message = message;
+            let check = check.details(json!({
+                "file": name, "servers": servers, "rules": rules, "warnings": warnings,
+            }));
+            (
+                check,
+                Config::Loaded {
+                    loaded: Box::new(loaded),
+                    bytes,
+                },
+            )
+        }
+        Err(diagnostics) => {
+            let quoted: Vec<String> = diagnostics
+                .iter()
+                .take(QUOTED_PROBLEMS)
+                .map(problem)
+                .collect();
+            let message = format!(
+                "{name} is not a valid config ({}): {}",
+                count(diagnostics.len(), "error"),
+                quoted.join("; ")
+            );
+            let errors: Vec<String> = diagnostics.iter().map(problem).collect();
+            let check = Check::new("config", Status::Fail, &message)
+                .fix(format!(
+                    "run `callgate check {name}` and fix what it reports"
+                ))
+                .details(json!({"file": name, "errors": errors}));
+            (
+                check,
+                Config::Missing(format!(
+                    "{name} is not a valid config; see the config check"
+                )),
+            )
+        }
+    }
+}
+
+/// A problem `callgate check` found, on one line: `<line>:<column>: <message>`.
+fn problem(diagnostic: &Diagnostic) -> String {
+    match diagnostic.position {
+        Some(at) => format!(
+            "line {}, column {}: {}",
+            at.line, at.column, diagnostic.message
+        ),
+        None => diagnostic.message.clone(),
+    }
+}
+
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// A run's tools: none. The trivial script makes no call.
+struct NoTools;
+
+impl ToolHost for NoTools {
+    async fn call(
+        &self,
+        _seq: u64,
+        tool: &str,
+        _arguments: Map<String, Value>,
+        _position: Position,
+    ) -> ToolOutcome {
+        ToolOutcome::Error(ModelError::new(
+            ErrorCode::UnknownTool,
+            format!("There is no tool `{tool}`."),
+            "callgate doctor's script has no tools.",
+            "None.",
+        ))
+    }
+
+    fn output(&self, _stream: Stream, _chunk: &str) {}
+}
+
+/// The probes a confined worker must refuse: each one forbidden operation
+/// (#27). On macOS, Seatbelt does not mediate `KERN_PROCARGS2`, so
+/// `parent_env` gets through; that is the warning, not a failure.
+fn probes(port: u16) -> Vec<Probe> {
+    let mut probes = vec![
+        Probe::ReadSsh,
+        Probe::WriteOutside,
+        Probe::Fork,
+        Probe::Ptrace,
+        Probe::Exec,
+        Probe::InheritedFd,
+        Probe::Connect { port },
+    ];
+    if !cfg!(target_os = "macos") {
+        probes.push(Probe::ParentEnv);
+    }
+    probes
+}
+
+/// The platform's sandbox works: the host supports it, every probe is
+/// refused, and a real worker starts and runs a trivial script under
+/// `limits`. A test-hooks build takes `CALLGATE_TEST_SANDBOX`.
+async fn sandbox_check(limits: &ScriptLimits) -> Check {
+    #[cfg(feature = "test-hooks")]
+    if let Some(forced) = forced_sandbox() {
+        return forced;
+    }
+    if cfg!(windows) {
+        return Check::new(
+            "sandbox",
+            Status::Fail,
+            "execute_code is unavailable on Windows until EXE-014: there is no worker sandbox",
+        )
+        .fix(
+            "use `[expose] mode = \"passthrough\"` on Windows, or run callgate on Linux or macOS",
+        );
+    }
+    let support = callgate_exec::support();
+    let mut details = Map::new();
+    if cfg!(target_os = "linux") {
+        details.insert("landlock_abi".into(), json!(support.landlock_abi));
+        details.insert("seccomp".into(), json!(support.seccomp));
+        details.insert("user_namespaces".into(), json!(support.user_namespaces));
+        details.insert(
+            "cgroup_v2_controllers".into(),
+            json!(support.cgroup_v2_controllers),
+        );
+    }
+    let fail = |message: String, fix: &str, details: &Map<String, Value>| {
+        Check::new("sandbox", Status::Fail, message)
+            .fix(fix)
+            .details(Value::Object(details.clone()))
+    };
+    if cfg!(target_os = "linux") && support.landlock_abi.is_none() {
+        return fail(
+            "this kernel has no Landlock, so the worker cannot confine itself".into(),
+            "use Linux 5.13 or later with Landlock enabled (`lsm=landlock` on the kernel \
+             command line)",
+            &details,
+        );
+    }
+    let worker = crate::serve::worker_path();
+    details.insert("worker".into(), json!(worker.display().to_string()));
+    let sandbox = Sandbox::new(&worker);
+    // The connect probe needs a port that would answer.
+    let listener = TcpListener::bind("127.0.0.1:0");
+    let port = listener
+        .as_ref()
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map_or(1, |a| a.port());
+    let mut refused = Vec::new();
+    for probe in probes(port) {
+        match sandbox.probe(probe).await {
+            Ok(report) if report.result == ProbeResult::Blocked => refused.push(probe.name()),
+            Ok(_) => {
+                return fail(
+                    format!(
+                        "the sandbox let a worker through: `{}` was allowed",
+                        probe.name()
+                    ),
+                    "report it: the worker's confinement does not hold on this host",
+                    &details,
+                );
+            }
+            Err(error) => {
+                return fail(
+                    format!("the probe `{}` could not run: {error}", probe.name()),
+                    "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
+                    &details,
+                );
+            }
+        }
+    }
+    drop(listener);
+    details.insert("probes_refused".into(), json!(refused));
+    let began = Instant::now();
+    let pool = match WorkerPool::start(Sandbox::new(&worker), 1).await {
+        Ok(pool) => pool,
+        Err(error) => {
+            return fail(
+                format!("a worker did not start: {error}"),
+                "check that callgate-worker sits next to callgate (or set CALLGATE_WORKER)",
+                &details,
+            );
+        }
+    };
+    let startup = began.elapsed();
+    let began = Instant::now();
+    let request = limits.apply(RunRequest::new(
+        "run_doctor",
+        Language::Python,
+        "print('ok')",
+    ));
+    let ran = pool.run(request, &NoTools).await;
+    let run = began.elapsed();
+    details.insert("startup_ms".into(), json!(millis(startup)));
+    details.insert("run_ms".into(), json!(millis(run)));
+    match ran {
+        Ok(RunOutcome::Done { output, .. }) if output.trim() == "ok" => {}
+        other => {
+            return fail(
+                format!("a worker started but did not run a trivial script: {other:?}"),
+                "report it, with the output of `callgate doctor --json`",
+                &details,
+            );
+        }
+    }
+    let message = format!(
+        "a worker started in {} and ran a script in {}",
+        took(startup),
+        took(run)
+    );
+    let details = Value::Object(details);
+    if cfg!(target_os = "macos") {
+        // #111: Seatbelt does not mediate `KERN_PROCARGS2`.
+        return Check::new(
+            "sandbox",
+            Status::Warn,
+            format!(
+                "{message}; on macOS a script that escapes the interpreter can read the \
+                 arguments and environment of your other processes (KERN_PROCARGS2)"
+            ),
+        )
+        .fix(
+            "keep secrets in the keychain (`[secrets] backend = \"keychain\"`), not in \
+             environment variables",
+        )
+        .details(details);
+    }
+    match support.landlock_abi {
+        Some(abi) if abi < callgate_exec::LANDLOCK_ABI => Check::new(
+            "sandbox",
+            Status::Warn,
+            format!(
+                "{message}; Landlock ABI {abi} confines the worker only partly (ABI {} \
+                 also scopes signals and sockets)",
+                callgate_exec::LANDLOCK_ABI
+            ),
+        )
+        .fix(format!(
+            "use Linux 6.12 or later for Landlock ABI {}",
+            callgate_exec::LANDLOCK_ABI
+        ))
+        .details(details),
+        _ => Check::new("sandbox", Status::Ok, message).details(details),
+    }
+}
+
+/// `CALLGATE_TEST_SANDBOX=unavailable|partial` (test-hooks builds only;
+/// decision on #42): the sandbox check's outcome, forced.
+#[cfg(feature = "test-hooks")]
+fn forced_sandbox() -> Option<Check> {
+    match std::env::var("CALLGATE_TEST_SANDBOX").ok()?.as_str() {
+        "unavailable" => Some(
+            Check::new(
+                "sandbox",
+                Status::Fail,
+                "the sandbox is unavailable (CALLGATE_TEST_SANDBOX)",
+            )
+            .fix("run callgate where the worker can confine itself")
+            .details(json!({"forced": "unavailable"})),
+        ),
+        "partial" => Some(
+            Check::new(
+                "sandbox",
+                Status::Warn,
+                "the sandbox confines the worker only partly (CALLGATE_TEST_SANDBOX)",
+            )
+            .fix("run callgate where the worker can confine itself fully")
+            .details(json!({"forced": "partial"})),
+        ),
+        _ => None,
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `12 ms`, or `1.5 s` from a second.
+fn took(duration: Duration) -> String {
+    let ms = millis(duration);
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = ms as f64 / 1000.0;
+        format!("{seconds:.1} s")
+    }
+}
+
+/// Each server starts within `timeout` and lists its tools: its negotiated
+/// protocol revision, tool count and round trip. All at once.
+async fn servers_check(loaded: &Loaded, timeout: Duration) -> Check {
+    if loaded.servers.is_empty() {
+        return Check::new("servers", Status::Ok, "the config names no servers")
+            .details(json!({"servers": []}));
+    }
+    let servers: Vec<ServerConfig> = loaded
+        .servers
+        .iter()
+        .cloned()
+        .map(|server| server.timeout(timeout))
+        .collect();
+    let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
+    let dispatcher = match Dispatcher::new(servers) {
+        Ok(dispatcher) => dispatcher,
+        Err(error) => {
+            return Check::new(
+                "servers",
+                Status::Fail,
+                format!("the servers cannot be set up: {error}"),
+            )
+            .fix("fix the server settings `callgate check` names");
+        }
+    };
+    let dispatcher = match crate::secrets::open(&loaded.secrets) {
+        Ok(backend) if loaded.uses_secrets => dispatcher.with_secrets(backend.into_shared()),
+        _ => dispatcher,
+    };
+    let dispatcher = Arc::new(dispatcher);
+    let mut probing = tokio::task::JoinSet::new();
+    for name in names.clone() {
+        let dispatcher = dispatcher.clone();
+        probing.spawn(async move {
+            // The start and the listing each have `timeout`; this bounds both.
+            let answer = tokio::time::timeout(timeout * 2 + Duration::from_secs(1), {
+                let dispatcher = dispatcher.clone();
+                let name = name.clone();
+                async move { dispatcher.probe(&name).await }
+            })
+            .await;
+            (name, answer)
+        });
+    }
+    let mut answers = std::collections::BTreeMap::new();
+    while let Some(joined) = probing.join_next().await {
+        if let Ok((name, answer)) = joined {
+            answers.insert(name, answer);
+        }
+    }
+    dispatcher.shutdown().await;
+    let mut reports = Vec::new();
+    let mut lines = Vec::new();
+    let mut failed = Vec::new();
+    for name in &names {
+        match answers.remove(name) {
+            Some(Ok(Ok(answer))) => {
+                let revision = answer.revision.clone().unwrap_or_else(|| "?".into());
+                lines.push(format!(
+                    "{name} ({revision}, {}, {})",
+                    count(answer.tools, "tool"),
+                    took(answer.round_trip)
+                ));
+                reports.push(json!({
+                    "name": name, "status": "ok", "revision": answer.revision,
+                    "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
+                }));
+            }
+            Some(Ok(Err(error))) => {
+                failed.push(format!("{name}: {error}"));
+                reports.push(json!({"name": name, "status": "fail", "error": error.to_string()}));
+            }
+            Some(Err(_)) | None => {
+                let error = format!("no answer within {}", took(timeout * 2));
+                failed.push(format!("{name}: {error}"));
+                reports.push(json!({"name": name, "status": "fail", "error": error}));
+            }
+        }
+    }
+    let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
+    if failed.is_empty() {
+        return Check::new(
+            "servers",
+            Status::Ok,
+            format!(
+                "{} answered: {}",
+                count(names.len(), "server"),
+                lines.join(", ")
+            ),
+        )
+        .details(details);
+    }
+    Check::new(
+        "servers",
+        Status::Fail,
+        format!(
+            "{} of {} did not answer: {}",
+            failed.len(),
+            count(names.len(), "server"),
+            failed.join("; ")
+        ),
+    )
+    .fix(
+        "check each failing server's command or URL and that it runs on its own; \
+         `--timeout` gives slow servers longer",
+    )
+    .details(details)
+}
+
+/// Every `secret:` reference of a server is in the configured backend, by
+/// name; no value is read out or printed.
+async fn secrets_check(loaded: &Loaded) -> Check {
+    let mut wanted: Vec<String> = loaded
+        .servers
+        .iter()
+        .flat_map(ServerConfig::secret_references)
+        .map(str::to_owned)
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    let backend = loaded.secrets.backend.clone();
+    if wanted.is_empty() {
+        return Check::new("secrets", Status::Ok, "no server refers to a secret")
+            .details(json!({"backend": backend, "secrets": []}));
+    }
+    let store = match crate::secrets::open(&loaded.secrets) {
+        Ok(store) => store,
+        Err(error) => {
+            return Check::new(
+                "secrets",
+                Status::Fail,
+                format!("the `{backend}` secrets backend cannot be opened: {error}"),
+            )
+            .fix("fix `[secrets]`, or use another backend (keychain, env, file)")
+            .details(json!({"backend": backend, "error": error.code()}));
+        }
+    };
+    let mut missing = Vec::new();
+    let mut reports = Vec::new();
+    for name in &wanted {
+        let found = match crate::secrets::SecretName::parse(name) {
+            Ok(secret) => store.store().get(&secret, None).await.map(drop),
+            Err(error) => Err(error),
+        };
+        match found {
+            Ok(()) => reports.push(json!({"name": name, "status": "ok"})),
+            Err(error) => {
+                missing.push(format!("{name} ({})", error.code()));
+                reports.push(json!({"name": name, "status": "fail", "error": error.code()}));
+            }
+        }
+    }
+    let details = json!({"backend": backend, "secrets": reports});
+    if missing.is_empty() {
+        return Check::new(
+            "secrets",
+            Status::Ok,
+            format!(
+                "{} found in the `{backend}` backend: {}",
+                count(wanted.len(), "secret"),
+                wanted.join(", ")
+            ),
+        )
+        .details(details);
+    }
+    let fix = match backend.as_str() {
+        "env" => {
+            "set each missing secret as `CALLGATE_SECRET_<NAME>` in serve's environment".to_owned()
+        }
+        "file" => "add each missing secret to the secrets file as `<name> = \"…\"`".to_owned(),
+        _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
+    };
+    Check::new(
+        "secrets",
+        Status::Fail,
+        format!(
+            "{} of {} missing from the `{backend}` backend: {}",
+            missing.len(),
+            count(wanted.len(), "secret"),
+            missing.join(", ")
+        ),
+    )
+    .fix(fix)
+    .details(details)
+}
+
+/// The policy compiled (the config check would have failed otherwise);
+/// each preset is one callgate knows; lint: an `allow` rule that matches
+/// every tool without a `when`.
+fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+    let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
+    let presets = config::presets(bytes);
+    let unknown: Vec<&String> = presets
+        .iter()
+        .filter(|p| !config::PRESETS.contains(&p.as_str()))
+        .collect();
+    let broad: Vec<String> = rules
+        .iter()
+        .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            let tools: Vec<&str> = rule["tools"]
+                .as_array()
+                .map(|t| t.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            tools.is_empty() || tools.iter().any(|t| *t == "*" || *t == "*.*")
+        })
+        .filter_map(|rule| rule["id"].as_str().map(str::to_owned))
+        .collect();
+    let details = json!({
+        "rules": rules.len(), "presets": presets, "broad_allows": broad,
+    });
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.iter().map(|p| format!("`{p}`")).collect();
+        return Check::new(
+            "policy",
+            Status::Fail,
+            format!(
+                "unknown preset {}: callgate's presets are {}",
+                names.join(", "),
+                config::PRESETS.join(", ")
+            ),
+        )
+        .fix("remove it from `[policy] presets`, or name a preset callgate has")
+        .details(details);
+    }
+    let mut warnings = Vec::new();
+    let mut fixes = Vec::new();
+    for id in &broad {
+        warnings.push(format!(
+            "rule `{id}` allows every tool without a `when`, so the gate denies nothing"
+        ));
+    }
+    if !broad.is_empty() {
+        fixes.push("narrow its `tools`, or give it a `when`".to_owned());
+    }
+    if !presets.is_empty() {
+        warnings.push(format!(
+            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
+            presets.join(", ")
+        ));
+        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
+    }
+    if warnings.is_empty() {
+        return Check::new(
+            "policy",
+            Status::Ok,
+            format!(
+                "{} compiled, none that allows everything",
+                count(rules.len(), "rule")
+            ),
+        )
+        .details(details);
+    }
+    Check::new("policy", Status::Warn, warnings.join("; "))
+        .fix(fixes.join("; "))
+        .details(details)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dx_005_paths_are_shown_relative_to_the_current_directory() {
+        let cwd = Path::new("/work/project");
+        assert_eq!(
+            shown(Path::new("/work/project/callgate.toml"), cwd),
+            "./callgate.toml"
+        );
+        assert_eq!(
+            shown(Path::new("/home/u/.config/callgate/callgate.toml"), cwd),
+            "/home/u/.config/callgate/callgate.toml"
+        );
+    }
+
+    #[test]
+    fn dx_005_a_check_s_json_has_a_fix_only_when_it_has_one() {
+        let ok = Check::new("config", Status::Ok, "fine").json();
+        assert!(ok.get("fix").is_none(), "{ok}");
+        assert_eq!(ok["details"], json!({}));
+        let warn = Check::new("policy", Status::Warn, "broad")
+            .fix("narrow it")
+            .json();
+        assert_eq!(warn["fix"], "narrow it");
+        assert_eq!(Status::Skip.as_str(), "skip");
+    }
+}

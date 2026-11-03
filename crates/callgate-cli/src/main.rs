@@ -18,6 +18,7 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 /// At most this many problems are printed; the rest are counted.
 const MAX_SHOWN: usize = 50;
 
+mod doctor;
 mod init;
 mod logs;
 // Called on macOS only; the rest of unix builds and tests it.
@@ -207,6 +208,7 @@ fn cli() -> Command {
                 )
                 .after_help(SERVE_EXIT_STATUS),
         )
+        .subcommand(doctor::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -281,6 +283,7 @@ fn main() -> ExitCode {
             }
         },
         Some(("secrets", args)) => secrets(args, output),
+        Some(("doctor", args)) => doctor::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -332,15 +335,21 @@ impl Output {
     /// `label` (`error`, `warning` or `hint`) as it starts a message, in its
     /// color when color is on.
     fn label(self, label: &str) -> String {
+        self.label_as(label, label)
+    }
+
+    /// `text` in the color of `label` (`error`, `warning` or `hint`), when
+    /// color is on.
+    fn label_as(self, label: &str, text: &str) -> String {
         if !self.color {
-            return label.to_owned();
+            return text.to_owned();
         }
         let code = match label {
             "error" => "1;31",
             "warning" => "1;33",
             _ => "1;36",
         };
-        format!("\x1b[{code}m{label}\x1b[0m")
+        format!("\x1b[{code}m{text}\x1b[0m")
     }
 }
 

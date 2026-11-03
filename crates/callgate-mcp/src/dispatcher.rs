@@ -32,6 +32,19 @@ const MIN_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
 /// returning a cursor is cut off instead of read for ever.
 const MAX_TOOL_PAGES: usize = 100;
 
+/// What a server answered [`Dispatcher::probe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Answer {
+    /// The protocol revision the connection negotiated, such as
+    /// `2026-07-28`.
+    pub revision: Option<String>,
+    /// The tools it lists.
+    pub tools: usize,
+    /// How long listing them took.
+    pub round_trip: Duration,
+}
+
 /// Sends permitted tool calls to downstream servers, and lists their tools.
 ///
 /// Servers start on first use: a stdio server's process is spawned, an HTTP
@@ -225,6 +238,28 @@ impl Dispatcher {
                 "the server answered with a response kind callgate does not know",
             )),
         }
+    }
+
+    /// Starts `server` if it is not running and lists its tools, as
+    /// `callgate doctor` checks it (DX-005): the protocol revision its
+    /// connection negotiated, how many tools it offers, and how long the
+    /// listing took. Each step is bounded by the server's timeout.
+    pub async fn probe(&self, name: &str) -> Result<Answer, DispatchError> {
+        let server = self.server(name)?;
+        let revision = {
+            let lease = self.lease(server).await?;
+            lease
+                .peer
+                .peer_info()
+                .map(|info| info.protocol_version.to_string())
+        };
+        let began = std::time::Instant::now();
+        let tools = self.list_tools(name).await?.len();
+        Ok(Answer {
+            revision,
+            tools,
+            round_trip: began.elapsed(),
+        })
     }
 
     /// Checks `server` now: `ping` on a 2025-era connection, `server/discover`

@@ -341,7 +341,71 @@ fn object_at<'a>(json: &'a Value, keys: &[String]) -> Option<&'a Map<String, Val
         .and_then(Value::as_object)
 }
 
-/// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`.
+/// How one client is wired (DX-005, `callgate doctor`).
+pub(crate) struct Wiring {
+    /// The client, as people know it: `Claude Code` or `Cursor`.
+    pub(crate) client: &'static str,
+    /// The client as `--client` names it.
+    pub(crate) flag: &'static str,
+    /// Its config files that point at callgate.
+    pub(crate) wired: Vec<PathBuf>,
+    /// Its servers that do not go through callgate, with their files.
+    pub(crate) unwired: Vec<(PathBuf, String)>,
+    /// Files it has that cannot be read, and why.
+    pub(crate) unreadable: Vec<(PathBuf, String)>,
+}
+
+/// How Claude Code and Cursor are wired, as `init` would read them from
+/// `home` and `project`: which of their MCP configs point at callgate,
+/// and which servers they still run themselves.
+pub(crate) fn wiring(home: &Path, project: &Path) -> Vec<Wiring> {
+    [Client::ClaudeCode, Client::Cursor]
+        .into_iter()
+        .map(|client| {
+            let mut found = Wiring {
+                client: client.label(),
+                flag: client.flag(),
+                wired: Vec::new(),
+                unwired: Vec::new(),
+                unreadable: Vec::new(),
+            };
+            for (path, places) in candidates(client, home, project) {
+                let json = match read_client_file(&path) {
+                    Ok(Some((_, json))) => json,
+                    Ok(None) => continue,
+                    Err(Failure(message)) => {
+                        found.unreadable.push((path, message));
+                        continue;
+                    }
+                };
+                let mut points_at_callgate = false;
+                for (keys, _) in places {
+                    let Some(map) = object_at(&json, &keys) else {
+                        continue;
+                    };
+                    for (name, entry) in map {
+                        if is_callgate_entry(entry) {
+                            points_at_callgate = true;
+                        } else {
+                            found.unwired.push((path.clone(), name.clone()));
+                        }
+                    }
+                }
+                if points_at_callgate {
+                    found.wired.push(path);
+                }
+            }
+            found
+        })
+        .collect()
+}
+
+/// The home directory, as `init` finds it.
+pub(crate) fn home() -> Option<PathBuf> {
+    home_dir()
+}
+
+/// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`./// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`.
 fn is_callgate_entry(entry: &Value) -> bool {
     let Some(command) = entry.get("command").and_then(Value::as_str) else {
         return false;

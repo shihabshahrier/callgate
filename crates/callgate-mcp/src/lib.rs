@@ -17,7 +17,7 @@ mod server;
 mod stderr;
 
 pub use connection::{Health, INHERITED_ENV};
-pub use dispatcher::{Dispatcher, inheritable};
+pub use dispatcher::{Answer, Dispatcher, inheritable};
 pub use error::DispatchError;
 pub use front::{
     CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, Session, Surface, error_result,

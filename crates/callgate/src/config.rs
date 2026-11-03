@@ -349,6 +349,32 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
     }
 }
 
+/// The built-in presets `[policy] presets` may name (gate.md, "Presets";
+/// GAT-006). None is in effect before Phase 2: the gate loads only the
+/// config's own rules.
+pub const PRESETS: &[&str] = &["read-only", "ask-on-write", "no-trifecta", "strict"];
+
+/// The presets `[policy] presets` names, in order; none when the file
+/// does not parse or names none.
+pub fn presets(bytes: &[u8]) -> Vec<String> {
+    let table = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| DeTable::parse(text).ok());
+    table
+        .as_ref()
+        .and_then(|root| root.get_ref().get("policy"))
+        .and_then(|value| value.get_ref().as_table())
+        .and_then(|policy| policy.get("presets"))
+        .and_then(|value| value.get_ref().as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The home directory: `HOME`, or `USERPROFILE` on Windows.
 fn home_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     env("HOME")
