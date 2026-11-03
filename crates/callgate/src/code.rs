@@ -19,14 +19,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize, python_tool_stub};
+use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub};
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
+use callgate_proto::text::redact_and_cut_chars;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
 /// The run mode of a `call_tool` call (#36).
@@ -108,7 +110,9 @@ impl CodeMode {
             .map(|names| names.iter().map(String::as_str).collect());
         let hits = catalog.search(query, filter.as_deref(), limit);
         if hits.is_empty() {
-            let shown: String = query.chars().take(MAX_ECHO_CHARS).collect();
+            // The model's text: redacted, then cut (#146).
+            let shown =
+                redact_and_cut_chars(query, MAX_ECHO_CHARS, "…", Some(self.calls.secrets()));
             return Ok(text_result(format!(
                 "No tool matches {shown:?}. Try other words, such as what the tool acts on."
             )));
@@ -138,11 +142,7 @@ impl CodeMode {
                     NEXT,
                 )),
             },
-            Ok(None) => Err(unknown_tool(
-                name,
-                &format!("Server `{server}` does not list a tool `{tool}`."),
-                NEXT,
-            )),
+            Ok(None) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -174,11 +174,7 @@ impl CodeMode {
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
-                let error = unknown_tool(
-                    name,
-                    &format!("Server `{server}` does not list a tool `{tool}`."),
-                    NEXT,
-                );
+                let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
             Err(error) => {
@@ -190,6 +186,7 @@ impl CodeMode {
             .output_schema
             .as_ref()
             .map(|schema| Value::Object((**schema).clone()));
+        let secrets = calls.secrets();
         // Code mode forwards no server's progress (decision on #19).
         calls
             .run(
@@ -200,7 +197,7 @@ impl CodeMode {
                 call_arguments,
                 from,
                 None,
-                |result| normalized(name, &result, output_schema.as_ref()),
+                |result| normalized(name, &result, output_schema.as_ref(), secrets),
             )
             .await
     }
@@ -270,20 +267,23 @@ fn text_result(text: String) -> CallToolResult {
 
 /// What `call_tool` gives the model: the tool's result normalized
 /// (TYP-003), a string as it is and anything else as JSON; a tool's error as
-/// a DX-002 `tool_error`.
+/// a DX-002 `tool_error`. The tool's message is redacted before each cut on
+/// its way (#146); the whole answer is redacted again before it is sent.
 fn normalized(
     name: &str,
     result: &CallToolResult,
     output_schema: Option<&Value>,
+    secrets: &LoadedSecrets,
 ) -> CallToolResult {
-    match normalize(result, output_schema) {
+    match normalize_redacted(result, output_schema, Some(secrets)) {
         Normalized::Value(Value::String(text)) => text_result(text),
         Normalized::Value(value) => text_result(value.to_string()),
-        Normalized::ToolError { message } => error_result(&ModelError::new(
+        Normalized::ToolError { message } => error_result(&ModelError::with_outside_reason(
             ErrorCode::ToolError,
             format!("`{name}` reported an error."),
-            message,
+            &message,
             "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+            Some(secrets),
         )),
     }
 }
@@ -299,9 +299,18 @@ impl<'a> Args<'a> {
     fn of(tool: &'static str, map: &'a JsonObject, allowed: &[&str]) -> Result<Self, ModelError> {
         let args = Self { tool, map };
         if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
-            let key: String = key.chars().take(MAX_ECHO_CHARS).collect();
+            // Quoted whole or not at all: the answer is redacted only after,
+            // and a cut before redaction could split a secret (#146). The
+            // bound is on the escaped key, in bytes: escaping can make one
+            // character ten bytes (#147 review).
+            let escaped = format!("{key:?}");
+            let key = if quotable(&escaped) {
+                escaped
+            } else {
+                format!("of {} characters", key.chars().count())
+            };
             return Err(args.invalid(&format!(
-                "`{tool}` has no argument {key:?}; it takes {}.",
+                "`{tool}` has no argument {key}; it takes {}.",
                 allowed
                     .iter()
                     .map(|key| format!("`{key}`"))
@@ -554,5 +563,29 @@ mod tests {
         let servers = map(json!({"servers": ["a", 1]}));
         let args = Args::of(SEARCH_TOOLS, &servers, &["servers"]).expect("known keys");
         assert!(args.strings("servers").is_err());
+    }
+
+    /// #147 review: an unknown key is quoted whole, escaped, or not at all,
+    /// so no cut of the error splits a short secret in it, whatever its
+    /// escaping costs (`\u{10ffff}` is ten bytes).
+    #[test]
+    fn crd_003_an_unknown_key_is_quoted_whole_or_not_at_all() {
+        const SECRET: &str = "s3cr3tK8";
+        for fill in ["x", "\u{10ffff}", "\u{1}", "😀"] {
+            for n in 0..200 {
+                let key = format!("{}{SECRET}", fill.repeat(n));
+                let map = json!({ key: true }).as_object().cloned().expect("object");
+                let error = Args::of(EXECUTE_CODE, &map, &["code"])
+                    .err()
+                    .expect("an unknown key");
+                for text in [error.text(), error.structured().to_string()] {
+                    // What redaction, which matches whole values, leaves.
+                    let redacted = text.replace(SECRET, "[REDACTED:k]");
+                    let partial =
+                        (0..=SECRET.len() - 4).any(|at| redacted.contains(&SECRET[at..at + 4]));
+                    assert!(!partial, "{fill:?} × {n}: part of the secret: {redacted}");
+                }
+            }
+        }
     }
 }

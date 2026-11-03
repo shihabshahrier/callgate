@@ -402,8 +402,9 @@ fn dx_001_check_matches_needs_a_literal_pattern_that_compiles() {
             "version = 1\n\n[server.shop]\nurl = \"https://shop.example/mcp\"\n\n[[rule]]\nid      = \"links\"\ntools   = [\"shop.chat_reply\"]\nwhen    = '{when}'\nverdict = \"ask\"\n"
         )
     };
-    // BikroyBuddy's link rule (bikroybuddy-v2 docs/architecture.md, `p1-links`).
-    let link = r#"args.text.matches("(?i)(https?://|www\\.|(^|[^@a-z0-9.-])[a-z0-9-]+(\\.[a-z0-9-]+)*\\.(com|net|org|info|biz|xyz|top|site|online|shop|store|link|click|live|app|io|me|co|bd|example)\\b)")"#;
+    // BikroyBuddy's link rule (bikroybuddy-v2 docs/architecture.md, `p1-links`),
+    // with its closing `\b` written out (#149: `\b` is refused).
+    let link = r#"args.text.matches("(?i)(https?://|www\\.|(^|[^@a-z0-9.-])[a-z0-9-]+(\\.[a-z0-9-]+)*\\.(com|net|org|info|biz|xyz|top|site|online|shop|store|link|click|live|app|io|me|co|bd|example)(?:[^a-z0-9_]|$))")"#;
     write(dir.path(), "callgate.toml", &config(link));
     let accepted = callgate(dir.path(), &["check", "callgate.toml"]);
     assert_eq!(

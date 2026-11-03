@@ -23,21 +23,10 @@ pub const LINES_PER_SECOND: u32 = 100;
 /// any secret ending before the cut is whole.
 const MAX_READ_BYTES: usize = 64 * 1024;
 
-/// Redacts a line before it is logged, so a secret a server prints never
-/// reaches callgate's logs (CRD-003).
-pub trait LineRedactor: Send + Sync {
-    /// `line` with every secret replaced.
-    fn redact_line(&self, line: &str) -> String;
-
-    /// How many bytes at the end of `text` are the start of a secret cut
-    /// short, on a character boundary: what is dropped where a redacted
-    /// message is cut, so the cut leaves no partial secret (#133). None by
-    /// default.
-    fn partial_suffix(&self, text: &str) -> usize {
-        let _ = text;
-        0
-    }
-}
+/// Redacts what a server writes or says before it is logged, cut or shown,
+/// so a secret a server prints never reaches callgate's logs or a client
+/// (CRD-003): `callgate_proto::text::Redact`, by its name here.
+pub use callgate_proto::text::Redact as LineRedactor;
 
 /// Reads `stderr` to its end, logging it as the module says.
 pub(crate) async fn drain(
@@ -111,7 +100,7 @@ impl Lines {
     /// Logs the line, unless this second's lines are used up.
     fn emit(&mut self) {
         let line = std::mem::take(&mut self.line);
-        self.overlong = false;
+        let overlong = std::mem::take(&mut self.overlong);
         if !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
@@ -122,11 +111,25 @@ impl Lines {
         self.this_second += 1;
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let redacted = match &self.redactor {
-            Some(redactor) => redactor.redact_line(text),
+        let redactor = self.redactor.as_deref();
+        let redacted = match redactor {
+            Some(redactor) => redactor.redact(text),
             None => text.to_owned(),
         };
-        tracing::debug!(server = %self.server, "{}", cut(&redacted, MAX_LINE_BYTES));
+        // A line read past MAX_READ_BYTES was cut before it was redacted:
+        // the start of a secret at that cut goes too (#146).
+        let whole = if overlong {
+            without_partial(&redacted, redactor)
+        } else {
+            &redacted
+        };
+        // Only where a cut was made: an uncut line keeps its end.
+        let shown = if whole.len() > MAX_LINE_BYTES {
+            without_partial(cut(whole, MAX_LINE_BYTES), redactor)
+        } else {
+            whole
+        };
+        tracing::debug!(server = %self.server, "{shown}");
     }
 
     /// A second passed: report what was dropped in it.
@@ -142,6 +145,16 @@ impl Lines {
         self.dropped = 0;
         self.this_second = 0;
     }
+}
+
+/// `text` less the start of a secret at its end, if `redactor` finds one.
+fn without_partial<'t>(text: &'t str, redactor: Option<&dyn LineRedactor>) -> &'t str {
+    let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(text));
+    let mut end = text.len().saturating_sub(partial);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// `text` cut to at most `max` bytes, at a character boundary.

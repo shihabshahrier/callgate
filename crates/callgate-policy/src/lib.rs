@@ -236,6 +236,8 @@ struct Compiled {
     when: Option<Arc<Program>>,
     /// What the condition reads that may not be known yet.
     needs: Needs,
+    /// The condition's `matches()` patterns that set the `i` flag.
+    case_insensitive: Vec<String>,
     reason: Option<String>,
     /// The rule as written, for [`Policy::canonical`].
     source: Rule,
@@ -284,14 +286,19 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let (when, needs) = match rule.when.as_deref() {
+            let (when, needs, case_insensitive) = match rule.when.as_deref() {
                 Some(source) => {
                     let (program, patterns) = compile_condition(source).map_err(error)?;
+                    let case_insensitive = patterns
+                        .iter()
+                        .filter(|(pattern, _)| sets_case_insensitive(pattern))
+                        .map(|(pattern, _)| pattern.clone())
+                        .collect();
                     regexes.extend(patterns);
                     let needs = condition_needs(program.expression());
-                    (Some(Arc::new(program)), needs)
+                    (Some(Arc::new(program)), needs, case_insensitive)
                 }
-                None => (None, Needs::default()),
+                None => (None, Needs::default(), Vec::new()),
             };
             compiled.push(Compiled {
                 id: rule.id.clone(),
@@ -299,6 +306,7 @@ impl Policy {
                 tools,
                 when,
                 needs,
+                case_insensitive,
                 reason: rule.reason.clone(),
                 source: rule,
             });
@@ -336,6 +344,18 @@ impl Policy {
     /// The policy with no rules: it denies every call.
     pub fn empty() -> Policy {
         Policy::default()
+    }
+
+    /// The `matches()` patterns of rule `id`'s condition that set the `i`
+    /// flag, in the order written: `(?i)` folds case by Unicode's simple
+    /// case folding, so `k` also matches `K` (U+212A) and `s` matches `ſ`
+    /// (#150). Harmless in a deny rule; `callgate check` warns about them in
+    /// an allow rule.
+    pub fn case_insensitive_patterns(&self, id: &str) -> &[String] {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map_or(&[], |rule| &rule.case_insensitive)
     }
 
     /// What rule `id`'s condition reads that is not tracked yet, so it
@@ -608,11 +628,15 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
 
 /// The patterns of every `matches()` call in the expression, compiled: each
 /// must be a string literal, as the subject's method (`s.matches("p")`) or
-/// as the second argument (`matches(s, "p")`).
+/// as the second argument (`matches(s, "p")`). They are checked in the order
+/// they are written, so an error is about the first bad one.
 fn matches_patterns(root: &cel::IdedExpr) -> Result<Vec<(String, Regex)>, String> {
     use cel::common::ast::{Expr, LiteralValue};
     let mut patterns = Vec::new();
-    for node in nodes(root) {
+    let mut all = nodes(root);
+    // The parser numbers nodes as it reads them.
+    all.sort_by_key(|node| node.id);
+    for node in all {
         let Expr::Call(call) = &node.expr else {
             continue;
         };
@@ -652,9 +676,251 @@ fn matches_patterns(root: &cel::IdedExpr) -> Result<Vec<(String, Regex)>, String
                 ),
                 other => format!("the `matches()` pattern `{pattern}` cannot be compiled: {other}"),
             })?;
+        unicode_escapes(&pattern)?;
         patterns.push((pattern, regex));
     }
     Ok(patterns)
+}
+
+/// Whether `pattern` (one that compiles) turns on case-insensitive
+/// matching anywhere: `(?i)`, or a group such as `(?i:…)`.
+fn sets_case_insensitive(pattern: &str) -> bool {
+    use regex_syntax::ast::{self, Ast, Flag, GroupKind, Visitor};
+
+    /// Stops at the first flag set that turns `i` on.
+    struct Find;
+
+    impl Visitor for Find {
+        type Output = ();
+        type Err = ();
+
+        fn finish(self) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), ()> {
+            let flags = match ast {
+                Ast::Flags(set) => &set.flags,
+                Ast::Group(group) => match &group.kind {
+                    GroupKind::NonCapturing(flags) => flags,
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            match flags.flag_state(Flag::CaseInsensitive) {
+                Some(true) => Err(()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    ast::parse::ParserBuilder::new()
+        .nest_limit(MAX_REGEX_NESTING)
+        .build()
+        .parse(pattern)
+        .is_ok_and(|tree| ast::visit(&tree, Find).is_err())
+}
+
+/// Refuses a pattern (one that compiles) that uses an escape `regex` gives a
+/// Unicode meaning (#149): `\d \D \w \W \s \S`, and every word boundary
+/// (`\b`, `\B`, `\b{start}`, `\<` and the others). `\d` matches Bengali
+/// digits and `\b` sees no boundary before `এ`, so an ASCII-minded deny
+/// pattern lets non-ASCII input past it, and an ASCII meaning would be just
+/// as wrong for a Unicode-minded one. The error names the explicit forms, so
+/// a pattern means the same to everyone who reads it.
+fn unicode_escapes(pattern: &str) -> Result<(), String> {
+    use regex_syntax::ast::{
+        self, AssertionKind, Ast, ClassPerl, ClassSetItem, Flag, GroupKind, Span, Visitor,
+    };
+
+    /// Stops at the first escape with a Unicode meaning, keeping track of
+    /// the `u` flag: on by default, set by `(?u)`/`(?-u)` for the rest of
+    /// the group, and by `(?u:…)`/`(?-u:…)` inside it.
+    struct Find {
+        /// The `u` flag at each open group; the last is the current one.
+        unicode: Vec<bool>,
+    }
+
+    /// What it found: the escape's span, what it matches, and what to
+    /// write instead.
+    type Found = (Span, String, &'static str);
+
+    /// Who the escape's characters are: Unicode's, or ASCII's when the
+    /// `u` flag is off (still refused, so a pattern reads the same either
+    /// way; #150 review).
+    fn whose(unicode: bool) -> &'static str {
+        if unicode { "Unicode" } else { "ASCII" }
+    }
+
+    fn perl(class: &ClassPerl, unicode: bool) -> Found {
+        use regex_syntax::ast::ClassPerlKind::{Digit, Space, Word};
+        let who = whose(unicode);
+        let (what, instead) = match (&class.kind, class.negated) {
+            (Digit, false) => (
+                if unicode {
+                    "any Unicode decimal digit (`১` too)".to_owned()
+                } else {
+                    "any ASCII digit, since the `u` flag is off here".to_owned()
+                },
+                r"`[0-9]` for ASCII digits, or `\p{Nd}` for every script's",
+            ),
+            (Digit, true) => (
+                format!("anything but {} decimal digit", article(who)),
+                r"`[^0-9]`, or `\P{Nd}`",
+            ),
+            (Word, false) => (
+                if unicode {
+                    "any Unicode word character (`এ` and `é` too)".to_owned()
+                } else {
+                    "any ASCII word character, since the `u` flag is off here".to_owned()
+                },
+                r"`[A-Za-z0-9_]` for ASCII, or a class such as `[\p{L}\p{Nd}_]`",
+            ),
+            (Word, true) => (
+                format!("anything but {} word character", article(who)),
+                r"`[^A-Za-z0-9_]`, or a class such as `[^\p{L}\p{Nd}_]`",
+            ),
+            (Space, false) => (
+                if unicode {
+                    "any Unicode white space (U+00A0 and U+3000 too)".to_owned()
+                } else {
+                    "any ASCII white space, since the `u` flag is off here".to_owned()
+                },
+                r"`[ \t\n\v\f\r]` for ASCII, or `\p{White_Space}`",
+            ),
+            (Space, true) => (
+                format!("anything but {who} white space"),
+                r"`[^ \t\n\v\f\r]`, or `\P{White_Space}`",
+            ),
+        };
+        (class.span, what, instead)
+    }
+
+    /// `a Unicode` or `an ASCII`.
+    fn article(who: &str) -> String {
+        if who.starts_with('A') {
+            format!("an {who}")
+        } else {
+            format!("a {who}")
+        }
+    }
+
+    impl Find {
+        fn unicode(&self) -> bool {
+            self.unicode.last().copied().unwrap_or(true)
+        }
+
+        fn set(&mut self, flags: &ast::Flags) {
+            if let (Some(on), Some(current)) =
+                (flags.flag_state(Flag::Unicode), self.unicode.last_mut())
+            {
+                *current = on;
+            }
+        }
+    }
+
+    impl Visitor for Find {
+        type Output = ();
+        type Err = Found;
+
+        fn finish(self) -> Result<(), Found> {
+            Ok(())
+        }
+
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), Found> {
+            let unicode = self.unicode();
+            match ast {
+                Ast::Group(group) => {
+                    self.unicode.push(unicode);
+                    if let GroupKind::NonCapturing(flags) = &group.kind {
+                        self.set(flags);
+                    }
+                    Ok(())
+                }
+                Ast::Flags(set) => {
+                    self.set(&set.flags);
+                    Ok(())
+                }
+                Ast::ClassPerl(class) => Err(perl(class, unicode)),
+                Ast::Assertion(assertion) => match assertion.kind {
+                    AssertionKind::StartLine
+                    | AssertionKind::EndLine
+                    | AssertionKind::StartText
+                    | AssertionKind::EndText => Ok(()),
+                    AssertionKind::NotWordBoundary => Err((
+                        assertion.span,
+                        format!(
+                            "where two {} word characters, or two others, meet",
+                            whose(unicode)
+                        ),
+                        "the neighbouring character instead, such as `[A-Za-z0-9_]`",
+                    )),
+                    AssertionKind::WordBoundary
+                    | AssertionKind::WordBoundaryStart
+                    | AssertionKind::WordBoundaryEnd
+                    | AssertionKind::WordBoundaryStartAngle
+                    | AssertionKind::WordBoundaryEndAngle
+                    | AssertionKind::WordBoundaryStartHalf
+                    | AssertionKind::WordBoundaryEndHalf => Err((
+                        assertion.span,
+                        if unicode {
+                            "a boundary between a Unicode word character and another character \
+                             (there is none between `com` and `এ`)"
+                                .to_owned()
+                        } else {
+                            "a boundary between an ASCII word character and another character, \
+                             since the `u` flag is off here"
+                                .to_owned()
+                        },
+                        "the neighbour instead: `(?:^|[^A-Za-z0-9_])` before a word, \
+                         `(?:[^A-Za-z0-9_]|$)` after one",
+                    )),
+                },
+                _ => Ok(()),
+            }
+        }
+
+        fn visit_post(&mut self, ast: &Ast) -> Result<(), Found> {
+            if let Ast::Group(_) = ast {
+                self.unicode.pop();
+            }
+            Ok(())
+        }
+
+        fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), Found> {
+            match item {
+                ClassSetItem::Perl(class) => Err(perl(class, self.unicode())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    // The pattern compiled, so it parses, within the same nesting limit.
+    let Ok(tree) = ast::parse::ParserBuilder::new()
+        .nest_limit(MAX_REGEX_NESTING)
+        .build()
+        .parse(pattern)
+    else {
+        return Err(format!(
+            "the `matches()` pattern `{pattern}` is not a valid regular expression"
+        ));
+    };
+    ast::visit(
+        &tree,
+        Find {
+            unicode: vec![true],
+        },
+    )
+    .map_err(|(span, what, instead)| {
+        let escape = pattern
+            .get(span.start.offset..span.end.offset)
+            .unwrap_or_default();
+        format!(
+            "the `matches()` pattern `{pattern}` uses `{escape}`, which matches {what}; write \
+             {instead}, so the pattern says which characters it means (gate.md, \"Expression \
+             context\")"
+        )
+    })
 }
 
 /// CEL's operators, as the parser names them.
@@ -676,6 +942,13 @@ fn compile_condition(source: &str) -> Result<(Program, Vec<(String, Regex)>), St
     let references = program.references();
     let mut variables = references.variables();
     variables.sort_unstable();
+    if variables.contains(&"user") {
+        return Err(format!(
+            "condition `{source}` uses `user`: `user.id` and `user.groups` arrive with team mode \
+             (Phase 4), and conditions cannot use them until then (gate.md, \"Expression \
+             context\")"
+        ));
+    }
     if let Some(unknown) = variables.iter().find(|v| !VARIABLES.contains(v)) {
         return Err(format!(
             "condition `{source}` uses the unknown variable `{unknown}`; conditions can use {} \
@@ -935,6 +1208,67 @@ mod tests {
                 .expect_err(&condition);
             assert!(error.message.contains(message), "{condition}: {error}");
         }
+    }
+
+    /// #149: every word boundary `regex` gives a Unicode meaning is refused,
+    /// not only `\b` and `\B`, and the error names it as written. Escapes
+    /// are found in the syntax tree, so one in an `(?x)` comment is not.
+    #[test]
+    fn gat_002_every_unicode_word_boundary_is_refused() {
+        for escape in [
+            r"\b{start}",
+            r"\b{end}",
+            r"\b{start-half}",
+            r"\b{end-half}",
+            r"\<",
+            r"\>",
+            r"(?-u:\b)",
+        ] {
+            let condition = format!(r#"args.url.matches("x{}y")"#, escape.replace('\\', r"\\"));
+            let error = Policy::new(vec![Rule::new("r", Verdict::Deny).when(&condition)])
+                .expect_err(&condition);
+            let named = escape.trim_start_matches("(?-u:").trim_end_matches(')');
+            assert!(
+                error.message.contains(&format!("uses `{named}`")),
+                "{condition}: {error}"
+            );
+        }
+        let comment = r#"args.url.matches("(?x) a  # digits: \\d")"#;
+        assert!(
+            Policy::new(vec![Rule::new("r", Verdict::Deny).when(comment)]).is_ok(),
+            "{comment}"
+        );
+    }
+
+    /// #150 review: with the `u` flag off, the escape is still refused, and
+    /// the error says it matches ASCII's characters there. The flag lasts
+    /// to the end of its group, alternatives included.
+    #[test]
+    fn gat_002_an_escape_with_the_u_flag_off_is_described_as_ascii() {
+        for (pattern, who) in [
+            (r"(?-u)x\w", "ASCII word character"),
+            (r"(?-u:\d)", "ASCII digit"),
+            (r"(?-u)a|\b", "ASCII word character"),
+            (r"(?-u:a)\w", "Unicode word character"),
+            (r"(?-u)(?u:\s)", "Unicode white space"),
+            (r"(?-u)[a\s]", "ASCII white space"),
+            (r"\B", "two Unicode word characters"),
+            (r"(?-u)\B", "two ASCII word characters"),
+        ] {
+            let condition = format!(r#"args.url.matches("{}")"#, pattern.replace('\\', r"\\"));
+            let error = Policy::new(vec![Rule::new("r", Verdict::Deny).when(&condition)])
+                .expect_err(&condition);
+            assert!(error.message.contains(who), "{pattern}: {error}");
+        }
+    }
+
+    /// #149: of two bad patterns, the error is about the one written first.
+    #[test]
+    fn gat_002_the_first_bad_pattern_is_reported() {
+        let condition = r#"args.a.matches("a\\b") || args.b.matches("[\\d]")"#;
+        let error =
+            Policy::new(vec![Rule::new("r", Verdict::Deny).when(condition)]).expect_err(condition);
+        assert!(error.message.contains(r"uses `\b`"), "{error}");
     }
 
     #[test]

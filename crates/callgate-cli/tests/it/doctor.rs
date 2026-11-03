@@ -487,15 +487,19 @@ async fn dx_005_policy_lint_warnings_warn_and_an_unknown_preset_fails() {
         run.stderr
     );
 
-    // A preset callgate does not know.
+    // A preset callgate does not know. `callgate check` refuses it (#149),
+    // so the config check fails on it, and the checks that need a valid
+    // config are skipped.
     setup.config(
         &setup.svc(),
         "[policy]\npresets = [\"no-such-preset\"]\n\n[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n",
     );
     let (run, checks) = setup.report(&[]);
+    let config = check(&checks, "config");
+    assert_eq!(config["status"], "fail", "{config}");
+    assert!(config.to_string().contains("no-such-preset"), "{config}");
     let policy = check(&checks, "policy");
-    assert_eq!(policy["status"], "fail", "{policy}");
-    assert!(policy.to_string().contains("no-such-preset"), "{policy}");
+    assert_eq!(policy["status"], "skip", "{policy}");
     assert_eq!(run.code, Some(1), "{}", run.stderr);
 }
 
