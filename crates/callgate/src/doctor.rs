@@ -5,6 +5,7 @@
 //! it needs a config that is missing or not valid (decision on #133).
 //! Secret values are never printed: a secret is checked by name.
 
+use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,8 +21,9 @@ use callgate_proto::{Language, Position, Stream};
 use serde_json::{Map, Value, json};
 
 use crate::config::{self, Diagnostic, Loaded};
-use crate::redaction::{LoadedSecrets, Recording};
+use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
+use crate::secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -155,19 +157,21 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
         Config::Loaded { loaded, bytes } => {
-            // Every secret a server is started with, or the secrets check
-            // reads, is redacted from what a server says back (#133): a
-            // server can echo its own credential, or another's.
+            // Each `secret:` reference is read once, within `timeout`
+            // (#133): on macOS every keychain read can prompt, and a backend
+            // that never answers must not hold doctor. What is read starts
+            // the servers, answers the secrets check, and is redacted from
+            // what any server says back (a server can echo its own
+            // credential, or another's).
+            let opened = crate::secrets::open(&loaded.secrets);
+            let read = Read::of(&loaded, &opened, timeout).await;
             let secrets = Arc::new(LoadedSecrets::default());
-            let store = crate::secrets::open(&loaded.secrets).ok().map(|backend| {
-                Arc::new(Recording::new(backend.into_shared(), secrets.clone()))
-                    as Arc<dyn crate::secrets::SecretStore>
-            });
-            if let Some(store) = &store {
-                preload(&loaded, store.as_ref()).await;
+            for (name, value) in read.found.values().flatten() {
+                secrets.add(name, value);
             }
-            checks.push(servers_check(&loaded, timeout, store, &secrets).await);
-            checks.push(secrets_check(&loaded).await);
+            let store: Arc<dyn SecretStore> = Arc::new(read.clone());
+            checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
+            checks.push(secrets_check(&loaded, &opened, &read));
             checks.push(policy_check(&loaded, &bytes));
         }
         Config::Missing(why) => {
@@ -450,11 +454,15 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             ),
         )
         .fix(if backend == Some("keychain") {
-            "your `[secrets]` backend keeps callgate's secrets out of environment variables \
-             already; keep other credentials out of them too"
+            "your `[secrets]` backend keeps secrets out of callgate's own environment, but a \
+             stdio server still gets its `env` secrets in its environment, where such a \
+             script can read them: give each stdio server only the credentials it needs, and \
+             keep other credentials out of environment variables"
         } else {
             "keep secrets in the keychain (`[secrets] backend = \"keychain\"`), not in \
-             environment variables"
+             environment variables; a stdio server still gets its `env` secrets in its \
+             environment, where such a script can read them, so give each only the \
+             credentials it needs"
         })
         .details(details);
     }
@@ -525,13 +533,102 @@ fn took(duration: Duration) -> String {
 /// Reads every secret a server refers to through `store`, so each value is
 /// known to the redactor before any server can say it back. One that
 /// cannot be read is the secrets check's to report.
-async fn preload(loaded: &Loaded, store: &dyn crate::secrets::SecretStore) {
-    for server in &loaded.servers {
-        for name in server.secret_references() {
-            if let Ok(name) = crate::secrets::SecretName::parse(name) {
-                let _ = store.get(&name, None).await;
-            }
+/// What doctor read of each `secret:` reference, keyed as the config
+/// writes it (#133). It is also the store the servers check starts the
+/// servers with, so no secret is read from the backend twice.
+#[derive(Clone)]
+struct Read {
+    /// The backend's name, or the configured one if it did not open.
+    backend: &'static str,
+    /// Why the backend did not open, if it did not.
+    unopened: Option<SecretError>,
+    found: BTreeMap<String, Result<(SecretName, SecretString), SecretError>>,
+}
+
+impl Read {
+    /// Each reference of `loaded`'s servers read from the `opened`
+    /// backend, one after another, all within `timeout`. A read still
+    /// waiting then fails with `backend_unavailable`, and so does every
+    /// later one.
+    async fn of(
+        loaded: &Loaded,
+        opened: &Result<crate::secrets::Backend, SecretError>,
+        timeout: Duration,
+    ) -> Read {
+        let store = opened.as_ref().ok();
+        let mut wanted: Vec<&str> = loaded
+            .servers
+            .iter()
+            .flat_map(ServerConfig::secret_references)
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut found = BTreeMap::new();
+        for name in wanted {
+            let result = match (SecretName::parse(name), store) {
+                (Err(error), _) => Err(error),
+                // The secrets check says why the backend did not open.
+                (Ok(_), None) => continue,
+                (Ok(secret), Some(store)) => {
+                    match tokio::time::timeout_at(deadline, store.store().get(&secret, None)).await
+                    {
+                        Ok(read) => read.map(|value| (secret, value)),
+                        Err(_) => Err(SecretError::unavailable(format!(
+                            "the `{}` backend did not answer within {} s (`--timeout`)",
+                            store.store().backend(),
+                            timeout.as_secs()
+                        ))),
+                    }
+                }
+            };
+            found.insert(name.to_owned(), result);
         }
+        let backend = match (store, loaded.secrets.backend.as_str()) {
+            (Some(store), _) => store.store().backend(),
+            (None, "env") => "env",
+            (None, "file") => "file",
+            (None, _) => "keychain",
+        };
+        Read {
+            backend,
+            unopened: opened.as_ref().err().cloned(),
+            found,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for Read {
+    async fn get(
+        &self,
+        name: &SecretName,
+        _user: Option<&UserId>,
+    ) -> Result<SecretString, SecretError> {
+        match self.found.get(name.as_str()) {
+            Some(Ok((_, value))) => Ok(value.clone()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(self.unopened.clone().unwrap_or_else(|| {
+                SecretError::unavailable(format!("doctor did not read secret `{name}`"))
+            })),
+        }
+    }
+
+    async fn put(
+        &self,
+        _name: &SecretName,
+        _user: Option<&UserId>,
+        _value: SecretString,
+    ) -> Result<(), SecretError> {
+        Err(SecretError::unavailable("doctor stores no secret"))
+    }
+
+    async fn delete(&self, _name: &SecretName, _user: Option<&UserId>) -> Result<(), SecretError> {
+        Err(SecretError::unavailable("doctor removes no secret"))
+    }
+
+    fn backend(&self) -> &'static str {
+        self.backend
     }
 }
 
@@ -653,7 +750,11 @@ async fn servers_check(
 
 /// Every `secret:` reference of a server is in the configured backend, by
 /// name; no value is read out or printed.
-async fn secrets_check(loaded: &Loaded) -> Check {
+fn secrets_check(
+    loaded: &Loaded,
+    opened: &Result<crate::secrets::Backend, SecretError>,
+    read: &Read,
+) -> Check {
     let mut wanted: Vec<String> = loaded
         .servers
         .iter()
@@ -667,24 +768,24 @@ async fn secrets_check(loaded: &Loaded) -> Check {
         return Check::new("secrets", Status::Ok, "no server refers to a secret")
             .details(json!({"backend": backend, "secrets": []}));
     }
-    let store = match crate::secrets::open(&loaded.secrets) {
-        Ok(store) => store,
-        Err(error) => {
-            return Check::new(
-                "secrets",
-                Status::Fail,
-                format!("the `{backend}` secrets backend cannot be opened: {error}"),
-            )
-            .fix("fix `[secrets]`, or use another backend (keychain, env, file)")
-            .details(json!({"backend": backend, "error": error.code()}));
-        }
-    };
+    if let Err(error) = opened {
+        return Check::new(
+            "secrets",
+            Status::Fail,
+            format!("the `{backend}` secrets backend cannot be opened: {error}"),
+        )
+        .fix("fix `[secrets]`, or use another backend (keychain, env, file)")
+        .details(json!({"backend": backend, "error": error.code()}));
+    }
     let mut missing = Vec::new();
     let mut reports = Vec::new();
     for name in &wanted {
-        let found = match crate::secrets::SecretName::parse(name) {
-            Ok(secret) => store.store().get(&secret, None).await.map(drop),
-            Err(error) => Err(error),
+        let found = match read.found.get(name) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(SecretError::unavailable(format!(
+                "doctor did not read secret `{name}`"
+            ))),
         };
         match found {
             Ok(()) => reports.push(json!({"name": name, "status": "ok"})),

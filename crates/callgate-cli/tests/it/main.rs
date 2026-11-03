@@ -18,6 +18,7 @@ mod passthrough;
 mod progress;
 mod protocol_version;
 mod redteam;
+mod runs;
 mod schema;
 mod secrets;
 mod serve;

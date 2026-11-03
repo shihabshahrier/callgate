@@ -73,7 +73,7 @@ impl LoadedSecrets {
     }
 
     /// Adds `value` as `name`'s, and rebuilds the redactor when it is new.
-    fn add(&self, name: &SecretName, value: &SecretString) {
+    pub(crate) fn add(&self, name: &SecretName, value: &SecretString) {
         let mut inner = self.lock();
         let known = inner
             .secrets
@@ -156,6 +156,11 @@ impl LoadedSecrets {
 impl callgate_mcp::LineRedactor for LoadedSecrets {
     fn redact_line(&self, line: &str) -> String {
         self.text(line)
+    }
+
+    fn partial_suffix(&self, text: &str) -> usize {
+        self.redactor()
+            .map_or(0, |redactor| redactor.partial_suffix(text))
     }
 }
 

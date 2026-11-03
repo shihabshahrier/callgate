@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use rmcp::service::{ClientInitializeError, ServiceError};
 
+use crate::stderr::LineRedactor;
+
 /// A call or listing that did not reach a tool result. A tool that answers
 /// with `isError: true` is not a `DispatchError`: that is a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +86,13 @@ pub(crate) fn unavailable(server: &str, message: impl Into<String>) -> DispatchE
     DispatchError::new("server_unavailable", Some(server), message)
 }
 
-/// A failed request, by what went wrong.
-pub(crate) fn service_error(server: &str, error: ServiceError) -> DispatchError {
+/// A failed request, by what went wrong. What the server said is redacted
+/// with `redactor` before it is cut (#133).
+pub(crate) fn service_error(
+    server: &str,
+    error: ServiceError,
+    redactor: Option<&dyn LineRedactor>,
+) -> DispatchError {
     match error {
         ServiceError::McpError(data) => DispatchError::new(
             "protocol_error",
@@ -93,7 +100,7 @@ pub(crate) fn service_error(server: &str, error: ServiceError) -> DispatchError 
             format!(
                 "the server answered with error {}: {}",
                 data.code.0,
-                bounded(&data.message)
+                bounded(&data.message, redactor)
             ),
         ),
         ServiceError::TransportSend(error) => {
@@ -102,7 +109,11 @@ pub(crate) fn service_error(server: &str, error: ServiceError) -> DispatchError 
         ServiceError::TransportClosed => unavailable(server, "the connection closed"),
         ServiceError::Cancelled { .. } => unavailable(server, "the connection was shut down"),
         ServiceError::Timeout { timeout } => timed_out(server, timeout),
-        other => DispatchError::new("protocol_error", Some(server), bounded(&other.to_string())),
+        other => DispatchError::new(
+            "protocol_error",
+            Some(server),
+            bounded(&other.to_string(), redactor),
+        ),
     }
 }
 
@@ -115,21 +126,29 @@ pub(crate) fn timed_out(server: &str, limit: Duration) -> DispatchError {
     )
 }
 
-/// A connection that could not be set up.
-pub(crate) fn init_error(server: &str, error: ClientInitializeError) -> DispatchError {
+/// A connection that could not be set up. What the server said is redacted
+/// with `redactor` before it is cut (#133).
+pub(crate) fn init_error(
+    server: &str,
+    error: ClientInitializeError,
+    redactor: Option<&dyn LineRedactor>,
+) -> DispatchError {
     match error {
         ClientInitializeError::TransportError { .. }
         | ClientInitializeError::ConnectionClosed(_)
         | ClientInitializeError::Cancelled => unavailable(
             server,
-            format!("could not connect: {}", bounded(&error.to_string())),
+            format!(
+                "could not connect: {}",
+                bounded(&error.to_string(), redactor)
+            ),
         ),
         other => DispatchError::new(
             "protocol_error",
             Some(server),
             format!(
                 "could not set up the MCP session: {}",
-                bounded(&other.to_string())
+                bounded(&other.to_string(), redactor)
             ),
         ),
     }
@@ -162,17 +181,71 @@ pub(crate) fn quoted(text: &str) -> String {
     out
 }
 
-/// `text`, cut at [`MAX_SERVER_MESSAGE_CHARS`].
-pub(crate) fn bounded(text: &str) -> String {
-    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
-        Some((cut, _)) => format!("{}…", &text[..cut]),
+/// `text`, which a server sent, redacted with `redactor`, then cut at
+/// [`MAX_SERVER_MESSAGE_CHARS`] (#133). Redacting first means a secret the
+/// cut would split is whole when it is matched. The start of a secret just
+/// before the cut is dropped too, so no part of one is kept whatever the
+/// order.
+pub(crate) fn bounded(text: &str, redactor: Option<&dyn LineRedactor>) -> String {
+    let text = match redactor {
+        Some(redactor) => redactor.redact_line(text),
         None => text.to_owned(),
+    };
+    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
+        Some((cut, _)) => {
+            let kept = &text[..cut];
+            let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(kept));
+            let end = kept.len().saturating_sub(partial);
+            match kept.get(..end) {
+                Some(kept) => format!("{kept}…"),
+                None => "…".to_owned(),
+            }
+        }
+        None => text,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaces one secret, and reports a cut-short start of it.
+    struct One(&'static str);
+
+    impl LineRedactor for One {
+        fn redact_line(&self, line: &str) -> String {
+            line.replace(self.0, "[REDACTED:tok]")
+        }
+
+        fn partial_suffix(&self, text: &str) -> usize {
+            (1..self.0.len())
+                .rev()
+                .find(|n| text.ends_with(&self.0[..*n]))
+                .unwrap_or(0)
+        }
+    }
+
+    const SECRET: &str = "tok-CANARY-straddle-0123456789abcdef";
+
+    #[test]
+    fn dx_005_a_message_is_redacted_before_it_is_cut() {
+        // The cut falls inside the secret: 480 + 1 + 19 = 500 characters.
+        let message = format!("{} {SECRET}", "0".repeat(480));
+        let shown = bounded(&message, Some(&One(SECRET)));
+        assert!(!shown.contains("tok-CANARY"), "{shown}");
+        assert!(shown.ends_with(" [REDACTED:tok]"), "{shown}");
+        // Without a redactor, the cut alone is applied.
+        assert!(bounded(&message, None).contains("tok-CANARY-stradd"));
+    }
+
+    #[test]
+    fn dx_005_the_start_of_a_secret_at_the_cut_is_dropped() {
+        // A server that sent only the secret's first characters, at the cut.
+        let message = format!("{} {}{}", "0".repeat(480), &SECRET[..19], "x".repeat(50));
+        let shown = bounded(&message, Some(&One(SECRET)));
+        assert!(!shown.contains("tok-CANARY"), "{shown}");
+        assert_eq!(shown, format!("{} …", "0".repeat(480)));
+    }
 
     #[test]
     fn con_001_a_quoted_value_is_escaped_and_cut_at_64_characters() {

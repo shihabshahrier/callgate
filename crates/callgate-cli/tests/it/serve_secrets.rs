@@ -66,6 +66,20 @@ impl Setup {
                 message: format!("authentication failed for token {TOKEN}"),
             },
         );
+        // An error whose credential the 500-character cut of a server's
+        // message splits (re-verification on #133, item 1).
+        scenario.tools.push(serde_json::json!({
+            "name": "straddle",
+            "description": "Fails with a long message that ends in the credential.",
+            "inputSchema": {"type": "object", "properties": {}, "required": []}
+        }));
+        scenario.responses.insert(
+            "straddle".into(),
+            ResponseSpec::ProtocolError {
+                code: -32603,
+                message: format!("{} {TOKEN}", "0".repeat(480)),
+            },
+        );
         let echo = StdioMock::new(&scenario);
         let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
@@ -87,7 +101,7 @@ env     = {{ ECHO_SECRET = "secret:echo-token" }}
 
 [[rule]]
 id      = "whoami"
-tools   = ["echo.whoami", "echo.login", "echo.inventory"]
+tools   = ["echo.whoami", "echo.login", "echo.inventory", "echo.straddle"]
 verdict = "allow"
 "#,
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -262,6 +276,48 @@ async fn crd_003_serve_redacts_a_credential_in_a_servers_error_message() {
         !stderr.contains("CANARY"),
         "callgate logged the credential:\n{stderr}"
     );
+}
+
+/// The prefixes of `secret` of 8 characters or more that `text` holds.
+fn partial_secrets(text: &str, secret: &str) -> Vec<String> {
+    (8..=secret.len())
+        .map(|n| &secret[..n])
+        .filter(|prefix| text.contains(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_serve_redacts_a_credential_the_message_cut_splits() {
+    // Re-verification on #133, item 1: callgate-mcp cuts a server's message
+    // to 500 characters, and a redactor that matches whole values misses a
+    // credential the cut splits. Here 481 characters come before it, so the
+    // cut keeps 19 of its 21. No part of it reaches the model, the journal
+    // or the logs.
+    assert!(TOKEN.len() > 19 + 1);
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    let result = call(&client, "echo__straddle").await;
+    let stderr = stop(child, client).await;
+
+    let model_sees = serde_json::to_string(&result).expect("json");
+    assert_eq!(result.is_error, Some(true), "{model_sees}");
+    assert!(
+        model_sees.contains("00000"),
+        "the error is not shown: {model_sees}"
+    );
+    let journal = String::from_utf8_lossy(&journal_bytes(setup.dir.path())).into_owned();
+    for (what, text) in [
+        ("the model's answer", &model_sees),
+        ("the journal", &journal),
+        ("the logs", &stderr),
+    ] {
+        let found = partial_secrets(text, TOKEN);
+        assert!(
+            found.is_empty(),
+            "{what} holds part of the credential: {found:?}"
+        );
+    }
 }
 
 /// Every journal entry `serve` wrote, through the journal API (the run ids

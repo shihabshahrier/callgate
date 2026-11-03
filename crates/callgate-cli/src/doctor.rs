@@ -114,6 +114,9 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
     };
     let mut checks = runtime.block_on(doctor::checks(flag, &cwd, timeout));
+    // A secrets read that ran past `--timeout` can still hold a blocking
+    // thread (#133); dropping the runtime would wait for it.
+    runtime.shutdown_background();
     checks.push(wiring_check(&cwd));
     let failed: Vec<&str> = checks
         .iter()
@@ -154,7 +157,8 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 
 /// One check as text: its status, name and message, then its fix. The
 /// message and the fix quote what servers, configs and clients' files
-/// hold, so both are escaped (#133).
+/// hold, so both are escaped, newlines too: each is shown on one line, and
+/// must not start another (#133).
 fn line(check: &Check, output: Output) -> String {
     let status = check.status.as_str();
     let shown = match check.status {
@@ -166,10 +170,10 @@ fn line(check: &Check, output: Output) -> String {
     let mut out = format!(
         "{shown}{pad} {:<14} {}\n",
         check.name,
-        escape::text(&check.message)
+        escape::line(&check.message)
     );
     if let Some(fix) = &check.fix {
-        let _ = writeln!(out, "      fix: {}", escape::text(fix));
+        let _ = writeln!(out, "      fix: {}", escape::line(fix));
     }
     out
 }
