@@ -11,6 +11,8 @@
 //!   `echo-secret`, `rug-pull`, `slow`, `flaky` and `huge`.
 //! - [`fake_worker`]: a scripted stand-in for `callgate-worker` that
 //!   misbehaves on purpose (a compromised worker).
+//! - [`outside_group`]: a helper that starts a program outside the caller's
+//!   process group, for a server child that escapes it.
 //! - [`model`]: the scripted fake model, which plays the model's side of an
 //!   MCP session from a script file.
 
@@ -21,6 +23,7 @@ mod capture;
 pub mod fake_worker;
 mod mock;
 pub mod model;
+pub mod outside_group;
 mod recorder;
 pub mod stdio;
 

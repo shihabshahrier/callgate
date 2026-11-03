@@ -555,7 +555,18 @@ fn serve(
         );
         let front = service.front_end();
         let served = match http {
-            None => front.serve_stdio().await,
+            // On a signal the session is cancelled (#138, #140): calls in
+            // flight get their answers if they finish within rmcp's 2 s
+            // drain (when the client leaves instead, rmcp gives them up to
+            // 5 s). Then `service.stop` ends the servers, which are in
+            // process groups of their own, and flushes the journal.
+            None => {
+                front
+                    .serve_stdio_until(async {
+                        stop_signal().await;
+                    })
+                    .await
+            }
             Some(address) => match front.serve_http(address).await {
                 Ok(server) => {
                     println!("listening {}", server.url());
@@ -571,6 +582,10 @@ fn serve(
         served.map_err(|err| err.to_string())?;
         stopped.map_err(|err| err.to_string())
     });
+    // Everything that must finish (the servers' stop, the journal's flush)
+    // did. Dropping the runtime would wait for its blocking threads, and
+    // after a signal one is still reading stdin.
+    runtime.shutdown_background();
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -580,20 +595,48 @@ fn serve(
     }
 }
 
+/// A signal that stops a command.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// Ctrl-C (SIGINT).
+    Interrupt,
+    /// SIGTERM.
+    Terminate,
+}
+
+impl Stop {
+    /// The exit status of a command it stopped: 128 and the signal's
+    /// number, as a shell reports a process the signal ended.
+    fn status(self) -> u8 {
+        match self {
+            Stop::Interrupt => 130,
+            Stop::Terminate => 143,
+        }
+    }
+
+    /// The signal, as a message names it.
+    fn name(self) -> &'static str {
+        match self {
+            Stop::Interrupt => "Ctrl-C",
+            Stop::Terminate => "SIGTERM",
+        }
+    }
+}
+
 /// Resolves on Ctrl-C, or on SIGTERM where there is one.
-async fn stop_signal() {
+async fn stop_signal() -> Stop {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
+            return tokio::select! {
+                _ = tokio::signal::ctrl_c() => Stop::Interrupt,
+                _ = terminate.recv() => Stop::Terminate,
+            };
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+    Stop::Interrupt
 }
 
 /// Why `callgate secrets` failed: a code (the store's, or one of the
