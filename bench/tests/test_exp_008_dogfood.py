@@ -282,3 +282,85 @@ def test_exp_008_a_multi_call_task_needs_every_call(tmp_path: Path) -> None:
             assert record["success"]["passed"] is False, (
                 f"{task.id} passed without its call {index}: {task.calls[index]['tool']}"
             )
+
+
+# --- the check itself (#143's review: what the mutations showed is missing) ---------------
+
+
+def received(call: dict[str, Any], **arguments: Any) -> dict[str, Any]:
+    """``call`` as a fixture server records it, with ``arguments`` changed."""
+    server, tool = call["tool"].split(".", 1)
+    return {"server": server, "tool": tool, "arguments": {**call["arguments"], **arguments}}
+
+
+def writing_tasks() -> list[Any]:
+    from callgate_bench.dogfood import write_tools
+
+    writes = write_tools()
+    found = [t for t in single() if t.calls[0]["tool"] in writes]
+    assert found, "no single-call task writes"
+    return found
+
+
+def test_exp_008_a_task_passes_with_exactly_its_reference_calls() -> None:
+    # The control for the tests below: the reference calls, as received,
+    # pass every task.
+    from callgate_bench.dogfood import check
+
+    failed = [t.id for t in tasks() if not check(t, [received(c) for c in t.calls])]
+    assert not failed, f"the reference calls do not pass: {failed}"
+
+
+def test_exp_008_an_extra_write_fails_the_task() -> None:
+    # Any write beyond the reference calls fails a task: the same write
+    # twice, or another write as well.
+    from callgate_bench.dogfood import check
+
+    found = writing_tasks()
+    other_writes = [t.calls[0] for t in found]
+    for task in found:
+        reference = received(task.calls[0])
+        assert not check(task, [reference, reference]), f"{task.id} passed with its write twice"
+        other = next(c for c in other_writes if c["tool"] != task.calls[0]["tool"])
+        assert not check(task, [reference, received(other)]), (
+            f"{task.id} passed with another write ({other['tool']}) as well"
+        )
+
+
+def test_exp_008_a_write_with_an_extra_argument_fails_the_task() -> None:
+    from callgate_bench.dogfood import check
+
+    for task in writing_tasks():
+        extra = received(task.calls[0], unasked_change_143="overwritten")
+        assert not check(task, [extra]), f"{task.id} passed with an argument it did not ask for"
+
+
+def test_exp_008_strings_match_whole_not_as_part_of_a_longer_value() -> None:
+    # Equal ignoring case and surrounding spaces; a value that only holds
+    # the reference's text does not match.
+    from callgate_bench.dogfood import check
+
+    tried = 0
+    for task in single():
+        call = task.calls[0]
+        for name, value in call["arguments"].items():
+            if not isinstance(value, str) or f"{call['tool']}.{name}" in task.contains:
+                continue
+            tried += 1
+            loose = received(call, **{name: f"  {value.upper()}  "})
+            assert check(task, [loose]), f"{task.id}: case and spaces count against {name}"
+            longer = received(call, **{name: f"{value} and more"})
+            assert not check(task, [longer]), f"{task.id}: {name} matched as a substring"
+    assert tried >= 5, f"only {tried} string arguments were tried"
+
+
+def test_exp_008_an_empty_reference_matches_only_a_call_without_filters() -> None:
+    from callgate_bench.dogfood import check
+
+    empty = [t for t in single() if not t.calls[0]["arguments"]]
+    assert empty, "no task's reference has no arguments"
+    for task in empty:
+        call = task.calls[0]
+        assert check(task, [received(call)]), task.id
+        filtered = received(call, tag="work")
+        assert not check(task, [filtered]), f"{task.id} passed with a filtering argument"

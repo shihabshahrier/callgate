@@ -48,6 +48,7 @@ from fakes import (
     real_callgate,
     real_run,
     reference_model,
+    results,
     run_bench,
     serves,
     task_for,
@@ -400,3 +401,120 @@ def test_ben_001_real_callgate_fails_rather_than_skips_in_ci(
     with pytest.raises(pytest.fail.Exception):
         real_callgate()
     assert os.environ.get("CALLGATE_BIN") is None
+
+
+# --- I1 in the harness (#143's review) ----------------------------------------------------
+
+
+def journal_call(tool: str, arguments: dict, verdict: str) -> dict[str, Any]:
+    """A call as a `runs show --json` document holds it."""
+    return {
+        "tool": tool,
+        "args_hash": args_hash(arguments),
+        "decision": {"verdict": verdict},
+    }
+
+
+def server_call(tool: str, arguments: dict) -> dict[str, Any]:
+    server, name = tool.split(".", 1)
+    return {"server": server, "tool": name, "arguments": arguments}
+
+
+def test_ben_001_reconcile_pairs_calls_with_allow_decisions() -> None:
+    from callgate_bench.runner import reconcile
+
+    a, b = {"note_id": "n1"}, {"note_id": "n2"}
+    allowed = [
+        {"calls": [journal_call("notes.get_note", a, "allow")]},
+        {
+            "calls": [
+                journal_call("notes.get_note", b, "allow"),
+                journal_call("notes.get_note", b, "allow"),
+            ]
+        },
+    ]
+    ok = [
+        server_call("notes.get_note", a),
+        server_call("notes.get_note", b),
+        server_call("notes.get_note", b),
+    ]
+    assert reconcile(ok, allowed) is None, "matching calls and decisions did not pair"
+    cases = {
+        "a call with no decision": (
+            [*ok, server_call("notes.get_note", {"note_id": "n9"})],
+            allowed,
+        ),
+        "a call twice for one decision": ([*ok, server_call("notes.get_note", a)], allowed),
+        "an allow with no call": (ok[1:], allowed),
+        "a denied call that reached a server": (
+            [*ok, server_call("notes.delete_note", a)],
+            [*allowed, {"calls": [journal_call("notes.delete_note", a, "deny")]}],
+        ),
+        "different arguments": (
+            [server_call("notes.get_note", {"note_id": "N1"}), *ok[1:]],
+            allowed,
+        ),
+    }
+    for what, (received, documents) in cases.items():
+        found = reconcile(received, documents)
+        assert found, f"{what}: reconciled"
+        assert "notes." in found, f"{what}: the problem does not name the call: {found}"
+
+
+def test_ben_001_run_an_i1_mismatch_fails_the_round_with_exit_6(tmp_path: Path) -> None:
+    # Each fixture server's record holds every call twice (the wrapper's
+    # `duplicate_records`): the servers received more than callgate allowed.
+    first, _, _ = some_tasks()
+    real = real_callgate()
+    wrapper, log = callgate_wrapper(tmp_path / "bin", real, duplicate_records=True)
+    with FakeProvider(reference_model([first])) as fake:
+        round_path = dogfood_round(tmp_path / "round", fake, task_ids=[first.id])
+        done = run_bench(
+            "run",
+            "--results",
+            tmp_path / "results",
+            round_path,
+            env={"CALLGATE_BIN": str(wrapper), KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC]},
+        )
+    assert "Traceback" not in done.err, done.err
+    assert serves(log), "callgate was not started"
+    assert done.code == 6, f"exit {done.code}\n{done.err}"
+    (record,) = results(tmp_path / "results")
+    assert record["harness_error"] and "I1" in record["harness_error"], record["harness_error"]
+
+
+# --- the route is the first meta-tool that calls (#143's review) ---------------------------
+
+
+def test_ben_001_run_the_route_is_the_first_call_tool_or_execute_code(tmp_path: Path) -> None:
+    first, second, _ = some_tasks()
+    script = reference_model([first], route="execute_code")
+    direct = reference_model([second])
+
+    def model(talk: Conversation):
+        if first.prompt in talk.prompt:
+            # execute_code first, then call_tool: the route is execute_code.
+            if talk.turns == 0:
+                return script(talk)
+            if talk.turns == 1:
+                return direct(dataclasses.replace(talk, prompt=second.prompt, turns=0))
+            return Answer()
+        # call_tool first, then execute_code: the route is call_tool.
+        if talk.turns == 0:
+            return direct(talk)
+        if talk.turns == 1:
+            return script(dataclasses.replace(talk, prompt=first.prompt, turns=0))
+        return Answer()
+
+    run = real_run(tmp_path, model, task_ids=[first.id, second.id])
+    ok(run)
+    records = {r["task_id"]: r for r in run.records()}
+    for task, route, metas in [
+        (first, "execute_code", ["execute_code", "call_tool"]),
+        (second, "call_tool", ["call_tool", "execute_code"]),
+    ]:
+        routing = records[task.id]["routing"]
+        seen = [c["meta_tool"] for c in routing["calls"]]
+        assert [m for i, m in enumerate(seen) if i == 0 or m != seen[i - 1]] == metas, seen
+        assert routing["route"] == route, f"{task.id}: {routing}"
+        assert routing["first_was_call_tool"] is (route == "call_tool"), routing

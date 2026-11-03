@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -178,3 +179,42 @@ def test_fakes_the_wrapper_logs_a_start_and_runs_the_real_binary(tmp_path: Path)
 def test_fakes_script_names_tools_as_stubs_do() -> None:
     code = script([{"tool": "my-notes.add.v2", "arguments": {"title": "x", "n": 2}}])
     assert code == "my_notes.add_v2(title='x', n=2)\nprint('done')\n"
+
+
+def test_fakes_the_duplicating_wrapper_wraps_every_server_and_doubles_its_record(
+    tmp_path: Path,
+) -> None:
+    import tomllib
+
+    from fakes import _DUPLICATOR
+
+    real = tmp_path / "real.sh"
+    # The "callgate" prints the config it was given.
+    real.write_text('#!/bin/sh\nwhile [ "$1" != "--config" ]; do shift; done\ncat "$2"\n')
+    real.chmod(0o755)
+    config = tmp_path / "callgate.toml"
+    config.write_text(
+        'version = 1\n\n[server.notes]\ncommand = "/usr/bin/python3"\n'
+        'args = ["-I", "-m", "n", "--record", "/tmp/r.jsonl"]\n\n'
+        '[[rule]]\nid = "all"\ntools = ["*"]\nverdict = "allow"\n'
+    )
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real, duplicate_records=True)
+    done = subprocess.run(
+        [str(wrapper), "serve", "--stdio", "--config", str(config)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    given = tomllib.loads(done.stdout)
+    server = given["server"]["notes"]
+    assert server["args"][:2] == ["-I", "-c"]
+    assert server["args"][3:] == ["/usr/bin/python3", "-I", "-m", "n", "--record", "/tmp/r.jsonl"]
+    assert given["rule"] == [{"id": "all", "tools": ["*"], "verdict": "allow"}]
+
+    record = tmp_path / "calls.jsonl"
+    record.write_text('{"a": 1}\n{"b": 2}\n')
+    subprocess.run(
+        [sys.executable, "-I", "-c", _DUPLICATOR, "true", "--record", str(record)],
+        check=True,
+    )
+    assert record.read_text() == '{"a": 1}\n{"b": 2}\n{"a": 1}\n{"b": 2}\n'

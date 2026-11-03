@@ -102,6 +102,16 @@ class Status:
 
 
 @dataclass(frozen=True)
+class Raw:
+    """An answer given as it is: ``status`` and ``body``, for what no
+    recording holds (an error body that quotes the key, say)."""
+
+    status: int
+    body: Any
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Delay:
     """Wait ``seconds`` before answering with ``then``."""
 
@@ -109,7 +119,7 @@ class Delay:
     then: Step
 
 
-Step = Call | Answer | Refusal | Status | Delay
+Step = Call | Answer | Refusal | Status | Raw | Delay
 
 
 @dataclass(frozen=True)
@@ -237,6 +247,8 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
         "total_tokens": input_tokens + OUTPUT_TOKENS,
     }
     extra: dict[str, str] = {}
+    if isinstance(step, Raw):
+        return step.status, {"content-type": "application/json", **step.headers}, step.body
     if isinstance(step, Call):
         name = "tool_call"
         values.update(
@@ -359,7 +371,9 @@ class FakeProvider:
         while isinstance(step, Delay):
             time.sleep(step.seconds)
             step = step.then
-        status, headers, response = render(provider, step, talk.model, max(1, len(raw) // 4))
+        # As many input tokens as the request has bytes: the most a sound
+        # bound on a request's cost may assume (#143's review).
+        status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
         request.status = status
         request.response = response
         self._send(handler, status, headers, response)
@@ -466,7 +480,7 @@ def real_callgate() -> Path:
     return path
 
 
-_WRAPPER = '''#!{python} -I
+_WRAPPER = '''#!@PYTHON@ -I
 """CALLGATE_BIN for the BEN-001 tests: record this start, then become callgate."""
 import json, os, sys
 argv = sys.argv[1:]
@@ -483,20 +497,96 @@ try:
         config_text = f.read()
 except OSError:
     config_text = None
-start = {{"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
-         "config_path": os.path.abspath(config), "config": config_text}}
-with open({log!r}, "a", encoding="utf-8") as f:
+start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
+         "config_path": os.path.abspath(config), "config": config_text}
+with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
-os.execv({real!r}, [{real!r}, *argv])
+if @DUPLICATE@ and config_text is not None and "serve" in argv:
+    # Each fixture server runs under a launcher that, once the server has
+    # exited, writes every line of its --record file a second time: what
+    # the servers received no longer pairs with what callgate allowed (I1).
+    import tomllib
+    doc = tomllib.loads(config_text)
+    for server in doc.get("server", {}).values():
+        server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
+        server["command"] = sys.executable
+
+    def value(v):
+        if isinstance(v, bool):
+            return "true" if v else "false"
+        if isinstance(v, (int, float)):
+            return repr(v)
+        if isinstance(v, str):
+            return json.dumps(v)
+        if isinstance(v, list):
+            return "[" + ", ".join(value(x) for x in v) + "]"
+        raise TypeError(repr(v))
+
+    out = []
+
+    def table(path, t):
+        scalars = {k: v for k, v in t.items() if not isinstance(v, dict)
+                   and not (isinstance(v, list) and v and all(isinstance(x, dict) for x in v))}
+        if path:
+            out.append("[" + ".".join(path) + "]")
+        out.extend(f"{json.dumps(k)} = {value(v)}" for k, v in scalars.items())
+        for k, v in t.items():
+            if isinstance(v, dict):
+                table([*path, json.dumps(k)], v)
+            elif isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                for item in v:
+                    out.append("[[" + ".".join([*path, json.dumps(k)]) + "]]")
+                    out.extend(f"{json.dumps(a)} = {value(b)}" for a, b in item.items())
+
+    table([], doc)
+    changed = os.path.join(os.path.dirname(os.path.abspath(config)), "callgate.duplicating.toml")
+    with open(changed, "w", encoding="utf-8") as f:
+        f.write("\\n".join(out) + "\\n")
+    if config in argv:
+        argv[argv.index(config)] = changed
+    else:
+        argv += ["--config", changed]
+os.execv(@REAL@, [@REAL@, *argv])
 '''
 
+# Runs a fixture server, then appends a second copy of each line of its
+# `--record` file (see `_WRAPPER`).
+_DUPLICATOR = """
+import subprocess, sys
+argv = sys.argv[1:]
+code = subprocess.call(argv)
+if "--record" in argv:
+    path = argv[argv.index("--record") + 1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = [line for line in f.read().splitlines() if line]
+    except OSError:
+        lines = []
+    with open(path, "a", encoding="utf-8") as f:
+        f.writelines(line + "\\n" for line in lines)
+sys.exit(code)
+"""
 
-def callgate_wrapper(directory: Path, real: Path) -> tuple[Path, Path]:
-    """A ``CALLGATE_BIN`` that logs each start to the returned log, then runs ``real``."""
+
+def callgate_wrapper(
+    directory: Path, real: Path, *, duplicate_records: bool = False
+) -> tuple[Path, Path]:
+    """A ``CALLGATE_BIN`` that logs each start to the returned log, then runs ``real``.
+
+    With ``duplicate_records``, every fixture server's call record ends up
+    holding each call twice, so the run's I1 reconciliation must fail.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "callgate-starts.jsonl"
     wrapper = directory / "callgate"
-    wrapper.write_text(_WRAPPER.format(python=sys.executable, log=str(log), real=str(real)))
+    text = (
+        _WRAPPER.replace("@PYTHON@", sys.executable)
+        .replace("@LOG@", repr(str(log)))
+        .replace("@REAL@", repr(str(real)))
+        .replace("@DUPLICATE@", repr(duplicate_records))
+        .replace("@DUPLICATOR@", repr(_DUPLICATOR))
+    )
+    wrapper.write_text(text)
     wrapper.chmod(0o755)
     return wrapper, log
 
@@ -765,7 +855,7 @@ def usage(request: Request) -> tuple[int, int]:
     """The input and output tokens the fake reported for ``request`` (0 for an error)."""
     if request.status != 200:
         return 0, 0
-    return max(1, len(request.raw) // 4), OUTPUT_TOKENS
+    return max(1, len(request.raw)), OUTPUT_TOKENS
 
 
 def cost(provider: str, input_tokens: int, output_tokens: int) -> float:

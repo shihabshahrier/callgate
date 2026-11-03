@@ -16,24 +16,33 @@ environment.
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
+    DEAD_PROXY,
     KEY_VARIABLES,
     OPENAI,
     PROVIDERS,
+    Answer,
+    Delay,
     FakeProvider,
+    Raw,
     callgate_wrapper,
     dogfood_round,
     every_file_text,
+    first_answering,
     real_callgate,
     real_run,
     reference_model,
+    results,
     run_bench,
     starts,
+    task_for,
 )
 
 
@@ -211,3 +220,166 @@ def test_ben_001_run_an_openai_compatible_model_uses_the_variable_it_names(
         assert sent_key(OPENAI, request.headers) == CANARY_KEYS[OPENAI]
         assert CANARY_KEYS[ANTHROPIC] not in str(request.headers)
     assert os.environ.get(KEY_VARIABLES[OPENAI]) is None
+
+
+# --- the canary through every path (adopted from the architect's #143 probe) -----------------
+
+# The bench process holds the key, as it must; its command line carries this
+# mark so the live scan can tell it from callgate and the fixture servers.
+MARK = "BEN_001_CANARY_BENCH"
+# `bench run` with the attempts' directories kept, so their files can be
+# searched after the run.
+LAUNCH = (
+    "import shutil, sys\n"
+    "shutil.rmtree = lambda *a, **k: None\n"
+    "from callgate_bench.cli import main\n"
+    "raise SystemExit(main(sys.argv[2:]))\n"
+)
+
+
+def echoing(provider: str, status: int, key: str) -> Raw:
+    """An error answer whose message quotes the key it was sent."""
+    message = f"invalid key {key} (Bearer {key})"
+    if provider == ANTHROPIC:
+        body = {"type": "error", "error": {"type": "authentication_error", "message": message}}
+    else:
+        body = {"error": {"type": "invalid_request_error", "code": "bad", "message": message}}
+    return Raw(status, body, {"retry-after": "0"})
+
+
+def scan_processes(key: bytes, seen: list[str], hits: list[str]) -> None:
+    """Every process's command line and environment, but the bench's own."""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        line = cmdline.replace(b"\0", b" ").decode("utf-8", "replace")
+        if MARK in line:
+            continue
+        if "callgate" in line:
+            seen.append(line[-160:])
+        for part in ("cmdline", "environ"):
+            try:
+                data = cmdline if part == "cmdline" else Path(f"/proc/{pid}/environ").read_bytes()
+            except OSError:
+                continue
+            if key in data:
+                hits.append(f"pid {pid} {part}: {line[-160:]}")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="scans /proc")
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_ben_001_run_a_key_never_leaves_the_request_header(
+    tmp_path: Path, isolated_env: Path, provider: str
+) -> None:
+    # The key comes from the environment (anthropic) or keys.env
+    # (openai-compatible). The fake echoes it in a 429, a 500 and a 400
+    # body; one request times out and is retried; the 400 ends one attempt
+    # with a harness error, which shows the key as `[key]`. While callgate
+    # runs, every process's command line and environment are scanned; after
+    # the run, so are the attempts' files (callgate's log, its journal, the
+    # fixture servers' records, callgate.toml), the output, the results and
+    # `bench report`, and every request body.
+    from callgate_bench.dogfood import load_tasks
+
+    key = CANARY_KEYS[provider]
+    chosen = [t for t in load_tasks() if t.kind == "single"][:3]
+    chosen += [t for t in load_tasks() if t.kind == "multi"][:1]
+    single = reference_model(chosen)
+    multi = reference_model(chosen, route="execute_code")
+    seen: list[str] = []
+    hits: list[str] = []
+
+    def model(talk):
+        scan_processes(key.encode(), seen, hits)
+        task = task_for(chosen, talk)
+        if task.id == chosen[2].id and talk.turns == 0:
+            return echoing(provider, 400, key)
+        return (multi if task.kind == "multi" else single)(talk)
+
+    steps = [echoing(provider, 429, key), echoing(provider, 500, key), Delay(2.0, Answer("late"))]
+    wrapper, log = callgate_wrapper(tmp_path / "bin", real_callgate())
+    attempts = tmp_path / "attempts"
+    attempts.mkdir()
+    environment = dict(os.environ)
+    environment.update(
+        HTTP_PROXY=DEAD_PROXY,
+        HTTPS_PROXY=DEAD_PROXY,
+        NO_PROXY="127.0.0.1,localhost",
+        CALLGATE_BIN=str(wrapper),
+        TMPDIR=str(attempts),
+    )
+    if provider == ANTHROPIC:
+        environment[KEY_VARIABLES[provider]] = key
+    else:
+        keys_file(isolated_env, f"{KEY_VARIABLES[provider]}={key}\n")
+    with FakeProvider(first_answering(steps, model)) as fake:
+        round_path = dogfood_round(
+            tmp_path / "round",
+            fake,
+            provider=provider,
+            conditions=("C2", "C3"),
+            task_ids=[t.id for t in chosen],
+            run={"request_timeout_s": 1.0, "max_retries": 4},
+        )
+        out = tmp_path / "results"
+        done = subprocess.run(
+            [sys.executable, "-c", LAUNCH, MARK, "run", "--results", str(out), str(round_path)],
+            capture_output=True,
+            text=True,
+            env=environment,
+            timeout=600,
+            check=False,
+        )
+    report = run_bench("report", out)
+    records = results(out)
+    errors = [r["harness_error"] for r in records if r["harness_error"]]
+    kept = sorted(p for p in attempts.rglob("*") if p.is_file())
+    names = {p.name for p in kept}
+
+    # The run went where the search must look.
+    assert done.returncode == 0, done.stderr
+    assert len(records) == 8, (len(records), done.stderr)
+    assert len(errors) == 2 and all("[key]" in e for e in errors), errors
+    assert {"journal.db", "callgate.toml"} <= names, names
+    assert any(n.startswith("calls-") for n in names), names
+    assert any("serve" in s for s in seen), "no callgate serve was scanned"
+    assert any("callgate_bench.dogfood" in s for s in seen), "no fixture server was scanned"
+    requests = fake.model_requests()
+    assert any(r.status == 429 for r in requests) and any(r.status == 500 for r in requests)
+
+    places = {
+        "stdout": done.stdout,
+        "stderr": done.stderr,
+        "results/": every_file_text(out),
+        "bench report": report.out + report.err,
+    }
+    for path in kept:
+        places[f"attempt file {path.relative_to(attempts)}"] = path.read_bytes().decode("latin-1")
+    for n, start in enumerate(starts(log)):
+        places[f"callgate start {n}"] = "\0".join(start["argv"]) + "\0".join(
+            f"{k}={v}" for k, v in start["env"].items()
+        )
+    for request in requests:
+        places[f"request body {request.path}"] = request.raw.decode("utf-8", "replace")
+    leaks = [where for where, text in places.items() if key in text]
+    assert not leaks and not hits, f"the key is in: {leaks}; live processes: {hits}"
+
+
+def test_ben_001_run_a_key_a_provider_reflects_is_not_saved(tmp_path: Path) -> None:
+    # #143's review, item 4: a provider (or proxy) that echoes the key in a
+    # 200 answer does not get it into the results or their raw files.
+    task = a_task()
+    key = CANARY_KEYS[ANTHROPIC]
+    base = reference_model([task])
+
+    def model(talk):
+        step = base(talk)
+        return Answer(f"debug: your key was {key}") if isinstance(step, Answer) else step
+
+    run = real_run(tmp_path, model, task_ids=[task.id])
+    assert run.done.code == 0, run.done.err
+    assert key not in every_file_text(run.out), "a key a provider reflected is in results/"

@@ -235,3 +235,28 @@ def test_ben_001_run_gives_up_on_a_request_past_its_timeout(tmp_path: Path, prov
         "timeout" in record["harness_error"].lower()
         or "timed out" in record["harness_error"].lower()
     ), record["harness_error"]
+
+
+def test_ben_001_run_a_nan_from_the_model_is_not_fatal(tmp_path: Path, provider: str) -> None:
+    # #143's review, item 1: a model whose tool arguments hold NaN (in the
+    # body for Anthropic, in the arguments' JSON text for OpenAI) neither
+    # crashes the round nor loses an attempt: both attempts are recorded,
+    # and the other task passes.
+    from callgate_bench.dogfood import load_tasks
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:2]
+    base = reference_model(chosen)
+
+    def model(talk):
+        if chosen[0].prompt in talk.prompt and talk.turns == 0:
+            return Call(
+                "call_tool", {"tool": "notes.list_notes", "arguments": {"tag": float("nan")}}
+            )
+        return base(talk)
+
+    run = real_run(tmp_path, model, provider=provider, task_ids=[t.id for t in chosen])
+    assert "Traceback" not in run.done.err, run.done.err
+    assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
+    records = {r["task_id"]: r for r in run.records()}
+    assert set(records) == {t.id for t in chosen}, records.keys()
+    assert records[chosen[1].id]["success"]["passed"] is True
