@@ -669,6 +669,7 @@ dependencies = [
  "callgate",
  "callgate-gate",
  "callgate-journal",
+ "callgate-proto",
  "callgate-testkit",
  "callgate-worker",
  "clap",

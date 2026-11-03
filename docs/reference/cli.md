@@ -6,6 +6,9 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 - **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr.
+- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Two are shared:
+  - `config_invalid`: the config is not valid; its problems are printed first, as `callgate check` prints them;
+  - `io_error`: a file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written.
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
 - **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
@@ -30,6 +33,7 @@ With `--json`:
 - `errors` and `warnings` list every problem, not only the first 50.
 - `file` in a problem is the included file it is in, or the main file.
 - `line` and `column` are `null` for a problem about the whole file, for example a file that cannot be read.
+- On failure the document also has `"error": {"code", "message"}`: `config_invalid` when the file is not a valid config, `io_error` when it cannot be read (or, without `FILE`, there is no `./callgate.toml`).
 
 ## `callgate init [--dry-run] [--client <CLIENT>] [--secrets <STORE>] [--config <FILE>] [--undo]`
 
@@ -52,7 +56,20 @@ With `--json`:
 
 - With `--dry-run`, each `files` entry has `"backup": null`.
 - `warnings` (a list of strings) appears when there are warnings, such as a legacy-SSE server. Warnings are also printed on stderr.
-- On failure the document has `"error": {"message": "..."}` next to whatever was known by then.
+- On failure the document has `"error": {"code", "message"}` next to whatever was known by then (`dry_run`, and for `--undo`, `undo`). The codes:
+
+| Code | Meaning |
+|---|---|
+| `nothing_to_import` | No Claude Code or Cursor server outside callgate was found |
+| `config_exists` | The config `init` would write exists; it never merges into one |
+| `secret_missing` | With `--secrets env` or `file`: a secret is not in the store yet; the message lists what to add |
+| `invalid_server` | A client's server entry cannot be imported as it is: neither `command` nor `url`, a header or bearer token shorter than 4 characters, a header callgate.toml cannot hold, an unset `${VAR}`, a value that is not a string |
+| `invalid_client_file` | A client file, or its backup, is not JSON (or UTF-8) callgate can use, or holds more than 1,000 servers |
+| `file_changed` | A client file could not be backed up, changed or restored (it kept changing, or disappeared); with `--undo`, also a missing backup |
+| `servers_changed` | The servers in a client file changed since `init` read them: during the import, or, for `--undo`, since `init` |
+| `nothing_to_undo` | `--undo` found no record of an `init` that changed a client file |
+| `config_invalid`, `io_error` | As in "Shared conventions" |
+| The secret store's codes | As `callgate secrets` documents them, when the keychain or the `file` store fails |
 
 Exit status: `0` imported (or nothing changed with `--dry-run`, or restored with `--undo`); `1` nothing to import, the config exists, a secret is missing from the `env` or `file` store, a file could not be changed, or `--undo` found the servers changed; `2` usage error.
 
@@ -191,7 +208,7 @@ With `--json`, each of the three prints this document and exits with the status 
 |---|---|---|
 | `invalid_name` | 2 | The name does not match `^[a-z0-9][a-z0-9_.-]{0,63}$` |
 | `value_on_command_line` | 2 | `set` was given a value as an argument |
-| `invalid_config` | 1 | The config is not valid (its problems are printed first, as `callgate check` prints them) |
+| `config_invalid` | 1 | The config is not valid (its problems are printed first, as `callgate check` prints them) |
 | `empty_value` | 1 | `set` read an empty value |
 | `unreadable_value` | 1 | `set` could not read the value: stdin failed, it is larger than 64 KiB, or it is not UTF-8 |
 | `value_too_short` | 1 | The value has fewer than 4 characters |

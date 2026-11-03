@@ -18,6 +18,7 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 /// At most this many problems are printed; the rest are counted.
 const MAX_SHOWN: usize = 50;
 
+mod codes;
 mod init;
 mod logs;
 mod runs;
@@ -349,7 +350,8 @@ impl Output {
 
 /// `callgate check [FILE]`: exit 0 when valid, 1 when not (or unreadable).
 /// With `--json`, stdout gets one document (docs/reference/cli.md):
-/// `{"file", "valid", "servers", "rules", "errors", "warnings"}`.
+/// `{"file", "valid", "servers", "rules", "errors", "warnings"}`, and on
+/// failure `error` (`config_invalid` or `io_error`, #108).
 fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     let name = path.display().to_string();
     let unreadable = |message: String, hint: Option<String>| {
@@ -361,7 +363,8 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
         };
         eprint!("{}", render(&name, &diagnostic, "error", output));
         if output.json {
-            print_check_json(&name, None, &[diagnostic], &[]);
+            let error = (codes::IO_ERROR, diagnostic.message.clone());
+            print_check_json(&name, None, &[diagnostic], &[], Some(error));
         }
         ExitCode::FAILURE
     };
@@ -381,7 +384,7 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
                 eprint!("{}", render(&name, warning, "warning", output));
             }
             if output.json {
-                print_check_json(&name, Some(&summary), &[], &summary.warnings);
+                print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
             } else if !output.quiet {
                 println!(
                     "{name}: ok ({}, {})",
@@ -394,7 +397,12 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
         Err(diagnostics) => {
             eprint!("{}", render_all(&name, &diagnostics, output));
             if output.json {
-                print_check_json(&name, None, &diagnostics, &[]);
+                let message = format!(
+                    "{name} is not a valid config: {}",
+                    plural(diagnostics.len(), "error")
+                );
+                let error = (codes::CONFIG_INVALID, message);
+                print_check_json(&name, None, &diagnostics, &[], Some(error));
             }
             ExitCode::FAILURE
         }
@@ -402,12 +410,14 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
 }
 
 /// `check`'s one JSON document: every problem, not only the first
-/// [`MAX_SHOWN`], with its file, line, column, message and hint.
+/// [`MAX_SHOWN`], with its file, line, column, message and hint; and the
+/// failure's code and message as `error`, when it failed.
 fn print_check_json(
     name: &str,
     summary: Option<&config::Summary>,
     errors: &[Diagnostic],
     warnings: &[Diagnostic],
+    error: Option<(&str, String)>,
 ) {
     let problem = |diagnostic: &Diagnostic| {
         serde_json::json!({
@@ -421,17 +431,18 @@ fn print_check_json(
             "hint": diagnostic.hint,
         })
     };
-    println!(
-        "{}",
-        serde_json::json!({
-            "file": name,
-            "valid": summary.is_some(),
-            "servers": summary.map(|s| s.servers),
-            "rules": summary.map(|s| s.rules),
-            "errors": errors.iter().map(problem).collect::<Vec<_>>(),
-            "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
-        })
-    );
+    let mut document = serde_json::json!({
+        "file": name,
+        "valid": summary.is_some(),
+        "servers": summary.map(|s| s.servers),
+        "rules": summary.map(|s| s.rules),
+        "errors": errors.iter().map(problem).collect::<Vec<_>>(),
+        "warnings": warnings.iter().map(problem).collect::<Vec<_>>(),
+    });
+    if let Some((code, message)) = error {
+        document["error"] = serde_json::json!({ "code": code, "message": message });
+    }
+    println!("{document}");
 }
 
 /// The config file at `path`, or `None` once the problem is printed.
@@ -660,7 +671,7 @@ fn run_secrets(
         return Err(SecretsFailure {
             hint: Some("pipe it in: `printf '%s' \"$VALUE\" | callgate secrets set <NAME>`"),
             ..SecretsFailure::new(
-                "value_on_command_line",
+                codes::VALUE_ON_COMMAND_LINE,
                 "a secret's value is read from stdin, never from the command line, where \
                  shell history and other users can see it",
                 2,
@@ -679,7 +690,11 @@ fn run_secrets(
         output,
     )
     .ok_or_else(|| {
-        SecretsFailure::new("invalid_config", "the config is not valid (see above)", 1)
+        SecretsFailure::new(
+            codes::CONFIG_INVALID,
+            "the config is not valid (see above)",
+            1,
+        )
     })?;
     let backend = callgate::secrets::open(&settings)?;
     *backend_name = Some(backend.store().backend());
@@ -760,7 +775,7 @@ fn print_secrets(backend: &Backend, output: Output) -> Result<(), SecretsFailure
 /// otherwise read from stdin without its final newline. An empty value is
 /// refused.
 fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> {
-    let unreadable = |message: String| SecretsFailure::new("unreadable_value", message, 1);
+    let unreadable = |message: String| SecretsFailure::new(codes::UNREADABLE_VALUE, message, 1);
     let stdin = io::stdin();
     if stdin.is_terminal() {
         let value = rpassword::prompt_password(format!("value for secret `{name}` (not shown): "))
@@ -802,7 +817,7 @@ fn read_secret_value(name: &SecretName) -> Result<SecretString, SecretsFailure> 
 fn secret_from_bytes(name: &SecretName, bytes: &[u8]) -> Result<SecretString, SecretsFailure> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         SecretsFailure::new(
-            "unreadable_value",
+            codes::UNREADABLE_VALUE,
             format!("the value for `{name}` on stdin is not UTF-8"),
             1,
         )
@@ -817,7 +832,7 @@ fn secret_from_bytes(name: &SecretName, bytes: &[u8]) -> Result<SecretString, Se
 fn refuse_empty(name: &SecretName, value: SecretString) -> Result<SecretString, SecretsFailure> {
     if value.expose_secret().is_empty() {
         return Err(SecretsFailure::new(
-            "empty_value",
+            codes::EMPTY_VALUE,
             format!("the value for `{name}` is empty"),
             1,
         ));
