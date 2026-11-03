@@ -81,6 +81,67 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the two together), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
+## `callgate runs`
+
+Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/journal.db` in the user data directory, the journal a config without `[journal] store` uses. It is opened read-only: `runs` never creates, changes or checkpoints it, and works while `serve` writes it. Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
+
+Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
+- `ok`: it finished;
+- `error`: it failed, or its only call was refused before the gate (`rejected`);
+- `denied`: the gate denied it;
+- `waiting`: it waits for an approval (Phase 2);
+- `running`: it has not ended. It is in flight, or callgate stopped before it ended; `duration_ms` is `null`.
+
+### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--json]`
+
+Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. `--limit` is 1 to 10,000, 20 by default.
+
+Without `--json`, a header and one line per run: the id's shortest prefix of at least 12 characters that no other run in the journal has, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
+
+```json
+{"runs": [{"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 2, "denials": 0, "duration_ms": 41}]}
+```
+
+- `id` is the whole id; `started_at` is RFC 3339 in UTC, to the millisecond.
+- `client` is the name the MCP client gave (`clientInfo.name`), or `null`.
+- `calls` counts every call, refused ones included; `denials` the calls the gate did not allow.
+- No other field appears.
+
+### `callgate runs show <ID> [--store <URL>] [--json]`
+
+Shows one run in full. `ID` is the whole id or any prefix of it of at least 6 characters (letters, digits and `_`); a prefix that several runs share is exit 1, naming them (at most 20).
+
+Without `--json`: the run, its script (redacted), each call in order with its arguments (redacted), the gate's decision and its result, then the output and the status. Control characters in the script, the arguments, the output and the names are escaped.
+
+```json
+{"run": {"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 1, "denials": 0, "duration_ms": 41,
+         "language": "python", "tier": 0, "script_hash": "9f2c…", "output_size": 441},
+ "calls": [{"seq": 1, "tool": "github.get_issue", "caller": "code", "arguments": {"owner": "acme", "issue_number": 7}, "redacted": false, "args_hash": "5b1e…",
+            "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "labels": [], "policy_hash": "c0de…"},
+            "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null}}],
+ "output": "Crash on start\n"}
+```
+
+- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the script as journaled, redacted) and `output_size` (bytes of the answer the client got).
+- A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
+- `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
+- `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
+- `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
+- `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
+- The `--json` document has no `script` field: the script appears only in the text view.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `journal_missing` | 1 | No journal is at the path, or none is known (no config, no user data directory) |
+| `io_error` | 1 | The journal cannot be read, for example a file that is not a callgate journal |
+| `config_invalid` | 1 | The discovered config is not valid; `--store` reads a journal without it |
+| `run_not_found` | 1 | `show`: no run starts with the id |
+| `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
+
+A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
+
 ## `callgate secrets`
 
 Manages secrets in the store that `[secrets] backend` names (CRD-001): `keychain` (the default), `env` or `file`. The config is found in the discovery order above. Without a config, the store is the keychain. `env` and `file` are read-only, so `set` and `rm` fail on them with `read_only`.
