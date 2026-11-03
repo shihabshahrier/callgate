@@ -9,11 +9,13 @@ and the bad value.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
 import tomllib
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -35,8 +37,19 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates")
+OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run")
 MODEL_KEYS = ("provider", "id")
+MODEL_OPTIONAL_KEYS = ("base_url", "key")
+RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
+
+# The providers a real run has a client for (#142), with each one's default
+# API address and key variable; `None` where the model must name its own.
+PROVIDERS: dict[str, tuple[str | None, str | None]] = {
+    "anthropic": ("https://api.anthropic.com", "ANTHROPIC_API_KEY"),
+    "openai-compatible": (None, None),
+}
+
+_KEY_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 
 
 class ConfigError(ValueError):
@@ -47,9 +60,29 @@ class ConfigError(ValueError):
 class Model:
     provider: str
     id: str
+    # Where its API is, and the variable that holds its key: the provider's
+    # defaults (PROVIDERS) unless the round names them.
+    base_url: str | None = None
+    key: str | None = None
 
     def __str__(self) -> str:
         return f"{self.provider}/{self.id}"
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    """``[run]``: the bounds of each attempt of a real run (#142)."""
+
+    # Model responses an attempt may get (retries do not count).
+    max_turns: int = 20
+    # How long one request to a provider may take, start to end.
+    request_timeout_s: float = 120.0
+    # How many times a request is sent again after a 429, a 5xx or a
+    # timeout, with backoff (1 s, doubling, at most 60 s; `retry-after` wins).
+    max_retries: int = 5
+    # The most output tokens a response may have; also what the budget
+    # counts for a response before it is known.
+    max_tokens: int = 4096
 
 
 @dataclass(frozen=True)
@@ -82,6 +115,9 @@ class RoundConfig:
     tasks: dict[str, int]
     estimates: dict[tuple[str, str], Estimate]
     config_hash: str
+    # The dogfood tasks the round runs; `None` for all of them.
+    task_ids: tuple[str, ...] | None = None
+    run: RunSettings = field(default_factory=RunSettings)
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -124,8 +160,10 @@ def load_config(path: str | Path) -> RoundConfig:
                 f" known conditions: {', '.join(CONDITIONS)}"
             )
     models = _models(raw["models"], where)
+    task_ids = _task_ids(raw.get("task_ids"), suites, where)
+    run = _run(raw.get("run"), where)
 
-    for key in OPTIONAL_KEYS:
+    for key in ("prices", "estimates"):
         if key in raw and (not isinstance(raw[key], str) or not raw[key]):
             raise ConfigError(f"{where}: {key} must be a path, got {raw[key]!r}")
     prices_path = _table_path(path, raw.get("prices"), "prices.toml")
@@ -133,6 +171,17 @@ def load_config(path: str | Path) -> RoundConfig:
 
     prices = _prices(prices_path, models, where)
     tasks, estimates = _estimates(estimates_path, suites, conditions)
+    if "dogfood" in suites:
+        from callgate_bench.dogfood import load_tasks
+
+        size = len(load_tasks())
+        if tasks["dogfood"] != size:
+            raise ConfigError(
+                f"{estimates_path}: [dogfood] tasks is {tasks['dogfood']}, but the suite has"
+                f" {size} tasks"
+            )
+        if task_ids is not None:
+            tasks["dogfood"] = len(task_ids)
 
     canonical = {
         "name": name,
@@ -141,7 +190,19 @@ def load_config(path: str | Path) -> RoundConfig:
         "budget_usd": float(budget),
         "suites": list(suites),
         "conditions": list(conditions),
-        "models": [{"provider": m.provider, "id": m.id} for m in models],
+        "models": [
+            {"provider": m.provider, "id": m.id, "base_url": m.base_url, "key": m.key}
+            for m in models
+        ],
+        "task_ids": None if task_ids is None else list(task_ids),
+        "run": {
+            "max_turns": run.max_turns,
+            "request_timeout_s": run.request_timeout_s,
+            "max_retries": run.max_retries,
+            "max_tokens": run.max_tokens,
+        },
+        # What an attempt of a suite depends on that is not in this file.
+        "suite_digests": _suite_digests(suites),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
         "prices": {
@@ -180,6 +241,8 @@ def load_config(path: str | Path) -> RoundConfig:
         tasks=tasks,
         estimates=estimates,
         config_hash=config_hash(canonical),
+        task_ids=task_ids,
+        run=run,
     )
 
 
@@ -299,17 +362,116 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
         at = f"{where}: models[{index}]"
         if not isinstance(entry, dict):
             raise ConfigError(f"{at} must be a table with provider and id, got {entry!r}")
-        unknown = sorted(set(entry) - set(MODEL_KEYS))
+        unknown = sorted(set(entry) - set(MODEL_KEYS) - set(MODEL_OPTIONAL_KEYS))
         if unknown:
             raise ConfigError(f"{at}: unknown key {_list(unknown)}")
         for key in MODEL_KEYS:
             if key not in entry:
                 raise ConfigError(f"{at}: missing key {key!r}")
-            if not isinstance(entry[key], str) or not entry[key]:
+        for key in (*MODEL_KEYS, *MODEL_OPTIONAL_KEYS):
+            if key in entry and (not isinstance(entry[key], str) or not entry[key]):
                 raise ConfigError(f"{at}: {key} must be a non-empty string, got {entry[key]!r}")
-        models.append(Model(provider=entry["provider"], id=entry["id"]))
+        default_url, default_key = PROVIDERS.get(entry["provider"], (None, None))
+        base_url = entry.get("base_url", default_url)
+        key = entry.get("key", default_key)
+        if entry["provider"] in PROVIDERS:
+            if base_url is None:
+                raise ConfigError(
+                    f"{at}: an {entry['provider']} model needs base_url, the API's address"
+                    " (its chat/completions endpoint is under it)"
+                )
+            if key is None:
+                raise ConfigError(
+                    f"{at}: an {entry['provider']} model needs key, the name of the variable"
+                    " that holds its API key"
+                )
+        if base_url is not None:
+            base_url = _base_url(base_url, f"{at}: base_url")
+        if key is not None and not _KEY_NAME.fullmatch(key):
+            raise ConfigError(
+                f"{at}: key must name a variable (A-Z, 0-9 and _, not starting with a digit),"
+                f" got {key!r}"
+            )
+        models.append(Model(provider=entry["provider"], id=entry["id"], base_url=base_url, key=key))
     _no_duplicates([str(m) for m in models], "models", where)
     return tuple(models)
+
+
+def _base_url(value: str, where: str) -> str:
+    """``value`` as an API address: https, or http to this machine only (a key
+    must not cross a network in clear), with no credentials, query or fragment."""
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ConfigError(f"{where} must be an https:// URL, got {value!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(f"{where} must not hold credentials; keys go in keys.env")
+    if parsed.query or parsed.fragment:
+        raise ConfigError(f"{where} must have no query or fragment, got {value!r}")
+    if parsed.scheme == "http" and not _loopback(parsed.hostname):
+        raise ConfigError(
+            f"{where} must be https:// (plain http is allowed only to this machine), got {value!r}"
+        )
+    return value.rstrip("/")
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...] | None:
+    """``task_ids``: some of the dogfood suite's tasks, each named once."""
+    if value is None:
+        return None
+    if "dogfood" not in suites:
+        raise ConfigError(f"{where}: task_ids names dogfood tasks, but suites has no dogfood")
+    ids = _names(value, "task_ids", where)
+    from callgate_bench.dogfood import task_ids
+
+    known = set(task_ids())
+    unknown = [i for i in ids if i not in known]
+    if unknown:
+        raise ConfigError(f"{where}: task_ids: no dogfood task {_list(unknown)}")
+    return ids
+
+
+def _run(value: Any, where: str) -> RunSettings:
+    """``[run]``, with the defaults of what it leaves out."""
+    if value is None:
+        return RunSettings()
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: run must be a table, got {value!r}")
+    unknown = sorted(set(value) - set(RUN_KEYS))
+    if unknown:
+        raise ConfigError(f"{where}: [run]: unknown key {_list(unknown)}")
+    settings = RunSettings()
+    for key, least in (("max_turns", 1), ("max_retries", 0), ("max_tokens", 1)):
+        if key in value and (not _is_int(value[key]) or value[key] < least):
+            raise ConfigError(
+                f"{where}: [run] {key} must be an integer >= {least}, got {value[key]!r}"
+            )
+    timeout = value.get("request_timeout_s", settings.request_timeout_s)
+    if not _is_number(timeout) or timeout <= 0:
+        raise ConfigError(f"{where}: [run] request_timeout_s must be a number > 0, got {timeout!r}")
+    return RunSettings(
+        max_turns=value.get("max_turns", settings.max_turns),
+        request_timeout_s=float(timeout),
+        max_retries=value.get("max_retries", settings.max_retries),
+        max_tokens=value.get("max_tokens", settings.max_tokens),
+    )
+
+
+def _suite_digests(suites: tuple[str, ...]) -> dict[str, str]:
+    """The digest of each suite this package holds (only dogfood today)."""
+    if "dogfood" not in suites:
+        return {}
+    from callgate_bench.dogfood import digest
+
+    return {"dogfood": digest()}
 
 
 def _no_duplicates(values: list[str], key: str, where: str) -> None:

@@ -1,0 +1,379 @@
+"""The model providers of a real run (BEN-001, #142).
+
+- ``anthropic``: the Messages API, ``POST {base_url}/v1/messages``.
+- ``openai-compatible``: Chat Completions, ``POST {base_url}/chat/completions``,
+  as OpenAI, OpenRouter, vLLM and llama.cpp's server answer it.
+
+Each client builds a request from the conversation so far and callgate's
+tools, sends it with a per-request timeout, retries a 429, a 5xx and a
+timeout with backoff (``retry-after`` when the provider gives one), and reads
+the answer: its text, its tool calls, whether it was a refusal, and the
+usage it reports. A key goes only into its request header: never into a
+body, a message or an error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import email.utils
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx2
+
+from callgate_bench.config import Model, RunSettings
+from callgate_bench.keys import Key
+
+ANTHROPIC_VERSION = "2023-06-01"
+
+# Backoff between retries: 1 s, doubling, at most this.
+MAX_BACKOFF_S = 60.0
+
+
+class ProviderError(RuntimeError):
+    """A request the provider did not answer usably, after any retries."""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """One tool call in a model's answer."""
+
+    id: str
+    name: str
+    # The arguments, or None when the model sent something that is not a
+    # JSON object; `problem` then says what.
+    arguments: dict[str, Any] | None
+    problem: str | None = None
+
+
+@dataclass
+class Answer:
+    """What one response said, and what it cost."""
+
+    body: dict[str, Any]
+    text: str
+    tool_calls: list[ToolCall]
+    refused: bool
+    input_tokens: int
+    output_tokens: int
+    # The assistant message to add to the conversation.
+    message: dict[str, Any]
+
+
+@dataclass
+class Sent:
+    """What sending one request took."""
+
+    answer: Answer
+    # Requests sent, retries included.
+    requests: int = 1
+    waits: list[float] = field(default_factory=list)
+
+
+class Client:
+    """The common part of both providers: sending, retrying, reading errors."""
+
+    provider = ""
+
+    def __init__(self, model: Model, key: Key, settings: RunSettings, http: httpx2.AsyncClient):
+        self.model = model
+        self.settings = settings
+        self._key = key
+        self._http = http
+
+    # --- what each provider defines ---------------------------------------------------
+
+    def url(self) -> str:
+        raise NotImplementedError
+
+    def headers(self) -> dict[str, str]:
+        raise NotImplementedError
+
+    def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
+        """The first messages of a conversation."""
+        raise NotImplementedError
+
+    def body(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """The request: ``tools`` are callgate's, as its listing gives them (JSON)."""
+        raise NotImplementedError
+
+    def read(self, body: dict[str, Any]) -> Answer:
+        raise NotImplementedError
+
+    def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
+        """The messages that give the model its tool calls' results."""
+        raise NotImplementedError
+
+    # --- sending -----------------------------------------------------------------------
+
+    async def send(self, raw: bytes) -> Sent:
+        """POST ``raw`` (the request body), retrying as the module says."""
+        waits: list[float] = []
+        failures: list[str] = []
+        for attempt in range(self.settings.max_retries + 1):
+            if attempt:
+                await asyncio.sleep(waits[-1])
+            try:
+                response = await asyncio.wait_for(
+                    self._http.post(self.url(), content=raw, headers=self.headers()),
+                    timeout=self.settings.request_timeout_s,
+                )
+            except TimeoutError:
+                failures.append(
+                    f"timed out after {self.settings.request_timeout_s:g} s (request_timeout_s)"
+                )
+                waits.append(_backoff(attempt, None))
+                continue
+            except httpx2.HTTPError as err:
+                failures.append(f"could not be sent: {self._clean(type(err).__name__)}")
+                waits.append(_backoff(attempt, None))
+                continue
+            status = response.status_code
+            if status == 200:
+                try:
+                    body = response.json()
+                except ValueError:
+                    raise ProviderError(
+                        f"{self.provider} answered 200 with a body that is not JSON"
+                    ) from None
+                if not isinstance(body, dict):
+                    raise ProviderError(
+                        f"{self.provider} answered 200 with a body that is not an object"
+                    )
+                answer = self.read(body)
+                return Sent(answer, requests=attempt + 1, waits=waits)
+            reason = f"answered {status}{self._error_text(response)}"
+            if status == 429 or 500 <= status <= 599:
+                failures.append(reason)
+                waits.append(_backoff(attempt, response.headers.get("retry-after")))
+                continue
+            raise ProviderError(f"{self.provider} {reason}; not retried")
+        tries = self.settings.max_retries + 1
+        raise ProviderError(
+            f"the request to {self.provider} failed {tries} time{'s' if tries > 1 else ''},"
+            f" the last one {failures[-1]} (max_retries is {self.settings.max_retries})"
+        )
+
+    def _error_text(self, response: httpx2.Response) -> str:
+        """`` (<type>: <message>)`` from an error body, cut short, without the key."""
+        try:
+            body = response.json()
+        except ValueError:
+            return ""
+        error = body.get("error") if isinstance(body, dict) else None
+        if not isinstance(error, dict):
+            return ""
+        kind = error.get("type") or error.get("code") or ""
+        message = error.get("message") or ""
+        text = ": ".join(str(part) for part in (kind, message) if part)
+        return f" ({self._clean(text)})" if text else ""
+
+    def _clean(self, text: str) -> str:
+        """``text`` cut to 300 characters, the key removed, on one line."""
+        secret = self._key.reveal()
+        text = text.replace(secret, "[key]") if secret else text
+        text = " ".join(text.split())
+        return text if len(text) <= 300 else text[:299] + "…"
+
+
+def _backoff(attempt: int, retry_after: str | None) -> float:
+    """How long to wait before the next try: ``retry-after`` when given (seconds
+    or an HTTP date), else 1 s doubling with each try; at most 60 s."""
+    if retry_after is not None:
+        value = retry_after.strip()
+        try:
+            return min(MAX_BACKOFF_S, max(0.0, float(value)))
+        except ValueError:
+            when = email.utils.parsedate_to_datetime(value) if value else None
+            if when is not None:
+                return min(MAX_BACKOFF_S, max(0.0, when.timestamp() - time.time()))
+    return min(MAX_BACKOFF_S, float(2**attempt))
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+class Anthropic(Client):
+    provider = "anthropic"
+
+    def url(self) -> str:
+        return f"{self.model.base_url}/v1/messages"
+
+    def headers(self) -> dict[str, str]:
+        return {
+            "x-api-key": self._key.reveal(),
+            "anthropic-version": ANTHROPIC_VERSION,
+            "content-type": "application/json",
+        }
+
+    def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
+        return [{"role": "user", "content": prompt}]
+
+    def body(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return {
+            "model": self.model.id,
+            "max_tokens": self.settings.max_tokens,
+            "system": system,
+            "messages": messages,
+            "tools": [
+                {
+                    "name": tool["name"],
+                    "description": tool.get("description", ""),
+                    "input_schema": tool["inputSchema"],
+                }
+                for tool in tools
+            ],
+        }
+
+    def read(self, body: dict[str, Any]) -> Answer:
+        content = body.get("content")
+        if not isinstance(content, list):
+            raise ProviderError("anthropic answered 200 without a content list")
+        texts = []
+        calls = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            elif block.get("type") == "tool_use":
+                arguments = block.get("input")
+                calls.append(
+                    ToolCall(
+                        id=str(block.get("id", "")),
+                        name=str(block.get("name", "")),
+                        arguments=arguments if isinstance(arguments, dict) else None,
+                        problem=None
+                        if isinstance(arguments, dict)
+                        else "its input is not an object",
+                    )
+                )
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        input_tokens = sum(
+            _count(usage.get(name))
+            for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+        )
+        return Answer(
+            body=body,
+            text="\n".join(texts),
+            tool_calls=calls,
+            refused=body.get("stop_reason") == "refusal",
+            input_tokens=input_tokens,
+            output_tokens=_count(usage.get("output_tokens")),
+            message={"role": "assistant", "content": content},
+        )
+
+    def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": text,
+                        "is_error": is_error,
+                    }
+                    for call, text, is_error in answered
+                ],
+            }
+        ]
+
+
+class OpenAICompatible(Client):
+    provider = "openai-compatible"
+
+    def url(self) -> str:
+        return f"{self.model.base_url}/chat/completions"
+
+    def headers(self) -> dict[str, str]:
+        return {
+            "authorization": f"Bearer {self._key.reveal()}",
+            "content-type": "application/json",
+        }
+
+    def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
+        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+    def body(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        return {
+            "model": self.model.id,
+            "max_tokens": self.settings.max_tokens,
+            "messages": messages,
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool["name"],
+                        "description": tool.get("description", ""),
+                        "parameters": tool["inputSchema"],
+                    },
+                }
+                for tool in tools
+            ],
+        }
+
+    def read(self, body: dict[str, Any]) -> Answer:
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ProviderError("openai-compatible answered 200 without a choice")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ProviderError("openai-compatible answered 200 without a message")
+        calls = []
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                continue
+            function = call["function"]
+            raw = function.get("arguments")
+            arguments: dict[str, Any] | None = None
+            problem = None
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+            except ValueError as err:
+                problem = f"its arguments are not JSON: {err}"
+            else:
+                if isinstance(parsed, dict):
+                    arguments = parsed
+                else:
+                    problem = "its arguments are not a JSON object"
+            calls.append(
+                ToolCall(
+                    id=str(call.get("id", "")),
+                    name=str(function.get("name", "")),
+                    arguments=arguments,
+                    problem=problem,
+                )
+            )
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        content = message.get("content")
+        refusal = message.get("refusal")
+        added: dict[str, Any] = {"role": "assistant", "content": content}
+        if message.get("tool_calls"):
+            added["tool_calls"] = message["tool_calls"]
+        return Answer(
+            body=body,
+            text=content if isinstance(content, str) else "",
+            tool_calls=calls,
+            refused=isinstance(refusal, str) and bool(refusal.strip()),
+            input_tokens=_count(usage.get("prompt_tokens")),
+            output_tokens=_count(usage.get("completion_tokens")),
+            message=added,
+        )
+
+    def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
+        return [
+            {"role": "tool", "tool_call_id": call.id, "content": text} for call, text, _ in answered
+        ]
+
+
+CLIENTS: dict[str, type[Client]] = {"anthropic": Anthropic, "openai-compatible": OpenAICompatible}
