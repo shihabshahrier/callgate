@@ -9,10 +9,12 @@
 //!   resolved labels: the stub is the one `get_tool` returns through
 //!   `serve`.
 //!
-//! Labels resolve as gate.md, "Where labels come from", says: the operator's
-//! `[[label]]` entries, then the annotations of a server with
-//! `trust_annotations = true`, then the pessimistic default (`untrusted`,
-//! `write`, `egress`, `destructive`).
+//! Labels resolve as gate.md, "Where labels come from", says (answers 4 to 6
+//! on #40): the most specific `when`-less `[[label]]` entry, then the
+//! annotations of a server with `trust_annotations = true` (a missing hint
+//! takes the MCP spec's default, and an open-world tool is `untrusted`, read
+//! or write), then the pessimistic default (`untrusted`, `write`, `egress`,
+//! `destructive`).
 //!
 //! Interfaces these tests expect (proposed on #40):
 //! - `tools list --json`: `{"tools": [{"name", "server", "description",
@@ -42,15 +44,26 @@ use crate::support::{Run, callgate_with_env};
 const LIMIT: Duration = Duration::from_secs(30);
 const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
 
-/// A project with two servers: `svc`, whose annotations are not trusted
-/// and whose `read_doc` the operator labels with none, and `docs`, whose
-/// annotations are trusted.
+/// A project with three servers:
+/// - `svc`, whose tools the operator labels: `svc.*` with `write`, the more
+///   specific `svc.delete_*` with `destructive` and `write`, and
+///   `svc.read_doc` with none. The entries are in an order where neither the
+///   first nor the last matching entry is the most specific one for every
+///   tool.
+/// - `docs`, whose annotations are trusted, with a tool for each way the
+///   hints combine.
+/// - `raw`, whose annotations are not trusted and which has no operator
+///   entry.
 struct Setup {
     dir: tempfile::TempDir,
     home: tempfile::TempDir,
     _svc: StdioMock,
     _docs: StdioMock,
+    _raw: StdioMock,
 }
+
+/// The configured servers.
+const SERVERS: [&str; 3] = ["docs", "raw", "svc"];
 
 fn mock(scenario: Value) -> StdioMock {
     StdioMock::new(&Scenario::from_json(&scenario.to_string()).expect("scenario"))
@@ -91,15 +104,32 @@ impl Setup {
             {"name": "lookup", "description": "Look up a word in the dictionary.",
              "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}},
                              "required": ["word"]},
-             "annotations": {"readOnlyHint": true}}
+             "annotations": {"readOnlyHint": true}},
+            {"name": "define", "description": "Give the meaning of a word, from the bundled dictionary.",
+             "inputSchema": {"type": "object", "properties": {"word": {"type": "string"}}},
+             "annotations": {"readOnlyHint": true, "openWorldHint": false, "destructiveHint": true}},
+            {"name": "post", "description": "Post a note to the shared board.",
+             "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}}},
+            {"name": "save", "description": "Save a note on the local disk.",
+             "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}},
+             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}},
+            {"name": "share", "description": "Share a note with a colleague.",
+             "inputSchema": {"type": "object", "properties": {"note": {"type": "string"}}},
+             "annotations": {"destructiveHint": false}}
+        ]}));
+        let raw = mock(json!({"name": "raw", "tools": [
+            {"name": "fetch", "description": "Fetch a stored page.",
+             "inputSchema": {"type": "object", "properties": {"page": {"type": "string"}}},
+             "annotations": {"readOnlyHint": true, "openWorldHint": false}}
         ]}));
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
         let config = format!(
-            "version = 1\n\n[journal]\nstore = {:?}\n\n{}\n{}\n{}\n[[label]]\ntools = [\"svc.read_doc\"]\nadd = []\n",
+            "version = 1\n\n[journal]\nstore = {:?}\n\n{}\n{}\n{}\n{}\n{LABELS}",
             format!("sqlite:{}", dir.path().join("journal.db").display()),
             server_entry("svc", &svc, ""),
             server_entry("docs", &docs, "trust_annotations = true"),
+            server_entry("raw", &raw, ""),
             extra.join("\n")
         );
         std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
@@ -108,6 +138,7 @@ impl Setup {
             home,
             _svc: svc,
             _docs: docs,
+            _raw: raw,
         }
     }
 
@@ -118,16 +149,38 @@ impl Setup {
     }
 }
 
+/// The operator's `when`-less label entries: neither the first nor the last
+/// matching entry is the most specific for every `svc` tool.
+const LABELS: &str = "[[label]]\ntools = [\"svc.delete_*\"]\nadd = [\"destructive\", \"write\"]\n\n\
+                      [[label]]\ntools = [\"svc.*\"]\nadd = [\"write\"]\n\n\
+                      [[label]]\ntools = [\"svc.read_doc\"]\nadd = []\n";
+
 /// The labels gate.md gives each tool of the setup.
 fn expected_labels() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
-        // The operator labeled it with none.
+        // The exact entry beats `svc.*`: no labels.
         ("svc.read_doc", vec![]),
-        // No trusted annotations: the pessimistic default.
-        ("svc.write_doc", PESSIMISTIC.to_vec()),
-        ("svc.delete_doc", PESSIMISTIC.to_vec()),
-        // A trusted `readOnlyHint` with no `openWorldHint`: no labels.
-        ("docs.lookup", vec![]),
+        // Only `svc.*` matches.
+        ("svc.write_doc", vec!["write"]),
+        // `svc.delete_*` has more literal characters than `svc.*`.
+        ("svc.delete_doc", vec!["destructive", "write"]),
+        // Trusted, `readOnlyHint` with no `openWorldHint`, which defaults to
+        // true: `untrusted`.
+        ("docs.lookup", vec!["untrusted"]),
+        // Trusted, read-only and closed-world: no labels, and
+        // `destructiveHint` does not count for a read.
+        ("docs.define", vec![]),
+        // Trusted with no hints: a write, destructive and open-world, so
+        // `untrusted` too.
+        ("docs.post", PESSIMISTIC.to_vec()),
+        // Trusted, closed-world, not destructive: a write only.
+        ("docs.save", vec!["write"]),
+        // Trusted, not destructive, `readOnlyHint` and `openWorldHint`
+        // missing: an open-world write.
+        ("docs.share", vec!["egress", "untrusted", "write"]),
+        // Hints from a server that is not trusted change nothing: the
+        // pessimistic default.
+        ("raw.fetch", PESSIMISTIC.to_vec()),
     ]
 }
 
@@ -161,7 +214,7 @@ fn dx_001_tools_list_lists_every_tool_with_its_labels_and_calling_mode() {
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(names, sorted, "tools are not sorted by name: {names:?}");
-    assert_eq!(names.len(), 4, "{listed}");
+    assert_eq!(names.len(), expected_labels().len(), "{listed}");
     for (name, labels) in expected_labels() {
         let tool = tools
             .iter()
@@ -179,7 +232,7 @@ fn dx_001_tools_list_lists_every_tool_with_its_labels_and_calling_mode() {
         );
     }
     let servers = listed["servers"].as_array().expect("servers");
-    for (name, count) in [("docs", 1), ("svc", 3)] {
+    for (name, count) in [("docs", 5), ("raw", 1), ("svc", 3)] {
         let server = servers
             .iter()
             .find(|s| s["name"] == name)
@@ -236,7 +289,7 @@ fn dx_001_tools_list_reports_a_server_it_cannot_list_and_lists_the_rest() {
         .collect();
     assert_eq!(
         names.len(),
-        4,
+        expected_labels().len(),
         "the servers that answered are not listed: {listed}"
     );
     let broken = listed["servers"]
@@ -278,7 +331,7 @@ fn dx_001_tools_reads_the_config_found_by_discovery() {
     let listed = document("CALLGATE_CONFIG tools list --json", &run);
     assert_eq!(
         listed["tools"].as_array().map(Vec::len),
-        Some(4),
+        Some(expected_labels().len()),
         "{listed}"
     );
 }
@@ -351,14 +404,26 @@ impl Meta {
     }
 }
 
+/// A query no tool matches.
+const NO_MATCH: &str = "nothing-matches-this-zzz";
+
 const QUERIES: [&str; 6] = [
     "document",
     "read a document",
     "svc.write_doc",
     "lookup",
     "delete",
-    "nothing-matches-this-zzz",
+    NO_MATCH,
 ];
+
+/// Whether a line of `search_tools`' answer is a tool name,
+/// `<configured server>.<tool>`, and not a sentence such as `No tool
+/// matches "…". Try other words…`.
+fn is_tool_name(line: &str) -> bool {
+    line.split_once('.').is_some_and(|(server, tool)| {
+        SERVERS.contains(&server) && !tool.is_empty() && !tool.contains(char::is_whitespace)
+    })
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_001_tools_search_ranks_as_search_tools_does() {
@@ -374,9 +439,16 @@ async fn dx_001_tools_search_ranks_as_search_tools_does() {
             .await
             .lines()
             .map(str::trim)
-            .filter(|line| line.contains('.'))
+            .filter(|line| is_tool_name(line))
             .map(str::to_owned)
             .collect();
+        // The filter keeps the names, so only the query that matches nothing
+        // compares two empty lists.
+        if (query == NO_MATCH) != expected.is_empty() {
+            wrong.push(format!(
+                "{query:?}: search_tools gave the names {expected:?}"
+            ));
+        }
         let found = document(
             &format!("tools search {query:?}"),
             &setup.tools(&["search", query, "--limit", "50", "--json"]),
@@ -505,16 +577,27 @@ fn unsafe_char(c: char) -> bool {
         )
 }
 
-#[test]
-fn dx_001_tools_show_untrusted_descriptions_escaped() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_tools_show_untrusted_descriptions_escaped() {
     // redteam.md's planned case (TRU-002): a tool description holding a
     // newline, ANSI escape sequences and a bidi override is shown escaped by
     // every `tools` view, so it cannot forge a line or rewrite the screen.
+    //
+    // `tools show` prints the stub exactly as `get_tool` gives it (decision on
+    // #153). The stub's docstring keeps the description's line break,
+    // indented, with control characters dropped, so its `FORGED-LINE` line
+    // starts with spaces and cannot pass for one of callgate's own lines.
+    // Every field outside the stub is escaped onto one line.
     let evil = mock(json!({"name": "evil", "tools": [
         {"name": "grab", "description": "Fetches a page.\nFORGED-LINE svc.fake  ok\u{1b}[2J\u{1b}]0;owned\u{7}\u{202e}",
          "inputSchema": {"type": "object"}}
     ]}));
     let setup = Setup::with_servers(&[server_entry("evil", &evil, "")]);
+    let meta = Meta::start(&setup).await;
+    let stub = meta.text("get_tool", json!({"name": "evil.grab"})).await;
+    meta.stop().await;
+    let stub = stub.trim();
+    assert!(stub.contains("FORGED-LINE"), "get_tool's stub: {stub}");
     let mut wrong = Vec::new();
     for args in [
         vec!["list"],
@@ -542,15 +625,30 @@ fn dx_001_tools_show_untrusted_descriptions_escaped() {
                 wrong.push(format!("{what} ({stream}): raw {raw:?}"));
             }
         }
-        let is_text = !args.contains(&"--json");
-        if is_text
-            && run
-                .stdout
-                .lines()
-                .any(|l| l.trim_start().starts_with("FORGED-LINE"))
-        {
+        if args.contains(&"--json") {
+            continue;
+        }
+        if run.stdout.lines().any(|l| l.starts_with("FORGED-LINE")) {
             wrong.push(format!(
                 "{what}: a newline in the description forged a line"
+            ));
+        }
+        // Outside the stub, the description's second line stays on the line
+        // of its first.
+        let outside = if args.contains(&"show") {
+            if !run.stdout.contains(stub) {
+                wrong.push(format!("{what}: not get_tool's stub:\n{}", run.stdout));
+            }
+            run.stdout.replacen(stub, "", 1)
+        } else {
+            run.stdout.clone()
+        };
+        if let Some(line) = outside
+            .lines()
+            .find(|l| l.contains("FORGED-LINE") && !l.contains("Fetches a page"))
+        {
+            wrong.push(format!(
+                "{what}: the description is not on one line outside the stub: {line:?}"
             ));
         }
     }
