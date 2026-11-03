@@ -28,8 +28,10 @@ use crate::progress::{ClientProgress, ProgressSink};
 /// The path of the Streamable HTTP endpoint.
 pub const HTTP_PATH: &str = "/mcp";
 
-/// Longest client name a [`CallContext`] keeps, in characters.
-const MAX_CLIENT_NAME_CHARS: usize = 128;
+/// Longest client name a [`CallContext`] keeps as it arrived, in
+/// characters. Nothing redacts it here: what callgate records of it is
+/// redacted first, then cut much shorter (#146).
+pub const MAX_CLIENT_NAME_CHARS: usize = 4096;
 
 /// Longest HTTP session id a [`Session`] keeps, in bytes; rmcp's are UUIDs.
 const MAX_SESSION_ID_BYTES: usize = 128;
@@ -69,8 +71,9 @@ impl CallContext {
     }
 
     /// The client's name, as it gave it (`clientInfo.name`). The name is the
-    /// client's own claim: control characters are dropped, it is cut at 128
-    /// characters, and an empty name counts as none.
+    /// client's own claim: control characters are dropped, it is cut at
+    /// [`MAX_CLIENT_NAME_CHARS`] characters, and an empty name counts as
+    /// none.
     pub fn with_client(mut self, name: &str) -> Self {
         let name: String = name
             .chars()

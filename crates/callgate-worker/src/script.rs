@@ -57,7 +57,7 @@ const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const LOG_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Longest failure message kept, in characters (a message can quote values).
-const MAX_MESSAGE_CHARS: usize = 4000;
+const MAX_MESSAGE_CHARS: usize = callgate_proto::MAX_FAILURE_MESSAGE_CHARS;
 
 /// The script's file name in tracebacks.
 const SCRIPT_NAME: &str = "main.py";

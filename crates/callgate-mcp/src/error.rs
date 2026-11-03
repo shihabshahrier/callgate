@@ -103,9 +103,16 @@ pub(crate) fn service_error(
                 bounded(&data.message, redactor)
             ),
         ),
-        ServiceError::TransportSend(error) => {
-            unavailable(server, format!("could not send the request: {error}"))
-        }
+        // An HTTP error's whole body can be in it (rmcp's
+        // `UnexpectedServerResponse`): the server's text, so redacted and
+        // cut like any other (#146).
+        ServiceError::TransportSend(error) => unavailable(
+            server,
+            format!(
+                "could not send the request: {}",
+                bounded(&error.to_string(), redactor)
+            ),
+        ),
         ServiceError::TransportClosed => unavailable(server, "the connection closed"),
         ServiceError::Cancelled { .. } => unavailable(server, "the connection was shut down"),
         ServiceError::Timeout { timeout } => timed_out(server, timeout),
@@ -154,28 +161,14 @@ pub(crate) fn init_error(
     }
 }
 
-/// `text`, which a server sent, redacted with `redactor`, then cut at
-/// [`MAX_SERVER_MESSAGE_CHARS`] (#133). Redacting first means a secret the
+/// `text`, which a server sent, redacted with `redactor`, then cut to at
+/// most [`MAX_SERVER_MESSAGE_CHARS`] characters, `…` included (#133, #146).
+/// Redacting first means a secret the
 /// cut would split is whole when it is matched. The start of a secret just
 /// before the cut is dropped too, so no part of one is kept whatever the
 /// order.
 pub(crate) fn bounded(text: &str, redactor: Option<&dyn LineRedactor>) -> String {
-    let text = match redactor {
-        Some(redactor) => redactor.redact_line(text),
-        None => text.to_owned(),
-    };
-    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
-        Some((cut, _)) => {
-            let kept = &text[..cut];
-            let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(kept));
-            let end = kept.len().saturating_sub(partial);
-            match kept.get(..end) {
-                Some(kept) => format!("{kept}…"),
-                None => "…".to_owned(),
-            }
-        }
-        None => text,
-    }
+    callgate_proto::text::redact_and_cut_chars(text, MAX_SERVER_MESSAGE_CHARS, "…", redactor)
 }
 
 #[cfg(test)]
@@ -186,7 +179,7 @@ mod tests {
     struct One(&'static str);
 
     impl LineRedactor for One {
-        fn redact_line(&self, line: &str) -> String {
+        fn redact(&self, line: &str) -> String {
             line.replace(self.0, "[REDACTED:tok]")
         }
 

@@ -19,6 +19,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use callgate_proto::text::{Redact, redact_and_cut_chars};
+
 use crate::normalize::MAX_PATTERN_BYTES;
 
 /// Most characters of a value an error quotes.
@@ -65,6 +67,8 @@ impl std::fmt::Debug for InputSchemas {
 
 enum Compiled {
     Valid(jsonschema::Validator),
+    /// Why it does not compile, as the validator said it: the server's
+    /// schema may be quoted, so it is redacted and cut when it is shown.
     Invalid(String),
 }
 
@@ -80,13 +84,25 @@ impl InputSchemas {
         schema: &Map<String, Value>,
         arguments: &Value,
     ) -> Result<(), ArgumentsError> {
+        self.check_redacted(schema, arguments, None)
+    }
+
+    /// [`check`](Self::check), with what the error quotes (the server's
+    /// schema, the caller's value) redacted with `redact` before it is cut
+    /// (CRD-003, #146).
+    pub fn check_redacted(
+        &self,
+        schema: &Map<String, Value>,
+        arguments: &Value,
+        redact: Option<&dyn Redact>,
+    ) -> Result<(), ArgumentsError> {
         let schema = Value::Object(schema.clone());
         let compiled = self.compiled(&schema);
         let validator = match compiled.as_ref() {
             Compiled::Valid(validator) => validator,
             Compiled::Invalid(reason) => {
                 return Err(ArgumentsError::SchemaInvalid {
-                    reason: reason.clone(),
+                    reason: bounded(reason, MAX_MESSAGE_CHARS, redact),
                 });
             }
         };
@@ -98,8 +114,9 @@ impl InputSchemas {
             message: bounded(
                 &error.masked_with("the value").to_string(),
                 MAX_MESSAGE_CHARS,
+                redact,
             ),
-            value: bounded(&error.instance().to_string(), MAX_VALUE_CHARS),
+            value: bounded(&error.instance().to_string(), MAX_VALUE_CHARS, redact),
         })
     }
 
@@ -121,7 +138,7 @@ impl InputSchemas {
                 .build(schema)
             {
                 Ok(validator) => Compiled::Valid(validator),
-                Err(error) => Compiled::Invalid(bounded(&error.to_string(), MAX_MESSAGE_CHARS)),
+                Err(error) => Compiled::Invalid(error.to_string()),
             },
         );
         if cache.len() >= MAX_CACHED {
@@ -132,9 +149,13 @@ impl InputSchemas {
     }
 }
 
-/// `text` with control characters escaped, cut at `max` characters with
-/// `…`.
-fn bounded(text: &str, max: usize) -> String {
+/// `text` redacted with `redact`, its control characters escaped, then cut
+/// at `max` characters with `…`, the start of a secret at the cut dropped.
+fn bounded(text: &str, max: usize, redact: Option<&dyn Redact>) -> String {
+    let text = match redact {
+        Some(redact) => redact.redact(text),
+        None => text.to_owned(),
+    };
     let escaped: String = text
         .chars()
         .flat_map(|c| {
@@ -146,15 +167,7 @@ fn bounded(text: &str, max: usize) -> String {
             shown
         })
         .collect();
-    match escaped.char_indices().nth(max) {
-        Some((cut, _)) => {
-            let mut kept = escaped[..cut].to_owned();
-            kept.pop();
-            kept.push('…');
-            kept
-        }
-        None => escaped,
-    }
+    redact_and_cut_chars(&escaped, max, "…", redact)
 }
 
 #[cfg(test)]

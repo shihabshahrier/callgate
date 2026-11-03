@@ -278,7 +278,7 @@ impl Calls {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
         if let Some(client) = from.client() {
-            run = run.client(client);
+            run = run.client(client_name(client, &self.secrets));
         }
         self.journal.run_started(run).await;
         run_id
@@ -301,7 +301,7 @@ impl Calls {
             .tier(0)
             .wall_ms(wall_ms);
         if let Some(client) = from.client() {
-            run = run.client(client);
+            run = run.client(client_name(client, &self.secrets));
         }
         if let Some(conversation) = conversation {
             run = run.conversation(conversation);
@@ -358,32 +358,42 @@ impl Calls {
                 message,
                 value,
             } => {
+                // The pointer is made of the caller's keys: quoted whole or
+                // not at all (#146).
                 let place = if pointer.is_empty() {
                     "the top level".to_owned()
-                } else {
+                } else if pointer.chars().count() <= MAX_QUOTED_NAME_CHARS {
                     format!("`{pointer}`")
+                } else {
+                    format!("a pointer of {} characters", pointer.chars().count())
                 };
-                ModelError::new(
+                // Redacted and cut by `check_redacted` (#146); fitted here so
+                // the rendering cuts it no more.
+                ModelError::with_outside_reason(
                     ErrorCode::InvalidArguments,
                     format!(
                         "`{name}` was not called: its arguments do not match its input schema at {place}."
                     ),
-                    sentence(&format!("{message} (the value: {value})")),
+                    &sentence(&format!("{message} (the value: {value})")),
                     "Fix the arguments to match the tool's schema (`get_tool` shows it) and call \
                      it again.",
+                    Some(self.secrets.as_ref()),
                 )
             }
-            ArgumentsError::SchemaInvalid { reason } => ModelError::new(
+            // Redacted and cut by `check_redacted` (#146); fitted here so the
+            // rendering cuts it no more.
+            ArgumentsError::SchemaInvalid { reason } => ModelError::with_outside_reason(
                 ErrorCode::ToolSchemaInvalid,
                 format!("`{name}` cannot be called: its input schema does not compile."),
-                format!(
+                &format!(
                     "callgate checks every call against its tool's schema and never skips a broken \
                      one: {}.",
-                    self.secrets.text(&reason).trim_end_matches('.')
+                    reason.trim_end_matches('.')
                 ),
                 format!(
                     "Use another tool, or tell the user that the server `{server}` must fix the tool's schema."
                 ),
+                Some(self.secrets.as_ref()),
             ),
         }
     }
@@ -478,7 +488,12 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
-        if let Err(refusal) = self.schemas.check(&tool.input_schema, &arguments) {
+        // The error quotes the server's schema and the caller's value:
+        // redacted before it is cut (#146).
+        if let Err(refusal) =
+            self.schemas
+                .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+        {
             let error = self.schema_error(name, server, refusal);
             let call =
                 RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
@@ -710,13 +725,21 @@ fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
 /// The model named no tool that is offered: `reason` says why, `next`
 /// what to do instead.
 pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
-    ModelError::new(
-        ErrorCode::UnknownTool,
-        format!("There is no tool `{name}`."),
-        reason,
-        next,
-    )
+    // The model's text, quoted whole or not at all: the answer is redacted
+    // only after, and a cut before that could split a secret (#146).
+    let what = if name.chars().count() <= MAX_QUOTED_NAME_CHARS {
+        format!("There is no tool `{name}`.")
+    } else {
+        format!(
+            "There is no tool by that name ({} characters).",
+            name.chars().count()
+        )
+    };
+    ModelError::new(ErrorCode::UnknownTool, what, reason, next)
 }
+
+/// The longest tool name an error quotes; tool names are far shorter.
+const MAX_QUOTED_NAME_CHARS: usize = 256;
 
 /// What the model is told about a call the gate did not allow. A denial
 /// names the rule that decided and its reason, and nothing else of the
@@ -798,17 +821,21 @@ fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> M
             "Each request to a server has a time limit (`timeout` in its config).",
             may_have_run,
         ),
-        "protocol_error" => ModelError::new(
+        // The server's message, redacted and cut where callgate-mcp made the
+        // error (#133, #146): fitted here so the rendering cuts it no more.
+        "protocol_error" => ModelError::with_outside_reason(
             ErrorCode::ProtocolError,
             format!("The call to `{name}` failed with a protocol error."),
-            sentence(message),
+            &sentence(message),
             "Check the arguments against the tool's input schema, then try again.",
+            None,
         ),
-        "unsupported_response" => ModelError::new(
+        "unsupported_response" => ModelError::with_outside_reason(
             ErrorCode::UnsupportedResponse,
             format!("The call to `{name}` got an answer callgate cannot pass on."),
-            sentence(message),
+            &sentence(message),
             "Use another tool, or ask the user to make this call without callgate.",
+            None,
         ),
         "invalid_name"
         | "secret_missing"
@@ -893,9 +920,56 @@ impl RunIds {
 const LOW_80: u128 = (1 << 80) - 1;
 pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Characters of a client's name a run records.
+const MAX_RECORDED_CLIENT_CHARS: usize = 128;
+
+/// A client's name as a run records it (#146): redacted, then cut at
+/// [`MAX_RECORDED_CLIENT_CHARS`] characters, the start of a secret at the
+/// cut dropped. A name the front end cut at
+/// [`MAX_CLIENT_NAME_CHARS`](callgate_mcp::MAX_CLIENT_NAME_CHARS), before
+/// anything could redact it, loses the start of a secret at that cut too.
+fn client_name(name: &str, secrets: &LoadedSecrets) -> String {
+    let mut redacted = secrets.text(name);
+    if name.chars().count() == callgate_mcp::MAX_CLIENT_NAME_CHARS {
+        let partial = crate::redaction::partial_suffix(secrets, &redacted);
+        let mut end = redacted.len().saturating_sub(partial);
+        while !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        redacted.truncate(end);
+    }
+    callgate_proto::text::redact_and_cut_chars(
+        &redacted,
+        MAX_RECORDED_CLIENT_CHARS,
+        "…",
+        Some(secrets),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #146: a client's name is redacted before it is cut, at the front
+    /// end's cut and at the run's.
+    #[test]
+    fn crd_003_a_client_name_is_redacted_before_it_is_cut() {
+        const SECRET: &str = "tok-CANARY-rvstraddle-0123456789";
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        for n in 100..130 {
+            let name = format!("{} {SECRET}", "c".repeat(n));
+            let shown = client_name(&name, &secrets);
+            assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+            assert!(
+                shown.chars().count() <= MAX_RECORDED_CLIENT_CHARS,
+                "{n}: {shown}"
+            );
+        }
+    }
 
     #[test]
     fn exp_003_run_ids_are_ulids_and_differ() {

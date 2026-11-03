@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_catalog::{Normalized, normalize};
+use callgate_catalog::{Normalized, normalize_redacted};
 use callgate_exec::{
     Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
     Violation, WorkerPool,
@@ -38,6 +38,7 @@ use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
+use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
 use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
@@ -45,6 +46,7 @@ use serde_json::{Map, Value, json};
 use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
 use crate::config::ExecuteLimits;
 use crate::outputs::{Outputs, Scope, floor_boundary};
+use crate::redaction::LoadedSecrets;
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -233,9 +235,7 @@ impl Scripts {
                 stats,
                 ..
             }) => {
-                let name = calls
-                    .secrets()
-                    .text(&shown_name(violation.name.as_deref().unwrap_or("")));
+                let name = shown_name(violation.name.as_deref().unwrap_or(""), calls.secrets());
                 let seq = u64::from(stats.calls) + 1;
                 calls
                     .violation(&run_id, seq, &name, violation.kind.as_str(), None)
@@ -264,6 +264,7 @@ impl Scripts {
                 limit,
                 ..
             }) => {
+                let message = failure_message(&message, calls.secrets());
                 let failure = Failure {
                     kind,
                     message: &message,
@@ -383,10 +384,10 @@ impl ToolHost for Host<'_> {
     /// killed, and the run keeps its outcome.
     async fn stray(&self, seq: u64, violation: Violation) {
         let outside = violation.outside.map(|o| o.as_str());
-        let name = self
-            .calls
-            .secrets()
-            .text(&shown_name(violation.name.as_deref().unwrap_or("")));
+        let name = shown_name(
+            violation.name.as_deref().unwrap_or(""),
+            self.calls.secrets(),
+        );
         self.calls
             .violation(self.run_id, seq, &name, violation.kind.as_str(), outside)
             .await;
@@ -506,24 +507,28 @@ impl Host<'_> {
             progress: None,
         };
         match calls.call(dispatch, arguments).await {
-            CallEnd::Answered(result) => match normalize(&result, output_schema.as_ref()) {
-                Normalized::Value(value) => {
-                    self.record(seq, tool, "ok", None);
-                    // The script never holds a loaded secret (CRD-003).
-                    ToolOutcome::Result(calls.secrets().redact(&value))
-                }
-                Normalized::ToolError { message } => {
-                    let error = ModelError::new(
-                        ErrorCode::ToolError,
-                        format!("`{tool}` reported an error."),
-                        message,
-                        "Check the arguments against the tool's stub (`get_tool`), or try \
+            // A tool's message is redacted before it is cut (#146).
+            CallEnd::Answered(result) => {
+                match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
+                    Normalized::Value(value) => {
+                        self.record(seq, tool, "ok", None);
+                        // The script never holds a loaded secret (CRD-003).
+                        ToolOutcome::Result(calls.secrets().redact(&value))
+                    }
+                    Normalized::ToolError { message } => {
+                        let error = ModelError::with_outside_reason(
+                            ErrorCode::ToolError,
+                            format!("`{tool}` reported an error."),
+                            &message,
+                            "Check the arguments against the tool's stub (`get_tool`), or try \
                          another tool.",
-                    );
-                    self.record(seq, tool, "tool_error", Some(&error));
-                    ToolOutcome::Error(self.redacted(&error))
+                            Some(calls.secrets()),
+                        );
+                        self.record(seq, tool, "tool_error", Some(&error));
+                        ToolOutcome::Error(self.redacted(&error))
+                    }
                 }
-            },
+            }
             CallEnd::Rejected(error) => {
                 self.record(seq, tool, "rejected", Some(&error));
                 ToolOutcome::Error(self.redacted(&error))
@@ -918,11 +923,39 @@ fn stop(text: &str) -> String {
     }
 }
 
-/// A name a worker asked for, as the journal and the log keep it: control
-/// characters escaped, cut at 128 characters.
-fn shown_name(name: &str) -> String {
+/// The bytes of a failure's message kept in the error's first sentence,
+/// which also says where the script failed; the rest of the rendering
+/// keeps its room.
+const MAX_FAILURE_MESSAGE_BYTES: usize = 900;
+
+/// A script's failure as the model and the journal get it (#146): the
+/// worker's message, which can quote what the script holds or a model wrote
+/// in it, redacted, then cut to fit the error's first sentence, the start
+/// of a secret at the cut dropped. The worker cut a long message (at 4,000
+/// characters, `…`) before anything could redact it: the start of a secret
+/// at that cut is dropped too.
+fn failure_message(message: &str, secrets: &LoadedSecrets) -> String {
+    let cut_by_worker = message.ends_with('…')
+        && message.chars().count() == callgate_proto::MAX_FAILURE_MESSAGE_CHARS + 1;
+    let mut redacted = secrets.text(message);
+    if let Some(kept) = redacted.strip_suffix('…').filter(|_| cut_by_worker) {
+        let partial = crate::redaction::partial_suffix(secrets, kept);
+        let mut end = kept.len().saturating_sub(partial);
+        while !kept.is_char_boundary(end) {
+            end -= 1;
+        }
+        redacted = format!("{}…", &kept[..end]);
+    }
+    redact_and_cut_bytes(&redacted, MAX_FAILURE_MESSAGE_BYTES, "…", Some(secrets))
+}
+
+/// A name a worker asked for, as the journal and the log keep it: redacted
+/// with `secrets`, control characters escaped, then cut at 128 characters,
+/// the start of a secret at the cut dropped (#146).
+fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
     const MAX: usize = 128;
-    let escaped: String = name
+    let escaped: String = secrets
+        .text(name)
         .chars()
         .flat_map(|c| {
             let shown: Vec<char> = if c.is_control() {
@@ -933,17 +966,48 @@ fn shown_name(name: &str) -> String {
             shown
         })
         .collect();
-    if escaped.chars().count() <= MAX {
-        return escaped;
-    }
-    let mut cut: String = escaped.chars().take(MAX - 1).collect();
-    cut.push('…');
-    cut
+    redact_and_cut_chars(&escaped, MAX, "…", Some(secrets))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #146: a script's failure message is redacted before it is cut, at
+    /// the worker's 4,000-character cut and at the error's own.
+    #[test]
+    fn crd_003_a_failure_message_is_redacted_before_it_is_cut() {
+        const SECRET: &str = "tok-CANARY-rvstraddle-0123456789";
+        let secrets = crate::redaction::LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        for n in (880..1000).chain(3980..4000) {
+            let raw = format!("{} {SECRET}", "0".repeat(n));
+            // As the worker sends it: at most 4,000 characters, then `…`.
+            let sent: String = if raw.chars().count() > callgate_proto::MAX_FAILURE_MESSAGE_CHARS {
+                let kept: String = raw
+                    .chars()
+                    .take(callgate_proto::MAX_FAILURE_MESSAGE_CHARS)
+                    .collect();
+                format!("{kept}…")
+            } else {
+                raw
+            };
+            let shown = failure_message(&sent, &secrets);
+            assert!(
+                !shown.contains("tok-CANA"),
+                "{n}: {}",
+                &shown[shown.len().saturating_sub(60)..]
+            );
+            assert!(
+                shown.len() <= MAX_FAILURE_MESSAGE_BYTES,
+                "{n}: {} bytes",
+                shown.len()
+            );
+        }
+    }
 
     /// `Calls` over no servers, a default-deny gate and an in-memory journal.
     fn calls() -> (Calls, std::sync::Arc<callgate_journal::Journal>) {

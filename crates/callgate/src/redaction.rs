@@ -153,8 +153,14 @@ impl LoadedSecrets {
     }
 }
 
+/// How many bytes at the end of `text` are the start of a loaded secret
+/// cut short (#146).
+pub(crate) fn partial_suffix(secrets: &LoadedSecrets, text: &str) -> usize {
+    callgate_mcp::LineRedactor::partial_suffix(secrets, text)
+}
+
 impl callgate_mcp::LineRedactor for LoadedSecrets {
-    fn redact_line(&self, line: &str) -> String {
+    fn redact(&self, line: &str) -> String {
         self.text(line)
     }
 
@@ -170,6 +176,11 @@ impl SecretValues for LoadedSecrets {
             Some(redactor) => redactor.redact_json(value),
             None => value.clone(),
         }
+    }
+
+    fn partial_suffix(&self, text: &str) -> usize {
+        self.redactor()
+            .map_or(0, |redactor| redactor.partial_suffix(text))
     }
 }
 
