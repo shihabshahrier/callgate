@@ -1,0 +1,97 @@
+//! What the CLI prints from untrusted sources goes through here (#131,
+//! #133): text from the journal, a server's errors and its revision, the
+//! names in a client's config, a config's own keys. A terminal gets no
+//! control character but `\n`, and no character that is invisible or
+//! reorders text (`callgate_proto::text::is_invisible`: bidi controls,
+//! zero-width characters, line separators), so such text can neither
+//! drive the terminal nor show other text than it holds.
+
+use std::fmt::Write as _;
+
+use callgate_proto::text::is_invisible;
+
+/// Whether `c` is printed as an escape: a control character (C0, DEL, C1)
+/// or an invisible one.
+fn unsafe_char(c: char) -> bool {
+    c.is_control() || is_invisible(c)
+}
+
+/// `text` for a terminal: each control character but `\n` written as an
+/// escape (`\t`, `\r`, else `\u{1b}`), and each invisible one as `\u{…}`.
+pub(crate) fn text(text: &str) -> String {
+    if !text.chars().any(|c| c != '\n' && unsafe_char(c)) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if unsafe_char(c) => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `document`, a serialized JSON document, with DEL, C1 and the invisible
+/// characters as `\uXXXX` escapes (a surrogate pair past U+FFFF). serde_json
+/// escapes C0 itself but leaves these raw, and they can only be inside the
+/// document's strings, so it is the same JSON.
+pub(crate) fn json(document: &str) -> String {
+    let raw = |c: char| unsafe_char(c) && u32::from(c) >= 0x20;
+    if !document.chars().any(raw) {
+        return document.to_owned();
+    }
+    let mut out = String::with_capacity(document.len() + 8);
+    for c in document.chars() {
+        if raw(c) {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    #[test]
+    fn dx_001_text_escapes_controls_and_invisible_characters_but_newlines() {
+        assert_eq!(text("a\nb"), "a\nb");
+        assert_eq!(text("a\tb\r"), "a\\tb\\r");
+        assert_eq!(
+            text("\u{1b}[2J\u{7f}\u{9b}\u{85}"),
+            "\\u{1b}[2J\\u{7f}\\u{9b}\\u{85}"
+        );
+        assert_eq!(
+            text("x\u{202e}y\u{200b}z\u{2028}\u{feff}\u{e0041}"),
+            "x\\u{202e}y\\u{200b}z\\u{2028}\\u{feff}\\u{e0041}"
+        );
+        assert_eq!(text("plain é 😀"), "plain é 😀");
+    }
+
+    #[test]
+    fn dx_001_json_escapes_what_serde_leaves_raw_and_stays_the_same_json() {
+        let value = serde_json::json!({"m": "x\u{7f}\u{85}\u{9b}\u{202e}\u{200b}\u{2028}\u{e0041}\n\u{1b}é"});
+        let document = json(&value.to_string());
+        assert!(
+            document.chars().all(|c| !unsafe_char(c)),
+            "raw characters left: {document:?}"
+        );
+        assert!(document.contains("\\u007f\\u0085\\u009b\\u202e\\u200b\\u2028\\udb40\\udc41"));
+        let parsed: Value = serde_json::from_str(&document).expect("still JSON");
+        assert_eq!(parsed, value);
+        assert_eq!(json("{\"a\":1}"), "{\"a\":1}");
+    }
+}

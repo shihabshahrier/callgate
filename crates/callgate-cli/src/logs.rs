@@ -197,11 +197,12 @@ where
         if !nested.is_empty() {
             record.insert("fields".into(), Value::Object(nested));
         }
-        // serde_json escapes C0 controls itself, but not DEL and C1.
+        // serde_json escapes C0 controls itself, but not DEL, C1 or the
+        // invisible characters.
         writeln!(
             writer,
             "{}",
-            escape_json_controls(&Value::Object(record).to_string())
+            crate::escape::json(&Value::Object(record).to_string())
         )
     }
 }
@@ -225,23 +226,6 @@ fn escape_controls(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             c if escaped(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
             c => out.push(c),
-        }
-    }
-    out
-}
-
-/// A JSON line with DEL and C1 characters, which can only be inside its
-/// strings, as `\u00XX` escapes.
-fn escape_json_controls(line: &str) -> String {
-    if !line.chars().any(escaped) {
-        return line.to_owned();
-    }
-    let mut out = String::with_capacity(line.len() + 8);
-    for c in line.chars() {
-        if escaped(c) {
-            out.push_str(&format!("\\u{:04x}", u32::from(c)));
-        } else {
-            out.push(c);
         }
     }
     out
@@ -347,7 +331,7 @@ mod tests {
             escape_controls("\u{1b}[2J\u{7f}\u{9b}"),
             "\\u{1b}[2J\\u{7f}\\u{9b}"
         );
-        let json = escape_json_controls("{\"m\":\"x\u{7f}\u{85}\"}");
+        let json = crate::escape::json("{\"m\":\"x\u{7f}\u{85}\"}");
         assert_eq!(json, "{\"m\":\"x\\u007f\\u0085\"}");
         let parsed: Value = serde_json::from_str(&json).expect("still JSON");
         assert_eq!(parsed["m"], "x\u{7f}\u{85}");
