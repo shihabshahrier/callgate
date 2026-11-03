@@ -13,8 +13,8 @@
 //! The JSON schemas are the architect's (comment on #36):
 //! - `runs list`: `{"runs": [{id, started_at, client, conversation_id, mode,
 //!   status, calls, denials, duration_ms}]}`;
-//! - `runs show`: `{"run": {the list fields, language, tier, script_hash,
-//!   output_size}, "calls": [{seq, tool, caller, arguments, redacted,
+//! - `runs show`: `{"run": {the list fields, language, tier, script,
+//!   script_hash, output_size}, "calls": [{seq, tool, caller, arguments, redacted,
 //!   args_hash | args_mac, decision: {verdict, code, rules, labels,
 //!   policy_hash}, result: {status, size, result_hash | result_mac,
 //!   duration_ms, error_code} | null}], "output": string | null}`.
@@ -548,8 +548,21 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
 
     let run = &document["run"];
     let mut run_fields = set(LIST_FIELDS);
-    run_fields.extend(set(&["language", "tier", "script_hash", "output_size"]));
+    run_fields.extend(set(&[
+        "language",
+        "tier",
+        "script",
+        "script_hash",
+        "output_size",
+    ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
+    // Design review on #131, item 5: the JSON is the full record, so it
+    // carries the script, redacted as the journal stored it.
+    let script = run["script"].as_str().unwrap_or_default();
+    assert!(
+        script.contains("svc.echo(") && script.contains("[REDACTED:svc-token]"),
+        "the script is not shown, redacted: {run}"
+    );
     assert_eq!(run["id"], runs.script_ok.as_str());
     assert_eq!(run["mode"], "code");
     assert_eq!(run["status"], "ok");
