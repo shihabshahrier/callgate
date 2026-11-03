@@ -41,6 +41,11 @@ pub(crate) const RUN_NOT_FOUND: &str = "run_not_found";
 /// `runs show`: several runs start with the prefix.
 pub(crate) const AMBIGUOUS_RUN: &str = "ambiguous_run";
 
+/// `tools list`, `tools show`: a server could not list its tools.
+pub(crate) const LISTING_FAILED: &str = "listing_failed";
+/// `tools show`: no server the config names lists the tool.
+pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
+
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
 /// `secrets set`: the value read is empty.
@@ -80,6 +85,8 @@ pub(crate) const ALL: &[&str] = &[
     RUN_NOT_FOUND,
     AMBIGUOUS_RUN,
     INTERRUPTED,
+    LISTING_FAILED,
+    NO_SUCH_TOOL,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,

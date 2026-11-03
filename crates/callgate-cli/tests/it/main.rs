@@ -29,5 +29,6 @@ mod server_processes;
 mod smoke;
 mod support;
 mod tool_error_cuts;
+mod tools;
 mod version;
 mod worker_paths;

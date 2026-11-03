@@ -753,3 +753,168 @@ async fn con_003_sigterm_answers_a_call_in_flight() {
     );
     drop(client);
 }
+
+#[test]
+fn con_003_ctrl_c_to_tools_list_ends_a_server_that_ignores_it() {
+    // As for doctor: `callgate tools list` starts the servers, so Ctrl-C to
+    // its process group (a terminal's) makes it end a server that ignores
+    // SIGINT, SIGTERM and end of input, and exit 130; with `--json`, SIGTERM
+    // makes it exit 143 with the `interrupted` error document.
+    use std::os::unix::process::CommandExt as _;
+    for (json, signal_name, status) in [(false, "-INT", 130), (true, "-TERM", 143)] {
+        let project = tempfile::tempdir().expect("project");
+        let home = tempfile::tempdir().expect("home");
+        let mark = marker(if json { 9 } else { 8 });
+        let stubborn = project.path().join("stubborn.sh");
+        executable(
+            &stubborn,
+            &format!(
+                "#!/bin/sh\ntrap '' INT TERM\nsleep {mark} < /dev/null > /dev/null 2>&1 &\nwhile :; do sleep 1; done\n"
+            ),
+        );
+        config(
+            project.path(),
+            "code",
+            &format!(
+                "[server.svc]\ncommand = {:?}\n",
+                stubborn.display().to_string()
+            ),
+        );
+        let mut args = vec!["tools", "list"];
+        if json {
+            args.push("--json");
+        }
+        let tools = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(&args)
+            .current_dir(project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("tools");
+        let group = tools.id();
+        // The server has started once its `sleep` is there; without it, the
+        // test would prove nothing.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = loop {
+            let found = std::process::Command::new("pgrep")
+                .args(["-f", &format!("sleep {mark}")])
+                .status()
+                .expect("pgrep");
+            if found.success() {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if !started {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{group}")])
+                .status();
+            panic!("the server did not start within 10 s");
+        }
+        let _ = std::process::Command::new("kill")
+            .args([signal_name, "--", &format!("-{group}")])
+            .status();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(tools.wait_with_output());
+        });
+        let output = rx.recv_timeout(Duration::from_secs(15));
+        let left_sleep = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+        let left_server = left_after(&stubborn.display().to_string(), Duration::from_secs(1));
+        let output = output.expect("tools exits on the signal").expect("wait");
+        assert_eq!(output.status.code(), Some(status), "tools {signal_name}");
+        if json {
+            let document: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("one JSON document");
+            assert_eq!(document["error"]["code"], "interrupted", "{document}");
+            assert!(document.get("tools").is_none(), "{document}");
+        }
+        assert!(
+            left_server.is_empty(),
+            "the server is still running: {left_server:?}"
+        );
+        assert!(
+            left_sleep.is_empty(),
+            "the server's child is still running: {left_sleep:?}"
+        );
+    }
+}
+
+#[test]
+fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
+    // `tools list --json` has printed its document and is stopping a server
+    // that ignores SIGTERM (so the stop takes the grace). SIGTERM then: the
+    // server's group is still ended, the exit is 143, and stdout holds the
+    // one document, with no `interrupted` document after it.
+    use std::io::BufRead as _;
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let mark = marker(10);
+    let (mock, command) = svc();
+    let lingering = project.path().join("lingering.sh");
+    executable(
+        &lingering,
+        &format!(
+            "#!/bin/sh\ntrap '' TERM\nsleep {mark} < /dev/null > /dev/null 2>&1 &\n{command}\nwhile :; do sleep 1; done\n"
+        ),
+    );
+    config(
+        project.path(),
+        "code",
+        &format!(
+            "[server.svc]\ncommand = {:?}\n",
+            lingering.display().to_string()
+        ),
+    );
+    let mut tools = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["tools", "list", "--json"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("tools");
+    let mut stdout = std::io::BufReader::new(tools.stdout.take().expect("stdout"));
+    let mut first = String::new();
+    stdout.read_line(&mut first).expect("the document");
+    // The stop has begun once it closed the server's input and the mock
+    // ended (not after a fixed time, #157). The script lingers, so the stop
+    // now waits out the grace.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pids = mock.pids();
+        let running = pids.iter().any(|pid| {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if !pids.is_empty() && !running {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stop did not begin within 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    signal(tools.id(), "-TERM");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).expect("the rest");
+    let status = tools.wait().expect("wait");
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    let document: serde_json::Value = serde_json::from_str(&first).expect("one JSON document");
+    assert_eq!(document["tools"][0]["name"], "svc.ping", "{document}");
+    assert_eq!(rest.trim(), "", "a second document after the first: {rest}");
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    assert!(left.is_empty(), "left after tools' SIGTERM: {left:?}");
+}
