@@ -1,0 +1,274 @@
+//! CON-003 (#138): a downstream stdio server's processes end with callgate.
+//! Each server starts in a process group of its own, and the whole group is
+//! ended (SIGTERM, then SIGKILL after a short grace) when callgate is done
+//! with it: in `doctor`, on a normal exit, a `--timeout` and Ctrl-C (exit
+//! 130), and in `serve`, at shutdown.
+//!
+//! A wrapper server (`sh`, `npx`, `uvx`) is a shell script here that leaves a
+//! `sleep <marker>` in the background; the marker is a number no other
+//! process uses, so `pgrep -f "sleep <marker>"` finds only what the test
+//! started.
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use serde_json::json;
+
+use crate::support::callgate_with_env;
+
+/// A marker for `sleep` that no other process uses.
+fn marker(n: u32) -> String {
+    format!("{}", 3_100_000 + std::process::id() * 10 + n)
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+fn left_after(pattern: &str, within: Duration) -> Vec<String> {
+    let deadline = Instant::now() + within;
+    loop {
+        let out = std::process::Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .expect("pgrep");
+        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if pids.is_empty() || Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn executable(path: &Path, text: &str) {
+    std::fs::write(path, text).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A shell wrapper that leaves `sleep <marker>` behind and then becomes
+/// `exec <rest>`.
+fn wrapper(path: &Path, marker: &str, rest: &str) {
+    executable(
+        path,
+        &format!("#!/bin/sh\nsleep {marker} < /dev/null > /dev/null 2>&1 &\nexec {rest}\n"),
+    );
+}
+
+/// A testkit stdio server behind a wrapper: a real MCP server that answers.
+fn answering_wrapper(dir: &Path, marker: &str) -> (StdioMock, std::path::PathBuf) {
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc",
+                    "tools": [{"name": "ping", "description": "Answers pong.",
+                               "inputSchema": {"type": "object"}}],
+                    "responses": {"ping": {"text": "pong"}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
+        .chain(mock.args().iter().cloned())
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let path = dir.join("wrapper.sh");
+    wrapper(&path, marker, &quoted.join(" "));
+    (mock, path)
+}
+
+fn config(dir: &Path, mode: &str, servers: &str) {
+    std::fs::write(
+        dir.join("callgate.toml"),
+        format!(
+            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
+            format!("sqlite:{}", dir.join("journal.db").display())
+        ),
+    )
+    .expect("config");
+}
+
+#[test]
+fn con_003_a_wrapper_servers_children_end_with_doctor() {
+    // Normal exit: the wrapper's server answers, doctor passes its check.
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let answering = marker(1);
+    let (_mock, path) = answering_wrapper(project.path(), &answering);
+    config(
+        project.path(),
+        "code",
+        &format!("[server.svc]\ncommand = {:?}\n", path.display().to_string()),
+    );
+    let run = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[],
+        &["doctor", "--json", "--timeout", "5s"],
+    );
+    let left_normal = left_after(&format!("sleep {answering}"), Duration::from_secs(3));
+
+    // `--timeout`: the wrapper's server never answers.
+    let silent = marker(2);
+    let mute = project.path().join("mute.sh");
+    wrapper(&mute, &silent, "cat > /dev/null");
+    config(
+        project.path(),
+        "code",
+        &format!("[server.svc]\ncommand = {:?}\n", mute.display().to_string()),
+    );
+    let timed_out = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[],
+        &["doctor", "--json", "--timeout", "1s"],
+    );
+    let left_timeout = left_after(&format!("sleep {silent}"), Duration::from_secs(3));
+
+    assert!(
+        run.stdout.contains("\"servers\""),
+        "doctor did not run: {}",
+        run.stderr
+    );
+    assert_eq!(timed_out.code, Some(1), "{}", timed_out.stderr);
+    assert!(
+        left_normal.is_empty(),
+        "left after doctor exited: {left_normal:?}"
+    );
+    assert!(
+        left_timeout.is_empty(),
+        "left after doctor's --timeout: {left_timeout:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_a_wrapper_servers_children_end_with_serve() {
+    // serve starts the wrapped server for a call, then shuts down when its
+    // client closes stdin: nothing of the server is left.
+    let project = tempfile::tempdir().expect("project");
+    let mark = marker(3);
+    let (_mock, path) = answering_wrapper(project.path(), &mark);
+    config(
+        project.path(),
+        "passthrough",
+        &format!("[server.svc]\ncommand = {:?}\n", path.display().to_string()),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    let answer = client
+        .call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
+        .await
+        .expect("svc__ping");
+    assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("serve exits when its client leaves")
+        .expect("wait");
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    assert!(status.success(), "serve: {status}");
+    assert!(left.is_empty(), "left after serve shut down: {left:?}");
+}
+
+#[test]
+fn con_003_ctrl_c_to_doctor_ends_a_server_that_ignores_it() {
+    // A server that ignores SIGINT, SIGTERM and end of input, and never
+    // answers. Ctrl-C reaches doctor's process group, as a terminal sends
+    // it: doctor exits 130 and ends the server's group (with SIGKILL after
+    // the grace, since SIGTERM is ignored).
+    use std::os::unix::process::CommandExt as _;
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let mark = marker(4);
+    let stubborn = project.path().join("stubborn.sh");
+    executable(
+        &stubborn,
+        &format!(
+            "#!/bin/sh\ntrap '' INT TERM\nsleep {mark} < /dev/null > /dev/null 2>&1 &\nwhile :; do sleep 1; done\n"
+        ),
+    );
+    config(
+        project.path(),
+        "code",
+        &format!(
+            "[server.svc]\ncommand = {:?}\n",
+            stubborn.display().to_string()
+        ),
+    );
+    let mut doctor = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["doctor", "--timeout", "30s"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("doctor");
+    let group = doctor.id();
+    std::thread::sleep(Duration::from_millis(1500));
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", "--", &format!("-{group}")])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = doctor.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = doctor.kill();
+            let _ = doctor.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let left_sleep = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    let left_server = left_after(&stubborn.display().to_string(), Duration::from_secs(1));
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(130),
+        "doctor did not exit 130 on Ctrl-C: {status:?}"
+    );
+    assert!(
+        left_server.is_empty(),
+        "the server is still running: {left_server:?}"
+    );
+    assert!(
+        left_sleep.is_empty(),
+        "the server's child is still running: {left_sleep:?}"
+    );
+}

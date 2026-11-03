@@ -22,6 +22,7 @@ mod secrets;
 mod serve;
 mod serve_logs;
 mod serve_secrets;
+mod server_processes;
 mod smoke;
 mod support;
 mod version;
