@@ -19,8 +19,10 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 const MAX_SHOWN: usize = 50;
 
 mod codes;
+mod escape;
 mod init;
 mod logs;
+mod runs;
 // Called on macOS only; the rest of unix builds and tests it.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -208,6 +210,7 @@ fn cli() -> Command {
                 )
                 .after_help(SERVE_EXIT_STATUS),
         )
+        .subcommand(runs::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -282,6 +285,7 @@ fn main() -> ExitCode {
             }
         },
         Some(("secrets", args)) => secrets(args, output),
+        Some(("runs", args)) => runs::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),
@@ -439,7 +443,7 @@ fn print_check_json(
     if let Some((code, message)) = error {
         document["error"] = serde_json::json!({ "code": code, "message": message });
     }
-    println!("{document}");
+    println!("{}", escape::json(&document.to_string()));
 }
 
 /// The config file at `path`, or `None` once the problem is printed.
@@ -862,19 +866,20 @@ fn render_all(name: &str, diagnostics: &[Diagnostic], output: Output) -> String 
 
 /// `<file>:<line>:<column>: <severity>: <message>`, then the hint on its own
 /// line. `<file>` is the included file the problem is in, or else `name`.
+/// A diagnostic for the terminal. Its message and hint quote the file's own
+/// keys and values, and the file's name is the user's, so all three are
+/// escaped (#133).
 fn render(name: &str, diagnostic: &Diagnostic, severity: &str, output: Output) -> String {
     let included = diagnostic.file.as_ref().map(|f| f.display().to_string());
-    let name = included.as_deref().unwrap_or(name);
+    let name = escape::text(included.as_deref().unwrap_or(name));
     let severity = output.label(severity);
+    let message = escape::text(&diagnostic.message);
     let mut out = match diagnostic.position {
-        Some(at) => format!(
-            "{name}:{}:{}: {severity}: {}\n",
-            at.line, at.column, diagnostic.message
-        ),
-        None => format!("{name}: {severity}: {}\n", diagnostic.message),
+        Some(at) => format!("{name}:{}:{}: {severity}: {message}\n", at.line, at.column),
+        None => format!("{name}: {severity}: {message}\n"),
     };
     if let Some(hint) = &diagnostic.hint {
-        let _ = writeln!(out, "  {}: {hint}", output.label("hint"));
+        let _ = writeln!(out, "  {}: {}", output.label("hint"), escape::text(hint));
     }
     out
 }
@@ -897,6 +902,24 @@ mod tests {
         quiet: false,
         color: false,
     };
+
+    /// #133: a diagnostic quotes the config's own text, which may hold
+    /// control or invisible characters; the terminal gets them escaped.
+    #[test]
+    fn dx_001_diagnostics_are_escaped_for_the_terminal() {
+        let diagnostic = Diagnostic {
+            file: None,
+            position: Some(Position { line: 3, column: 1 }),
+            message: "unknown key `a\u{1b}[2J\u{202e}b` in [server.x]".into(),
+            hint: Some("did you mean `\u{200b}args`?".into()),
+        };
+        let shown = render("callgate\u{7}.toml", &diagnostic, "error", PLAIN);
+        assert_eq!(
+            shown,
+            "callgate\\u{7}.toml:3:1: error: unknown key `a\\u{1b}[2J\\u{202e}b` in [server.x]\n  \
+             hint: did you mean `\\u{200b}args`?\n"
+        );
+    }
 
     fn diagnostics(count: usize) -> Vec<Diagnostic> {
         (1..=count)

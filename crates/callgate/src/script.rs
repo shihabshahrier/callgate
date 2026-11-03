@@ -162,7 +162,9 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let run_id = calls.start_script(conversation, from).await;
+        let run_id = calls
+            .start_script(code, self.limits.wall_ms, conversation, from)
+            .await;
         let (stubs, names) = calls.script_tools().await;
         let request = self
             .limits
@@ -207,9 +209,10 @@ impl Scripts {
             });
         }
         summary.sort_by_key(|call| call.seq);
-        let (answer, end) = match outcome {
-            Ok(RunOutcome::Done { output, value, .. }) => (
-                done(
+        // The journal keeps what the client was shown of the output (JRN-002).
+        let (answer, end, shown) = match outcome {
+            Ok(RunOutcome::Done { output, value, .. }) => {
+                let answer = done(
                     &run_id,
                     output,
                     &value,
@@ -217,9 +220,14 @@ impl Scripts {
                     calls.secrets(),
                     self.limits.output_bytes(),
                     keep,
-                ),
-                RunEnd::Done,
-            ),
+                );
+                let shown = answer
+                    .structured_content
+                    .as_ref()
+                    .and_then(|content| content["output"].as_str())
+                    .map(str::to_owned);
+                (answer, RunEnd::Done, shown)
+            }
             Ok(RunOutcome::Failed {
                 violation: Some(violation),
                 stats,
@@ -238,7 +246,7 @@ impl Scripts {
                     name = %name,
                     "a script's worker broke the sandbox protocol; it was killed",
                 );
-                (internal(&run_id, &summary, true), RunEnd::Failed)
+                (internal(&run_id, &summary, true), RunEnd::Failed, None)
             }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
@@ -246,7 +254,7 @@ impl Scripts {
                 ..
             }) => {
                 tracing::warn!(run_id = %run_id, error = %message, "a script's worker failed");
-                (internal(&run_id, &summary, false), RunEnd::Failed)
+                (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }
             Ok(RunOutcome::Failed {
                 kind,
@@ -267,25 +275,34 @@ impl Scripts {
                     self.limits.output_bytes(),
                     keep,
                 );
+                let shown = partial.text.clone();
                 let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
                 if let Some(limit) = limit {
                     calls
-                        .finish_on_limit(&run_id, &answer, limit.as_str())
+                        .finish_script(
+                            &run_id,
+                            RunEnd::Failed,
+                            &answer,
+                            Some(&shown),
+                            Some(limit.as_str()),
+                        )
                         .await;
                     return answer;
                 }
-                (answer, RunEnd::Failed)
+                (answer, RunEnd::Failed, Some(shown))
             }
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
-                (internal(&run_id, &summary, false), RunEnd::Failed)
+                (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }
             Err(error) => {
                 tracing::warn!(error = %error, run_id = %run_id, "the script could not run");
-                (internal(&run_id, &summary, false), RunEnd::Failed)
+                (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }
         };
-        calls.finish(&run_id, end, &answer).await;
+        calls
+            .finish_script(&run_id, end, &answer, shown.as_deref(), None)
+            .await;
         answer
     }
 }
