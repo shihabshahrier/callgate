@@ -19,6 +19,7 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 const MAX_SHOWN: usize = 50;
 
 mod codes;
+mod doctor;
 mod escape;
 mod init;
 mod logs;
@@ -210,6 +211,7 @@ fn cli() -> Command {
                 )
                 .after_help(SERVE_EXIT_STATUS),
         )
+        .subcommand(doctor::command())
         .subcommand(runs::command())
         .subcommand(
             Command::new("secrets")
@@ -285,6 +287,7 @@ fn main() -> ExitCode {
             }
         },
         Some(("secrets", args)) => secrets(args, output),
+        Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
@@ -337,15 +340,21 @@ impl Output {
     /// `label` (`error`, `warning` or `hint`) as it starts a message, in its
     /// color when color is on.
     fn label(self, label: &str) -> String {
+        self.label_as(label, label)
+    }
+
+    /// `text` in the color of `label` (`error`, `warning` or `hint`), when
+    /// color is on.
+    fn label_as(self, label: &str, text: &str) -> String {
         if !self.color {
-            return label.to_owned();
+            return text.to_owned();
         }
         let code = match label {
             "error" => "1;31",
             "warning" => "1;33",
             _ => "1;36",
         };
-        format!("\x1b[{code}m{label}\x1b[0m")
+        format!("\x1b[{code}m{text}\x1b[0m")
     }
 }
 

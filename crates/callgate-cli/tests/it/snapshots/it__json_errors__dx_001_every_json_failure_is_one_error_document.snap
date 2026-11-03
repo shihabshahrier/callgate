@@ -15,4 +15,5 @@ init: a secret missing from the env store: exit 1, secret_missing, error {code, 
 init: a server with neither command nor url: exit 1, invalid_server, error {code, message}
 init: a client file that is not JSON: exit 1, invalid_client_file, error {code, message}
 init --undo: nothing to undo: exit 1, nothing_to_undo, error {code, message}
+doctor: a check fails: exit 1, checks_failed, error {code, message}
 init --undo: the servers changed since init: exit 1, servers_changed, error {code, message}

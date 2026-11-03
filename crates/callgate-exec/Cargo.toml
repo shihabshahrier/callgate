@@ -28,6 +28,10 @@ libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # A run's CPU budget: prlimit(RLIMIT_CPU) on the worker, safely (EXE-003).
 rustix = { workspace = true, features = ["process", "param"] }
+# `callgate doctor` (DX-005) reports the kernel's Landlock ABI: it creates,
+# and never applies, a ruleset at each ABI. The worker confines itself with
+# the same crate.
+landlock.workspace = true
 
 [features]
 # `CALLGATE_TEST_PROTOCOL_LOG`: every protocol message, logged for tests

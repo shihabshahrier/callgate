@@ -1,0 +1,30 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Check the config, the sandbox, the servers, the secrets, the policy and the clients' wiring
+
+Usage: callgate doctor [OPTIONS]
+
+Options:
+      --config <FILE>       The config file [default: see below]
+      --json                Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet               Print nothing on stdout on success; problems still go to stderr
+      --timeout <DURATION>  How long each server has to start and answer, from 1s to 60s [default: 10s]
+      --color <WHEN>        Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help                Print help
+
+Checks, in order: config (found as for every command: --config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory, and valid as
+`callgate check` validates it), sandbox (a real worker starts, refuses the
+sandbox probes and runs a trivial script), servers (each starts and lists its
+tools within --timeout), secrets (every secret: reference is in its backend, by
+name), policy (presets known; an allow rule on every tool without `when` warns)
+and client_wiring (Claude Code and Cursor point at callgate). Each is ok, warn
+or fail, with a fix; the servers, secrets and policy checks are skip without a
+valid config. Secret values are never printed.
+
+Exit status:
+  0  nothing failed (warnings allowed)
+  1  a check failed
+  2  usage error

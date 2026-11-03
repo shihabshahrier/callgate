@@ -20,6 +20,11 @@
 //!   `call` it waits for the host's `result` (or a closed pipe), then goes
 //!   on. Last comes `done`, whose output is the results it received, one
 //!   JSON line each.
+//! - `allowed-probes`: a worker whose sandbox lets everything through. Run
+//!   as `callgate-worker probe <name> [port]`, it reports
+//!   `{"probe": <name>, "result": "allowed", "errno": null}` for every probe
+//!   (runtime.md's probe report). As a worker, each script gets `done` with
+//!   its own code as the output.
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -41,6 +46,15 @@ fn main() -> ExitCode {
         eprintln!("fake-worker: unknown mode {mode:?}");
         return ExitCode::from(2);
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if mode == "allowed-probes" && args.first().map(String::as_str) == Some("probe") {
+        let name = args.get(1).cloned().unwrap_or_default();
+        println!(
+            "{}",
+            json!({"probe": name, "result": "allowed", "errno": null})
+        );
+        return ExitCode::SUCCESS;
+    }
     match serve(&mode) {
         Ok(()) => ExitCode::SUCCESS,
         // The host closed the pipe or killed the run: nothing more to say.
@@ -49,13 +63,14 @@ fn main() -> ExitCode {
 }
 
 /// The modes, as directory names.
-const MODES: [&str; 6] = [
+const MODES: [&str; 7] = [
     "log-flood",
     "unknown-name",
     "bad-seq",
     "oversized",
     "malformed",
     "scripted",
+    "allowed-probes",
 ];
 
 fn serve(mode: &str) -> io::Result<()> {
@@ -74,7 +89,7 @@ fn serve(mode: &str) -> io::Result<()> {
             play(&script()?, &mut stdin, &mut stdout)?;
             continue;
         }
-        if mode != "log-flood" {
+        if mode != "log-flood" && mode != "allowed-probes" {
             violate(&mut stdout, mode)?;
             // The host ends the run; wait until it closes the pipe.
             while receive(&mut stdin)?.is_some() {}

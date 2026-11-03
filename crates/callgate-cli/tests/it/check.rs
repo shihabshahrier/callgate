@@ -2264,3 +2264,60 @@ fn exe_004_check_refuses_a_server_named_callgate() {
         result.stderr
     );
 }
+
+#[test]
+fn dx_001_check_diagnostics_escape_untrusted_text() {
+    // Design review on #133: a diagnostic quotes what the config says, and a
+    // config can come with a cloned repository. A key holding an OSC title,
+    // SGR, CR, a bidi override, a zero-width space, a line separator, C1's
+    // CSI and DEL reaches neither the terminal nor `--json` raw.
+    let hostile = "\u{1b}]0;owned\u{7}\u{1b}[31mRED\r\u{202e}FORGED\u{200b}\u{2028}\u{9b}2J\u{7f}";
+    let key = toml_basic(&format!("k{hostile}"));
+    let config = config_with(&format!("[server.a]\ncommand = \"a\"\n{key} = 1\n"));
+    let unsafe_char = |c: char| {
+        (c.is_control() && c != '\n')
+            || matches!(
+                u32::from(c),
+                0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064
+                    | 0x2066..=0x206F | 0xFEFF
+            )
+    };
+    let mut problems = Vec::new();
+    for json in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        write(dir.path(), "callgate.toml", &config);
+        let mut args = vec!["check", "callgate.toml"];
+        if json {
+            args.push("--json");
+        }
+        let result = callgate(dir.path(), &args);
+        assert_eq!(result.code, Some(1), "{}", result.stderr);
+        for (stream, text) in [("stdout", &result.stdout), ("stderr", &result.stderr)] {
+            let raw: Vec<String> = text
+                .chars()
+                .filter(|c| unsafe_char(*c))
+                .map(|c| format!("U+{:04X}", u32::from(c)))
+                .collect();
+            if !raw.is_empty() {
+                problems.push(format!("{} ({stream}): raw {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// `text` as a TOML basic string, every control or non-ASCII character as
+/// `\uXXXX`, so the TOML parses and the value holds the characters.
+fn toml_basic(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            c => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+        }
+    }
+    out.push('"');
+    out
+}

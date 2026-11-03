@@ -99,6 +99,44 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the two together), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
+## `callgate doctor [--config <FILE>] [--timeout <DURATION>] [--json]`
+
+Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` or `fail`, with a fix for anything that is not `ok`; the checks that need a config are `skip` when it is missing or not valid (decision on #133). Exit `0` when no check fails (warnings allowed), `1` when one does, `2` for a usage error. Secret values are never printed.
+
+| Check | What it does |
+|---|---|
+| `config` | Finds the config in the discovery order above and validates it as `callgate check` does. `fail` names the files looked in, or quotes the first problems. |
+| `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend, and says that a stdio server's `env` secrets are in its environment whatever the backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
+| `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. |
+| `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. |
+| `policy` | The rules compiled (the config check fails otherwise). A preset callgate does not have is `fail`. A known preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
+| `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
+
+`--timeout` is a duration from `1s` to `60s` (`10s` by default), whole seconds or minutes, for each server's start and its listing.
+
+Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <fix>` under any check that has one. With `--quiet`, only the `warn` and `fail` lines, on stderr. With `--json`:
+
+```json
+{"checks": [
+  {"name": "config", "status": "ok", "message": "./callgate.toml: 2 servers, 1 rule", "details": {"file": "./callgate.toml", "servers": 2, "rules": 1, "warnings": []}},
+  {"name": "sandbox", "status": "ok", "message": "a worker started in 4 ms and ran a script in 1 ms", "details": {"landlock_abi": 6, "seccomp": true, "user_namespaces": true, "cgroup_v2_controllers": ["cpu", "memory", "pids"], "probes_refused": ["read_ssh", "write_outside", "fork", "ptrace", "exec", "inherited_fd", "connect", "parent_env"], "worker": "/usr/local/bin/callgate-worker", "startup_ms": 4, "run_ms": 1}},
+  {"name": "servers", "status": "fail", "message": "1 of 2 servers did not answer: gone: …", "fix": "…", "details": {"servers": [{"name": "svc", "status": "ok", "revision": "2026-07-28", "tools": 1, "round_trip_ms": 3}, {"name": "gone", "status": "fail", "error": "…"}], "timeout_ms": 10000}},
+  {"name": "secrets", "status": "ok", "message": "1 secret found in the `env` backend: svc-token", "details": {"backend": "env", "secrets": [{"name": "svc-token", "status": "ok"}]}},
+  {"name": "policy", "status": "ok", "message": "1 rule compiled, none that allows everything", "details": {"rules": 1, "presets": [], "broad_allows": []}},
+  {"name": "client_wiring", "status": "warn", "message": "Claude Code is not wired to callgate: it runs notes in ~/.claude.json itself; …", "fix": "run `callgate init --client claude-code` to import them and point Claude Code at callgate", "details": {"clients": [{"client": "Claude Code", "wired": [], "not_wired": ["notes in ~/.claude.json"], "unreadable": []}]}}
+]}
+```
+
+- The checks always come in this order, all six, `skip` included.
+- A check has `name`, `status`, `message` and `details` (an object, perhaps empty), and `fix` only when it is `warn` or `fail`. No other field appears.
+- `details` is for people and tools to read; its fields may grow.
+- Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. A message and a fix are each shown on one line, so a newline in them shows as `\n`. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it, before it is cut to 500 characters, so a cut never leaves part of a secret.
+- When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
+
 ## `callgate runs`
 
 Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/journal.db` in the user data directory, the journal a config without `[journal] store` uses. It is opened read-only: `runs` never creates a journal, never writes to one and never checkpoints it, and works while `serve` writes it. A journal is in WAL mode, which SQLite reads through two files next to it, `<journal>-wal` and `<journal>-shm`: if they are not there, the read creates them, and leaves them, empty of entries; the journal's own content is unchanged. So reading a journal needs write access to its directory: without it, `runs` fails with `io_error` and says so. (SQLite's `immutable` mode would need none, but could read a journal half-written while `serve` writes it.) Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
