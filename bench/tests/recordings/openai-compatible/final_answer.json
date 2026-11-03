@@ -1,0 +1,32 @@
+{
+  "status": 200,
+  "headers": {"content-type": "application/json", "x-request-id": "req_1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"},
+  "body": {
+    "id": "chatcmpl-CbK2sQ1wE2rT3yU4iO5pA6sD7fG8h",
+    "object": "chat.completion",
+    "created": 1762171201,
+    "model": "{{model}}",
+    "choices": [
+      {
+        "index": 0,
+        "message": {"role": "assistant", "content": "{{text}}", "refusal": null, "annotations": []},
+        "logprobs": null,
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": "{{input_tokens}}",
+      "completion_tokens": "{{output_tokens}}",
+      "total_tokens": "{{total_tokens}}",
+      "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 0},
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "audio_tokens": 0,
+        "accepted_prediction_tokens": 0,
+        "rejected_prediction_tokens": 0
+      }
+    },
+    "service_tier": "default",
+    "system_fingerprint": "fp_c8f7a1b2d3"
+  }
+}

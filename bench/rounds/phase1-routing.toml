@@ -1,0 +1,22 @@
+# The Phase 1 routing round (EXP-008, BEN-001; #142): the dogfood suite in
+# code mode through callgate, C2 (every tool allowed) and C3 (the fixture
+# tools allowed by name), with one frontier model. The owner runs it once
+# with a key (#1); bench/README.md has the command and its expected cost.
+name = "phase1-routing"
+seed = 7
+repetitions = 3
+# At least twice the dry-run estimate (decision on #142); the owner confirms.
+budget_usd = 30.0
+suites = ["dogfood"]
+conditions = ["C2", "C3"]
+prices = "prices.toml"
+estimates = "estimates.toml"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+[run]
+# Adaptive thinking counts against max_tokens, and 4096 can cut off a
+# multi-call script (review on #143).
+max_tokens = 16000
