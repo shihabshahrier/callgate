@@ -196,16 +196,17 @@ async fn end(handles: impl IntoIterator<Item = Handle>) {
         .filter(|handle| terminate(*handle))
         .collect();
     settle(&signalled).await;
-    let killed: Vec<Handle> = signalled
-        .into_iter()
-        .filter(|handle| kill(*handle))
-        .collect();
-    // None is registered now: what is left is only waited for.
+    for handle in &signalled {
+        kill(*handle);
+    }
+    // None is registered now: what is left is only waited for. Every group
+    // signalled here is, whoever sent its SIGKILL: a dropped group's own
+    // thread can send it first and unregister it (#159).
     for handle in &handles {
         forget(*handle);
     }
     let deadline = Instant::now() + GRACE;
-    while killed.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
+    while signalled.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
 }
@@ -326,28 +327,24 @@ fn terminate(handle: Handle) -> bool {
     false
 }
 
-/// SIGKILL to what is left of the group, if it is still ours, and whether
-/// it was; then it is no longer registered.
-fn kill(handle: Handle) -> bool {
+/// SIGKILL to what is left of the group, if it is still ours; then it is
+/// no longer registered.
+fn kill(handle: Handle) {
     #[cfg(test)]
     if fake::get(handle.id).is_some() {
-        let ours = ours(handle);
-        if ours {
+        if ours(handle) {
             fake::lock(&fake::SENT).push((handle.id, "KILL"));
         }
         forget(handle);
-        return ours;
+        return;
     }
     #[cfg(unix)]
-    let killed = ours(handle)
-        && pid(handle.id).is_some_and(|pid| {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            true
-        });
-    #[cfg(not(unix))]
-    let killed = false;
+    if ours(handle)
+        && let Some(pid) = pid(handle.id)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
     forget(handle);
-    killed
 }
 
 #[cfg(unix)]
