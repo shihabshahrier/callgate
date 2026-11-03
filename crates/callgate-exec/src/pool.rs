@@ -26,8 +26,8 @@ use tokio::sync::Notify;
 
 use crate::ExecError;
 use crate::executor::{
-    Executor, OutputRead, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome, Violation,
-    ViolationKind,
+    Executor, OutputRead, Outside, RunOutcome, RunRequest, RunStats, ToolHost, ToolOutcome,
+    Violation, ViolationKind,
 };
 use crate::sandbox::{Sandbox, Worker};
 
@@ -329,7 +329,7 @@ impl Executor for WorkerPool {
         request: RunRequest,
         host: &H,
     ) -> Result<RunOutcome, ExecError> {
-        let mut pooled = self.checkout().await?;
+        let mut pooled = self.checkout_clean(host).await?;
         let mut run = Run {
             request: &request,
             calls: 0,
@@ -348,7 +348,38 @@ impl Executor for WorkerPool {
         {
             pooled.discard(Kill::Limit);
         }
+        // #135: a worker that ended its run goes back to the pool only if it
+        // sent nothing after its end. Anything more is killed with it, so no
+        // later run reads it as its own; this run keeps its outcome.
+        if pooled.kill.is_none()
+            && let Some(found) = pooled.worker().channel.pending().await
+        {
+            pooled.discard(Kill::Protocol);
+            let seq = u64::from(run.calls) + 1;
+            host.stray(seq, stray(&found, Outside::AfterEnd)).await;
+        }
         Ok(outcome)
+    }
+}
+
+impl WorkerPool {
+    /// [`checkout`](Self::checkout), for a run of `host`: a worker that
+    /// sent anything while idle, before its `start` (#135), is killed and
+    /// reported, and another one taken.
+    async fn checkout_clean<H: ToolHost>(&self, host: &H) -> Result<PooledWorker, ExecError> {
+        loop {
+            let mut pooled = self.checkout().await?;
+            let Some(found) = pooled.worker().channel.pending().await else {
+                return Ok(pooled);
+            };
+            if matches!(found, Err(ExecError::Closed)) {
+                // It exited while idle: a crash, not a message.
+                pooled.discard(Kill::Crash);
+                continue;
+            }
+            pooled.discard(Kill::Protocol);
+            host.stray(0, stray(&found, Outside::BeforeStart)).await;
+        }
     }
 }
 
@@ -418,6 +449,28 @@ fn violation(kind: ViolationKind) -> Violation {
         kind,
         seq: None,
         name: None,
+        outside: None,
+    }
+}
+
+/// What a worker sent outside a run's exchange (#135), as a violation:
+/// `oversized` for a frame too large, else `malformed`, with the name a
+/// `call` asked for.
+fn stray(found: &Result<WorkerMessage, ExecError>, outside: Outside) -> Violation {
+    let (kind, seq, name) = match found {
+        Ok(WorkerMessage::Call { seq, tool, .. }) => {
+            (ViolationKind::Malformed, Some(*seq), Some(tool.clone()))
+        }
+        Err(ExecError::Protocol(ProtocolError::TooLarge { .. })) => {
+            (ViolationKind::Oversized, None, None)
+        }
+        _ => (ViolationKind::Malformed, None, None),
+    };
+    Violation {
+        kind,
+        seq,
+        name,
+        outside: Some(outside),
     }
 }
 
@@ -503,6 +556,7 @@ impl Run<'_> {
                                 kind: ViolationKind::BadSeq,
                                 seq: Some(seq),
                                 name: Some(tool),
+                                outside: None,
                             },
                             format!("call {seq} after call {}", self.calls),
                         ));
@@ -516,6 +570,7 @@ impl Run<'_> {
                                     kind: ViolationKind::Malformed,
                                     seq: Some(seq),
                                     name: Some(tool),
+                                    outside: None,
                                 },
                                 "a `read_output` call with arguments the worker never sends"
                                     .to_owned(),
@@ -542,6 +597,7 @@ impl Run<'_> {
                                 kind: ViolationKind::UnknownName,
                                 seq: Some(seq),
                                 name: Some(tool),
+                                outside: None,
                             },
                             "a call to a name the run's stubs do not offer".to_owned(),
                         ));
