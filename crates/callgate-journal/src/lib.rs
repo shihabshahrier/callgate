@@ -70,6 +70,7 @@ pub struct RunRecord {
     language: Option<String>,
     script: Option<String>,
     tier: Option<u8>,
+    wall_ms: Option<u64>,
     user: Option<String>,
     mode: Option<String>,
     client: Option<String>,
@@ -93,6 +94,7 @@ impl RunRecord {
             language: None,
             script: None,
             tier: None,
+            wall_ms: None,
             user: None,
             mode: None,
             client: None,
@@ -111,6 +113,14 @@ impl RunRecord {
     /// The isolation tier the script runs in (EXE-002: 0 to 2).
     pub fn tier(mut self, tier: u8) -> Self {
         self.tier = Some(tier);
+        self
+    }
+
+    /// The longest the run may take: a script's `wall_ms`, or a call's
+    /// server timeout. A reader tells a run still running from one cut off
+    /// by it (JRN-002).
+    pub fn wall_ms(mut self, wall_ms: u64) -> Self {
+        self.wall_ms = Some(wall_ms);
         self
     }
 
@@ -709,7 +719,7 @@ enum Item {
 }
 
 enum Body {
-    RunStarted(RunRecord),
+    RunStarted(Box<RunRecord>),
     Call(CallRecord),
     Rejected(RejectedCall),
     Result(ResultRecord),
@@ -765,7 +775,7 @@ impl Journal {
     /// while the queue is full.
     pub async fn run_started(&self, run: RunRecord) {
         let run_id = run.run_id.clone();
-        self.enqueue(run_id, Body::RunStarted(run)).await;
+        self.enqueue(run_id, Body::RunStarted(Box::new(run))).await;
     }
 
     /// Records a tool call. Does not wait for the store; waits only while the
@@ -1110,6 +1120,7 @@ impl Writer {
     ) -> Option<(EntryKind, Value, Option<Stored>)> {
         Some(match body {
             Body::RunStarted(run) => {
+                let run = *run;
                 let mut data = json!({"language": run.language, "user": run.user, "at_ms": at_ms});
                 // Set only: runs recorded before these fields keep their shape.
                 let script = run.script.map(|script| self.redact_text(&script));
@@ -1119,6 +1130,7 @@ impl Writer {
                     ("client", run.client.map(Value::from)),
                     ("conversation_id", run.conversation.map(Value::from)),
                     ("tier", run.tier.map(Value::from)),
+                    ("wall_ms", run.wall_ms.map(Value::from)),
                     ("script", script.map(Value::from)),
                     ("script_hash", script_hash.map(Value::from)),
                 ] {

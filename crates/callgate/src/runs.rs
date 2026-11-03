@@ -23,6 +23,13 @@ pub const MIN_PREFIX_CHARS: usize = 6;
 /// Most matches an ambiguous prefix names.
 pub const MAX_MATCHES: usize = 20;
 
+/// The wall-time limit of a run that recorded none: the default `wall_ms`.
+pub const DEFAULT_WALL_MS: u64 = 30_000;
+
+/// How long past its wall-time limit a run that has not ended still counts
+/// as `running` (decision on #131).
+pub const GRACE_MS: u64 = 60_000;
+
 /// The journal could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunsError(String);
@@ -69,9 +76,13 @@ pub enum Status {
     Denied,
     /// It waits for an approval (Phase 2).
     Waiting,
-    /// It has not ended: it is still running, or callgate stopped before it
-    /// ended.
+    /// It has not ended, and its wall-time limit and [`GRACE_MS`] have not
+    /// passed since it started.
     Running,
+    /// It has not ended, though its wall-time limit and [`GRACE_MS`] have
+    /// passed: callgate stopped (a crash, a kill) before it could record
+    /// its end. Derived when the journal is read, never written.
+    Abandoned,
 }
 
 impl Status {
@@ -82,9 +93,10 @@ impl Status {
         Status::Denied,
         Status::Waiting,
         Status::Running,
+        Status::Abandoned,
     ];
 
-    /// `ok`, `error`, `denied`, `waiting` or `running`.
+    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -92,6 +104,7 @@ impl Status {
             Self::Denied => "denied",
             Self::Waiting => "waiting",
             Self::Running => "running",
+            Self::Abandoned => "abandoned",
         }
     }
 
@@ -100,10 +113,24 @@ impl Status {
         Self::ALL.iter().copied().find(|s| s.as_str() == name)
     }
 
-    /// The status of a run that ended as `finished` says, or has not.
-    fn of(finished: Option<&Value>) -> Self {
-        match finished.and_then(|f| f["state"].as_str()) {
-            None if finished.is_none() => Self::Running,
+    /// The status of a run that `started` and ended as `finished` says, or
+    /// has not ended by `now_ms`.
+    fn of(started: Option<&Value>, finished: Option<&Value>, now_ms: u64) -> Self {
+        let Some(finished) = finished else {
+            let Some(at) = started.and_then(|s| s["at_ms"].as_u64()) else {
+                return Self::Running;
+            };
+            let wall = started
+                .and_then(|s| s["wall_ms"].as_u64())
+                .unwrap_or(DEFAULT_WALL_MS);
+            let deadline = at.saturating_add(wall).saturating_add(GRACE_MS);
+            return if now_ms > deadline {
+                Self::Abandoned
+            } else {
+                Self::Running
+            };
+        };
+        match finished["state"].as_str() {
             Some("done") => Self::Ok,
             Some("denied") => Self::Denied,
             // `failed`, `rejected`, and any state a later journal adds.
@@ -136,7 +163,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn new(row: &RunRow) -> Self {
+    fn new(row: &RunRow, now_ms: u64) -> Self {
         let started = row.started.as_ref();
         let text = |key: &str| started.and_then(|s| s[key].as_str()).map(str::to_owned);
         let started_ms = started.and_then(|s| s["at_ms"].as_u64());
@@ -147,7 +174,7 @@ impl Summary {
             client: text("client"),
             conversation_id: text("conversation_id"),
             mode: text("mode"),
-            status: Status::of(row.finished.as_ref()),
+            status: Status::of(started, row.finished.as_ref(), now_ms),
             calls: row.calls,
             denials: row.denials,
             duration_ms: ended_ms
@@ -223,14 +250,19 @@ pub struct Listed {
     pub short_id: String,
 }
 
-/// The runs `filter` selects, newest first.
-pub async fn list(reader: &JournalReader, filter: &Filter) -> Result<Vec<Listed>, RunsError> {
+/// The runs `filter` selects, newest first, with their status as of
+/// `now_ms`.
+pub async fn list(
+    reader: &JournalReader,
+    filter: &Filter,
+    now_ms: u64,
+) -> Result<Vec<Listed>, RunsError> {
     let rows = reader.runs().await?;
     let ids: Vec<&str> = rows.iter().map(|row| row.run_id.as_str()).collect();
     let short = short_ids(&ids);
     let mut runs: Vec<Summary> = rows
         .iter()
-        .map(Summary::new)
+        .map(|row| Summary::new(row, now_ms))
         .filter(|run| {
             filter
                 .since_ms
@@ -322,6 +354,9 @@ pub struct Detail {
     pub output: Option<String>,
     /// The limit that stopped it (EXE-003).
     pub limit: Option<String>,
+    /// For a run whose only call was refused before the gate, the
+    /// refusal's code, such as `unknown_tool`.
+    pub rejected: Option<String>,
     /// Its calls, by sequence.
     pub calls: Vec<CallView>,
 }
@@ -386,6 +421,11 @@ impl Detail {
             fields.insert("tier".into(), json!(self.tier));
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("output_size".into(), json!(self.output_size));
+            // Decision on #131: why a rejected run is an `error`.
+            if let Some(code) = &self.rejected {
+                fields.insert("reason".into(), json!("rejected"));
+                fields.insert("code".into(), json!(code));
+            }
         }
         json!({
             "run": run,
@@ -432,13 +472,18 @@ impl CallView {
     }
 }
 
-/// Run `id` in full; `None` when the journal has no such run.
-pub async fn show(reader: &JournalReader, id: &str) -> Result<Option<Detail>, RunsError> {
+/// Run `id` in full, with its status as of `now_ms`; `None` when the
+/// journal has no such run.
+pub async fn show(
+    reader: &JournalReader,
+    id: &str,
+    now_ms: u64,
+) -> Result<Option<Detail>, RunsError> {
     let entries = reader.entries(id).await?;
     if entries.is_empty() {
         return Ok(None);
     }
-    Ok(Some(detail(id, &entries)))
+    Ok(Some(detail(id, &entries, now_ms)))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -457,8 +502,8 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
 }
 
-/// Run `id` from its `entries`, in index order.
-fn detail(id: &str, entries: &[Entry]) -> Detail {
+/// Run `id` from its `entries`, in index order, as of `now_ms`.
+fn detail(id: &str, entries: &[Entry], now_ms: u64) -> Detail {
     let of = |kind: EntryKind| entries.iter().find(|e| e.kind == kind).map(|e| &e.data);
     let started = of(EntryKind::RunStarted);
     let finished = of(EntryKind::RunFinished);
@@ -517,8 +562,17 @@ fn detail(id: &str, entries: &[Entry]) -> Detail {
         calls: u64::try_from(calls.len()).unwrap_or(u64::MAX),
         denials,
     };
+    let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
+        calls
+            .values()
+            .filter_map(|call| call.result.as_ref())
+            .find(|result| result.status == "rejected")
+            .and_then(|result| result.error_code.clone())
+            .unwrap_or_else(|| "rejected".to_owned())
+    });
     Detail {
-        summary: Summary::new(&row),
+        summary: Summary::new(&row, now_ms),
+        rejected,
         language: started.and_then(|s| text(&s["language"])),
         tier: started.and_then(|s| s["tier"].as_u64()),
         script_hash: started.and_then(|s| text(&s["script_hash"])),
@@ -621,12 +675,28 @@ mod tests {
 
     #[test]
     fn jrn_002_statuses_follow_how_a_run_ended() {
-        let ended = |state: &str| json!({"state": state, "at_ms": 1});
-        assert_eq!(Status::of(Some(&ended("done"))), Status::Ok);
-        assert_eq!(Status::of(Some(&ended("failed"))), Status::Error);
-        assert_eq!(Status::of(Some(&ended("rejected"))), Status::Error);
-        assert_eq!(Status::of(Some(&ended("denied"))), Status::Denied);
-        assert_eq!(Status::of(None), Status::Running);
+        let started = json!({"at_ms": 1000});
+        let ended = |state: &str| json!({"state": state, "at_ms": 2000});
+        let of = |finished: &Value| Status::of(Some(&started), Some(finished), 2000);
+        assert_eq!(of(&ended("done")), Status::Ok);
+        assert_eq!(of(&ended("failed")), Status::Error);
+        assert_eq!(of(&ended("rejected")), Status::Error);
+        assert_eq!(of(&ended("denied")), Status::Denied);
+        // Not ended: running until its wall time and a minute have passed.
+        let limit = 1000 + DEFAULT_WALL_MS + GRACE_MS;
+        assert_eq!(Status::of(Some(&started), None, limit), Status::Running);
+        assert_eq!(
+            Status::of(Some(&started), None, limit + 1),
+            Status::Abandoned
+        );
+        // Its own wall time when it recorded one.
+        let long = json!({"at_ms": 1000, "wall_ms": 600_000});
+        assert_eq!(Status::of(Some(&long), None, limit + 1), Status::Running);
+        assert_eq!(
+            Status::of(Some(&long), None, 1000 + 600_000 + GRACE_MS + 1),
+            Status::Abandoned
+        );
+        assert_eq!(Status::of(None, None, u64::MAX), Status::Running);
         for status in Status::ALL {
             assert_eq!(Status::parse(status.as_str()), Some(*status));
         }
@@ -698,7 +768,7 @@ mod tests {
                 "output": "printed\n", "at_ms": 1500}),
             ),
         ];
-        let detail = detail("run_X", &entries);
+        let detail = detail("run_X", &entries, 2000);
         assert_eq!(detail.summary.status, Status::Ok);
         assert_eq!((detail.summary.calls, detail.summary.denials), (3, 1));
         assert_eq!(detail.summary.duration_ms, Some(500));
@@ -718,5 +788,31 @@ mod tests {
         assert_eq!(json["output"], "printed\n");
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");
+        assert!(json["run"].get("reason").is_none(), "not rejected");
+
+        // A rejected run says why it is an error.
+        let rejected = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "direct", "at_ms": 1000}),
+            ),
+            entry(
+                1,
+                EntryKind::Call,
+                json!({"sequence": 1, "tool": "svc.nope",
+                "caller": "direct", "status": "rejected", "code": "unknown_tool",
+                "args_hash": "zz", "at_ms": 1001}),
+            ),
+            entry(
+                2,
+                EntryKind::RunFinished,
+                json!({"state": "rejected", "at_ms": 1002}),
+            ),
+        ];
+        let json = super::detail("run_R", &rejected, 2000).json();
+        assert_eq!(json["run"]["status"], "error");
+        assert_eq!(json["run"]["reason"], "rejected");
+        assert_eq!(json["run"]["code"], "unknown_tool");
     }
 }

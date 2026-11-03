@@ -34,7 +34,8 @@ The journal is the config's [journal] store (the config is found as for every
 command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
 directory), or --store sqlite:<path>. It is read read-only, and works while
 callgate serve writes it. A run's status is ok, error, denied, waiting (for an
-approval) or running (not ended: in flight, or callgate stopped before it ended).
+approval), running (not ended yet) or abandoned (not ended, though its wall-time
+limit and a minute have passed: callgate stopped before it could end it).
 
 Exit status:
   0  done
@@ -82,7 +83,7 @@ pub(crate) fn command() -> Command {
                     Arg::new("status")
                         .long("status")
                         .value_name("STATUS")
-                        .value_parser(["ok", "error", "denied", "waiting", "running"])
+                        .value_parser(["ok", "error", "denied", "waiting", "running", "abandoned"])
                         .help("Only runs with this status"),
                 )
                 .arg(
@@ -282,7 +283,7 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             .get_one::<u32>("limit")
             .map_or(20, |limit| usize::try_from(*limit).unwrap_or(usize::MAX)),
     };
-    let listed = runs::list(reader, &filter)
+    let listed = runs::list(reader, &filter, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
     if output.json {
@@ -420,7 +421,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             return Err(Failure::new(code::AMBIGUOUS_RUN, message));
         }
     };
-    let detail = runs::show(reader, &id)
+    let detail = runs::show(reader, &id, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
         .ok_or_else(|| Failure::new(code::RUN_NOT_FOUND, format!("run `{id}` has no entries")))?;
@@ -537,6 +538,9 @@ fn show_text(detail: &Detail) -> String {
     let mut status = summary.status.as_str().to_owned();
     if let Some(limit) = &detail.limit {
         let _ = write!(status, " (limit: {})", escaped(limit));
+    }
+    if let Some(code) = &detail.rejected {
+        let _ = write!(status, " (rejected: {})", escaped(code));
     }
     let _ = writeln!(out, "\nstatus: {status}");
     out

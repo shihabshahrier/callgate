@@ -80,7 +80,7 @@ impl Bench {
         tool: &Tool,
         arguments: Value,
     ) -> Result<Duration, String> {
-        let run_id = self.calls.start("direct", &CallContext::new()).await;
+        let run_id = self.calls.start("direct", &CallContext::new(), None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
             run_id: &run_id,

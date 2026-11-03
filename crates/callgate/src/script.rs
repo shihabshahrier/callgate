@@ -162,7 +162,9 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let run_id = calls.start_script(code, conversation, from).await;
+        let run_id = calls
+            .start_script(code, self.limits.wall_ms, conversation, from)
+            .await;
         let (stubs, names) = calls.script_tools().await;
         let request = self
             .limits

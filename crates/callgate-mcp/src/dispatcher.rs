@@ -227,6 +227,11 @@ impl Dispatcher {
         }
     }
 
+    /// The request timeout of `server`, if there is such a server.
+    pub fn timeout(&self, server: &str) -> Option<Duration> {
+        self.inner.servers.get(server).map(Server::timeout)
+    }
+
     /// Checks `server` now: `ping` on a 2025-era connection, `server/discover`
     /// on a 2026-07-28 one, bounded by the server's timeout. A server that
     /// does not answer is stopped, and the next request starts it again. A

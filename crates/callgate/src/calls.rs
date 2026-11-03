@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, python_functions, python_stub};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
@@ -264,10 +264,19 @@ impl Calls {
         (stubs, names)
     }
 
-    /// Starts the run of one call; `mode` is `direct` or `passthrough`.
-    pub(crate) async fn start(&self, mode: &str, from: &CallContext) -> String {
+    /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
+    /// `wall` the longest it may take (its server's timeout), when known.
+    pub(crate) async fn start(
+        &self,
+        mode: &str,
+        from: &CallContext,
+        wall: Option<Duration>,
+    ) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::without_script(&run_id).mode(mode);
+        if let Some(wall) = wall {
+            run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
+        }
         if let Some(client) = from.client() {
             run = run.client(client);
         }
@@ -276,10 +285,12 @@ impl Calls {
     }
 
     /// Starts the run of the Python script `code` (`execute_code`, mode
-    /// `code`), in Tier 0. The journal stores the script redacted.
+    /// `code`), in Tier 0, with `wall_ms` to run. The journal stores the
+    /// script redacted.
     pub(crate) async fn start_script(
         &self,
         code: &str,
+        wall_ms: u64,
         conversation: Option<&str>,
         from: &CallContext,
     ) -> String {
@@ -287,7 +298,8 @@ impl Calls {
         let mut run = RunRecord::new(&run_id, "python")
             .mode("code")
             .script(code)
-            .tier(0);
+            .tier(0)
+            .wall_ms(wall_ms);
         if let Some(client) = from.client() {
             run = run.client(client);
         }
@@ -310,7 +322,8 @@ impl Calls {
         error: &ModelError,
         from: &CallContext,
     ) -> CallToolResult {
-        let run_id = self.start(mode, from).await;
+        // Refused at once: no server, so no timeout, to record.
+        let run_id = self.start(mode, from, None).await;
         self.reject_in(&run_id, SEQUENCE, name, arguments, error, Caller::Direct)
             .await;
         let answer = error_result(error);
@@ -412,7 +425,9 @@ impl Calls {
         from: &CallContext,
         answer: impl FnOnce(CallToolResult) -> CallToolResult,
     ) -> CallToolResult {
-        let run_id = self.start(mode, from).await;
+        let run_id = self
+            .start(mode, from, self.dispatcher.timeout(server))
+            .await;
         let call = Dispatch {
             run_id: &run_id,
             seq: SEQUENCE,
