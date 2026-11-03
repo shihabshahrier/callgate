@@ -105,6 +105,11 @@ impl Calls {
         &self.secrets
     }
 
+    /// The same secrets, shared: they grow as servers start.
+    pub(crate) fn shared_secrets(&self) -> Arc<LoadedSecrets> {
+        self.secrets.clone()
+    }
+
     /// Keeps `tools` as `server`'s listing.
     fn keep(&self, server: &str, tools: &[Tool]) {
         lock(&self.tools).insert(server.to_owned(), tools.to_vec());
@@ -278,7 +283,7 @@ impl Calls {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
         if let Some(client) = from.client() {
-            run = run.client(client_name(client, &self.secrets));
+            run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
         self.journal.run_started(run).await;
         run_id
@@ -301,10 +306,10 @@ impl Calls {
             .tier(0)
             .wall_ms(wall_ms);
         if let Some(client) = from.client() {
-            run = run.client(client_name(client, &self.secrets));
+            run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
         if let Some(conversation) = conversation {
-            run = run.conversation(conversation);
+            run = run.conversation(conversation_id(conversation, &self.secrets));
         }
         self.journal.run_started(run).await;
         run_id
@@ -362,7 +367,7 @@ impl Calls {
                 // not at all (#146).
                 let place = if pointer.is_empty() {
                     "the top level".to_owned()
-                } else if pointer.chars().count() <= MAX_QUOTED_NAME_CHARS {
+                } else if quotable(&pointer) {
                     format!("`{pointer}`")
                 } else {
                     format!("a pointer of {} characters", pointer.chars().count())
@@ -727,7 +732,7 @@ fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
 pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
     // The model's text, quoted whole or not at all: the answer is redacted
     // only after, and a cut before that could split a secret (#146).
-    let what = if name.chars().count() <= MAX_QUOTED_NAME_CHARS {
+    let what = if quotable(name) {
         format!("There is no tool `{name}`.")
     } else {
         format!(
@@ -738,8 +743,30 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
 }
 
-/// The longest tool name an error quotes; tool names are far shorter.
-const MAX_QUOTED_NAME_CHARS: usize = 256;
+/// The longest text of the model's own (a tool or server name, a JSON
+/// pointer of its keys) an error quotes, in bytes; tool names are far
+/// shorter. In bytes, because each sentence of an error, and its text
+/// rendering, is cut at 1,024 bytes (`ModelError::new`) before the answer
+/// is redacted: three quoted names this long, and the rest of the error,
+/// fit, so no cut can split one (#146).
+const MAX_QUOTED_NAME_BYTES: usize = 256;
+
+/// Whether an error quotes `text`, the model's own, whole. Text that is
+/// longer is described by its length, never cut.
+pub(crate) fn quotable(text: &str) -> bool {
+    text.len() <= MAX_QUOTED_NAME_BYTES
+}
+
+/// Why `name`, a call to `server`'s `tool`, names no tool: `server` lists
+/// none by that name. The tool part is quoted when the model's whole name
+/// is (#147 review).
+pub(crate) fn not_listed(name: &str, server: &str, tool: &str) -> String {
+    if quotable(name) {
+        format!("Server `{server}` does not list a tool `{tool}`.")
+    } else {
+        format!("Server `{server}` does not list a tool by that name.")
+    }
+}
 
 /// What the model is told about a call the gate did not allow. A denial
 /// names the rule that decided and its reason, and nothing else of the
@@ -923,14 +950,32 @@ pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Characters of a client's name a run records.
 const MAX_RECORDED_CLIENT_CHARS: usize = 128;
 
+/// Characters of a conversation id a run records, as of the other ids the
+/// journal records from outside (a refused tool's name).
+const MAX_RECORDED_CONVERSATION_CHARS: usize = 256;
+
+/// A conversation id, the client's or the model's own text, as a run
+/// records it (#147 review): redacted, then cut at
+/// [`MAX_RECORDED_CONVERSATION_CHARS`] characters, the start of a secret at
+/// the cut dropped. Ids that long are not real ones; one cut short still
+/// names the same conversation for every run that sends it.
+fn conversation_id(id: &str, secrets: &LoadedSecrets) -> String {
+    callgate_proto::text::redact_and_cut_chars(
+        id,
+        MAX_RECORDED_CONVERSATION_CHARS,
+        "…",
+        Some(secrets),
+    )
+}
+
 /// A client's name as a run records it (#146): redacted, then cut at
 /// [`MAX_RECORDED_CLIENT_CHARS`] characters, the start of a secret at the
-/// cut dropped. A name the front end cut at
+/// cut dropped. A name the front end `cut` at
 /// [`MAX_CLIENT_NAME_CHARS`](callgate_mcp::MAX_CLIENT_NAME_CHARS), before
 /// anything could redact it, loses the start of a secret at that cut too.
-fn client_name(name: &str, secrets: &LoadedSecrets) -> String {
+fn client_name(name: &str, cut: bool, secrets: &LoadedSecrets) -> String {
     let mut redacted = secrets.text(name);
-    if name.chars().count() == callgate_mcp::MAX_CLIENT_NAME_CHARS {
+    if cut {
         let partial = crate::redaction::partial_suffix(secrets, &redacted);
         let mut end = redacted.len().saturating_sub(partial);
         while !redacted.is_char_boundary(end) {
@@ -962,11 +1007,84 @@ mod tests {
         );
         for n in 100..130 {
             let name = format!("{} {SECRET}", "c".repeat(n));
-            let shown = client_name(&name, &secrets);
+            let shown = client_name(&name, false, &secrets);
             assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
             assert!(
                 shown.chars().count() <= MAX_RECORDED_CLIENT_CHARS,
                 "{n}: {shown}"
+            );
+        }
+    }
+
+    /// #147 review: a name the front end cut and then trimmed (a leading
+    /// space) is shorter than the cut, and still loses the start of a
+    /// secret at the cut. Redacting the first secret shrinks the name, so
+    /// the run's own cut is not reached.
+    #[test]
+    fn crd_003_a_cut_then_trimmed_client_name_drops_a_partial_secret() {
+        let first = format!("tok-LONG-{}", "q".repeat(4011));
+        const SECOND: &str = "tok-CANARY-trimmed-0123456789abc";
+        let secrets = LoadedSecrets::default();
+        for (name, value) in [("long", first.as_str()), ("tok", SECOND)] {
+            secrets.add(
+                &callgate_secrets::SecretName::parse(name).expect("name"),
+                &callgate_secrets::SecretString::from(value),
+            );
+        }
+        for n in 42..=72 {
+            let from =
+                CallContext::new().with_client(&format!(" {first} {} {SECOND}", "d".repeat(n)));
+            assert!(from.client_was_cut(), "{n}");
+            let client = from.client().expect("a name");
+            let shown = client_name(client, from.client_was_cut(), &secrets);
+            let leaked = (0..=SECOND.len() - 8).find(|at| shown.contains(&SECOND[*at..at + 8]));
+            assert_eq!(leaked, None, "{n}: {shown}");
+        }
+    }
+
+    /// #147 review: an unknown-tool error quotes the model's own names whole
+    /// or not at all, whatever their characters, so no cut of the error
+    /// (each sentence and the text at 1,024 bytes, before redaction) splits
+    /// a secret in them.
+    #[test]
+    fn crd_003_unknown_tool_errors_quote_names_whole_or_not_at_all() {
+        const SECRET: &str = "tok-CANARY-unknown-0123456789";
+        for fill in ["x", "é", "😀"] {
+            for n in 0..1100 {
+                let tool = format!("{}{SECRET}", fill.repeat(n));
+                let name = format!("echo.{tool}");
+                let error = unknown_tool(&name, &not_listed(&name, "echo", &tool), "Search.");
+                for text in [error.text(), error.structured().to_string()] {
+                    // What redaction, which matches whole values, leaves.
+                    let redacted = text.replace(SECRET, "[REDACTED:tok]");
+                    let partial =
+                        (0..=SECRET.len() - 8).any(|at| redacted.contains(&SECRET[at..at + 8]));
+                    assert!(!partial, "{fill} × {n}: part of the secret: {redacted}");
+                }
+            }
+        }
+    }
+
+    /// #147 review: a conversation id is bounded, redacted before it is
+    /// cut, and loses the start of a secret at the cut, at every offset.
+    #[test]
+    fn crd_003_a_conversation_id_is_bounded_and_redacted_before_it_is_cut() {
+        const SECRET: &str = "tok-CANARY-conversation-0123456789";
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        assert_eq!(conversation_id("conv-7", &secrets), "conv-7");
+        let long = conversation_id(&"c".repeat(100_000), &secrets);
+        assert_eq!(long.chars().count(), MAX_RECORDED_CONVERSATION_CHARS);
+        for n in 200..260 {
+            let shown = conversation_id(&format!("{} {SECRET}", "c".repeat(n)), &secrets);
+            let leaked = (0..=SECRET.len() - 8).find(|at| shown.contains(&SECRET[*at..at + 8]));
+            assert_eq!(leaked, None, "{n}: {shown}");
+            assert!(
+                shown.chars().count() <= MAX_RECORDED_CONVERSATION_CHARS,
+                "{n}"
             );
         }
     }

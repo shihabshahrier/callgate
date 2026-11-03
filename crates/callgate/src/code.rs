@@ -27,7 +27,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_listed, unknown_tool};
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -142,11 +142,7 @@ impl CodeMode {
                     NEXT,
                 )),
             },
-            Ok(None) => Err(unknown_tool(
-                name,
-                &format!("Server `{server}` does not list a tool `{tool}`."),
-                NEXT,
-            )),
+            Ok(None) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -178,11 +174,7 @@ impl CodeMode {
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
-                let error = unknown_tool(
-                    name,
-                    &format!("Server `{server}` does not list a tool `{tool}`."),
-                    NEXT,
-                );
+                let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
             Err(error) => {

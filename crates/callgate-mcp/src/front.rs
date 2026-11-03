@@ -50,6 +50,8 @@ pub enum Session {
 #[derive(Clone, Default)]
 pub struct CallContext {
     client: Option<String>,
+    /// Whether the client's name was cut at [`MAX_CLIENT_NAME_CHARS`].
+    client_cut: bool,
     session: Option<Session>,
     progress: Option<Arc<dyn ProgressSink>>,
 }
@@ -58,6 +60,7 @@ impl fmt::Debug for CallContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallContext")
             .field("client", &self.client)
+            .field("client_cut", &self.client_cut)
             .field("session", &self.session)
             .field("progress", &self.progress.is_some())
             .finish()
@@ -72,14 +75,12 @@ impl CallContext {
 
     /// The client's name, as it gave it (`clientInfo.name`). The name is the
     /// client's own claim: control characters are dropped, it is cut at
-    /// [`MAX_CLIENT_NAME_CHARS`] characters, and an empty name counts as
-    /// none.
+    /// [`MAX_CLIENT_NAME_CHARS`] characters, then trimmed, and an empty name
+    /// counts as none.
     pub fn with_client(mut self, name: &str) -> Self {
-        let name: String = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(MAX_CLIENT_NAME_CHARS)
-            .collect();
+        let mut kept = name.chars().filter(|c| !c.is_control());
+        let name: String = kept.by_ref().take(MAX_CLIENT_NAME_CHARS).collect();
+        self.client_cut = kept.next().is_some();
         let name = name.trim();
         self.client = (!name.is_empty()).then(|| name.to_owned());
         self
@@ -88,6 +89,14 @@ impl CallContext {
     /// The client's name, when it gave one.
     pub fn client(&self) -> Option<&str> {
         self.client.as_deref()
+    }
+
+    /// Whether the client's name was cut at [`MAX_CLIENT_NAME_CHARS`]
+    /// characters, before anything could redact it: a secret may have been
+    /// cut there too, so what records the name drops the start of one at its
+    /// end (#146). Trimming can leave a cut name shorter.
+    pub fn client_was_cut(&self) -> bool {
+        self.client_cut
     }
 
     /// A call that came in `session`.
@@ -697,5 +706,20 @@ mod tests {
         let long = "x".repeat(10_000);
         let kept = CallContext::new().with_client(&long);
         assert_eq!(kept.client().map(str::len), Some(MAX_CLIENT_NAME_CHARS));
+    }
+
+    /// #147 review: whether the name was cut is known, also when trimming
+    /// leaves it shorter than the cut.
+    #[test]
+    fn crd_003_a_cut_client_name_says_so() {
+        let exact = "x".repeat(MAX_CLIENT_NAME_CHARS);
+        assert!(!CallContext::new().with_client(&exact).client_was_cut());
+        let spaced = format!(" {exact}");
+        let cut = CallContext::new().with_client(&spaced);
+        assert!(cut.client_was_cut());
+        assert_eq!(cut.client().map(str::len), Some(MAX_CLIENT_NAME_CHARS - 1));
+        // Control characters are dropped before the cut, not counted.
+        let controls = format!("{exact}\u{7}\u{7}");
+        assert!(!CallContext::new().with_client(&controls).client_was_cut());
     }
 }
