@@ -26,5 +26,6 @@ mod serve_logs;
 mod serve_secrets;
 mod smoke;
 mod support;
+mod tools;
 mod version;
 mod worker_paths;

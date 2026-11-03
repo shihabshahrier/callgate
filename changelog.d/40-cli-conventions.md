@@ -8,6 +8,10 @@
 - With `--json`, every command fails with one error document, `{"error": {"code", "message"}}`,
   next to its own fields. The codes are the CLI's own, apart from the model-facing catalog,
   and `docs/reference/cli.md` lists them per command (#108).
+- `callgate tools list` lists every configured server's tools as `server.tool` with their
+  resolved labels and calling mode; `callgate tools search <query>` ranks them as the
+  `search_tools` meta-tool does; `callgate tools show <tool>` prints a tool's stub, its
+  schemas and its labels. Untrusted descriptions are shown escaped.
 
 ### Changed
 
