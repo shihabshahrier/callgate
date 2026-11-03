@@ -196,16 +196,17 @@ async fn end(handles: impl IntoIterator<Item = Handle>) {
         .filter(|handle| terminate(*handle))
         .collect();
     settle(&signalled).await;
-    let killed: Vec<Handle> = signalled
-        .into_iter()
-        .filter(|handle| kill(*handle))
-        .collect();
-    // None is registered now: what is left is only waited for.
+    for handle in &signalled {
+        kill(*handle);
+    }
+    // None is registered now: what is left is only waited for. Every group
+    // signalled here is, whoever sent its SIGKILL: a dropped group's own
+    // thread can send it first and unregister it (#159).
     for handle in &handles {
         forget(*handle);
     }
     let deadline = Instant::now() + GRACE;
-    while killed.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
+    while signalled.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
 }
@@ -326,28 +327,24 @@ fn terminate(handle: Handle) -> bool {
     false
 }
 
-/// SIGKILL to what is left of the group, if it is still ours, and whether
-/// it was; then it is no longer registered.
-fn kill(handle: Handle) -> bool {
+/// SIGKILL to what is left of the group, if it is still ours; then it is
+/// no longer registered.
+fn kill(handle: Handle) {
     #[cfg(test)]
     if fake::get(handle.id).is_some() {
-        let ours = ours(handle);
-        if ours {
+        if ours(handle) {
             fake::lock(&fake::SENT).push((handle.id, "KILL"));
         }
         forget(handle);
-        return ours;
+        return;
     }
     #[cfg(unix)]
-    let killed = ours(handle)
-        && pid(handle.id).is_some_and(|pid| {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            true
-        });
-    #[cfg(not(unix))]
-    let killed = false;
+    if ours(handle)
+        && let Some(pid) = pid(handle.id)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
     forget(handle);
-    killed
 }
 
 #[cfg(unix)]
@@ -772,6 +769,49 @@ mod tests {
         fake_clear(&[a]);
         assert_eq!(sent, vec!["TERM"]);
         assert!(!still);
+    }
+
+    /// #157 (stress): a dropped group that ignores SIGTERM gets SIGKILL from
+    /// Drop's thread when its grace runs out, which unregisters it, while
+    /// `stop_owned` (started after the drop) still waits in `settle`. The
+    /// owner waits for the group to go all the same, as for a group it
+    /// killed itself; it does not return while the group is there.
+    #[tokio::test]
+    async fn con_003_stop_owned_waits_for_a_group_drops_thread_killed() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_051;
+        fake_set(a, true, Some(true));
+        let mine = owner();
+        drop(group(a, mine));
+        // `stop_owned`'s grace runs out half a second after Drop's thread's,
+        // so Drop's thread sends the SIGKILL.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stopping = tokio::spawn(stop_owned(mine));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fake_sent(a).len() < 2 {
+            assert!(Instant::now() < deadline, "stop_owned sent no SIGTERM");
+            tokio::time::sleep(POLL).await;
+        }
+        assert_eq!(
+            fake_sent(a),
+            ["TERM", "TERM"],
+            "stop_owned did not start within Drop's grace"
+        );
+        while !fake_sent(a).contains(&"KILL") {
+            assert!(Instant::now() < deadline, "no SIGKILL within 30 s");
+            tokio::time::sleep(POLL).await;
+        }
+        // The group's processes have not exited: its owner is still waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waited = !stopping.is_finished();
+        fake_set(a, false, None);
+        stopping.await.expect("stop_owned");
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        assert!(
+            waited,
+            "stop_owned returned while the dropped group was still there: {sent:?}"
+        );
     }
 
     /// A stop does not wait out the grace for a group that is not ours:
