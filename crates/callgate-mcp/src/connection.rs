@@ -469,7 +469,8 @@ async fn connect(
         .peer_info()
         .map(|info| info.protocol_version.clone());
     if negotiated.as_ref().and_then(Revision::of).is_none() {
-        let shown = negotiated.map_or_else(|| "none".to_owned(), |v| quoted(v.as_str()));
+        let redactor = stderr.map(|r| r.as_ref());
+        let shown = negotiated.map_or_else(|| "none".to_owned(), |v| quoted(v.as_str(), redactor));
         tokio::spawn(running.cancel());
         return Err(DispatchError::new(
             "protocol_error",
