@@ -5,6 +5,7 @@ mod fake_worker;
 mod legacy;
 mod mock_server;
 mod model;
+mod outside_group;
 mod property;
 mod scenarios;
 mod snapshot;
