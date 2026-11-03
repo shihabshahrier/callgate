@@ -1,0 +1,97 @@
+"""BEN-001: tries a provider may bill without an answer the harness can count
+are counted at their bound (#143's re-verification).
+
+A 200 whose body is not JSON, is not an object, or cannot be read as an
+answer, and a request that broke off after it was sent (a reset
+mid-response), are billed like any other; a request that never reached the
+provider (a refused connection) is not.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import httpx2
+import pytest
+
+from callgate_bench.config import Model, RunSettings
+from callgate_bench.keys import Key
+from callgate_bench.providers import Anthropic, ProviderError
+
+
+class Meter:
+    """A meter that records what it is told."""
+
+    def __init__(self) -> None:
+        self.tries = 0
+        self.why: list[str] = []
+
+    def before_try(self) -> None:
+        self.tries += 1
+
+    def unanswered(self, why: str) -> None:
+        self.why.append(why)
+
+
+def client(answer: Any) -> Anthropic:
+    """A client whose every request ``answer`` (a function of the request)
+    serves, with one retry and no waiting."""
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(answer), trust_env=False)
+    settings = RunSettings(max_retries=1, request_timeout_s=5.0, max_tokens=100)
+    model = Model("anthropic", "test-model", base_url="http://127.0.0.1:9")
+    return Anthropic(model, Key("sk-test-not-a-key"), settings, http)
+
+
+def send(answer: Any) -> tuple[Meter, Exception | None]:
+    meter = Meter()
+
+    async def go() -> Exception | None:
+        try:
+            await client(answer).send(b"{}", meter)
+        except ProviderError as err:
+            return err
+        return None
+
+    return meter, asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        (b"<html>not json</html>", "not JSON"),
+        (b'"a string"', "not an object"),
+        (b"[1, 2]", "not an object"),
+        (b'{"content": [], "usage": {"input_tokens": NaN}}', "not JSON"),
+        (b'{"unexpected": true}', "cannot be read"),
+    ],
+)
+def test_ben_001_an_unreadable_200_is_counted_before_the_error(
+    content: bytes, problem: str
+) -> None:
+    meter, error = send(lambda request: httpx2.Response(200, content=content))
+    assert error is not None, "an unreadable 200 is an error"
+    assert meter.tries == 1, "a 200 is not retried"
+    assert len(meter.why) == 1 and problem in meter.why[0], meter.why
+
+
+def test_ben_001_a_request_that_broke_off_after_it_was_sent_is_counted() -> None:
+    def reset(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.RemoteProtocolError("peer closed the connection mid-response", request=request)
+
+    meter, error = send(reset)
+    assert error is not None
+    assert meter.tries == 2, "it is retried"
+    assert len(meter.why) == 2, meter.why
+    assert all("failed after it was sent: RemoteProtocolError" in why for why in meter.why)
+
+
+def test_ben_001_a_request_that_never_reached_the_provider_is_not_counted() -> None:
+    def refused(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("connection refused", request=request)
+
+    meter, error = send(refused)
+    assert error is not None
+    assert meter.tries == 2
+    assert meter.why == [], "a request the provider never got cannot be billed"
+    assert "could not be sent: ConnectError" in str(error)

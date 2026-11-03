@@ -95,22 +95,27 @@ class Budget:
             )
 
 
+# The meta-tools whose first call is an attempt's route.
+ROUTES = ("call_tool", "execute_code")
+
+
 @dataclass
 class RequestMeter:
     """One request's budget across its tries (#143): each try is checked
-    before it is sent, and one that timed out is counted at its bound,
-    since the provider may bill it."""
+    before it is sent, and one the provider may bill without an answer the
+    harness can count (timed out, broken off after it was sent, an
+    unreadable 200) is counted at its bound."""
 
     budget: Budget
     usage: Usage
     worst: float
-    timeouts: int = 0
+    unanswered_tries: list[str] = field(default_factory=list)
 
     def before_try(self) -> None:
         self.budget.check(self.worst)
 
-    def timed_out(self) -> None:
-        self.timeouts += 1
+    def unanswered(self, why: str) -> None:
+        self.unanswered_tries.append(why)
         self.budget.spent += self.worst
         self.usage.cost_usd += self.worst
 
@@ -140,6 +145,8 @@ class Attempt:
         }
     )
     harness_error: str | None = None
+    # A response reached `max_tokens` after the route was taken (#143).
+    cut_off: bool = False
     stopped: bool = False
 
 
@@ -327,7 +334,11 @@ class Runner:
             received = self.received(records)
             documents, journal_error = await self.journal(directory)
             if journal_error is not None:
-                attempt.harness_error = attempt.harness_error or journal_error
+                attempt.harness_error = (
+                    f"{attempt.harness_error}; {journal_error}"
+                    if attempt.harness_error
+                    else journal_error
+                )
                 mismatch = True
             else:
                 problem = reconcile(received, documents)
@@ -432,13 +443,13 @@ class Runner:
             try:
                 sent = await client.send(raw, meter)
             finally:
-                if meter.timeouts:
+                if meter.unanswered_tries:
                     attempt.transcript.append(
                         {
-                            "kind": "timed_out",
+                            "kind": "unanswered",
                             "turn": attempt.usage.round_trips + 1,
-                            "tries": meter.timeouts,
-                            "counted_usd": meter.timeouts * worst,
+                            "tries": meter.unanswered_tries,
+                            "counted_usd": len(meter.unanswered_tries) * worst,
                         }
                     )
             answer = sent.answer
@@ -465,12 +476,18 @@ class Runner:
             if answer.refused:
                 return
             if answer.cut_off:
-                # Not the model's choice of route: the attempt is left out of
-                # the shares, and counted apart (#143).
-                attempt.harness_error = (
-                    f"cut off: the response reached max_tokens ({settings.max_tokens})"
-                    " before it finished"
-                )
+                routed = any(c["meta_tool"] in ROUTES for c in attempt.calls)
+                if routed:
+                    # The model chose its route already: the attempt counts
+                    # in the shares, and the cut-off is listed apart (#143).
+                    attempt.cut_off = True
+                else:
+                    # No route taken, and not by the model's choice: the
+                    # attempt is left out of the shares, counted apart.
+                    attempt.harness_error = (
+                        f"cut off: the response reached max_tokens ({settings.max_tokens})"
+                        " before it finished"
+                    )
                 return
             if not answer.tool_calls:
                 return
@@ -616,14 +633,7 @@ class Runner:
             for call in document.get("calls", [])
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
-        route = next(
-            (
-                c["meta_tool"]
-                for c in attempt.calls
-                if c["meta_tool"] in ("call_tool", "execute_code")
-            ),
-            None,
-        )
+        route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
         return {
             "schema_version": SCHEMA_VERSION,
             "round": self.config.name,
@@ -668,6 +678,7 @@ class Runner:
                 "first_was_call_tool": bool(attempt.calls)
                 and attempt.calls[0]["meta_tool"] == "call_tool",
                 "run_ids": [document["run"]["id"] for document in documents],
+                "cut_off": attempt.cut_off,
             },
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents),

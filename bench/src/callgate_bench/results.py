@@ -79,6 +79,9 @@ _ROUTING: dict[str, Any] = {
         "route": {"enum": ["call_tool", "execute_code", None]},
         "first_was_call_tool": {"type": "boolean"},
         "run_ids": {"type": "array", "items": _NAME},
+        # A response reached `max_tokens` after the route was taken: the
+        # attempt still counts (#143). Missing in records written before it.
+        "cut_off": {"type": "boolean"},
     },
     "required": ["calls", "route", "first_was_call_tool", "run_ids"],
     "additionalProperties": False,

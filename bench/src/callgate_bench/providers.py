@@ -52,8 +52,20 @@ class Meter(Protocol):
     def before_try(self) -> None:
         """Raises if this try could take the round past its budget."""
 
-    def timed_out(self) -> None:
-        """A try timed out: the provider may bill it, so it is counted."""
+    def unanswered(self, why: str) -> None:
+        """A try the provider may bill, with no answer the harness can count:
+        it timed out, broke off after it was sent, or came back as a 200 that
+        cannot be read. It is counted at its bound (#143)."""
+
+
+# Failures before the request reached the provider, which cannot bill them.
+_NOT_SENT = (
+    httpx2.ConnectError,
+    httpx2.ConnectTimeout,
+    httpx2.PoolTimeout,
+    httpx2.ProxyError,
+    httpx2.UnsupportedProtocol,
+)
 
 
 @dataclass(frozen=True)
@@ -149,30 +161,28 @@ class Client:
                     timeout=self.settings.request_timeout_s,
                 )
             except TimeoutError:
-                meter.timed_out()
-                failures.append(
+                failure = (
                     f"timed out after {self.settings.request_timeout_s:g} s (request_timeout_s)"
                 )
+                meter.unanswered(failure)
+                failures.append(failure)
                 waits.append(_backoff(attempt, None))
                 continue
             except httpx2.HTTPError as err:
-                failures.append(f"could not be sent: {self._clean(type(err).__name__)}")
+                kind = self._clean(type(err).__name__)
+                if isinstance(err, _NOT_SENT):
+                    failures.append(f"could not be sent: {kind}")
+                else:
+                    # It reached the provider, which may bill it (a reset
+                    # mid-response, say).
+                    failure = f"failed after it was sent: {kind}"
+                    meter.unanswered(failure)
+                    failures.append(failure)
                 waits.append(_backoff(attempt, None))
                 continue
             status = response.status_code
             if status == 200:
-                try:
-                    body = strict_json(response.content)
-                except ValueError:
-                    raise ProviderError(
-                        f"{self.provider} answered 200 with a body that is not JSON"
-                    ) from None
-                if not isinstance(body, dict):
-                    raise ProviderError(
-                        f"{self.provider} answered 200 with a body that is not an object"
-                    )
-                answer = self.read(body)
-                return Sent(answer, requests=attempt + 1, waits=waits)
+                return Sent(self._answer(response, meter), requests=attempt + 1, waits=waits)
             reason = f"answered {status}{self._error_text(response)}"
             if status == 429 or 500 <= status <= 599:
                 failures.append(reason)
@@ -184,6 +194,24 @@ class Client:
             f"the request to {self.provider} failed {tries} time{'s' if tries > 1 else ''},"
             f" the last one {failures[-1]} (max_retries is {self.settings.max_retries})"
         )
+
+    def _answer(self, response: httpx2.Response, meter: Meter) -> Answer:
+        """The answer in a 200. One the harness cannot read is billed all the
+        same, so it is counted at its bound before the error (#143)."""
+        try:
+            body = strict_json(response.content)
+        except ValueError:
+            problem = "a body that is not JSON"
+        else:
+            if isinstance(body, dict):
+                try:
+                    return self.read(body)
+                except ProviderError as err:
+                    meter.unanswered(f"answered 200 that cannot be read: {err}")
+                    raise
+            problem = "a body that is not an object"
+        meter.unanswered(f"answered 200 with {problem}")
+        raise ProviderError(f"{self.provider} answered 200 with {problem}")
 
     def _error_text(self, response: httpx2.Response) -> str:
         """`` (<type>: <message>)`` from an error body, cut short, without the key."""
