@@ -280,6 +280,15 @@ fn con_003_ctrl_c_to_doctor_ends_a_server_that_ignores_it() {
     );
 }
 
+/// The absolute path of `program` on this process's PATH.
+fn on_path(program: &str) -> std::path::PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| panic!("no `{program}` on PATH ({})", path.to_string_lossy()))
+}
+
 /// Sends `signal` (`-TERM`, `-INT`) to the process `pid`.
 fn signal(pid: u32, signal: &str) {
     let _ = std::process::Command::new("kill")
@@ -506,19 +515,20 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_stderr() {
-    // A server whose child leaves the group (`setsid`) and keeps the
-    // server's stderr open: the stderr drain never reaches end of file, and
-    // serve still exits, after its bounded wait, not never (#140).
+    // A server whose child leaves the group and keeps the server's stderr
+    // open: the stderr drain never reaches end of file, and serve still
+    // exits, after its bounded wait, not never (#140). The testkit's
+    // `outside-group` starts `sleep <mark>` in a group of its own with the
+    // server's stderr, so the test needs nothing from the machine but
+    // `sleep`, found on PATH here and named by its absolute path.
     let project = tempfile::tempdir().expect("project");
     let mark = marker(7);
     let (_mock, command) = svc();
+    let helper = callgate_testkit::outside_group::outside_group_path();
+    let sleep = on_path("sleep");
+    let escape = format!("'{}' '{}' {mark}", helper.display(), sleep.display());
     let path = project.path().join("escapes.sh");
-    executable(
-        &path,
-        &format!(
-            "#!/bin/sh\nperl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"{mark}\"' < /dev/null > /dev/null &\nexec {command}\n"
-        ),
-    );
+    executable(&path, &format!("#!/bin/sh\n{escape}\nexec {command}\n"));
     config(
         project.path(),
         "passthrough",
@@ -564,7 +574,8 @@ async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_st
     let escaped = left_after(&format!("sleep {mark}"), Duration::ZERO);
     assert!(
         !escaped.is_empty(),
-        "the process that leaves the group never ran"
+        "the process outside the group was not running when serve exited: the server \
+         started `{escape}`"
     );
     let status = status
         .expect("serve exits though a process outside the group holds the stderr pipe")
