@@ -9,3 +9,7 @@
   validation error, a script's failure, and the names the journal keeps (a client's name, a
   conversation id, a refused tool, an output handle). The journal now redacts a run's client
   name and conversation id, which it stored as given.
+- A worker's stderr is redacted before an error quotes it and it is logged, and the end of a
+  secret cut off at the front of its last 4 KiB is dropped. A conversation id is recorded
+  cut to 256 characters. An unknown-tool error quotes the model's tool or server name only
+  whole, at most 256 bytes (#147).
