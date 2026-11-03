@@ -154,6 +154,45 @@ pub(crate) fn init_error(
     }
 }
 
+/// Longest server-supplied value a message quotes, in characters (#139).
+const MAX_QUOTED_CHARS: usize = 64;
+
+/// Server-supplied `text` for a message that quotes it: redacted with
+/// `redactor` first (a server can echo its credential there too, #146), then
+/// each control or invisible character escaped as `\u{…}`, then cut at 64
+/// characters with `…`, the start of a secret at the cut dropped, so a value
+/// can neither drive a terminal, flood a message nor show part of a secret.
+pub(crate) fn quoted(text: &str, redactor: Option<&dyn LineRedactor>) -> String {
+    let text = match redactor {
+        Some(redactor) => redactor.redact_line(text),
+        None => text.to_owned(),
+    };
+    let mut out = String::new();
+    let mut chars = 0;
+    for c in text.chars() {
+        let piece = if c.is_control() || callgate_proto::text::is_invisible(c) {
+            format!("\\u{{{:x}}}", u32::from(c))
+        } else {
+            c.to_string()
+        };
+        let width = piece.chars().count();
+        // An escape is never split.
+        if chars + width > MAX_QUOTED_CHARS {
+            let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(&out));
+            let mut end = out.len().saturating_sub(partial);
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
+            out.push('…');
+            return out;
+        }
+        chars += width;
+        out.push_str(&piece);
+    }
+    out
+}
+
 /// `text`, which a server sent, redacted with `redactor`, then cut at
 /// [`MAX_SERVER_MESSAGE_CHARS`] (#133). Redacting first means a secret the
 /// cut would split is whole when it is matched. The start of a secret just
@@ -218,5 +257,34 @@ mod tests {
         let shown = bounded(&message, Some(&One(SECRET)));
         assert!(!shown.contains("tok-CANARY"), "{shown}");
         assert_eq!(shown, format!("{} …", "0".repeat(480)));
+    }
+
+    #[test]
+    fn con_001_a_quoted_value_is_escaped_and_cut_at_64_characters() {
+        assert_eq!(quoted("2025-11-25", None), "2025-11-25");
+        assert_eq!(
+            quoted("2025-11-25\u{1b}]0;owned\u{7}\u{202e}", None),
+            "2025-11-25\\u{1b}]0;owned\\u{7}\\u{202e}"
+        );
+        let long = quoted(&"x".repeat(10_000), None);
+        assert_eq!(long.chars().count(), MAX_QUOTED_CHARS + 1, "{long}");
+        assert!(long.ends_with('…'));
+    }
+
+    /// #139, #146: a server's version string is redacted before it is cut,
+    /// wherever a secret falls.
+    #[test]
+    fn con_001_a_quoted_value_is_redacted_before_it_is_cut() {
+        for n in 30..70 {
+            let version = format!("{} {SECRET}", "2".repeat(n));
+            let shown = quoted(&version, Some(&One(SECRET)));
+            assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+        }
+        // The start of one, at the cut, goes too.
+        let version = format!("{}{}", "2".repeat(50), &SECRET[..20]);
+        assert_eq!(
+            quoted(&version, Some(&One(SECRET))),
+            format!("{}…", "2".repeat(50))
+        );
     }
 }

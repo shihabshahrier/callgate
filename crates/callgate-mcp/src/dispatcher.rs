@@ -22,7 +22,7 @@ use tokio::task::JoinSet;
 use tokio_util::task::TaskTracker;
 
 use crate::connection::SECRET_PREFIX;
-use crate::connection::{Health, Server, Start};
+use crate::connection::{Health, Revision, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
 use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
@@ -41,9 +41,8 @@ const MAX_TOOL_PAGES: usize = 100;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Answer {
-    /// The protocol revision the connection negotiated, such as
-    /// `2026-07-28`.
-    pub revision: Option<String>,
+    /// The protocol revision the connection negotiated (#139).
+    pub revision: Option<Revision>,
     /// The tools it lists.
     pub tools: usize,
     /// How long listing them took.
@@ -334,7 +333,7 @@ impl Dispatcher {
             lease
                 .peer
                 .peer_info()
-                .map(|info| info.protocol_version.to_string())
+                .and_then(|info| Revision::of(&info.protocol_version))
         };
         let began = std::time::Instant::now();
         let tools = self.list_tools(name).await?.len();

@@ -18,7 +18,7 @@ mod progress;
 mod server;
 mod stderr;
 
-pub use connection::{Health, INHERITED_ENV};
+pub use connection::{Health, INHERITED_ENV, Revision};
 pub use dispatcher::{Answer, Dispatcher, inheritable};
 pub use error::DispatchError;
 pub use front::{
