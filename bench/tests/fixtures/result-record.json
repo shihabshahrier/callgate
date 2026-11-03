@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "round": "2026-11-15-p0-baseline",
   "config_hash": "sha256:9f2c4e1a7b3d5f60812c4e6a8b0d2f4163857a9cbedf0123456789abcdef0123",
   "suite": "mcpmark",
@@ -42,6 +42,20 @@
       "wrong_argument": 1,
       "wrong_output_shape": 0
     }
+  },
+  "routing": {
+    "calls": [
+      {"meta_tool": "search_tools", "tool": null},
+      {"meta_tool": "get_tool", "tool": "github.list_releases"},
+      {"meta_tool": "execute_code", "tool": null}
+    ],
+    "route": "execute_code",
+    "first_was_call_tool": false,
+    "run_ids": ["run_01JC5V2Q9W8E7R6T5Y4X3K2M1P"]
+  },
+  "server_calls": {
+    "path": "raw/mcpmark-github-create-release-notes-C2-r0.server-calls.jsonl",
+    "sha256": "0c1d2e3f4a5b6c7d8e9f00112233445566778899aabbccddeeff001122334455"
   },
   "journal": {
     "path": "raw/mcpmark-github-create-release-notes-C2-r0.journal.jsonl",
