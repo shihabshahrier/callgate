@@ -9,6 +9,9 @@ pub(crate) const CONFIG_INVALID: &str = "config_invalid";
 /// Shared: a file or directory callgate needs cannot be read, or one of its
 /// own files cannot be written.
 pub(crate) const IO_ERROR: &str = "io_error";
+/// Shared: Ctrl-C or SIGTERM stopped the command, which cleaned up first
+/// (`doctor`; `serve` exits 0 on them).
+pub(crate) const INTERRUPTED: &str = "interrupted";
 
 /// `init`: no client server to import.
 pub(crate) const NOTHING_TO_IMPORT: &str = "nothing_to_import";
@@ -30,8 +33,6 @@ pub(crate) const NOTHING_TO_UNDO: &str = "nothing_to_undo";
 
 /// `doctor`: a check failed.
 pub(crate) const CHECKS_FAILED: &str = "checks_failed";
-/// `doctor`: Ctrl-C or SIGTERM stopped it.
-pub(crate) const INTERRUPTED: &str = "interrupted";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";

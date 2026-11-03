@@ -4,11 +4,16 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 ## Shared conventions
 
-- **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule).
+- **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr.
-- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Two are shared:
-  - `config_invalid`: the config is not valid; its problems are printed first, as `callgate check` prints them;
-  - `io_error`: a file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written.
+- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Three are shared:
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `config_invalid` | 1 | The config is not valid; its problems are printed first, as `callgate check` prints them |
+| `io_error` | 1 | A file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written |
+| `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped the command before it finished, and it cleaned up first (#138). The document has none of the command's own fields. `doctor` uses it; `serve` does not, because a signal is its normal shutdown |
+
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
 - **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
@@ -97,8 +102,8 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 
   Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the two together), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
-- **Stopping.** At shutdown each stdio server's input is closed. A server that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that. Each one runs in a process group of its own (#138), and the signals go to the whole group, so its children (a wrapper's `npx` or `uvx`) end with it. A terminal's Ctrl-C reaches `serve` only, which then stops the servers this way. On Windows only the server's own process is ended; ending its children (a job object) is left to the Phase 3 platform work. A `serve` that is killed (SIGKILL) cannot stop its servers: each sees its input close.
-- **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
+- **Stopping.** At shutdown each stdio server's input is closed. A server that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that. Each one runs in a process group of its own (#138), and the signals go to the whole group, so its children (a wrapper's `npx` or `uvx`) end with it. A terminal's Ctrl-C reaches `serve` only, which then stops the servers this way. SIGINT and SIGTERM are `serve`'s normal shutdown: it stops the servers, flushes the journal and exits `0` once every server's group has ended. On Windows only the server's own process is ended; ending its children (a job object) is left to the Phase 3 platform work. A `serve` that is killed (SIGKILL) cannot stop its servers: each sees its input close.
+- **Exit status:** `0` when the client closed stdin, or on SIGINT or SIGTERM once the servers have stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
 ## `callgate doctor [--config <FILE>] [--timeout <DURATION>] [--json]`
 
@@ -134,12 +139,11 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 - Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it.
 - When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
 
-**Ctrl-C and SIGTERM** (#138). Every server doctor starts runs in a process group of its own, so a terminal's Ctrl-C reaches doctor only. Doctor then stops its checks, ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the `interrupted` error: on stderr, or as the `--json` document. When doctor finishes or a server's start times out, the server is stopped the same way, so nothing it started (a wrapper's `npx` or `uvx` children) is left running.
+**Ctrl-C and SIGTERM** (#138). Every server doctor starts runs in a process group of its own, so a terminal's Ctrl-C reaches doctor only. Doctor then stops its checks, ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, or as the `--json` document. When doctor finishes or a server's start times out, the server is stopped the same way, so nothing it started (a wrapper's `npx` or `uvx` children) is left running.
 
 | Code | Exit | Meaning |
 |---|---|---|
 | `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
-| `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped doctor before its checks finished; the document has no `checks` |
 
 ## `callgate secrets`
 
