@@ -28,15 +28,16 @@ use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    Implementation, InputRequiredResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, ServerConfig, Tool,
+    Implementation, InputRequiredResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
 };
+use rmcp::service::NotificationContext;
 use rmcp::service::{ClientInitializeError, ClientLifecycleMode, RequestContext, RunningService};
 use rmcp::transport::async_rw::TransportAdapterAsyncCombinedRW;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::transport::{IntoTransport, StreamableHttpClientTransport, Transport};
-use rmcp::{ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
+use rmcp::{ClientHandler, ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +47,86 @@ use crate::recorder::Recorder;
 /// A client connected to a mock server (or to anything else), as returned by
 /// [`MockServer::connect`] and [`connect_http`].
 pub type Client = RunningService<RoleClient, ()>;
+
+/// A client that keeps the notifications it gets, as returned by
+/// [`connect_http_listening`] (EXP-001: what callgate forwards to a client).
+pub type ListeningClient = RunningService<RoleClient, Listener>;
+
+/// A notification a [`Listener`] got.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    /// `notifications/progress`.
+    Progress(ProgressNotificationParam),
+    /// `notifications/message`: its level and data.
+    Log {
+        /// The level, as sent (`info`, `error`, ...).
+        level: String,
+        /// The data.
+        data: Value,
+    },
+}
+
+/// The client handler of a [`ListeningClient`]: it keeps every progress and
+/// log notification, in the order they arrived. Clones share what they
+/// heard.
+#[derive(Clone, Debug, Default)]
+pub struct Listener {
+    heard: Arc<Mutex<Vec<Heard>>>,
+}
+
+impl Listener {
+    /// Everything heard so far, in order.
+    pub fn heard(&self) -> Vec<Heard> {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The progress notifications heard so far, in order.
+    pub fn progress(&self) -> Vec<ProgressNotificationParam> {
+        self.heard()
+            .into_iter()
+            .filter_map(|heard| match heard {
+                Heard::Progress(progress) => Some(progress),
+                Heard::Log { .. } => None,
+            })
+            .collect()
+    }
+
+    fn keep(&self, heard: Heard) {
+        self.heard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(heard);
+    }
+}
+
+impl ClientHandler for Listener {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.keep(Heard::Progress(params));
+    }
+
+    #[allow(deprecated)]
+    async fn on_logging_message(
+        &self,
+        params: rmcp::model::LoggingMessageNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let level = serde_json::to_value(params.level)
+            .ok()
+            .and_then(|level| level.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        self.keep(Heard::Log {
+            level,
+            data: params.data,
+        });
+    }
+}
 
 /// The two MCP protocol generations a mock server speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +194,10 @@ pub enum Response {
     /// while the pipe is full, so a client that never drains stderr gets no
     /// answer. Write errors (a closed pipe) are ignored.
     Stderr(Vec<StderrLine>, Box<Response>),
+    /// Sends these notifications to the client during the call, in order,
+    /// then answers with the inner response: a server that reports progress
+    /// or logs while it works (EXP-001). Send errors are ignored.
+    Notify(Vec<Notice>, Box<Response>),
 }
 
 /// One or more lines a [`Response::Stderr`] writes, each ending in `\n`.
@@ -159,6 +244,67 @@ impl StderrLine {
     }
 }
 
+/// A notification a [`Response::Notify`] sends during the call, before it
+/// answers.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Notice {
+    /// `notifications/progress` under the call's own `progressToken`. None
+    /// is sent when the call carries no token, as the protocol asks.
+    Progress {
+        /// The progress so far.
+        progress: f64,
+        /// The total, if known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<f64>,
+        /// The message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Text that `message` continues with: the value of this
+        /// environment variable of the server's process (its credential,
+        /// for redaction tests), or `<name> is not set`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_env: Option<String>,
+        /// Text after the variable's value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_suffix: Option<String>,
+    },
+    /// `notifications/message`, a log message.
+    Log {
+        /// The level: `debug`, `info`, `warning`, `error` and the others the
+        /// protocol names.
+        level: String,
+        /// The text.
+        data: String,
+    },
+    /// A pause of this many milliseconds before the next notice.
+    Wait(u64),
+}
+
+impl Notice {
+    /// The progress message, with the environment variable's value in it.
+    fn message(
+        message: Option<&String>,
+        name: Option<&String>,
+        suffix: Option<&String>,
+    ) -> Option<String> {
+        if message.is_none() && name.is_none() && suffix.is_none() {
+            return None;
+        }
+        let mut text = message.cloned().unwrap_or_default();
+        if let Some(name) = name {
+            match std::env::var(name) {
+                Ok(value) => text.push_str(&value),
+                Err(_) => text.push_str(&format!("{name} is not set")),
+            }
+        }
+        if let Some(suffix) = suffix {
+            text.push_str(suffix);
+        }
+        Some(text)
+    }
+}
+
 impl Response {
     /// A successful result with one text block.
     pub fn text(text: impl Into<String>) -> Self {
@@ -202,6 +348,11 @@ impl Response {
     /// A text result of exactly `bytes` bytes.
     pub fn huge(bytes: usize) -> Self {
         Self::Huge(bytes)
+    }
+
+    /// `notices` during the call, in order, then `response`.
+    pub fn notify(notices: impl IntoIterator<Item = Notice>, response: Response) -> Self {
+        Self::Notify(notices.into_iter().collect(), Box::new(response))
     }
 
     /// `lines` on the process's stderr, then `response`.
@@ -721,6 +872,43 @@ impl Drop for HttpServer {
     }
 }
 
+/// Calls tool `params` on `client`, and returns the `progressToken` its
+/// rmcp sent with the call, with the result. rmcp gives every request a
+/// token of its own from a counter, replacing any the caller set, so a
+/// server's progress for this call comes back under the returned token.
+pub async fn call_tool_tracked<H: ClientHandler>(
+    client: &RunningService<RoleClient, H>,
+    params: CallToolRequestParams,
+) -> Result<(rmcp::model::ProgressToken, CallToolResult), rmcp::ServiceError> {
+    let handle = client
+        .peer()
+        .send_request_with_option(
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(params)),
+            rmcp::service::PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let token = handle.progress_token.clone();
+    match handle.await_response().await? {
+        rmcp::model::ServerResult::CallToolResult(result) => Ok((token, result)),
+        _ => Err(rmcp::ServiceError::UnexpectedResponse),
+    }
+}
+
+/// [`connect_http`], with a [`Listener`] that keeps the notifications the
+/// client gets.
+pub async fn connect_http_listening(
+    url: &str,
+    revision: Revision,
+) -> Result<(ListeningClient, Listener), Box<ClientInitializeError>> {
+    let listener = Listener::default();
+    let transport = StreamableHttpClientTransport::from_uri(url.to_owned());
+    let client =
+        rmcp::serve_client_with_lifecycle(listener.clone(), transport, revision.lifecycle())
+            .await
+            .map_err(Box::new)?;
+    Ok((client, listener))
+}
+
 /// An rmcp client for the Streamable HTTP endpoint at `url`, with `revision`'s lifecycle.
 pub async fn connect_http(
     url: &str,
@@ -821,6 +1009,51 @@ impl ServerHandler for MockServer {
                     }
                     let _ = std::io::Write::flush(&mut err);
                     drop(err);
+                    response = *inner;
+                }
+                Response::Notify(notices, inner) => {
+                    let token = context.meta.get_progress_token();
+                    for notice in notices {
+                        match notice {
+                            Notice::Progress {
+                                progress,
+                                total,
+                                message,
+                                message_env,
+                                message_suffix,
+                            } => {
+                                let Some(token) = token.clone() else {
+                                    continue;
+                                };
+                                let mut params = ProgressNotificationParam::new(token, progress);
+                                params.total = total;
+                                params.message = Notice::message(
+                                    message.as_ref(),
+                                    message_env.as_ref(),
+                                    message_suffix.as_ref(),
+                                );
+                                let _ = context.peer.notify_progress(params).await;
+                            }
+                            Notice::Log { level, data } => {
+                                #[allow(deprecated)]
+                                if let Ok(level) = serde_json::from_value(Value::String(level)) {
+                                    let params = rmcp::model::LoggingMessageNotificationParam::new(
+                                        level,
+                                        Value::String(data),
+                                    );
+                                    let _ = context.peer.notify_logging_message(params).await;
+                                }
+                            }
+                            Notice::Wait(ms) => {
+                                tokio::select! {
+                                    () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                                    () = context.ct.cancelled() => {
+                                        return Err(ErrorData::internal_error("cancelled", None));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     response = *inner;
                 }
                 Response::Sequence(_) => return Err(misconfigured("nested")),

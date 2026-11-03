@@ -22,7 +22,7 @@ use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
     RunRecord,
 };
-use callgate_mcp::{CallContext, DispatchError, Dispatcher, error_result};
+use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
@@ -394,8 +394,9 @@ impl Calls {
     }
 
     /// One call to `server`'s `tool`, as a run of its own. `name` is how the
-    /// model named it, for messages; `answer` turns the tool's result into
-    /// what the model gets.
+    /// model named it, for messages; the server's progress for it goes to
+    /// `progress`, if any; `answer` turns the tool's result into what the
+    /// model gets.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run(
         &self,
@@ -405,6 +406,7 @@ impl Calls {
         tool: &Tool,
         arguments: Value,
         from: &CallContext,
+        progress: Option<&dyn ProgressSink>,
         answer: impl FnOnce(CallToolResult) -> CallToolResult,
     ) -> CallToolResult {
         let run_id = self.start(mode, from).await;
@@ -415,6 +417,7 @@ impl Calls {
             server,
             tool,
             caller: Caller::Direct,
+            progress,
         };
         let (shown, end) = match self.call(call, arguments).await {
             CallEnd::Answered(result) => (answer(result), RunEnd::Done),
@@ -439,6 +442,7 @@ impl Calls {
             server,
             tool,
             caller,
+            progress,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -507,7 +511,7 @@ impl Calls {
         }
 
         let started = Instant::now();
-        let outcome = self.dispatcher.call(permit, call).await;
+        let outcome = self.dispatcher.call_reporting(permit, call, progress).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (status, recorded, end) = match outcome {
             Ok(result) => {
@@ -597,7 +601,7 @@ fn log_call(
 }
 
 /// A call to make: which run it belongs to and where, and to what.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Dispatch<'a> {
     pub(crate) run_id: &'a str,
     /// Its number in the run, from 1.
@@ -607,6 +611,10 @@ pub(crate) struct Dispatch<'a> {
     pub(crate) server: &'a str,
     pub(crate) tool: &'a Tool,
     pub(crate) caller: Caller,
+    /// Where the server's progress for the call goes: the client's, for a
+    /// passthrough call that asked for it; `None` otherwise (decision on
+    /// #19).
+    pub(crate) progress: Option<&'a dyn ProgressSink>,
 }
 
 /// How one call ended.

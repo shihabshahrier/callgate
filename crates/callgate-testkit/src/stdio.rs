@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::capture::CallHook;
-use crate::mock::{MockServer, Response, StderrLine};
+use crate::mock::{MockServer, Notice, Response, StderrLine};
 use crate::recorder::Request;
 
 /// What a child-process mock server does. Unknown fields are errors.
@@ -147,6 +147,14 @@ pub enum ResponseSpec {
         /// The response after it.
         then: Box<ResponseSpec>,
     },
+    /// `notices` to the client during the call, then `then`
+    /// ([`Response::Notify`]).
+    Notify {
+        /// What to send.
+        notices: Vec<Notice>,
+        /// The response after it.
+        then: Box<ResponseSpec>,
+    },
 }
 
 impl ResponseSpec {
@@ -172,6 +180,9 @@ impl ResponseSpec {
             ResponseSpec::Huge(bytes) => Response::huge(*bytes),
             ResponseSpec::Stderr { lines, then } => {
                 Response::stderr(lines.iter().cloned(), then.to_response())
+            }
+            ResponseSpec::Notify { notices, then } => {
+                Response::notify(notices.iter().cloned(), then.to_response())
             }
         }
     }

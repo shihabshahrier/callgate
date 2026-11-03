@@ -8,6 +8,7 @@ use std::process::ExitCode;
 mod bench;
 mod changelog;
 mod ci;
+mod conformance;
 mod package;
 mod reconcile;
 mod worker;
@@ -37,6 +38,9 @@ commands:
                                          in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
+  mcp-conformance                        run the official MCP conformance suite against
+                                         callgate serve (passthrough, in front of the
+                                         everything server) on both protocol revisions
   reconcile --journal <db> --calls <jsonl> [--server <name>]
                                          pair a gate run's downstream calls (BikroyBuddy's
                                          export-calls) with callgate's allow decisions (I1)
@@ -65,6 +69,7 @@ fn main() -> ExitCode {
             changelog::release(&workspace_root(), Some(date))
         }
         ["disk"] => disk(&workspace_root()),
+        ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["package", "--check"] => package::check(&workspace_root()),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
