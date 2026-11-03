@@ -26,6 +26,7 @@ past ``budget_usd``, the run stops there and records the attempt it cut short.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
@@ -33,6 +34,7 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -91,6 +93,26 @@ class Budget:
                 f"stopped at the budget: the next request could cost up to ${worst:.6f}, and"
                 f" ${self.spent:.6f} of the round's budget of ${self.limit:.6f} is spent"
             )
+
+
+@dataclass
+class RequestMeter:
+    """One request's budget across its tries (#143): each try is checked
+    before it is sent, and one that timed out is counted at its bound,
+    since the provider may bill it."""
+
+    budget: Budget
+    usage: Usage
+    worst: float
+    timeouts: int = 0
+
+    def before_try(self) -> None:
+        self.budget.check(self.worst)
+
+    def timed_out(self) -> None:
+        self.timeouts += 1
+        self.budget.spent += self.worst
+        self.usage.cost_usd += self.worst
 
 
 @dataclass
@@ -252,17 +274,27 @@ class Runner:
         ]
         mismatches = 0
         written = 0
-        # The run's own timeouts bound each request; the client has none.
-        async with httpx2.AsyncClient(timeout=None, trust_env=True) as http:
+        # The run's own timeouts bound each request; the clients have none.
+        # A provider on this machine is never reached through a proxy, which
+        # would carry its key across the network in clear (#143).
+        async with (
+            httpx2.AsyncClient(timeout=None, trust_env=True) as remote,
+            httpx2.AsyncClient(timeout=None, trust_env=False) as local,
+        ):
             clients = {
-                model: CLIENTS[model.provider](model, self.keys[model], self.config.run, http)
+                model: CLIENTS[model.provider](
+                    model,
+                    self.keys[model],
+                    self.config.run,
+                    local if _loopback_url(model.base_url) else remote,
+                )
                 for model in self.config.models
             }
             for number, (condition, model, repetition, task) in enumerate(plan, start=1):
                 record, attempt, mismatch = await self.attempt(
                     clients[model], condition, repetition, task
                 )
-                append_result(out, record)
+                append_result(out, scrub(record, self.secrets()))
                 written += 1
                 mismatches += mismatch
                 passed = "passed" if record["success"]["passed"] else "failed"
@@ -307,18 +339,19 @@ class Runner:
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         latency_ms = round((time.monotonic() - began) * 1000)
+        parts = (client.model, condition, repetition, task)
+        try:
+            record = self.record(*parts, attempt, received, documents, started_at, latency_ms)
+        except (ValueError, TypeError, OSError) as err:
+            # The attempt is recorded, and its spend with it, whatever it
+            # held (#143): its raw files then say only why.
+            attempt.harness_error = f"the attempt's files could not be written: {_short(err)}"
+            attempt.transcript = [{"kind": "end", "harness_error": attempt.harness_error}]
+            record = self.record(
+                *parts, attempt, [], [], started_at, latency_ms, suffix=".unwritten"
+            )
         return (
-            self.record(
-                client.model,
-                condition,
-                repetition,
-                task,
-                attempt,
-                received,
-                documents,
-                started_at,
-                latency_ms,
-            ),
+            record,
             attempt,
             mismatch,
         )
@@ -395,8 +428,19 @@ class Runner:
             worst = (
                 bound * price.input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
             ) / 1_000_000
-            self.budget.check(worst)
-            sent = await client.send(raw)
+            meter = RequestMeter(self.budget, attempt.usage, worst)
+            try:
+                sent = await client.send(raw, meter)
+            finally:
+                if meter.timeouts:
+                    attempt.transcript.append(
+                        {
+                            "kind": "timed_out",
+                            "turn": attempt.usage.round_trips + 1,
+                            "tries": meter.timeouts,
+                            "counted_usd": meter.timeouts * worst,
+                        }
+                    )
             answer = sent.answer
             cost = (
                 answer.input_tokens * price.input_usd_per_mtok
@@ -418,7 +462,17 @@ class Runner:
                 }
             )
             messages.append(answer.message)
-            if answer.refused or not answer.tool_calls:
+            if answer.refused:
+                return
+            if answer.cut_off:
+                # Not the model's choice of route: the attempt is left out of
+                # the shares, and counted apart (#143).
+                attempt.harness_error = (
+                    f"cut off: the response reached max_tokens ({settings.max_tokens})"
+                    " before it finished"
+                )
+                return
+            if not answer.tool_calls:
                 return
             answered = [await self.call(attempt, session, call) for call in answer.tool_calls]
             messages.extend(client.results(answered))
@@ -532,6 +586,14 @@ class Runner:
         except ValueError:
             return None, f"callgate {args[0]} {args[1]} printed no JSON document"
 
+    def secrets(self) -> list[str]:
+        """Every key the run holds: what no file it writes may contain."""
+        return [key.reveal() for key in self.keys.values()]
+
+    def raw(self, name: str, entries: list[Any]) -> dict[str, str]:
+        """``entries`` written as raw file ``name``, every key removed."""
+        return write_raw(self.results, name, scrub(entries, self.secrets()))
+
     def record(
         self,
         model: Model,
@@ -543,8 +605,10 @@ class Runner:
         documents: list[dict[str, Any]],
         started_at: str,
         latency_ms: int,
+        suffix: str = "",
     ) -> dict[str, Any]:
         name = _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
+        name += suffix
         passed = dogfood.check(task, received)
         denials = sum(
             1
@@ -605,9 +669,9 @@ class Runner:
                 and attempt.calls[0]["meta_tool"] == "call_tool",
                 "run_ids": [document["run"]["id"] for document in documents],
             },
-            "server_calls": write_raw(self.results, f"{name}.server-calls", received),
-            "journal": write_raw(self.results, f"{name}.journal", documents),
-            "transcript": write_raw(self.results, name, attempt.transcript),
+            "server_calls": self.raw(f"{name}.server-calls", received),
+            "journal": self.raw(f"{name}.journal", documents),
+            "transcript": self.raw(name, attempt.transcript),
         }
 
 
@@ -653,6 +717,32 @@ async def _list_tools(session: Any) -> list[dict[str, Any]]:
         cursor = listed.next_cursor
         if not cursor:
             return tools
+
+
+def scrub(value: Any, secrets: list[str]) -> Any:
+    """``value`` (JSON) with every one of ``secrets`` replaced by ``[key]``, in
+    strings and keys alike: a provider or a proxy may echo a key (#143)."""
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "[key]")
+        return value
+    if isinstance(value, list):
+        return [scrub(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {scrub(key, secrets): scrub(item, secrets) for key, item in value.items()}
+    return value
+
+
+def _loopback_url(url: str | None) -> bool:
+    """Whether ``url`` is on this machine (``localhost`` or a loopback address)."""
+    host = urllib.parse.urlsplit(url or "").hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _unwrap(error: BaseException) -> BaseException:

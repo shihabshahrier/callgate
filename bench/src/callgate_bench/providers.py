@@ -19,7 +19,7 @@ import email.utils
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 import httpx2
 
@@ -34,6 +34,26 @@ MAX_BACKOFF_S = 60.0
 
 class ProviderError(RuntimeError):
     """A request the provider did not answer usably, after any retries."""
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def strict_json(text: str | bytes) -> Any:
+    """``text`` parsed as JSON, refusing the `NaN` and `Infinity` Python
+    accepts: what a provider or a model sends is untrusted (#143)."""
+    return json.loads(text, parse_constant=_no_constant)
+
+
+class Meter(Protocol):
+    """The budget of one request, across its tries (#143)."""
+
+    def before_try(self) -> None:
+        """Raises if this try could take the round past its budget."""
+
+    def timed_out(self) -> None:
+        """A try timed out: the provider may bill it, so it is counted."""
 
 
 @dataclass(frozen=True)
@@ -56,6 +76,9 @@ class Answer:
     text: str
     tool_calls: list[ToolCall]
     refused: bool
+    # The response stopped at `max_tokens` (Anthropic `max_tokens`, OpenAI
+    # `finish_reason: length`): the model was cut off (#143).
+    cut_off: bool
     input_tokens: int
     output_tokens: int
     # The assistant message to add to the conversation.
@@ -110,19 +133,23 @@ class Client:
 
     # --- sending -----------------------------------------------------------------------
 
-    async def send(self, raw: bytes) -> Sent:
-        """POST ``raw`` (the request body), retrying as the module says."""
+    async def send(self, raw: bytes, meter: Meter) -> Sent:
+        """POST ``raw`` (the request body), retrying as the module says.
+        ``meter`` is asked before every try, and told of each that timed
+        out."""
         waits: list[float] = []
         failures: list[str] = []
         for attempt in range(self.settings.max_retries + 1):
             if attempt:
                 await asyncio.sleep(waits[-1])
+            meter.before_try()
             try:
                 response = await asyncio.wait_for(
                     self._http.post(self.url(), content=raw, headers=self.headers()),
                     timeout=self.settings.request_timeout_s,
                 )
             except TimeoutError:
+                meter.timed_out()
                 failures.append(
                     f"timed out after {self.settings.request_timeout_s:g} s (request_timeout_s)"
                 )
@@ -135,7 +162,7 @@ class Client:
             status = response.status_code
             if status == 200:
                 try:
-                    body = response.json()
+                    body = strict_json(response.content)
                 except ValueError:
                     raise ProviderError(
                         f"{self.provider} answered 200 with a body that is not JSON"
@@ -161,7 +188,7 @@ class Client:
     def _error_text(self, response: httpx2.Response) -> str:
         """`` (<type>: <message>)`` from an error body, cut short, without the key."""
         try:
-            body = response.json()
+            body = strict_json(response.content)
         except ValueError:
             return ""
         error = body.get("error") if isinstance(body, dict) else None
@@ -265,6 +292,7 @@ class Anthropic(Client):
             text="\n".join(texts),
             tool_calls=calls,
             refused=body.get("stop_reason") == "refusal",
+            cut_off=body.get("stop_reason") == "max_tokens",
             input_tokens=input_tokens,
             output_tokens=_count(usage.get("output_tokens")),
             message={"role": "assistant", "content": content},
@@ -338,7 +366,7 @@ class OpenAICompatible(Client):
             arguments: dict[str, Any] | None = None
             problem = None
             try:
-                parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+                parsed = strict_json(raw) if isinstance(raw, str) and raw.strip() else {}
             except ValueError as err:
                 problem = f"its arguments are not JSON: {err}"
             else:
@@ -365,6 +393,7 @@ class OpenAICompatible(Client):
             text=content if isinstance(content, str) else "",
             tool_calls=calls,
             refused=isinstance(refusal, str) and bool(refusal.strip()),
+            cut_off=choices[0].get("finish_reason") == "length",
             input_tokens=_count(usage.get("prompt_tokens")),
             output_tokens=_count(usage.get("completion_tokens")),
             message=added,
