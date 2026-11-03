@@ -22,8 +22,8 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings, callgate,
-    check_fixture, fixture_dir, names_position,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings,
+    assert_valid_with_warnings_saying, callgate, check_fixture, fixture_dir, names_position,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -45,7 +45,13 @@ fn config_of_size(size: usize) -> String {
 #[test]
 fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
-    assert_valid(&check_fixture("valid", "full.toml"), "full.toml");
+    // Its preset has no effect before Phase 2, which `check` warns about
+    // (#149).
+    assert_valid_with_warnings_saying(
+        &check_fixture("valid", "full.toml"),
+        "full.toml",
+        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
+    );
 }
 
 #[test]
@@ -58,14 +64,15 @@ fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
     // servers. Its label and taint conditions load, with a fail-closed
     // warning each (#31): `read-anything`, `no-public-after-untrusted`,
-    // `never-delete-prod`.
-    assert_valid_with_warnings(
+    // `never-delete-prod`. Its preset warns that it has no effect yet (#149).
+    assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
-            ("policy.toml", 17),
-            ("policy.toml", 28),
-            ("policy.toml", 35),
+            ("policy.toml", 12, "`no-trifecta` has no effect yet"),
+            ("policy.toml", 17, "fail-closed"),
+            ("policy.toml", 28, "fail-closed"),
+            ("policy.toml", 35, "fail-closed"),
         ],
     );
 }
