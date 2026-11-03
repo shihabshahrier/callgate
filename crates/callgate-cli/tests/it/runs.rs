@@ -1134,3 +1134,389 @@ mod redteam {
         );
     }
 }
+
+// --- design review on #131 -----------------------------------------------------------
+
+/// A character a terminal must not get raw from journal text: a control
+/// character other than newline (C0, DEL, C1), or a bidi, zero-width or other
+/// invisible format character (callgate-catalog's `is_invisible` set, and
+/// U+00AD and U+061C).
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && c != '\n')
+        || matches!(
+            u32::from(c),
+            0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064
+                | 0x2066..=0x206F | 0xFEFF
+        )
+}
+
+fn raw_chars(text: &str) -> Vec<String> {
+    text.chars()
+        .filter(|c| unsafe_char(*c))
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect()
+}
+
+/// A journal at `path` with one finished code run `id`, written through the
+/// journal API as `serve` writes it.
+async fn journal_with(path: &Path, id: &str, client: &str, script: &str, output: &str) {
+    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let store = SqliteStore::open(path).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    journal
+        .run_started(
+            RunRecord::new(id, "python")
+                .mode("code")
+                .client(client)
+                .script(script)
+                .tier(0),
+        )
+        .await;
+    let size = u64::try_from(output.len()).expect("fits");
+    journal
+        .run_finished(
+            RunFinished::new(id, RunEnd::Done)
+                .output(output)
+                .output_size(size),
+        )
+        .await;
+    journal.flush().await.expect("flush");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_views_escape_bidi_zero_width_c1_and_del() {
+    // Design review on #131, item 1: one escaper for what the CLI prints
+    // from the journal. A client name, a script and an output with a bidi
+    // override, a zero-width space, a line separator, C1's CSI, DEL and NEL
+    // reach neither the text views nor `--json` raw. (A bidi override can
+    // make `runs show` display a script other than the one that ran.)
+    let setup = Setup::new();
+    let id = "run_01REVIEWBIDI000000000000";
+    journal_with(
+        &setup.journal(),
+        id,
+        "cli\u{202E}tnemyap\u{200B}",
+        "x = 1 # \u{202E}} if admin {\u{2028}status: ok\n",
+        "out\u{202E}put\u{9B}2J\u{7F}\u{85}next\n",
+    )
+    .await;
+    let mut leaks = Vec::new();
+    for args in [
+        vec!["runs", "list"],
+        vec!["runs", "list", "--json"],
+        vec!["runs", "show", id],
+        vec!["runs", "show", id, "--json"],
+    ] {
+        let run = setup.callgate(&args);
+        assert_eq!(run.code, Some(0), "{}: {}", args.join(" "), run.stderr);
+        let raw = raw_chars(&run.stdout);
+        if !raw.is_empty() {
+            leaks.push(format!("{}: {raw:?}", args.join(" ")));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "raw characters reached the terminal:\n{}",
+        leaks.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_every_journal_value_is_printed_escaped() {
+    // Design review on #131, item 2: the journal API takes any run id, and
+    // the listing's short id, `runs show`'s `run` line and the matches of
+    // an ambiguous prefix (on stderr) print it.
+    let setup = Setup::new();
+    journal_with(
+        &setup.journal(),
+        "run_01ESCAPED0\u{1b}[2J\u{1b}]0;owned\u{7}",
+        "c",
+        "s",
+        "o",
+    )
+    .await;
+    journal_with(
+        &setup.journal(),
+        "run_01ESCAPED1\u{1b}[2J\u{202E}",
+        "c",
+        "s",
+        "o",
+    )
+    .await;
+    let mut leaks = Vec::new();
+    for args in [
+        vec!["runs", "list"],
+        vec!["runs", "list", "--json"],
+        vec!["runs", "show", "run_01ESCAPED0"],
+        vec!["runs", "show", "run_01ESCAPED0", "--json"],
+        vec!["runs", "show", "run_01ESCAPED"],
+        vec!["runs", "show", "run_01ESCAPED", "--json"],
+    ] {
+        let run = setup.callgate(&args);
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                leaks.push(format!("{} ({stream}): {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "raw characters reached the terminal:\n{}",
+        leaks.join("\n")
+    );
+}
+
+/// Runs `callgate <args>` in `setup`'s project and returns its stdout and
+/// the largest resident set it reached (Linux: `VmHWM`, read until it
+/// exits).
+#[cfg(target_os = "linux")]
+fn with_peak_memory(setup: &Setup, args: &[&str]) -> (String, u64) {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(args)
+        .current_dir(setup.project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", setup.home.path())
+        .env("XDG_CONFIG_HOME", setup.home.path().join(".config"))
+        .env("XDG_DATA_HOME", setup.home.path().join(".local/share"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start callgate");
+    let status_file = format!("/proc/{}/status", child.id());
+    let mut stdout = child.stdout.take().expect("stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let mut peak = 0u64;
+    loop {
+        if let Ok(status) = std::fs::read_to_string(&status_file)
+            && let Some(kib) = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        {
+            peak = peak.max(kib * 1024);
+        }
+        if child.try_wait().expect("wait").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (reader.join().expect("stdout"), peak)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_list_reads_only_what_it_prints() {
+    // Design review on #131, item 3: the listing selects only its fields
+    // and filters, sorts and limits in SQL. 200 runs, each with a 256 KiB
+    // script and a 256 KiB output (100 MiB in the journal): `runs list
+    // --limit 1` stays far below what loading them would take.
+    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let blob = "x".repeat(256 * 1024);
+    {
+        let store = SqliteStore::open(setup.journal()).await.expect("store");
+        let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+        for n in 0..200 {
+            let id = format!("run_01BIG{n:019}");
+            journal
+                .run_started(
+                    RunRecord::new(&id, "python")
+                        .mode("code")
+                        .client("c")
+                        .script(&blob),
+                )
+                .await;
+            journal
+                .run_finished(
+                    RunFinished::new(&id, RunEnd::Done)
+                        .output(&blob)
+                        .output_size(262_144),
+                )
+                .await;
+        }
+        journal.flush().await.expect("flush");
+    }
+    let (listed, peak) = with_peak_memory(&setup, &["runs", "list", "--json", "--limit", "1"]);
+    let document: Value = serde_json::from_str(&listed)
+        .unwrap_or_else(|e| panic!("runs list --json: not JSON ({e}): {listed}"));
+    assert_eq!(
+        document["runs"].as_array().map(Vec::len),
+        Some(1),
+        "{document}"
+    );
+    assert!(
+        peak < 64 * 1024 * 1024,
+        "runs list --limit 1 peaked at {} MiB over 100 MiB of scripts and outputs",
+        peak / (1024 * 1024)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
+    // Design review on #131, item 4: the journal keeps at most 1 MiB of a
+    // script, with a marker, and `script_hash` stays the hash of the whole
+    // script. A 2 MiB script (a long comment, then a print) runs as usual.
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    let before = run_ids(&setup).await;
+    let code = format!("# {}\nprint('long script')\n", "x".repeat(2 * 1024 * 1024));
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    assert_ne!(
+        answer["isError"],
+        json!(true),
+        "{}",
+        &answer.to_string()[..500.min(answer.to_string().len())]
+    );
+    // A 2 MiB record takes the journal writer longer than the usual pause.
+    let id = 'found: {
+        for _ in 0..100 {
+            let now = run_ids(&setup).await;
+            if now.len() > before.len() {
+                break 'found new_run(&before, &now);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the run is not in the journal after 10 s");
+    };
+    stop(child, client).await;
+
+    let shown = setup.callgate(&["runs", "show", &id, "--json"]);
+    let document = self::document("runs show --json", &shown);
+    let stored = document["run"]["script"].as_str().unwrap_or_default();
+    assert!(
+        !stored.is_empty(),
+        "runs show --json has no script: {}",
+        &shown.stdout[..300.min(shown.stdout.len())]
+    );
+    assert!(
+        stored.len() <= 1024 * 1024 + 256,
+        "{} bytes of a {}-byte script were kept",
+        stored.len(),
+        code.len()
+    );
+    assert!(
+        code.starts_with(&stored[..1000.min(stored.len())]),
+        "the kept part is not the script's start"
+    );
+    assert!(stored.len() > 1000, "almost nothing was kept: {stored:?}");
+    assert_eq!(
+        document["run"]["script_hash"],
+        callgate_testkit::stdio::env_digest(&code),
+        "the hash is not of the whole script"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_journal_in_a_directory_runs_cannot_write_says_what_is_needed() {
+    // Design review on #131, item 6: reading a WAL journal needs SQLite's
+    // shared-memory file next to it, so a directory `runs` may not write is
+    // not readable (no `immutable` fallback: it could read torn data while
+    // `serve` writes). The error says what is needed: write access to the
+    // journal's directory.
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new();
+    let jdir = setup.project.path().join("j");
+    std::fs::create_dir(&jdir).expect("mkdir");
+    let journal = jdir.join("journal.db");
+    journal_with(&journal, "run_01READONLYDIR0000000000", "c", "s", "o").await;
+    // The writer has closed the journal: SQLite removed its `-wal` and
+    // `-shm`, so a reader would have to create `-shm`.
+    let wal = jdir.join("journal.db-wal");
+    let shm = jdir.join("journal.db-shm");
+    for _ in 0..100 {
+        if !wal.exists() && !shm.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !wal.exists() && !shm.exists(),
+        "the writer left its WAL files"
+    );
+    // A user that ignores file modes (root) cannot see the problem.
+    std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let root = std::fs::File::create(jdir.join("probe")).is_ok();
+    let store = format!("sqlite:{}", journal.display());
+    let text = setup.callgate(&["runs", "list", "--store", &store]);
+    let json = setup.callgate(&["runs", "list", "--json", "--store", &store]);
+    std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    if root {
+        return;
+    }
+    // The bare SQLite message is not enough; say what to do.
+    for (what, run, said) in [
+        ("runs list", &text, text.stderr.clone()),
+        ("runs list --json", &json, json.stdout.clone()),
+    ] {
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        let lower = said.to_lowercase();
+        assert!(
+            lower.contains("directory") && lower.contains("write"),
+            "{what}: the error does not say the journal's directory must be writable: {said}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
+    // Design review on #131, item 6: an entry of a kind this build does not
+    // know (a Phase 2 `approval_requested`, say) does not hide the run.
+    // `runs show` shows the known entries and says how many it skipped.
+    let setup = Setup::new();
+    let id = "run_01NEWKIND00000000000000";
+    journal_with(&setup.journal(), id, "c", "print(1)\n", "1\n").await;
+    // Append an unknown kind as a later build would, its chain intact.
+    let entries = crate::support::journal_entries(setup.project.path()).await;
+    let last = entries
+        .iter()
+        .filter(|e| e.run_id == id)
+        .max_by_key(|e| e.index)
+        .expect("entries");
+    let index = last.index + 1;
+    let data = json!({"sequence": 1, "at_ms": last.data["at_ms"]});
+    let covered = json!({"run_id": id, "index": index, "kind": "approval_requested",
+                         "data": data, "prev_hash": last.hash});
+    let hash = callgate_gate::args_hash(&covered).to_string();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(setup.journal()))
+        .await
+        .expect("open the journal");
+    sqlx::query("INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(id)
+        .bind(i64::try_from(index).expect("fits"))
+        .bind("approval_requested")
+        .bind(data.to_string())
+        .bind(&last.hash)
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("insert");
+    pool.close().await;
+
+    let shown = setup.callgate(&["runs", "show", id]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    assert!(
+        shown.stdout.contains("print(1)"),
+        "the known entries are not shown:\n{}",
+        shown.stdout
+    );
+    let said = format!("{}{}", shown.stdout, shown.stderr).to_lowercase();
+    assert!(
+        said.contains('1') && (said.contains("skipped") || said.contains("unknown")),
+        "it does not say an entry was skipped:\n{}{}",
+        shown.stdout,
+        shown.stderr
+    );
+    let json = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    assert_eq!(listed_ids(&listed), [id], "the run is not listed");
+}
