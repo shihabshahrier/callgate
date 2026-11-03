@@ -699,6 +699,49 @@ mod tests {
         assert!(!still);
     }
 
+    /// #157 (stress): a dropped group that ignores SIGTERM gets SIGKILL from
+    /// Drop's thread when its grace runs out, which unregisters it, while
+    /// `stop_owned` (started after the drop) still waits in `settle`. The
+    /// owner waits for the group to go all the same, as for a group it
+    /// killed itself; it does not return while the group is there.
+    #[tokio::test]
+    async fn con_003_stop_owned_waits_for_a_group_drops_thread_killed() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_051;
+        fake_set(a, true, Some(true));
+        let mine = owner();
+        drop(group(a, mine));
+        // `stop_owned`'s grace runs out half a second after Drop's thread's,
+        // so Drop's thread sends the SIGKILL.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let stopping = tokio::spawn(stop_owned(mine));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while fake_sent(a).len() < 2 {
+            assert!(Instant::now() < deadline, "stop_owned sent no SIGTERM");
+            tokio::time::sleep(POLL).await;
+        }
+        assert_eq!(
+            fake_sent(a),
+            ["TERM", "TERM"],
+            "stop_owned did not start within Drop's grace"
+        );
+        while !fake_sent(a).contains(&"KILL") {
+            assert!(Instant::now() < deadline, "no SIGKILL within 30 s");
+            tokio::time::sleep(POLL).await;
+        }
+        // The group's processes have not exited: its owner is still waiting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waited = !stopping.is_finished();
+        fake_set(a, false, None);
+        stopping.await.expect("stop_owned");
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        assert!(
+            waited,
+            "stop_owned returned while the dropped group was still there: {sent:?}"
+        );
+    }
+
     /// A stop does not wait out the grace for a group that is not ours:
     /// once `ours()` drops it, `settle` stops watching it (#140
     /// re-verification, non-blocking).
