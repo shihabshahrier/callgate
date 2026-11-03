@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+unknown_tool: There is no tool `svc.nope`. Server `svc` does not list a tool `nope`. Find the tool with `search_tools`, then call it by its `server.tool` name.
+
+{
+  "code": "unknown_tool",
+  "message": "There is no tool `svc.nope`.",
+  "next": "Find the tool with `search_tools`, then call it by its `server.tool` name.",
+  "reason": "Server `svc` does not list a tool `nope`."
+}

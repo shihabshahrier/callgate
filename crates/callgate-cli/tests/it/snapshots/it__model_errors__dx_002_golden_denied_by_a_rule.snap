@@ -1,0 +1,15 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+denied: `svc.drop_table` is not allowed by rule `no-drops`. Dropping tables needs a person. Do not retry this call; ask the user.
+
+{
+  "code": "denied",
+  "details": {
+    "rule": "no-drops"
+  },
+  "message": "`svc.drop_table` is not allowed by rule `no-drops`.",
+  "next": "Do not retry this call; ask the user.",
+  "reason": "Dropping tables needs a person."
+}

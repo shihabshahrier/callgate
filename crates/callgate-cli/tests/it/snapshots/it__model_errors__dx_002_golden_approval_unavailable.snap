@@ -1,0 +1,15 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+approval_unavailable: `svc.refund` needs a person's approval (rule `refunds-need-a-person`). Refunds need a person. Do not retry this call; ask the user to make it, or to change the policy.
+
+{
+  "code": "approval_unavailable",
+  "details": {
+    "rule": "refunds-need-a-person"
+  },
+  "message": "`svc.refund` needs a person's approval (rule `refunds-need-a-person`).",
+  "next": "Do not retry this call; ask the user to make it, or to change the policy.",
+  "reason": "Refunds need a person."
+}

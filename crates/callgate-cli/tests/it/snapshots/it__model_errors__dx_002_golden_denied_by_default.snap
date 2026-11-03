@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+denied: `svc.unlisted` is not allowed. No rule in the policy allows this tool, and callgate denies what no rule allows. Do not retry this call; ask the user.
+
+{
+  "code": "denied",
+  "message": "`svc.unlisted` is not allowed.",
+  "next": "Do not retry this call; ask the user.",
+  "reason": "No rule in the policy allows this tool, and callgate denies what no rule allows."
+}

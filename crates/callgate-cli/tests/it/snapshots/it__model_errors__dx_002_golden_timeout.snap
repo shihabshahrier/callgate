@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+timeout: The call to `slow.wait` failed: server `slow` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
+
+{
+  "code": "timeout",
+  "message": "The call to `slow.wait` failed: server `slow` did not answer in time.",
+  "next": "The call may or may not have taken effect; check before you repeat it.",
+  "reason": "Each request to a server has a time limit (`timeout` in its config)."
+}
