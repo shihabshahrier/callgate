@@ -130,6 +130,12 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 - The checks always come in this order, all six, `skip` included.
 - A check has `name`, `status`, `message` and `details` (an object, perhaps empty), and `fix` only when it is `warn` or `fail`. No other field appears.
 - `details` is for people and tools to read; its fields may grow.
+- Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it.
+- When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
 
 ## `callgate secrets`
 

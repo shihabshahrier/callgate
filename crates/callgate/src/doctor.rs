@@ -20,6 +20,7 @@ use callgate_proto::{Language, Position, Stream};
 use serde_json::{Map, Value, json};
 
 use crate::config::{self, Diagnostic, Loaded};
+use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::ScriptLimits;
 
 /// How long each server has to start and answer, unless `--timeout` says.
@@ -147,10 +148,25 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         }
         Config::Missing(_) => ScriptLimits::default(),
     };
-    checks.push(sandbox_check(&limits).await);
+    let backend = match &config {
+        Config::Loaded { loaded, .. } => Some(loaded.secrets.backend.clone()),
+        Config::Missing(_) => None,
+    };
+    checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
         Config::Loaded { loaded, bytes } => {
-            checks.push(servers_check(&loaded, timeout).await);
+            // Every secret a server is started with, or the secrets check
+            // reads, is redacted from what a server says back (#133): a
+            // server can echo its own credential, or another's.
+            let secrets = Arc::new(LoadedSecrets::default());
+            let store = crate::secrets::open(&loaded.secrets).ok().map(|backend| {
+                Arc::new(Recording::new(backend.into_shared(), secrets.clone()))
+                    as Arc<dyn crate::secrets::SecretStore>
+            });
+            if let Some(store) = &store {
+                preload(&loaded, store.as_ref()).await;
+            }
+            checks.push(servers_check(&loaded, timeout, store, &secrets).await);
             checks.push(secrets_check(&loaded).await);
             checks.push(policy_check(&loaded, &bytes));
         }
@@ -311,7 +327,7 @@ fn probes(port: u16) -> Vec<Probe> {
 /// The platform's sandbox works: the host supports it, every probe is
 /// refused, and a real worker starts and runs a trivial script under
 /// `limits`. A test-hooks build takes `CALLGATE_TEST_SANDBOX`.
-async fn sandbox_check(limits: &ScriptLimits) -> Check {
+async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
     #[cfg(feature = "test-hooks")]
     if let Some(forced) = forced_sandbox() {
         return forced;
@@ -433,10 +449,13 @@ async fn sandbox_check(limits: &ScriptLimits) -> Check {
                  arguments and environment of your other processes (KERN_PROCARGS2)"
             ),
         )
-        .fix(
+        .fix(if backend == Some("keychain") {
+            "your secrets are in the keychain already; keep other credentials out of the \
+             environment of the processes you run"
+        } else {
             "keep secrets in the keychain (`[secrets] backend = \"keychain\"`), not in \
-             environment variables",
-        )
+             environment variables"
+        })
         .details(details);
     }
     match support.landlock_abi {
@@ -503,7 +522,25 @@ fn took(duration: Duration) -> String {
 
 /// Each server starts within `timeout` and lists its tools: its negotiated
 /// protocol revision, tool count and round trip. All at once.
-async fn servers_check(loaded: &Loaded, timeout: Duration) -> Check {
+/// Reads every secret a server refers to through `store`, so each value is
+/// known to the redactor before any server can say it back. One that
+/// cannot be read is the secrets check's to report.
+async fn preload(loaded: &Loaded, store: &dyn crate::secrets::SecretStore) {
+    for server in &loaded.servers {
+        for name in server.secret_references() {
+            if let Ok(name) = crate::secrets::SecretName::parse(name) {
+                let _ = store.get(&name, None).await;
+            }
+        }
+    }
+}
+
+async fn servers_check(
+    loaded: &Loaded,
+    timeout: Duration,
+    store: Option<Arc<dyn crate::secrets::SecretStore>>,
+    secrets: &Arc<LoadedSecrets>,
+) -> Check {
     if loaded.servers.is_empty() {
         return Check::new("servers", Status::Ok, "the config names no servers")
             .details(json!({"servers": []}));
@@ -526,11 +563,13 @@ async fn servers_check(loaded: &Loaded, timeout: Duration) -> Check {
             .fix("fix the server settings `callgate check` names");
         }
     };
-    let dispatcher = match crate::secrets::open(&loaded.secrets) {
-        Ok(backend) if loaded.uses_secrets => dispatcher.with_secrets(backend.into_shared()),
+    let dispatcher = match store {
+        Some(store) if loaded.uses_secrets => dispatcher.with_secrets(store),
         _ => dispatcher,
     };
-    let dispatcher = Arc::new(dispatcher);
+    let dispatcher = Arc::new(dispatcher.with_stderr_redactor(secrets.clone()));
+    // What a server sends back is its own text: redacted before it is shown.
+    let said = |text: &str| secrets.text(text);
     let mut probing = tokio::task::JoinSet::new();
     for name in names.clone() {
         let dispatcher = dispatcher.clone();
@@ -558,20 +597,22 @@ async fn servers_check(loaded: &Loaded, timeout: Duration) -> Check {
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
-                let revision = answer.revision.clone().unwrap_or_else(|| "?".into());
+                let revision = answer.revision.as_deref().map(said);
                 lines.push(format!(
-                    "{name} ({revision}, {}, {})",
+                    "{name} ({}, {}, {})",
+                    revision.as_deref().unwrap_or("?"),
                     count(answer.tools, "tool"),
                     took(answer.round_trip)
                 ));
                 reports.push(json!({
-                    "name": name, "status": "ok", "revision": answer.revision,
+                    "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
                 }));
             }
             Some(Ok(Err(error))) => {
+                let error = said(&error.to_string());
                 failed.push(format!("{name}: {error}"));
-                reports.push(json!({"name": name, "status": "fail", "error": error.to_string()}));
+                reports.push(json!({"name": name, "status": "fail", "error": error}));
             }
             Some(Err(_)) | None => {
                 let error = format!("no answer within {}", took(timeout * 2));
