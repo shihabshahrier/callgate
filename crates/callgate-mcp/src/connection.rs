@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 use crate::dispatcher::invalid_config;
-use crate::error::{DispatchError, bounded, init_error, unavailable};
+use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -462,6 +462,26 @@ async fn connect(
         }
     };
     let running = started.map_err(|error| init_error(name, error, stderr.map(|r| r.as_ref())))?;
+    // #139: the revision must be one callgate offered. A server that answers
+    // with another is disconnected, as the MCP lifecycle says.
+    let negotiated = running
+        .peer()
+        .peer_info()
+        .map(|info| info.protocol_version.clone());
+    if negotiated.as_ref().and_then(Revision::of).is_none() {
+        let redactor = stderr.map(|r| r.as_ref());
+        let shown = negotiated.map_or_else(|| "none".to_owned(), |v| quoted(v.as_str(), redactor));
+        tokio::spawn(running.cancel());
+        return Err(DispatchError::new(
+            "protocol_error",
+            Some(name),
+            format!(
+                "it answered with protocol version `{shown}`, which callgate does not support \
+                 (it supports {}), so callgate disconnected",
+                Revision::ALL.map(Revision::as_str).join(" and ")
+            ),
+        ));
+    }
     // rmcp caches listings and serves stale ones on error; the catalog has
     // its own cache (CON-005), so the dispatcher always asks the server.
     running
@@ -469,6 +489,38 @@ async fn connect(
         .set_response_cache_config(ClientCacheConfig::disabled())
         .await;
     Ok(running)
+}
+
+/// A protocol revision callgate's client speaks with a server: one of the
+/// two it offers (#139). A connection's revision is kept as this, never as
+/// the server's own string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Revision {
+    /// 2025-11-25, with an `initialize` session.
+    V2025_11_25,
+    /// 2026-07-28, stateless.
+    V2026_07_28,
+}
+
+impl Revision {
+    /// Every revision callgate's client offers, oldest first.
+    pub const ALL: [Revision; 2] = [Revision::V2025_11_25, Revision::V2026_07_28];
+
+    /// `2025-11-25` or `2026-07-28`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V2025_11_25 => "2025-11-25",
+            Self::V2026_07_28 => "2026-07-28",
+        }
+    }
+
+    /// The revision `version` names, if callgate offers it.
+    pub(crate) fn of(version: &ProtocolVersion) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|revision| version.as_str() == revision.as_str())
+    }
 }
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets

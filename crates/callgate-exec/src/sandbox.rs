@@ -125,11 +125,14 @@ impl Sandbox {
         }
     }
 
-    /// A fresh working directory under the scratch root, owner-only.
+    /// A fresh working directory under the scratch root, owner-only. The
+    /// root is resolved first (#144): Seatbelt matches canonical paths, and
+    /// `$TMPDIR` on macOS is under `/var`, a link to `/private/var`.
     fn scratch(&self) -> Result<TempDir, ExecError> {
+        let root = canonical(&self.scratch_root, "the scratch directory's root")?;
         tempfile::Builder::new()
             .prefix("callgate-worker-")
-            .tempdir_in(&self.scratch_root)
+            .tempdir_in(&root)
             .map_err(|e| {
                 start_error(&format!(
                     "no scratch directory under {}: {e}",
@@ -140,10 +143,11 @@ impl Sandbox {
 
     /// The command that starts a worker in `scratch`, before its arguments.
     fn command(&self, scratch: &Path) -> Result<Command, ExecError> {
-        // An absolute path: the worker starts in `scratch`, where a relative
-        // one would be looked up.
-        let worker = std::path::absolute(&self.worker)
-            .map_err(|e| start_error(&format!("{}: {e}", self.worker.display())))?;
+        // The canonical path (#144): absolute, since the worker starts in
+        // `scratch`, where a relative one would be looked up; and with no
+        // link in it, since Seatbelt matches the path the kernel resolves
+        // (a Homebrew-style linked `bin/`, `current_exe` on macOS).
+        let worker = canonical(&self.worker, "the worker")?;
         let mut command = platform_command(&worker, scratch)?;
         command
             .env_clear()
@@ -303,6 +307,16 @@ fn seatbelt_profile(worker: &Path, scratch: &Path) -> Result<String, ExecError> 
 
 fn start_error(reason: &str) -> ExecError {
     ExecError::WorkerStart(reason.to_owned())
+}
+
+/// `path` with every link resolved, or an error that names it as `what`.
+fn canonical(path: &Path, what: &str) -> Result<PathBuf, ExecError> {
+    std::fs::canonicalize(path).map_err(|e| {
+        start_error(&format!(
+            "{what} {} cannot be resolved: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Keeps the last [`STDERR_TAIL_BYTES`] of a worker's stderr.
@@ -690,6 +704,39 @@ mod tests {
         ] {
             assert!(ok(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// #144: the worker is started by its canonical path, which is also
+    /// the one the Seatbelt profile names, whatever links lead to it.
+    #[cfg(unix)]
+    #[test]
+    fn exe_002_the_worker_is_started_by_its_canonical_path() {
+        let dir = tempfile::tempdir().expect("dir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("real");
+        std::fs::write(real.join("callgate-worker"), b"").expect("worker");
+        std::os::unix::fs::symlink(&real, dir.path().join("linked")).expect("link");
+        let scratch = dir.path().join("scratch");
+        std::fs::create_dir(&scratch).expect("scratch");
+        let command = Sandbox::new(dir.path().join("linked/callgate-worker"))
+            .command(&scratch)
+            .expect("command");
+        let canonical = std::fs::canonicalize(real.join("callgate-worker")).expect("canonical");
+        let command = command.as_std();
+        let named: Vec<&std::ffi::OsStr> = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .collect();
+        assert!(
+            named.contains(&canonical.as_os_str()),
+            "the worker is not named by its canonical path {}: {named:?}",
+            canonical.display()
+        );
+        assert!(
+            !named
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("linked")),
+            "{named:?}"
+        );
     }
 
     #[test]

@@ -41,7 +41,9 @@ pub fn callgate_within(cwd: &Path, args: &[&str], limit: Duration) -> Run {
     )
 }
 
-/// Runs an arbitrary program the same way as [`callgate`].
+/// Runs an arbitrary program the same way as [`callgate`]. Its only caller
+/// is a Linux-only test, so it is Linux-only too (dead code elsewhere, #144).
+#[cfg(target_os = "linux")]
 pub fn run(command: &mut assert_cmd::Command, cwd: &Path) -> Run {
     run_within(command, cwd, TIMEOUT)
 }
