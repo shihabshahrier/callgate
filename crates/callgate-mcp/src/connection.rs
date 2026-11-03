@@ -18,6 +18,7 @@ use rmcp::service::{
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
+use tokio_util::task::TaskTracker;
 
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -117,6 +118,8 @@ pub(crate) struct Start<'a> {
     pub(crate) stderr: Option<&'a Arc<dyn LineRedactor>>,
     /// The dispatcher, as the owner of a stdio server's process group.
     pub(crate) owner: u64,
+    /// Where a stdio server's stderr drain runs, so shutdown can wait for it.
+    pub(crate) drains: &'a TaskTracker,
 }
 
 pub(crate) struct Connection {
@@ -406,6 +409,7 @@ async fn connect(
         secrets,
         stderr,
         owner,
+        drains,
     } = start;
     let name = config.name.as_str();
     let mut group = None;
@@ -450,7 +454,7 @@ async fn connect(
                 })?;
             group = ProcessGroup::of(transport.id(), owner);
             if let Some(pipe) = pipe {
-                tokio::spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
+                drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
             let transport = Watched {
                 inner: transport,

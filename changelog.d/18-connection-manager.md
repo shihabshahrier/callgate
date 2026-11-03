@@ -14,7 +14,8 @@
   which `serve` and `doctor` end on shutdown, timeout and Ctrl-C, so a wrapper's children
   (`sh`, `npx`, `uvx`) are not left running (#138). A server's input is closed first; one
   that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that.
-  `callgate::stop_all_servers` ends every group at once. On Windows only the server's own
+  `callgate::stop_all_servers` ends every group at once. Shutdown returns once each server's
+  stderr has been read to its end, so its last lines are logged. On Windows only the server's own
   process is ended, until the Phase 3 platform work.
 - `callgate doctor` stops on Ctrl-C (exit 130) and SIGTERM (exit 143) with the new
   `interrupted` error, and `callgate serve --stdio` stops on SIGINT and SIGTERM as when its

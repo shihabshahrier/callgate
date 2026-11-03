@@ -38,7 +38,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 # Server starts and stops, and stdio servers' stderr, at `info` and `debug`
 # (#103).
 tracing.workspace = true
-tokio-util.workspace = true
+# `rt`: TaskTracker, so shutdown waits for the servers' stderr drains (#140).
+tokio-util = { workspace = true, features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 # A stdio server's whole process group ends with it (#138): SIGTERM, then
