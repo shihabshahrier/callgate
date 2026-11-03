@@ -324,10 +324,10 @@ fn list_text(listed: &[Listed]) -> String {
         .map(|run| {
             let summary = &run.summary;
             [
-                escape::text(&run.short_id),
+                escape::line(&run.short_id),
                 summary.started_ms.map_or_else(|| "-".to_owned(), when),
-                escape::text(summary.client.as_deref().unwrap_or("-")),
-                escape::text(summary.mode.as_deref().unwrap_or("-")),
+                escape::line(summary.client.as_deref().unwrap_or("-")),
+                escape::line(summary.mode.as_deref().unwrap_or("-")),
                 summary.status.as_str().to_owned(),
                 summary.calls.to_string(),
                 summary.duration_ms.map_or_else(|| "-".to_owned(), took),
@@ -400,7 +400,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         Lookup::Ambiguous(ids, more) => {
             let mut message = format!("`{prefix}` starts more than one run; give more of it:");
             for id in &ids {
-                let _ = write!(message, "\n  {}", escape::text(id));
+                let _ = write!(message, "\n  {}", escape::line(id));
             }
             if more {
                 message.push_str("\n  …");
@@ -414,7 +414,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         .ok_or_else(|| {
             Failure::new(
                 code::RUN_NOT_FOUND,
-                format!("run `{}` has no entries", escape::text(&id)),
+                format!("run `{}` has no entries", escape::line(&id)),
             )
         })?;
     if output.json {
@@ -430,7 +430,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
     let mut out = String::new();
-    let _ = writeln!(out, "run      {}", escape::text(&summary.id));
+    let _ = writeln!(out, "run      {}", escape::line(&summary.id));
     let _ = writeln!(
         out,
         "started  {}",
@@ -441,11 +441,11 @@ fn show_text(detail: &Detail) -> String {
     let _ = writeln!(
         out,
         "client   {}",
-        escape::text(summary.client.as_deref().unwrap_or("-"))
+        escape::line(summary.client.as_deref().unwrap_or("-"))
     );
-    let mut mode = escape::text(summary.mode.as_deref().unwrap_or("-"));
+    let mut mode = escape::line(summary.mode.as_deref().unwrap_or("-"));
     if let Some(language) = &detail.language {
-        let _ = write!(mode, " ({}", escape::text(language));
+        let _ = write!(mode, " ({}", escape::line(language));
         if let Some(tier) = detail.tier {
             let _ = write!(mode, ", tier {tier}");
         }
@@ -458,7 +458,7 @@ fn show_text(detail: &Detail) -> String {
         summary.duration_ms.map_or_else(|| "-".to_owned(), took)
     );
     if let Some(script) = &detail.script {
-        let hash = escape::text(detail.script_hash.as_deref().unwrap_or("-"));
+        let hash = escape::line(detail.script_hash.as_deref().unwrap_or("-"));
         let cut = detail.script_cut.map_or_else(String::new, |bytes| {
             format!(", its first 1 MiB of {bytes} bytes")
         });
@@ -471,35 +471,35 @@ fn show_text(detail: &Detail) -> String {
         summary.calls, summary.denials
     );
     for call in &detail.calls {
-        let caller = escape::text(call.caller.as_deref().unwrap_or("-"));
+        let caller = escape::line(call.caller.as_deref().unwrap_or("-"));
         let _ = writeln!(
             out,
             "  #{} {} ({caller})",
             call.seq,
-            escape::text(&call.tool)
+            escape::line(&call.tool)
         );
         if !call.arguments.is_null() {
             let redacted = if call.redacted { " (redacted)" } else { "" };
             let _ = writeln!(
                 out,
                 "     arguments  {}{redacted}",
-                escape::text(&call.arguments.to_string())
+                escape::line(&call.arguments.to_string())
             );
         }
         match &call.decision {
             Some(decision) => {
-                let mut line = escape::text(&decision.verdict);
+                let mut line = escape::line(&decision.verdict);
                 if !decision.rules.is_empty() {
-                    let _ = write!(line, ", rules {}", escape::text(&decision.rules.join(", ")));
+                    let _ = write!(line, ", rules {}", escape::line(&decision.rules.join(", ")));
                 }
                 if let Some(code) = &decision.code {
-                    let _ = write!(line, " ({})", escape::text(code));
+                    let _ = write!(line, " ({})", escape::line(code));
                 }
                 if !decision.labels.is_empty() {
                     let _ = write!(
                         line,
                         ", labels {}",
-                        escape::text(&decision.labels.join(", "))
+                        escape::line(&decision.labels.join(", "))
                     );
                 }
                 let _ = writeln!(out, "     decision   {line}");
@@ -510,9 +510,9 @@ fn show_text(detail: &Detail) -> String {
         }
         match &call.result {
             Some(result) => {
-                let mut line = escape::text(&result.status);
+                let mut line = escape::line(&result.status);
                 if let Some(code) = &result.error_code {
-                    let _ = write!(line, " ({})", escape::text(code));
+                    let _ = write!(line, " ({})", escape::line(code));
                 }
                 if let Some(size) = result.size {
                     let _ = write!(line, ", {size} bytes");
@@ -541,10 +541,10 @@ fn show_text(detail: &Detail) -> String {
     }
     let mut status = summary.status.as_str().to_owned();
     if let Some(limit) = &detail.limit {
-        let _ = write!(status, " (limit: {})", escape::text(limit));
+        let _ = write!(status, " (limit: {})", escape::line(limit));
     }
     if let Some(code) = &detail.rejected {
-        let _ = write!(status, " (rejected: {})", escape::text(code));
+        let _ = write!(status, " (rejected: {})", escape::line(code));
     }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {

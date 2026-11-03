@@ -453,17 +453,10 @@ pub async fn show(
     id: &str,
     now_ms: u64,
 ) -> Result<Option<Detail>, RunsError> {
-    let query = RunQuery {
-        now_ms,
-        since_ms: None,
-        status: None,
-        run_id: Some(id.to_owned()),
-        limit: 1,
-    };
-    let Some(row) = reader.runs(&query).await?.into_iter().next() else {
+    // One read transaction for the summary and the entries (#131).
+    let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
-    let found = reader.entries(id).await?;
     Ok(Some(detail(
         Summary::new(row),
         &found.entries,

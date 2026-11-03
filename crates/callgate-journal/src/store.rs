@@ -22,6 +22,8 @@ pub trait Store: Send + Sync {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError>;
     /// Every entry of `run_id`, in index order.
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Releases what the store holds open; nothing is stored after it.
+    async fn close(&self) {}
 }
 
 /// A store failed to read or write.
@@ -352,6 +354,41 @@ impl JournalReader {
 
     /// The runs `query` selects, newest first ([`RunQuery`]).
     pub async fn runs(&self, query: &RunQuery) -> Result<Vec<RunRow>, StoreError> {
+        Self::runs_on(&self.pool, query).await
+    }
+
+    /// Run `run_id`'s row, its status judged at `now_ms`, and its entries,
+    /// read in one transaction: a run that ends between the two reads
+    /// cannot show a status its entries disagree with (#131). `None` when
+    /// the journal has no such run.
+    pub async fn run(
+        &self,
+        run_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<(RunRow, RunEntries)>, StoreError> {
+        let query = RunQuery {
+            now_ms,
+            since_ms: None,
+            status: None,
+            run_id: Some(run_id.to_owned()),
+            limit: 1,
+        };
+        // A deferred transaction: its first read fixes the snapshot (WAL)
+        // that the second reads too.
+        let mut transaction = self.pool.begin().await.map_err(sql)?;
+        let rows = Self::runs_on(&mut *transaction, &query).await?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let entries = Self::entries_on(&mut *transaction, run_id).await?;
+        transaction.commit().await.map_err(sql)?;
+        Ok(Some((row, entries)))
+    }
+
+    async fn runs_on<'c>(
+        executor: impl sqlx::SqliteExecutor<'c>,
+        query: &RunQuery,
+    ) -> Result<Vec<RunRow>, StoreError> {
         let text = if query.run_id.is_some() {
             RUNS_ONE
         } else {
@@ -368,7 +405,7 @@ impl JournalReader {
         if let Some(id) = &query.run_id {
             statement = statement.bind(id);
         }
-        let rows = statement.fetch_all(&self.pool).await.map_err(sql)?;
+        let rows = statement.fetch_all(executor).await.map_err(sql)?;
         let count = |row: &sqlx::sqlite::SqliteRow, column: &str| {
             let n: Option<i64> = row.try_get(column).map_err(sql)?;
             u64::try_from(n.unwrap_or(0)).map_err(|_| StoreError::new("negative count"))
@@ -424,12 +461,19 @@ impl JournalReader {
     /// Every entry of `run_id` of a kind this build knows, in index order,
     /// and how many of other kinds were left out.
     pub async fn entries(&self, run_id: &str) -> Result<RunEntries, StoreError> {
+        Self::entries_on(&self.pool, run_id).await
+    }
+
+    async fn entries_on<'c>(
+        executor: impl sqlx::SqliteExecutor<'c>,
+        run_id: &str,
+    ) -> Result<RunEntries, StoreError> {
         let rows = sqlx::query(
             "SELECT run_id, idx, kind, data, prev_hash, hash FROM journal_entries
              WHERE run_id = ? ORDER BY idx",
         )
         .bind(run_id)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(sql)?;
         let mut found = RunEntries {
@@ -502,6 +546,12 @@ impl Store for SqliteStore {
         .await
         .map_err(sql)?;
         rows.iter().map(entry).collect()
+    }
+
+    /// Closes every connection. The last one to close checkpoints the WAL
+    /// and removes `-wal` and `-shm` (#131).
+    async fn close(&self) {
+        self.pool.close().await;
     }
 }
 
@@ -595,6 +645,64 @@ mod tests {
                 .contains("needs write access to its directory"),
             "{error}"
         );
+    }
+
+    /// #131: `Journal::close` stores what is queued and closes the store,
+    /// so the WAL files are gone when it returns (dropping the journal
+    /// does not promise that on macOS).
+    #[tokio::test]
+    async fn jrn_002_closing_the_journal_stores_everything_and_removes_its_wal_files() {
+        use crate::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("store");
+        let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+        journal
+            .run_started(RunRecord::new("run_CLOSED", "python").mode("code"))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_CLOSED", RunEnd::Done))
+            .await;
+        journal.close().await.expect("close");
+        assert!(!dir.path().join("journal.db-wal").exists(), "-wal is left");
+        assert!(!dir.path().join("journal.db-shm").exists(), "-shm is left");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let found = reader.entries("run_CLOSED").await.expect("entries");
+        assert_eq!(found.entries.len(), 2, "a queued record was not stored");
+    }
+
+    /// #131: `run` gives the row and the entries of one run, from one read.
+    #[tokio::test]
+    async fn jrn_002_run_reads_a_runs_row_and_its_entries_together() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("store");
+        for (index, kind, data) in [
+            (0, "run_started", r#"{"mode":"direct","at_ms":1000}"#),
+            (1, "run_finished", r#"{"state":"done","at_ms":1500}"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
+                 VALUES ('run_BOTH', ?, ?, ?, NULL, 'h')",
+            )
+            .bind(index)
+            .bind(kind)
+            .bind(data)
+            .execute(&store.pool)
+            .await
+            .expect("insert");
+        }
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let (row, found) = reader
+            .run("run_BOTH", 2000)
+            .await
+            .expect("read")
+            .expect("the run");
+        assert_eq!(row.run_id, "run_BOTH");
+        assert_eq!(row.status, "ok");
+        assert_eq!(found.entries.len(), 2);
+        assert!(reader.run("run_NONE", 2000).await.expect("read").is_none());
     }
 
     #[tokio::test]

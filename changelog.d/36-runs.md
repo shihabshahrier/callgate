@@ -4,6 +4,10 @@
   `callgate runs show <id>` (any unique prefix of 6 or more characters) read the journal
   while `callgate serve` writes it (JRN-002). They show each run's script, calls,
   decisions and output, redacted, and with `--json` print the documented records.
+  `runs show` reads a run's summary and entries in one read transaction, and every value
+  shown within one line escapes newlines too, so journal text cannot forge a row or field.
+- `Journal::close` stores what is queued and closes the store, so a SQLite journal's `-wal`
+  and `-shm` files are gone when it returns; `serve` closes its journal at shutdown.
 
 ### Changed
 

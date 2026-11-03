@@ -844,6 +844,17 @@ impl Journal {
         }
     }
 
+    /// Stores every record queued so far ([`flush`](Self::flush)), then
+    /// closes the store, so a SQLite journal is checkpointed and its `-wal`
+    /// and `-shm` files are gone when this returns (#131). Dropping the
+    /// journal does not promise that. A record after this is not stored:
+    /// its run fails `ensure_writable`.
+    pub async fn close(&self) -> Result<(), JournalError> {
+        let flushed = self.flush().await;
+        self.store.close().await;
+        flushed
+    }
+
     /// Every stored entry of `run_id`, in order.
     pub async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, JournalError> {
         self.store

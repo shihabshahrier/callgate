@@ -13,7 +13,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
 - **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
 - **Secret values are never printed**, in any mode and in no error message.
-- **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
+- **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. A value shown within one line (a table cell, a field, a check's message) shows a newline as `\n` too, so it cannot start a line that looks like another row. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
 - **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
@@ -143,7 +143,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
  "output": "Crash on start\n"}
 ```
 
-- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the whole script's size.
+- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the size in bytes of the whole script after redaction.
 - `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
 - A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
