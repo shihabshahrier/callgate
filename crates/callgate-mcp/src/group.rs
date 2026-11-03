@@ -126,7 +126,9 @@ impl Drop for ProcessGroup {
         if !registered(handle) {
             return;
         }
-        terminate(handle);
+        if !terminate(handle) {
+            return;
+        }
         let spawned = std::thread::Builder::new()
             .name("callgate-server-group".into())
             .spawn(move || {
@@ -187,21 +189,49 @@ pub async fn stop_all() {
 /// unregistered.
 async fn end(handles: impl IntoIterator<Item = Handle>) {
     let handles: Vec<Handle> = handles.into_iter().collect();
+    // A group that is not ours is neither signalled nor waited for.
+    let signalled: Vec<Handle> = handles
+        .iter()
+        .copied()
+        .filter(|handle| terminate(*handle))
+        .collect();
+    settle(&signalled).await;
+    let killed: Vec<Handle> = signalled
+        .into_iter()
+        .filter(|handle| kill(*handle))
+        .collect();
+    // None is registered now: what is left is only waited for.
     for handle in &handles {
-        terminate(*handle);
+        forget(*handle);
     }
-    settle(&handles).await;
-    for handle in &handles {
-        kill(*handle);
+    let deadline = Instant::now() + GRACE;
+    while killed.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
     }
-    settle(&handles).await;
 }
 
 /// Waits until no group of `handles` is still ours to signal, for at most
-/// [`GRACE`].
+/// [`GRACE`], before the SIGKILL. A group seen gone is unregistered at once,
+/// so a number reused meanwhile is never signalled (#140
+/// re-verification); one no longer registered (another session's, say) is
+/// not waited for.
 async fn settle(handles: &[Handle]) {
     let deadline = Instant::now() + GRACE;
-    while handles.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
+    loop {
+        let mut left = false;
+        for handle in handles {
+            if !registered(*handle) {
+                continue;
+            }
+            if alive(handle.id) {
+                left = true;
+            } else {
+                forget(*handle);
+            }
+        }
+        if !left || Instant::now() >= deadline {
+            return;
+        }
         tokio::time::sleep(POLL).await;
     }
 }
@@ -238,28 +268,86 @@ fn ours(handle: Handle) -> bool {
     false
 }
 
-/// SIGTERM to the group, if it is still ours.
-fn terminate(handle: Handle) {
+/// A fake process table for the unit tests, for groups numbered past any
+/// real pid (`pid_max` is at most 2^22): the signal functions below consult
+/// it first, and record what they would send instead of sending it. It lets
+/// a test empty a group, then reuse its number, at a chosen moment.
+#[cfg(test)]
+mod fake {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// A fake group.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Proc {
+        /// Whether some process is in it.
+        pub members: bool,
+        /// Whether a process with the group's number leads it in callgate's
+        /// session (`Some(true)`), leads it in another (`Some(false)`), or
+        /// does not exist (`None`: the leader was reaped).
+        pub leader: Option<bool>,
+    }
+
+    pub(super) static PROCS: Mutex<BTreeMap<i32, Proc>> = Mutex::new(BTreeMap::new());
+    /// Each signal the functions would have sent: the group and `TERM` or
+    /// `KILL`.
+    pub(super) static SENT: Mutex<Vec<(i32, &'static str)>> = Mutex::new(Vec::new());
+
+    pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn get(id: i32) -> Option<Proc> {
+        lock(&PROCS).get(&id).copied()
+    }
+}
+
+/// SIGTERM to the group, if it is still ours; whether it was.
+fn terminate(handle: Handle) -> bool {
+    #[cfg(test)]
+    if fake::get(handle.id).is_some() {
+        let ours = ours(handle);
+        if ours {
+            fake::lock(&fake::SENT).push((handle.id, "TERM"));
+        }
+        return ours;
+    }
     #[cfg(unix)]
     if ours(handle)
         && let Some(pid) = pid(handle.id)
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+        return true;
     }
     #[cfg(not(unix))]
     let _ = handle;
+    false
 }
 
-/// SIGKILL to what is left of the group, if it is still ours; then it is
-/// no longer registered.
-fn kill(handle: Handle) {
-    #[cfg(unix)]
-    if ours(handle)
-        && let Some(pid) = pid(handle.id)
-    {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+/// SIGKILL to what is left of the group, if it is still ours, and whether
+/// it was; then it is no longer registered.
+fn kill(handle: Handle) -> bool {
+    #[cfg(test)]
+    if fake::get(handle.id).is_some() {
+        let ours = ours(handle);
+        if ours {
+            fake::lock(&fake::SENT).push((handle.id, "KILL"));
+        }
+        forget(handle);
+        return ours;
     }
+    #[cfg(unix)]
+    let killed = ours(handle)
+        && pid(handle.id).is_some_and(|pid| {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            true
+        });
+    #[cfg(not(unix))]
+    let killed = false;
     forget(handle);
+    killed
 }
 
 #[cfg(unix)]
@@ -270,6 +358,10 @@ fn pid(id: i32) -> Option<rustix::process::Pid> {
 /// Whether some process is still in group `id` (a leader not yet reaped
 /// counts).
 fn alive(id: i32) -> bool {
+    #[cfg(test)]
+    if let Some(fake) = fake::get(id) {
+        return fake.members;
+    }
     #[cfg(unix)]
     {
         pid(id).is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
@@ -285,6 +377,11 @@ fn alive(id: i32) -> bool {
 /// callgate's session. With no such process (the leader was reaped), the
 /// group's members hold the number, so it is the one the server led.
 fn leads_our_group(id: i32) -> bool {
+    #[cfg(test)]
+    if let Some(fake) = fake::get(id) {
+        // No such process: the members hold the number (ESRCH above).
+        return fake.leader.unwrap_or(true);
+    }
     #[cfg(unix)]
     {
         use rustix::io::Errno;
@@ -478,5 +575,145 @@ mod tests {
             leads_our_group(1),
             rustix::process::getsid(init).ok() == rustix::process::getsid(None).ok()
         );
+    }
+
+    /// Sets fake group `id` ([`fake`]).
+    fn fake_set(id: i32, members: bool, leader: Option<bool>) {
+        fake::lock(&fake::PROCS).insert(id, fake::Proc { members, leader });
+    }
+
+    fn fake_clear(ids: &[i32]) {
+        let mut procs = fake::lock(&fake::PROCS);
+        for id in ids {
+            procs.remove(id);
+        }
+        fake::lock(&fake::SENT).retain(|(id, _)| !ids.contains(id));
+    }
+
+    /// The signals fake group `id` would have got, in order.
+    fn fake_sent(id: i32) -> Vec<&'static str> {
+        fake::lock(&fake::SENT)
+            .iter()
+            .filter(|(sent, _)| *sent == id)
+            .map(|(_, signal)| *signal)
+            .collect()
+    }
+
+    /// #140 re-verification (the architect's probe): in `stop_all`, group A
+    /// empties and `settle` sees it gone while group B, which ignores
+    /// SIGTERM, keeps `settle` waiting; then A's number is reused by a new
+    /// group leader in callgate's session. A was seen gone, so it is never
+    /// signalled again.
+    #[tokio::test]
+    async fn con_003_a_group_settle_sees_gone_is_not_signalled_after_reuse() {
+        let _serial = SERIAL.lock().await;
+        let (a, b) = (900_000_001, 900_000_002);
+        fake_set(a, true, Some(true));
+        fake_set(b, true, Some(true));
+        let ga = group(a, owner());
+        let gb = group(b, owner());
+        let stopping = tokio::spawn(stop_all());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // A's group empties (its leader reaped, no children left).
+        fake_set(a, false, None);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // `settle` has polled A as gone many times by now. The number is
+        // reused by a new group leader in callgate's session.
+        fake_set(a, true, Some(true));
+        // B goes after SIGKILL.
+        let b_gone = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1700)).await;
+            fake_set(b, false, None);
+        });
+        stopping.await.unwrap();
+        b_gone.await.unwrap();
+        let sent = fake_sent(a);
+        fake_clear(&[a, b]);
+        drop((ga, gb));
+        assert_eq!(
+            sent,
+            vec!["TERM"],
+            "A was signalled after settle saw it gone"
+        );
+    }
+
+    /// A leader reaped while children remain (ESRCH from `getpgid`) is
+    /// still signalled, which #138's wrapper case needs.
+    #[tokio::test]
+    async fn con_003_a_group_whose_leader_was_reaped_is_still_signalled() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_011;
+        fake_set(a, true, None);
+        let ga = group(a, owner());
+        let h = ga.handle;
+        terminate(h);
+        fake_set(a, false, None);
+        kill(h);
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        drop(ga);
+        assert_eq!(sent, vec!["TERM"]);
+    }
+
+    /// A reused number that leads a group in another session is never
+    /// signalled, and the registration is dropped, even if the number is
+    /// then ours again.
+    #[tokio::test]
+    async fn con_003_another_sessions_group_is_never_signalled() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_021;
+        fake_set(a, true, Some(false));
+        let ga = group(a, owner());
+        let h = ga.handle;
+        terminate(h);
+        fake_set(a, true, Some(true));
+        kill(h);
+        let sent = fake_sent(a);
+        let still = registered(h);
+        fake_clear(&[a]);
+        drop(ga);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(!still);
+    }
+
+    /// A dropped group that `Drop`'s thread sees gone is not signalled after
+    /// its number is reused.
+    #[tokio::test]
+    async fn con_003_a_dropped_group_seen_gone_is_not_signalled_after_reuse() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_031;
+        fake_set(a, true, Some(true));
+        let ga = group(a, owner());
+        let h = ga.handle;
+        // Drop's thread polls `ours` and so sees the group gone.
+        drop(ga);
+        std::thread::sleep(Duration::from_millis(100));
+        fake_set(a, false, None);
+        std::thread::sleep(Duration::from_millis(200));
+        fake_set(a, true, Some(true));
+        std::thread::sleep(GRACE + Duration::from_millis(300));
+        let sent = fake_sent(a);
+        let still = registered(h);
+        fake_clear(&[a]);
+        assert_eq!(sent, vec!["TERM"]);
+        assert!(!still);
+    }
+
+    /// A stop does not wait out the grace for a group that is not ours:
+    /// once `ours()` drops it, `settle` stops watching it (#140
+    /// re-verification, non-blocking).
+    #[tokio::test]
+    async fn con_003_a_stop_does_not_wait_for_another_sessions_group() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_041;
+        fake_set(a, true, Some(false));
+        let group = group(a, owner());
+        let began = std::time::Instant::now();
+        group.stop(std::future::ready(())).await;
+        let took = began.elapsed();
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(took < GRACE, "the stop waited {took:?}");
     }
 }
