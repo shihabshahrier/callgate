@@ -13,4 +13,6 @@ init: nothing to import: exit 1, nothing_to_import, error {code, message}
 init: callgate.toml exists: exit 1, config_exists, error {code, message}
 init: a secret missing from the env store: exit 1, secret_missing, error {code, message}
 init: a server with neither command nor url: exit 1, invalid_server, error {code, message}
+init: a client file that is not JSON: exit 1, invalid_client_file, error {code, message}
+init --undo: nothing to undo: exit 1, nothing_to_undo, error {code, message}
 init --undo: the servers changed since init: exit 1, servers_changed, error {code, message}

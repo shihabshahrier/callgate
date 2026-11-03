@@ -4,7 +4,8 @@
 //! model-facing catalog (docs/reference/errors.md), and never one of its
 //! codes. The shared ones are `config_invalid` and `io_error`; `init` has
 //! `nothing_to_import`, `config_exists`, `secret_missing`, `file_changed`,
-//! `servers_changed` and `invalid_server` (decision on #108).
+//! `servers_changed` and `invalid_server` (decision on #108), plus
+//! `invalid_client_file` and `nothing_to_undo` (confirmed on #130).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -207,6 +208,27 @@ fn cases() -> Vec<Case> {
         code: "invalid_server",
         run: dirs.run(&["init", "--json"]),
         keeps: &["dry_run"],
+        portable: true,
+    });
+    // Confirmed on #130: a client file callgate cannot use as JSON, and an
+    // undo with no `init` to undo.
+    let dirs = Dirs::new();
+    std::fs::write(dirs.project.path().join(".mcp.json"), "{ not json").expect("write");
+    cases.push(Case {
+        what: "init: a client file that is not JSON",
+        exit: 1,
+        code: "invalid_client_file",
+        run: dirs.run(&["init", "--json"]),
+        keeps: &["dry_run"],
+        portable: true,
+    });
+    let dirs = Dirs::new();
+    cases.push(Case {
+        what: "init --undo: nothing to undo",
+        exit: 1,
+        code: "nothing_to_undo",
+        run: dirs.run(&["init", "--undo", "--json"]),
+        keeps: &[],
         portable: true,
     });
     let dirs = Dirs::new().with_cursor_user(notes.clone());
