@@ -5,9 +5,10 @@
 //! ended: no panic, no message. `println!` would panic there, and exit 101.
 //!
 //! Each write is flushed, so a failed one is seen at once, not lost in a
-//! buffer at exit. Commands write their results after their work is done
-//! and their servers are stopped, so exiting at a failed write leaves
-//! nothing running.
+//! buffer at exit. Before it exits, a failed write stops every server
+//! still running, as a signal does (#138; the architect's ruling on #155):
+//! commands write their results after their servers stopped, so there is
+//! usually none.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -36,6 +37,7 @@ pub(crate) fn stderr(args: fmt::Arguments<'_>) {
 /// another error (a full disk, say) is said on stderr, if it can be, and
 /// fails the command.
 fn failed(stream: &str, error: &io::Error) -> ! {
+    stop_servers();
     if error.kind() == io::ErrorKind::BrokenPipe {
         std::process::exit(CLOSED_OUTPUT_STATUS);
     }
@@ -43,4 +45,19 @@ fn failed(stream: &str, error: &io::Error) -> ! {
         let _ = writeln!(io::stderr(), "callgate: cannot write to stdout: {error}");
     }
     std::process::exit(1);
+}
+
+/// Ends every server's process group still registered, and waits for it
+/// (`callgate::stop_all_servers`). On a thread of its own with a runtime
+/// of its own, since the write that failed may be on a runtime's thread.
+fn stop_servers() {
+    let stopping = std::thread::spawn(|| {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            runtime.block_on(callgate::stop_all_servers());
+        }
+    });
+    let _ = stopping.join();
 }
