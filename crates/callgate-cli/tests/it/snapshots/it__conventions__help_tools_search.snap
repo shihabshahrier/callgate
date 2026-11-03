@@ -1,0 +1,32 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Search the tools, ranked as the search_tools meta-tool ranks them
+
+Usage: callgate tools search [OPTIONS] <QUERY>
+
+Arguments:
+  <QUERY>  What the tool does, in a few words, or its name
+
+Options:
+      --config <FILE>  The config file whose servers to list [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+      --limit <N>      At most N tools, the best [default: 10]
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The servers are the config's (found as for every command: --config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Each is
+started as callgate serve starts it, with the secrets it refers to, and asked
+for its tools; no tool is called and no journal is opened. Tool names are
+server.tool. Descriptions and schemas are the servers' own text, redacted and
+shown escaped.
+
+Exit status:
+  0    done
+  1    the config is not valid, a secret cannot be resolved, a server could
+       not list its tools (list), or there is no such tool (show)
+  2    usage error
+  130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped

@@ -41,7 +41,15 @@ fn commands() -> Vec<(Vec<String>, bool)> {
     }
     found.sort();
     let names: Vec<String> = found.iter().map(|(c, _)| c.join(" ")).collect();
-    for expected in ["check", "secrets set", "secrets list", "secrets rm"] {
+    for expected in [
+        "check",
+        "secrets set",
+        "secrets list",
+        "secrets rm",
+        "tools list",
+        "tools search",
+        "tools show",
+    ] {
         assert!(
             names.iter().any(|n| n == expected),
             "callgate --help does not offer `{expected}`: {names:?}"

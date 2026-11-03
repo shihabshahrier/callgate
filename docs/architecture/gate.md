@@ -37,7 +37,7 @@ sinks   = ["notify", "bulk"]                # describe what a call does, appear 
 
 A label used in a `[[label]]` entry that is neither built in nor declared here is a configuration error.
 
-When several `when`-less entries match one tool through different patterns, the most specific wins: an exact name (no `*`) beats any wildcard pattern, then the pattern with more literal characters wins; a tie is a configuration error reported when the catalog loads (and by `callgate doctor`). This lets `github.*` set defaults and `github.get_issue` override them.
+When several `when`-less entries match one tool through different patterns, the most specific wins: an exact name (no `*`) beats any wildcard pattern, then the pattern with more literal characters wins, so `server.*` beats `*`. This lets `github.*` set defaults and `github.get_issue` override them, with `add = []` for a read the operator has checked. Two `when`-less entries whose patterns are equally specific and can match the same tool (`svc.read*` and `svc.*_doc` both match `svc.read_doc`) are a configuration error, which `callgate check` reports at the second, so one entry always wins.
 
 An entry without `when` sets the tool's operator labels, and `add = []` is allowed there: it states that the tool has no labels, overriding annotations and the pessimistic default (use it for reads the operator has checked). An entry with `when` adds labels and must name at least one. Declared names follow the label-name grammar and may not redefine a built-in label. The built-in presets use only the six built-in labels; operators add rules for their own.
 
@@ -45,11 +45,19 @@ An entry without `when` sets the tool's operator labels, and `add = []` is allow
 
 For each tool, in this order:
 
-1. **Operator labels** in `callgate.toml`. If the operator labeled a tool, those labels are authoritative.
-2. **Annotations from a trusted server.** If the operator set `trust_annotations = true` for the server, labels are derived from MCP annotations: `readOnlyHint: true` → no sink labels; `destructiveHint: true` → `destructive`; `openWorldHint: true` → `untrusted` for reads and `egress` for writes.
-3. **Pessimistic default.** Otherwise the tool gets source `untrusted` and sinks `write`, `egress`, `destructive`. This matches the MCP spec's own pessimistic annotation defaults.
+1. **Operator labels** in `callgate.toml`. If a `when`-less entry matches the tool, the most specific one's labels are authoritative.
+2. **Annotations from a trusted server.** If the operator set `trust_annotations = true` for the server, labels are derived from MCP annotations, and a missing hint takes the MCP specification's default: `readOnlyHint` false, `destructiveHint` true, `openWorldHint` true.
 
-Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5). Labels may depend on arguments:
+   | Hint | Labels |
+   |---|---|
+   | `openWorldHint` (true when missing) | `untrusted`, read or write: an open-world tool's results come from the world, and a write that echoes back a posted comment or a created issue's thread carries it to the model too. For a tool that is not read-only, also `egress` |
+   | `readOnlyHint` false (or missing) | `write`, and `destructive` unless `destructiveHint` is false |
+   | `readOnlyHint` true | no sink labels; `destructiveHint` does not count |
+
+   So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`, and a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted`.
+3. **Pessimistic default.** Otherwise the tool gets source `untrusted` and sinks `write`, `egress`, `destructive`: the same four as a trusted tool with no hints, since this matches the MCP spec's own pessimistic annotation defaults.
+
+Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5). Labels may depend on arguments: an entry with `when` adds its labels to each call whose arguments make the condition true, and to a call whose condition cannot be evaluated (a missing argument), so a label never loosens a decision. Its condition is CEL as a rule's, over `args`, `caller`, `tool.name` and `tool.server`: it cannot read labels or the run. In Phase 1, `callgate tools list` and `tools show` print each tool's labels as this resolves them, with `labels_in_effect: false`: the gate uses them from GAT-003 (Phase 2).
 
 ```toml
 [[label]]
