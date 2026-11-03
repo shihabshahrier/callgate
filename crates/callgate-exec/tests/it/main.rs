@@ -9,3 +9,6 @@ mod pool;
 mod redteam;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod support;
+// Symlinked worker paths (#144).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod symlinks;
