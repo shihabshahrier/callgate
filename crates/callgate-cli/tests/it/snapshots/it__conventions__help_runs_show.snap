@@ -21,7 +21,8 @@ The journal is the config's [journal] store (the config is found as for every
 command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
 directory), or --store sqlite:<path>. It is read read-only, and works while
 callgate serve writes it. A run's status is ok, error, denied, waiting (for an
-approval) or running (not ended: in flight, or callgate stopped before it ended).
+approval), running (not ended yet) or abandoned (not ended, though its wall-time
+limit and a minute have passed: callgate stopped before it could end it).
 
 Exit status:
   0  done
