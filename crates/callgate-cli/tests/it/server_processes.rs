@@ -50,6 +50,27 @@ fn left_after(pattern: &str, within: Duration) -> Vec<String> {
     }
 }
 
+/// Waits until a process whose command line holds `pattern` runs, at most
+/// 30 s, and fails the test if none does: a signal sent before then would
+/// test nothing (#157: no fixed sleep stands in for a server's start).
+fn wait_running(pattern: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", pattern])
+            .status()
+            .expect("pgrep");
+        if found.success() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no process with `{pattern}` within 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn executable(path: &Path, text: &str) {
     std::fs::write(path, text).expect("write script");
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -247,7 +268,8 @@ fn con_003_ctrl_c_to_doctor_ends_a_server_that_ignores_it() {
         .spawn()
         .expect("doctor");
     let group = doctor.id();
-    std::thread::sleep(Duration::from_millis(1500));
+    // The server has started once its `sleep` is there.
+    wait_running(&format!("sleep {mark}"));
     let _ = std::process::Command::new("kill")
         .args(["-INT", "--", &format!("-{group}")])
         .status();
@@ -430,17 +452,7 @@ fn con_003_sigterm_to_doctor_json_is_an_interrupted_error() {
         .spawn()
         .expect("doctor");
     // The server has started once its `sleep` is there.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let found = std::process::Command::new("pgrep")
-            .args(["-f", &format!("sleep {mark}")])
-            .status()
-            .expect("pgrep");
-        if found.success() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_running(&format!("sleep {mark}"));
     signal(doctor.id(), "-TERM");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -704,7 +716,22 @@ async fn con_003_sigterm_answers_a_call_in_flight() {
         peer.call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The call is in flight once the server has it (#157: not after a
+    // fixed time).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while mock
+        .requests()
+        .iter()
+        .filter(|request| request.method == "tools/call")
+        .count()
+        < 2
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the second call did not reach the server within 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let began = Instant::now();
     signal(child.id().expect("pid"), "-TERM");
     let answer = tokio::time::timeout(Duration::from_secs(15), in_flight)

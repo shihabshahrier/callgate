@@ -766,6 +766,7 @@ dependencies = [
  "cel",
  "proptest",
  "regex",
+ "regex-syntax",
  "serde_json",
 ]
 

@@ -8,12 +8,14 @@
 //! operation (decision on #27); the red-team suite and `callgate doctor` use
 //! it.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use callgate_proto::Language;
+use callgate_proto::text::Redact;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -38,10 +40,22 @@ const EXIT_CONFINE: i32 = 3;
 const EXIT_INCONCLUSIVE: i32 = 4;
 
 /// How the host spawns and confines workers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Sandbox {
     worker: PathBuf,
     scratch_root: PathBuf,
+    /// What a worker's stderr is redacted with before any error quotes it.
+    redact: Option<Arc<dyn Redact>>,
+}
+
+impl fmt::Debug for Sandbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sandbox")
+            .field("worker", &self.worker)
+            .field("scratch_root", &self.scratch_root)
+            .field("redacts", &self.redact.is_some())
+            .finish()
+    }
 }
 
 impl Sandbox {
@@ -50,7 +64,17 @@ impl Sandbox {
         Self {
             worker: worker.into(),
             scratch_root: std::env::temp_dir(),
+            redact: None,
         }
+    }
+
+    /// Redacts what a worker writes on stderr with `redact` before an error
+    /// quotes it (CRD-003, #147 review). The worker holds no secret, but a
+    /// script's own text can, and errors that quote stderr are logged.
+    #[must_use]
+    pub fn redacting(mut self, redact: Arc<dyn Redact>) -> Self {
+        self.redact = Some(redact);
+        self
     }
 
     /// Where each worker's fresh working directory is made (the system's
@@ -91,7 +115,7 @@ impl Sandbox {
         let mut child = command
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
-        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Tail::default()));
         if let Some(pipe) = child.stderr.take() {
             tokio::spawn(keep_tail(pipe, stderr.clone()));
         }
@@ -106,13 +130,14 @@ impl Sandbox {
                 channel,
                 _scratch: scratch,
                 stderr,
+                redact: self.redact.clone(),
                 runs: 0,
             }),
             Ok(Ok(_)) => Err(start_error("the worker offers no Python engine")),
             Ok(Err(ExecError::Closed | ExecError::Truncated { .. })) => {
                 // It exited before `ready`: most likely confinement failed.
                 let status = child.wait().await.ok();
-                let tail = tail_text(&stderr);
+                let tail = tail_text(&stderr, self.redact.as_deref());
                 Err(start_error(&match status {
                     Some(status) => format!("it exited ({status}) before it was ready: {tail}"),
                     None => format!("it exited before it was ready: {tail}"),
@@ -319,23 +344,59 @@ fn canonical(path: &Path, what: &str) -> Result<PathBuf, ExecError> {
     })
 }
 
+/// The end of a worker's stderr.
+#[derive(Debug, Default)]
+struct Tail {
+    /// At most [`STDERR_TAIL_BYTES`].
+    bytes: Vec<u8>,
+    /// Whether earlier bytes were dropped.
+    cut: bool,
+}
+
 /// Keeps the last [`STDERR_TAIL_BYTES`] of a worker's stderr.
-async fn keep_tail(mut pipe: impl AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>) {
+async fn keep_tail(mut pipe: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
     let mut chunk = [0u8; 1024];
     while let Ok(read) = pipe.read(&mut chunk).await {
         if read == 0 {
             break;
         }
         let mut tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        tail.extend_from_slice(&chunk[..read]);
-        let excess = tail.len().saturating_sub(STDERR_TAIL_BYTES);
-        tail.drain(..excess);
+        tail.bytes.extend_from_slice(&chunk[..read]);
+        let excess = tail.bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+        if excess > 0 {
+            tail.bytes.drain(..excess);
+            tail.cut = true;
+        }
     }
 }
 
-fn tail_text(tail: &Mutex<Vec<u8>>) -> String {
+/// The tail as text, redacted with `redact`. When its front was cut, a
+/// character the cut split goes, and so does the end of a secret the cut
+/// left (a front cut, which redaction cannot match whole, #147 review).
+fn tail_text(tail: &Mutex<Tail>, redact: Option<&dyn Redact>) -> String {
     let tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let text = String::from_utf8_lossy(&tail);
+    let mut bytes = &tail.bytes[..];
+    if tail.cut {
+        // UTF-8 continuation bytes: the rest of a character cut in two.
+        while let [first, rest @ ..] = bytes
+            && first & 0b1100_0000 == 0b1000_0000
+        {
+            bytes = rest;
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = match redact {
+        Some(redact) => {
+            let redacted = redact.redact(&text);
+            let partial = if tail.cut {
+                redact.partial_prefix(&redacted)
+            } else {
+                0
+            };
+            redacted[partial..].to_owned()
+        }
+        None => text.into_owned(),
+    };
     let text = text.trim();
     if text.is_empty() {
         "nothing on stderr".to_owned()
@@ -346,14 +407,23 @@ fn tail_text(tail: &Mutex<Vec<u8>>) -> String {
 
 /// A started, ready worker. Dropping it kills the process and removes its
 /// scratch directory.
-#[derive(Debug)]
 pub(crate) struct Worker {
     child: Child,
     pub(crate) channel: WorkerChannel<ChildStdout, ChildStdin>,
     _scratch: TempDir,
-    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Tail>>,
+    redact: Option<Arc<dyn Redact>>,
     /// Scripts it has run.
     pub(crate) runs: u32,
+}
+
+impl fmt::Debug for Worker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Worker")
+            .field("child", &self.child)
+            .field("runs", &self.runs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Worker {
@@ -371,9 +441,9 @@ impl Worker {
             .and_then(Result::ok)
     }
 
-    /// The end of what the worker wrote on stderr.
+    /// The end of what the worker wrote on stderr, redacted.
     pub(crate) fn stderr(&self) -> String {
-        tail_text(&self.stderr)
+        tail_text(&self.stderr, self.redact.as_deref())
     }
 
     /// Lets the worker use `budget` more CPU time, from now: its
@@ -590,6 +660,58 @@ fn report(probe: Probe, output: &Output) -> Result<ProbeReport, ExecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Replaces one secret, and finds the end of it at the start of text.
+    struct One(&'static str);
+
+    impl Redact for One {
+        fn redact(&self, text: &str) -> String {
+            text.replace(self.0, "[REDACTED:tok]")
+        }
+
+        fn partial_prefix(&self, text: &str) -> usize {
+            (1..self.0.len())
+                .map(|start| &self.0[start..])
+                .find(|end| text.starts_with(end))
+                .map_or(0, str::len)
+        }
+    }
+
+    const SECRET: &str = "tok-CANARY-tail-0123456789abcdef";
+
+    fn tail(bytes: &[u8], cut: bool) -> Mutex<Tail> {
+        Mutex::new(Tail {
+            bytes: bytes.to_vec(),
+            cut,
+        })
+    }
+
+    /// #147 review: a worker's stderr is redacted before an error quotes
+    /// it, and the end of a secret its front cut left is dropped, at every
+    /// offset of the cut.
+    #[test]
+    fn crd_003_a_worker_stderr_tail_is_redacted_and_loses_a_cut_secret() {
+        let whole = format!("Traceback: {SECRET} was printed\n");
+        let shown = tail_text(&tail(whole.as_bytes(), false), Some(&One(SECRET)));
+        assert_eq!(shown, "Traceback: [REDACTED:tok] was printed");
+        for at in 1..SECRET.len() {
+            let text = format!("{} and more", &SECRET[at..]);
+            let shown = tail_text(&tail(text.as_bytes(), true), Some(&One(SECRET)));
+            assert_eq!(shown, "and more", "{at}");
+        }
+        // Not cut: nothing is dropped.
+        let text = format!("{} and more", &SECRET[10..]);
+        let shown = tail_text(&tail(text.as_bytes(), false), Some(&One(SECRET)));
+        assert_eq!(shown, text);
+    }
+
+    /// A character the front cut split is dropped, not shown as U+FFFD.
+    #[test]
+    fn crd_003_a_worker_stderr_tail_drops_a_split_character() {
+        let text = "é then the rest".as_bytes();
+        let shown = tail_text(&tail(&text[1..], true), None);
+        assert_eq!(shown, "then the rest");
+    }
 
     #[test]
     fn exe_002_the_seatbelt_profile_allows_only_named_paths_and_sysctls() {

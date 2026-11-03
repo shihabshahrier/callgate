@@ -217,7 +217,8 @@ pub struct RejectedCall {
 impl RejectedCall {
     /// Call number `sequence` of `run_id`, to `tool` as the client named it,
     /// refused with `code`. The name is the client's: control characters
-    /// are dropped and it is cut at 256 characters, ending with `…`.
+    /// are dropped, and when it is stored it is redacted, then cut at 256
+    /// characters, ending with `…` (#146).
     pub fn new(
         run_id: impl Into<String>,
         sequence: u64,
@@ -225,11 +226,7 @@ impl RejectedCall {
         arguments: Value,
         code: impl Into<String>,
     ) -> Self {
-        let mut kept: String = tool.chars().filter(|c| !c.is_control()).collect();
-        if kept.chars().count() > MAX_REJECTED_TOOL_CHARS {
-            kept = kept.chars().take(MAX_REJECTED_TOOL_CHARS - 1).collect();
-            kept.push('…');
-        }
+        let kept: String = tool.chars().filter(|c| !c.is_control()).collect();
         Self {
             run_id: run_id.into(),
             sequence,
@@ -452,11 +449,8 @@ impl OutputRead {
     /// Run `run_id`'s request `sequence` read `handle`, which named no
     /// output it may read (`unknown_handle`).
     pub fn unknown(run_id: impl Into<String>, sequence: u64, handle: &str) -> Self {
-        let mut kept: String = handle.chars().filter(|c| !c.is_control()).collect();
-        if kept.chars().count() > MAX_HANDLE_CHARS {
-            kept = kept.chars().take(MAX_HANDLE_CHARS - 1).collect();
-            kept.push('…');
-        }
+        // Redacted, then cut at 128 characters, when it is stored (#146).
+        let kept: String = handle.chars().filter(|c| !c.is_control()).collect();
         Self {
             run_id: run_id.into(),
             sequence,
@@ -573,6 +567,14 @@ pub trait SecretValues: Send + Sync {
     /// `value` with every string, and every object key, that holds a loaded
     /// secret redacted.
     fn redact(&self, value: &Value) -> Value;
+
+    /// How many bytes at the end of `text` are the start of a secret cut
+    /// short, on a character boundary: what a cut drops so it leaves no
+    /// part of one (#146). None by default.
+    fn partial_suffix(&self, text: &str) -> usize {
+        let _ = text;
+        0
+    }
 }
 
 /// How the journal redacts and queues.
@@ -1154,14 +1156,33 @@ impl Writer {
                             cut -= 1;
                         }
                         text.truncate(cut);
+                        // Cut after the redaction; the start of a secret at
+                        // the cut goes too (#146).
+                        if let Some(values) = &self.config.values {
+                            let mut end = text.len().saturating_sub(values.partial_suffix(&text));
+                            while !text.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            text.truncate(end);
+                        }
                     }
                     text
                 });
                 let truncated = whole.filter(|bytes| *bytes > MAX_SCRIPT_BYTES);
+                // The client's name and a conversation id are the client's
+                // and the model's text: redacted (CRD-003, #146).
                 for (key, value) in [
                     ("mode", run.mode.map(Value::from)),
-                    ("client", run.client.map(Value::from)),
-                    ("conversation_id", run.conversation.map(Value::from)),
+                    (
+                        "client",
+                        run.client
+                            .map(|client| Value::from(self.redact_text(&client))),
+                    ),
+                    (
+                        "conversation_id",
+                        run.conversation
+                            .map(|id| Value::from(self.redact_text(&id))),
+                    ),
                     ("tier", run.tier.map(Value::from)),
                     ("wall_ms", run.wall_ms.map(Value::from)),
                     ("script", script.map(Value::from)),
@@ -1242,10 +1263,11 @@ impl Writer {
                 (EntryKind::Result, data, None)
             }
             Body::ReadOutput(read) => {
+                // The script's text, which may hold what a model wrote.
                 let mut data = json!({
                     "sequence": read.sequence,
                     "function": "callgate.read_output",
-                    "handle": read.handle,
+                    "handle": self.shown(&read.handle, MAX_HANDLE_CHARS),
                     "at_ms": at_ms,
                 });
                 if let Value::Object(fields) = &mut data {
@@ -1365,18 +1387,36 @@ impl Writer {
         Value::Object(data)
     }
 
+    /// `text` redacted, then cut at `max` characters ending with `…`, the
+    /// start of a secret at the cut dropped (#146).
+    fn shown(&self, text: &str, max: usize) -> String {
+        let redacted = self.redact_text(text);
+        if redacted.chars().count() <= max {
+            return redacted;
+        }
+        let mut kept: String = redacted.chars().take(max - 1).collect();
+        if let Some(values) = &self.config.values {
+            let mut end = kept.len().saturating_sub(values.partial_suffix(&kept));
+            while !kept.is_char_boundary(end) {
+                end -= 1;
+            }
+            kept.truncate(end);
+        }
+        kept.push('…');
+        kept
+    }
+
     /// The data of a call refused before the gate: no arguments, and the
     /// hash (or, when redaction applies, the MAC) the call record would have.
     fn rejected_data(&self, call: &RejectedCall, at_ms: u64) -> Value {
         let mut data = Map::new();
         data.insert("sequence".into(), json!(call.sequence));
-        // The name is the client's, so it may hold a secret too.
-        let tool = json!(call.tool);
-        let tool = match &self.config.values {
-            Some(values) => values.redact(&tool),
-            None => tool,
-        };
-        data.insert("tool".into(), tool);
+        // The name is the client's, so it may hold a secret too: redacted,
+        // then cut (#146).
+        data.insert(
+            "tool".into(),
+            json!(self.shown(&call.tool, MAX_REJECTED_TOOL_CHARS)),
+        );
         data.insert("caller".into(), json!(call.caller.as_str()));
         data.insert("status".into(), json!("rejected"));
         data.insert("code".into(), json!(call.code));
@@ -1796,6 +1836,64 @@ mod tests {
             (before.as_deref(), after.as_deref()),
             (Some("run_B_FAILED"), Some("run_D_REJECTED"))
         );
+    }
+
+    /// Redacts one secret and reports a cut-short start of it (#146).
+    struct Straddle;
+
+    const STRADDLED: &str = "tok-CANARY-rvstraddle-0123456789";
+
+    impl SecretValues for Straddle {
+        fn redact(&self, value: &Value) -> Value {
+            match value {
+                Value::String(text) => Value::String(text.replace(STRADDLED, "[REDACTED:tok]")),
+                other => other.clone(),
+            }
+        }
+
+        fn partial_suffix(&self, text: &str) -> usize {
+            (1..STRADDLED.len())
+                .rev()
+                .find(|n| text.ends_with(&STRADDLED[..*n]))
+                .unwrap_or(0)
+        }
+    }
+
+    /// #146: what a client or a script names (a refused tool, an output
+    /// handle, the client, a conversation) is redacted before it is cut,
+    /// wherever a secret falls.
+    #[tokio::test]
+    async fn crd_003_names_are_redacted_before_they_are_cut() {
+        let journal = Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default().secret_values(Arc::new(Straddle)),
+        );
+        for n in 230..260 {
+            let run = format!("run_{n}");
+            let name = format!("{} {STRADDLED}", "x".repeat(n));
+            journal
+                .run_started(
+                    RunRecord::new(&run, "python")
+                        .client(format!("client {STRADDLED}"))
+                        .conversation(format!("conversation {STRADDLED}")),
+                )
+                .await;
+            journal
+                .rejected(RejectedCall::new(&run, 1, &name, json!({}), "unknown_tool"))
+                .await;
+            journal
+                .read_output(OutputRead::unknown(
+                    &run,
+                    2,
+                    &format!("{} {STRADDLED}", "h".repeat(n / 2)),
+                ))
+                .await;
+            journal.flush().await.expect("flush");
+            let entries = journal.entries(&run).await.expect("entries");
+            let shown = format!("{entries:?}");
+            assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+            assert_eq!(entries[0].data["client"], "client [REDACTED:tok]");
+        }
     }
 
     /// CRD-003: a loaded secret in a call's arguments is stored redacted,

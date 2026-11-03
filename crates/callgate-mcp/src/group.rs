@@ -409,8 +409,10 @@ fn leads_our_group(id: i32) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::{BufRead as _, BufReader};
     use std::os::unix::process::CommandExt as _;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -418,19 +420,76 @@ mod tests {
     /// so the tests that use it run one at a time, even under `cargo test`.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// A shell leading its own group, with a background `sleep` in it, and
-    /// a thread that reaps the shell (as tokio reaps a server).
-    fn wrapper(script: &str) -> i32 {
+    /// The longest a test waits for something it expects (a script to be
+    /// ready, a group to be seen gone): generous, since a loaded machine
+    /// only makes it slower (#157).
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// A shell leading its own group, with a thread that reaps it (as tokio
+    /// reaps a server), its input, and the lines it writes.
+    struct Started {
+        id: i32,
+        /// Dropping it ends a script that reads its input.
+        input: std::process::ChildStdin,
+        lines: mpsc::Receiver<String>,
+    }
+
+    impl Started {
+        /// Waits until the script writes `line`, at most [`PATIENCE`].
+        fn wait_for(&self, line: &str) {
+            let got = self.lines.recv_timeout(PATIENCE);
+            assert_eq!(
+                got.as_deref().ok(),
+                Some(line),
+                "the script did not write {line:?} within {PATIENCE:?}"
+            );
+        }
+    }
+
+    /// Starts `script`, which writes `ready` once it is set up (its traps
+    /// set, its background jobs started), and returns when it has (#157):
+    /// no fixed sleep races the script's start.
+    fn start(script: &str) -> Started {
         let mut child = Command::new("sh")
             .args(["-c", script])
             .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("sh");
         let id = i32::try_from(child.id()).expect("pid");
+        let input = child.stdin.take().expect("stdin");
+        let output = child.stdout.take().expect("stdout");
+        let (send, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || child.wait());
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(alive(id));
-        id
+        let started = Started { id, input, lines };
+        started.wait_for("ready");
+        assert!(
+            alive(id),
+            "the group of a script that said it is ready is gone"
+        );
+        started
+    }
+
+    /// [`start`], for a script that does not read its input.
+    fn wrapper(script: &str) -> i32 {
+        start(script).id
+    }
+
+    /// Waits until `done` holds, polling, at most [`PATIENCE`].
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} within {PATIENCE:?}");
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     fn registered_id(id: i32) -> bool {
@@ -444,7 +503,7 @@ mod tests {
     #[tokio::test]
     async fn con_003_stopping_a_group_ends_every_process_in_it() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("sleep 300 & sleep 300");
+        let id = wrapper("sleep 300 & echo ready; sleep 300");
         let group = group(id, owner());
         let began = Instant::now();
         group.stop(std::future::ready(())).await;
@@ -456,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn con_003_a_group_that_ignores_sigterm_gets_sigkill_after_the_grace() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("trap '' TERM; sleep 300 & while :; do sleep 1; done");
+        let id = wrapper("trap '' TERM; sleep 300 & echo ready; while :; do sleep 1; done");
         let group = group(id, owner());
         let began = Instant::now();
         group.stop(std::future::ready(())).await;
@@ -469,8 +528,8 @@ mod tests {
         let _serial = SERIAL.lock().await;
         let mine = owner();
         let theirs = owner();
-        let id = wrapper("trap '' TERM; while :; do sleep 1; done");
-        let other = wrapper("sleep 300");
+        let id = wrapper("trap '' TERM; echo ready; while :; do sleep 1; done");
+        let other = wrapper("echo ready; sleep 300");
         let dropped = group(id, mine);
         let kept = group(other, theirs);
         drop(dropped);
@@ -483,8 +542,8 @@ mod tests {
     #[tokio::test]
     async fn con_003_stop_all_ends_every_registered_group() {
         let _serial = SERIAL.lock().await;
-        let a = wrapper("sleep 300 & sleep 300");
-        let b = wrapper("sleep 300");
+        let a = wrapper("sleep 300 & echo ready; sleep 300");
+        let b = wrapper("echo ready; sleep 300");
         let groups = [group(a, owner()), group(b, owner())];
         stop_all().await;
         assert!(!alive(a) && !alive(b));
@@ -500,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn con_003_dropping_a_group_ends_it_without_a_stop() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("trap '' TERM; sleep 300 & while :; do sleep 1; done");
+        let id = wrapper("trap '' TERM; sleep 300 & echo ready; while :; do sleep 1; done");
         let dropped = group(id, owner());
         let began = Instant::now();
         drop(dropped);
@@ -521,7 +580,7 @@ mod tests {
     #[tokio::test]
     async fn con_003_a_stop_cut_short_still_ends_the_group() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("trap '' TERM; while :; do sleep 1; done");
+        let id = wrapper("trap '' TERM; echo ready; while :; do sleep 1; done");
         let group = group(id, owner());
         // The stop is dropped while it waits for the server's input to close.
         let stop = group.stop(std::future::pending::<()>());
@@ -543,14 +602,12 @@ mod tests {
     #[tokio::test]
     async fn con_003_a_group_seen_gone_is_never_signalled_again() {
         let _serial = SERIAL.lock().await;
-        // Longer than `wrapper`'s 100 ms check that the group started, with
-        // room for a loaded machine.
-        let id = wrapper("sleep 0.6");
+        // The group ends when the test closes its input, not on a timer
+        // (#157: a `sleep 0.1` could end before `wrapper`'s check).
+        let Started { id, input, .. } = start("echo ready; read line");
         let group = group(id, owner());
-        let deadline = Instant::now() + GRACE;
-        while alive(id) && Instant::now() < deadline {
-            tokio::time::sleep(POLL).await;
-        }
+        drop(input);
+        until("the group ends once its input closes", || !alive(id)).await;
         assert!(!ours(group.handle));
         assert!(!registered_id(id));
         // A later registration of the same id is another's, not this one's.
@@ -615,20 +672,28 @@ mod tests {
         let ga = group(a, owner());
         let gb = group(b, owner());
         let stopping = tokio::spawn(stop_all());
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Each step waits for what `stop_all` did, not for a time (#157).
+        until("stop_all sends SIGTERM to both", || {
+            fake_sent(a) == ["TERM"] && fake_sent(b) == ["TERM"]
+        })
+        .await;
         // A's group empties (its leader reaped, no children left).
         fake_set(a, false, None);
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        // `settle` has polled A as gone many times by now. The number is
-        // reused by a new group leader in callgate's session.
+        until("settle sees A gone", || !registered(ga.handle)).await;
+        // `settle`, still waiting on B, saw it: not the SIGKILL pass.
+        assert!(
+            !fake_sent(b).contains(&"KILL"),
+            "A was not unregistered until the SIGKILL pass"
+        );
+        // The number is reused by a new group leader in callgate's session.
         fake_set(a, true, Some(true));
         // B goes after SIGKILL.
-        let b_gone = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(1700)).await;
-            fake_set(b, false, None);
-        });
+        until("stop_all sends SIGKILL to B", || {
+            fake_sent(b).contains(&"KILL")
+        })
+        .await;
+        fake_set(b, false, None);
         stopping.await.unwrap();
-        b_gone.await.unwrap();
         let sent = fake_sent(a);
         fake_clear(&[a, b]);
         drop((ga, gb));
@@ -688,11 +753,19 @@ mod tests {
         let ga = group(a, owner());
         let h = ga.handle;
         // Drop's thread polls `ours` and so sees the group gone.
+        let dropped = Instant::now();
         drop(ga);
-        std::thread::sleep(Duration::from_millis(100));
         fake_set(a, false, None);
-        std::thread::sleep(Duration::from_millis(200));
+        until("Drop's thread sees the group gone", || !registered(h)).await;
+        // Its polling saw it, not the SIGKILL at the end of the grace (which
+        // unregisters too).
+        assert!(
+            dropped.elapsed() < GRACE,
+            "the group was not unregistered before the grace ran out"
+        );
         fake_set(a, true, Some(true));
+        // Room for a SIGKILL that should not come: Drop's thread ends just
+        // after it sees the group gone, at most a grace after the drop.
         std::thread::sleep(GRACE + Duration::from_millis(300));
         let sent = fake_sent(a);
         let still = registered(h);
@@ -759,14 +832,17 @@ mod tests {
         let _serial = SERIAL.lock().await;
         let mut child = in_another_session();
         let id = i32::try_from(child.id()).expect("pid");
-        std::thread::sleep(Duration::from_millis(200));
         let pid = rustix::process::Pid::from_raw(id);
-        assert_eq!(rustix::process::getpgid(pid).ok(), pid, "it leads a group");
-        assert_ne!(
-            rustix::process::getsid(pid).ok(),
-            rustix::process::getsid(None).ok(),
-            "it is in another session"
-        );
+        let leads_another = || {
+            rustix::process::getpgid(pid).ok() == pid
+                && rustix::process::getsid(pid).ok() != rustix::process::getsid(None).ok()
+        };
+        // It has called setsid once it leads a group in another session (#157).
+        until(
+            "the process leads a group in another session",
+            leads_another,
+        )
+        .await;
         let group = group(id, owner());
         group.stop(std::future::ready(())).await;
         let survived = child.try_wait().expect("try_wait").is_none();
@@ -782,16 +858,21 @@ mod tests {
     #[tokio::test]
     async fn con_003_stop_all_ends_a_group_registered_while_it_runs() {
         let _serial = SERIAL.lock().await;
-        // Ignores SIGTERM, so `stop_all` waits out the grace on it.
-        let slow = wrapper("trap '' TERM; while :; do sleep 1; done");
-        let slow_group = group(slow, owner());
-        let late = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let id = wrapper("sleep 300");
-            (id, group(id, owner()))
+        // Survives SIGTERM, so `stop_all` waits out the grace on it, and
+        // says when it got it.
+        let slow = start("trap 'echo term' TERM; echo ready; while :; do sleep 1; done");
+        let slow_id = slow.id;
+        let slow_group = group(slow_id, owner());
+        // Started now, registered only once `stop_all` is under way (#157:
+        // not after a fixed time).
+        let late_id = wrapper("echo ready; sleep 300");
+        let late = tokio::task::spawn_blocking(move || {
+            slow.wait_for("term");
+            group(late_id, owner())
         });
         stop_all().await;
-        let (late_id, late_group) = late.await.expect("join");
+        let late_group = late.await.expect("join");
+        let slow = slow_id;
         let late_alive = alive(late_id);
         assert!(!alive(slow), "the first group is left");
         assert!(

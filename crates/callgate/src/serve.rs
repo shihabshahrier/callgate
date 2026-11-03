@@ -104,7 +104,10 @@ impl Service {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let scripts = Arc::new(Scripts::new(worker_path(), size, limits, outputs));
+                let scripts = Arc::new(
+                    Scripts::new(worker_path(), size, limits, outputs)
+                        .redacting(calls.shared_secrets()),
+                );
                 scripts.warm();
                 Arc::new(CodeMode::new(calls, scripts))
             }

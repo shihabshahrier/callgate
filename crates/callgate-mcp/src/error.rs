@@ -103,9 +103,17 @@ pub(crate) fn service_error(
                 bounded(&data.message, redactor)
             ),
         ),
-        ServiceError::TransportSend(error) => {
-            unavailable(server, format!("could not send the request: {error}"))
-        }
+        // An HTTP error's whole body can be in it (rmcp's
+        // `UnexpectedServerResponse`): the server's text, so redacted and
+        // cut like any other (#146). The transport's own error only: the
+        // wrapper's text is the transport's Rust type name (#147 review).
+        ServiceError::TransportSend(error) => unavailable(
+            server,
+            format!(
+                "could not send the request: {}",
+                bounded(&error.error.to_string(), redactor)
+            ),
+        ),
         ServiceError::TransportClosed => unavailable(server, "the connection closed"),
         ServiceError::Cancelled { .. } => unavailable(server, "the connection was shut down"),
         ServiceError::Timeout { timeout } => timed_out(server, timeout),
@@ -164,7 +172,7 @@ const MAX_QUOTED_CHARS: usize = 64;
 /// can neither drive a terminal, flood a message nor show part of a secret.
 pub(crate) fn quoted(text: &str, redactor: Option<&dyn LineRedactor>) -> String {
     let text = match redactor {
-        Some(redactor) => redactor.redact_line(text),
+        Some(redactor) => redactor.redact(text),
         None => text.to_owned(),
     };
     let mut out = String::new();
@@ -193,28 +201,14 @@ pub(crate) fn quoted(text: &str, redactor: Option<&dyn LineRedactor>) -> String 
     out
 }
 
-/// `text`, which a server sent, redacted with `redactor`, then cut at
-/// [`MAX_SERVER_MESSAGE_CHARS`] (#133). Redacting first means a secret the
+/// `text`, which a server sent, redacted with `redactor`, then cut to at
+/// most [`MAX_SERVER_MESSAGE_CHARS`] characters, `…` included (#133, #146).
+/// Redacting first means a secret the
 /// cut would split is whole when it is matched. The start of a secret just
 /// before the cut is dropped too, so no part of one is kept whatever the
 /// order.
 pub(crate) fn bounded(text: &str, redactor: Option<&dyn LineRedactor>) -> String {
-    let text = match redactor {
-        Some(redactor) => redactor.redact_line(text),
-        None => text.to_owned(),
-    };
-    match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
-        Some((cut, _)) => {
-            let kept = &text[..cut];
-            let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(kept));
-            let end = kept.len().saturating_sub(partial);
-            match kept.get(..end) {
-                Some(kept) => format!("{kept}…"),
-                None => "…".to_owned(),
-            }
-        }
-        None => text,
-    }
+    callgate_proto::text::redact_and_cut_chars(text, MAX_SERVER_MESSAGE_CHARS, "…", redactor)
 }
 
 #[cfg(test)]
@@ -225,7 +219,7 @@ mod tests {
     struct One(&'static str);
 
     impl LineRedactor for One {
-        fn redact_line(&self, line: &str) -> String {
+        fn redact(&self, line: &str) -> String {
             line.replace(self.0, "[REDACTED:tok]")
         }
 
@@ -257,6 +251,31 @@ mod tests {
         let shown = bounded(&message, Some(&One(SECRET)));
         assert!(!shown.contains("tok-CANARY"), "{shown}");
         assert_eq!(shown, format!("{} …", "0".repeat(480)));
+    }
+
+    /// #147 review: a failed send shows the transport's error, not the
+    /// transport's Rust type name.
+    #[test]
+    fn con_001_a_failed_send_shows_the_error_not_the_transport_type() {
+        // Its name is the transport's type, as for the HTTP transport.
+        type Pipe = rmcp::transport::async_rw::AsyncRwTransport<
+            rmcp::RoleClient,
+            tokio::io::Empty,
+            tokio::io::Sink,
+        >;
+        let error = ServiceError::TransportSend(rmcp::transport::DynamicTransportError::new::<
+            Pipe,
+            rmcp::RoleClient,
+        >(std::io::Error::other(
+            "Unexpected server response: 502 bad gateway",
+        )));
+        assert!(error.to_string().contains("AsyncRwTransport"), "{error}");
+        let shown = service_error("api", error, None);
+        assert_eq!(shown.code(), "server_unavailable");
+        assert_eq!(
+            shown.message(),
+            "could not send the request: Unexpected server response: 502 bad gateway"
+        );
     }
 
     #[test]
