@@ -33,6 +33,8 @@ pub mod tools;
 #[doc(hidden)]
 pub mod bench;
 
+pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
+
 mod calls;
 mod code;
 mod listing;
