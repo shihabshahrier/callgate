@@ -15,6 +15,7 @@ use std::sync::Arc;
 use callgate_catalog::{MAX_RESULTS, python_tool_stub};
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::{ConditionalLabels, Hints, Labels};
+use callgate_secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
 use rmcp::model::Tool;
 use serde_json::Value;
 
@@ -60,32 +61,64 @@ impl fmt::Debug for Tools {
     }
 }
 
-/// Why [`Tools::open`] could not start.
+/// Why [`Tools::open`] could not start: the servers could not be set up
+/// from the config. Secrets are not read there: each server reads its own
+/// when it starts, and fails alone when one cannot be resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenError {
-    /// The secrets backend could not be opened, or a secret a server refers
-    /// to could not be resolved: the store's code (`secret_missing`,
-    /// `backend_unavailable`, …) and a message that names the server and the
-    /// secret, never a value.
-    Secrets {
-        /// The secret store's code.
-        code: &'static str,
-        /// For the operator.
-        message: String,
-    },
-    /// The servers could not be set up from the config.
-    Servers(String),
-}
+pub struct OpenError(String);
 
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Secrets { message, .. } | Self::Servers(message) => f.write_str(message),
-        }
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for OpenError {}
+
+/// A secrets backend that could not be opened: every read fails with why,
+/// so only the servers that need a secret fail.
+struct Unopened {
+    backend: &'static str,
+    error: SecretError,
+}
+
+#[async_trait::async_trait]
+impl SecretStore for Unopened {
+    async fn get(
+        &self,
+        _name: &SecretName,
+        _user: Option<&UserId>,
+    ) -> Result<SecretString, SecretError> {
+        Err(self.error.clone())
+    }
+
+    async fn put(
+        &self,
+        _name: &SecretName,
+        _user: Option<&UserId>,
+        _value: SecretString,
+    ) -> Result<(), SecretError> {
+        Err(self.error.clone())
+    }
+
+    async fn delete(&self, _name: &SecretName, _user: Option<&UserId>) -> Result<(), SecretError> {
+        Err(self.error.clone())
+    }
+
+    fn backend(&self) -> &'static str {
+        self.backend
+    }
+}
+
+/// `[secrets] backend`, as a store names itself.
+fn backend_name(backend: &str) -> &'static str {
+    match backend {
+        "keychain" => "keychain",
+        "env" => "env",
+        "file" => "file",
+        _ => "unknown",
+    }
+}
 
 /// One server's listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,24 +204,29 @@ impl fmt::Display for ShowError {
 impl std::error::Error for ShowError {}
 
 impl Tools {
-    /// Prepares `loaded`'s servers: the secrets they refer to are loaded,
-    /// as `serve` loads them. The servers start when first listed. Call it
-    /// inside a tokio runtime.
+    /// Prepares `loaded`'s servers. Each starts when first listed, and only
+    /// then reads the secrets it refers to (#153 review): a command reads
+    /// only the secrets of the servers it starts, and a server whose secret
+    /// cannot be resolved (or whose backend cannot be opened) fails alone.
+    /// Every value read joins what is redacted from all that is shown.
+    /// Call it inside a tokio runtime.
     pub async fn open(loaded: Loaded) -> Result<Tools, OpenError> {
         let secrets = Arc::new(LoadedSecrets::default());
-        let store = serve::open_secrets(&loaded, &secrets, loaded.uses_secrets)
-            .await
-            .map_err(|failure| OpenError::Secrets {
-                code: failure.code,
-                message: failure.message,
-            })?;
+        let store = loaded.uses_secrets.then(|| {
+            serve::secrets_store(&loaded, &secrets).unwrap_or_else(|error| {
+                Arc::new(Unopened {
+                    backend: backend_name(&loaded.secrets.backend),
+                    error,
+                })
+            })
+        });
         let names: Vec<String> = loaded
             .servers
             .iter()
             .map(|server| server.name().to_owned())
             .collect();
         let dispatcher = serve::dispatcher(loaded.servers, store, &secrets)
-            .map_err(|error| OpenError::Servers(error.to_string()))?;
+            .map_err(|error| OpenError(error.to_string()))?;
         Ok(Tools {
             listings: Listings::new(dispatcher.clone(), names, secrets.clone()),
             dispatcher,
@@ -223,19 +261,23 @@ impl Tools {
         (servers, tools)
     }
 
-    /// The tools that match `query`, best first, at most `limit` (and at
-    /// most [`MAX_SEARCH_LIMIT`]): the ranking of `search_tools` over the
-    /// same catalog. Servers that cannot be listed are left out, as there.
-    pub async fn search(&self, query: &str, limit: usize) -> Vec<Listed> {
-        let catalog = self.listings.catalog().await;
-        catalog
+    /// Every server's listing, as [`list`](Self::list) gives it, and the
+    /// tools that match `query`, best first, at most `limit` (and at most
+    /// [`MAX_SEARCH_LIMIT`]): the ranking of `search_tools` over the same
+    /// catalog. A server that could not be listed is left out of the
+    /// ranking, and its listing says why.
+    pub async fn search(&self, query: &str, limit: usize) -> (Vec<ServerListing>, Vec<Listed>) {
+        let (servers, _) = self.list().await;
+        let catalog = self.listings.listed_catalog();
+        let found = catalog
             .search(query, None, limit.min(MAX_SEARCH_LIMIT))
             .into_iter()
             .filter_map(|hit| {
                 let (server, tool) = catalog.tool(&hit.tool)?;
                 Some(self.listed(server, tool))
             })
-            .collect()
+            .collect();
+        (servers, found)
     }
 
     /// The tool `name` (`server.tool`) in full.

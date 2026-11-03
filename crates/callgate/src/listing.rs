@@ -154,12 +154,22 @@ impl Listings {
         if missing {
             self.list_all().await;
         }
+        self.listed_catalog()
+    }
+
+    /// The catalog of the tools listed so far, redacted, without listing
+    /// any server again (one that failed stays left out).
+    pub(crate) fn listed_catalog(&self) -> Arc<Catalog> {
+        let generation = self.secrets.generation();
+        if let Some((built, catalog)) = lock(&self.catalog).clone()
+            && built == generation
+        {
+            return catalog;
+        }
         let listed: Vec<(String, Vec<Tool>)> = lock(&self.tools)
             .iter()
             .map(|(server, tools)| (server.clone(), tools.clone()))
             .collect();
-        // Listing may have started servers, and so loaded their secrets.
-        let generation = self.secrets.generation();
         let entries: Vec<(String, Tool)> = listed
             .into_iter()
             .flat_map(|(server, tools)| {

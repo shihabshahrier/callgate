@@ -2753,8 +2753,6 @@ mod tests {
         }
     }
 
-    /// #31: a config that differs only in one rule is accepted by `check`
-    /// exactly when the gate loads that rule.
     /// GAT-003 (#40, answer 6): two `when`-less entries whose patterns are
     /// equally specific and can match the same tool are an error at the
     /// second; a more specific one is not. A label's `when` compiles with
@@ -2799,6 +2797,8 @@ mod tests {
         assert_eq!(loaded.trusted_servers.iter().collect::<Vec<_>>(), ["a"]);
     }
 
+    /// #31: a config that differs only in one rule is accepted by `check`
+    /// exactly when the gate loads that rule.
     #[test]
     fn gat_002_check_accepts_exactly_the_rules_the_gate_loads() {
         let config = |tools: &str, when: &str| {

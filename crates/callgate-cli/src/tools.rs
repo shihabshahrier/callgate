@@ -10,8 +10,8 @@ use std::process::ExitCode;
 
 use callgate::config;
 use callgate::tools::{
-    self, DEFAULT_SEARCH_LIMIT, Listed, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, OpenError, ShowError,
-    Shown, Tools,
+    self, DEFAULT_SEARCH_LIMIT, Listed, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, ServerListing,
+    ShowError, Shown, Tools,
 };
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
@@ -148,23 +148,28 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         // start, and the command would then neither stop nor exit.
         let stop = crate::stop_signal();
         tokio::pin!(stop);
+        // Biased, the stop branch first: it is polled, so the signal handlers
+        // are installed, before anything starts a server (#153 review).
         let tools = tokio::select! {
+            biased;
+            stop = &mut stop => return Ended::Stopped(stop),
             opened = open(loaded) => match opened {
                 Ok(tools) => tools,
                 Err(failure) => return Ended::Done(Err(failure)),
             },
-            stop = &mut stop => return Ended::Stopped(stop),
         };
         let done = tokio::select! {
-            done = subcommand(&tools, name, sub, &what, output) => done,
+            biased;
             stop = &mut stop => return Ended::Stopped(stop),
+            done = subcommand(&tools, name, sub, &what, output) => done,
         };
         // The command's result is out (or `fail` prints it below): a signal
         // while the servers stop ends them, and the command with its status,
         // with no second document.
         tokio::select! {
-            () = tools.stop() => Ended::Done(done),
+            biased;
             stop = &mut stop => Ended::After(done, stop),
+            () = tools.stop() => Ended::Done(done),
         }
     });
     match ended {
@@ -213,10 +218,9 @@ enum Ended {
 
 /// `loaded`'s servers, ready to list.
 async fn open(loaded: config::Loaded) -> Result<Tools, Failure> {
-    Tools::open(loaded).await.map_err(|error| match error {
-        OpenError::Secrets { code, message } => Failure::new(code, message),
-        OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
-    })
+    Tools::open(loaded)
+        .await
+        .map_err(|error| Failure::new(code::CONFIG_INVALID, error.to_string()))
 }
 
 /// The command `name`, on `tools`.
@@ -229,7 +233,7 @@ async fn subcommand(
 ) -> Result<(), Failure> {
     match name {
         "list" => list(tools, what, output).await,
-        "search" => search(tools, sub, output).await,
+        "search" => search(tools, sub, what, output).await,
         _ => show(tools, sub, output).await,
     }
 }
@@ -302,23 +306,9 @@ fn tool_json(tool: &Listed) -> Value {
 
 async fn list(tools: &Tools, what: &str, output: Output) -> Result<(), Failure> {
     let (servers, listed) = tools.list().await;
-    let failed: Vec<(&str, &str)> = servers
-        .iter()
-        .filter_map(|server| match &server.tools {
-            Ok(_) => None,
-            Err(error) => Some((server.name.as_str(), error.as_str())),
-        })
-        .collect();
     let document = output.json.then(|| {
-        let servers: Vec<Value> = servers
-            .iter()
-            .map(|server| match &server.tools {
-                Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
-                Err(error) => json!({"name": server.name, "status": "fail", "error": error}),
-            })
-            .collect();
         let all: Vec<Value> = listed.iter().map(tool_json).collect();
-        json!({"tools": all, "servers": servers})
+        json!({"tools": all, "servers": servers_json(&servers)})
     });
     if !output.json && !output.quiet {
         print!("{}", list_text(&listed));
@@ -326,13 +316,43 @@ async fn list(tools: &Tools, what: &str, output: Output) -> Result<(), Failure> 
             println!("\nnote: {LABELS_NOTE}");
         }
     }
+    finish(document, &servers, what, output)
+}
+
+/// Each server's listing, for `--json`.
+fn servers_json(servers: &[ServerListing]) -> Vec<Value> {
+    servers
+        .iter()
+        .map(|server| match &server.tools {
+            Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
+            Err(error) => json!({"name": server.name, "status": "fail", "error": error}),
+        })
+        .collect()
+}
+
+/// Prints `document`, when there is one, if every server listed its
+/// tools. Otherwise each failing server is named on stderr, and the command
+/// fails with `listing_failed`, `document` carrying the error: the other
+/// servers' tools were shown all the same.
+fn finish(
+    document: Option<Value>,
+    servers: &[ServerListing],
+    what: &str,
+    output: Output,
+) -> Result<(), Failure> {
+    let failed: Vec<(&str, &str)> = servers
+        .iter()
+        .filter_map(|server| match &server.tools {
+            Ok(_) => None,
+            Err(error) => Some((server.name.as_str(), error.as_str())),
+        })
+        .collect();
     if failed.is_empty() {
         if let Some(document) = document {
             println!("{}", escape::json(&document.to_string()));
         }
         return Ok(());
     }
-    // The other servers' tools are listed; each failing one is named.
     for (name, error) in &failed {
         eprintln!(
             "{what}: {}: server `{name}` could not list its tools: {}",
@@ -431,18 +451,23 @@ fn one_line(description: &str) -> String {
     escape::line(&kept)
 }
 
-async fn search(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+async fn search(
+    tools: &Tools,
+    args: &ArgMatches,
+    what: &str,
+    output: Output,
+) -> Result<(), Failure> {
     let query = args.get_one::<String>("query").map_or("", String::as_str);
     let limit = args
         .get_one::<u64>("limit")
         .and_then(|n| usize::try_from(*n).ok())
         .unwrap_or(DEFAULT_SEARCH_LIMIT);
-    let found = tools.search(query, limit).await;
-    if output.json {
+    let (servers, found) = tools.search(query, limit).await;
+    let document = output.json.then(|| {
         let all: Vec<Value> = found.iter().map(tool_json).collect();
-        let document = json!({"query": query, "tools": all});
-        println!("{}", escape::json(&document.to_string()));
-    } else if !output.quiet {
+        json!({"query": query, "tools": all, "servers": servers_json(&servers)})
+    });
+    if !output.json && !output.quiet {
         if found.is_empty() {
             println!("no tool matches {}", escape::line(&format!("{query:?}")));
         } else {
@@ -453,7 +478,7 @@ async fn search(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), 
             print!("{}", table(&["TOOL", "DESCRIPTION"], &rows));
         }
     }
-    Ok(())
+    finish(document, &servers, what, output)
 }
 
 async fn show(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Failure> {

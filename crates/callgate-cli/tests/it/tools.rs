@@ -827,3 +827,55 @@ fn dx_001_cli_md_documents_the_tools_commands() {
         }
     }
 }
+
+/// A server whose `secret:` reference cannot be resolved (`env` backend,
+/// the variable unset).
+fn needs_a_missing_secret() -> String {
+    "[secrets]\nbackend = \"env\"\n\n[server.other]\n\
+     command = \"/nonexistent/needs-a-secret\"\n\
+     env = { TOKEN = \"secret:review-not-set\" }\n"
+        .to_owned()
+}
+
+#[test]
+fn dx_001_tools_show_reads_only_the_secrets_of_the_server_it_starts() {
+    // The architect's design review of #153 (its repro): `show` starts one
+    // server, so another server's missing secret does not stop it.
+    let setup = Setup::with_servers(&[needs_a_missing_secret()]);
+    let run = setup.tools(&["show", "svc.read_doc", "--json"]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn dx_001_tools_list_and_search_fail_only_the_server_whose_secret_is_missing() {
+    // The same review: `list` and `search` read each server's secrets when
+    // it starts, and a missing one fails that server alone, as `listing_failed`.
+    let setup = Setup::with_servers(&[needs_a_missing_secret()]);
+    for args in [
+        vec!["list", "--json"],
+        vec!["search", "document", "--json"],
+    ] {
+        let run = setup.tools(&args);
+        let what = args.join(" ");
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+        assert_eq!(document["error"]["code"], "listing_failed", "{what}: {document}");
+        let servers = document["servers"].as_array().expect("servers");
+        let other = servers
+            .iter()
+            .find(|s| s["name"] == "other")
+            .unwrap_or_else(|| panic!("{what}: `other` is not reported: {document}"));
+        assert_eq!(other["status"], "fail", "{what}: {other}");
+        assert!(
+            other["error"].as_str().is_some_and(|e| e.contains("secret_missing")),
+            "{what}: {other}"
+        );
+        let svc = servers.iter().find(|s| s["name"] == "svc").expect("svc");
+        assert_eq!(svc["status"], "ok", "{what}: {svc}");
+        assert!(
+            document["tools"].as_array().is_some_and(|tools| !tools.is_empty()),
+            "{what}: the other servers' tools are not shown: {document}"
+        );
+        assert!(run.stderr.contains("other"), "{what}: {}", run.stderr);
+    }
+}

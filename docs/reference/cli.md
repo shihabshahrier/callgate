@@ -218,9 +218,9 @@ A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) 
 
 ## `callgate tools`
 
-Lists, searches and shows the tools of the discovered config's servers (DX-001). Each server is started as `serve` starts it: every secret a server refers to is loaded first, so it is redacted from everything shown (CRD-003), and a secret that cannot be resolved fails the command with the secret store's code, naming the server and the secret. Then each server is asked for its tools. No tool is called, no journal is opened, and the servers are stopped before the command exits. A tool's name is `server.tool`; tools are listed as `serve` lists them, so a tool whose name is not 1 to 128 letters, digits, `_`, `-` and `.`, or that repeats another's name, is left out.
+Lists, searches and shows the tools of the discovered config's servers (DX-001). Each server is started as `serve` starts it, and only the servers the command needs: `show` starts the tool's server, `list` and `search` start every server. A server reads the secrets it refers to when it starts, so a command reads only the secrets of the servers it starts (on macOS, the keychain can prompt for each). Every value read is redacted from everything shown (CRD-003). A server whose secret cannot be resolved, or whose secrets backend cannot be opened, fails alone, as a server that cannot list its tools does (`listing_failed`), and the error names the server, the secret and the store's code. Each server started is then asked for its tools. No tool is called, no journal is opened, and the servers are stopped before the command exits. A tool's name is `server.tool`; tools are listed as `serve` lists them, so a tool whose name is not 1 to 128 letters, digits, `_`, `-` and `.`, or that repeats another's name, is left out.
 
-Descriptions and schemas are the servers' own text, so they are untrusted. Text views escape every control and invisible character and show each field on one line, a description's line breaks included (`\n`). With `--json`, those characters are `\u` escapes inside the document's strings.
+Descriptions and schemas are the servers' own text, so they are untrusted. Text views escape every control and invisible character and show each field outside the stub on one line, a description's line breaks included (`\n`). The stub, as `get_tool` gives it, keeps a description's line breaks inside its docstring, indented, with control characters dropped. With `--json`, those characters are `\u` escapes inside the document's strings.
 
 Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool calling modes arrive with EXP-004 (Phase 2).
 
@@ -246,15 +246,15 @@ Without `--json`, a header and one line per tool: its name, its labels (`-` for 
 
 ### `callgate tools search <QUERY> [--limit <N>] [--config <FILE>] [--json]`
 
-The tools that match `QUERY`, best first, ranked exactly as the `search_tools` meta-tool ranks them (DIS-001): BM25 over each tool's name, parameter names, server name and description, with a query that is a tool's name putting that tool first. `QUERY` is at most 500 characters. `--limit` is 1 to 50, 10 by default. A server that cannot list its tools is left out, as in `search_tools`.
+The tools that match `QUERY`, best first, ranked exactly as the `search_tools` meta-tool ranks them (DIS-001): BM25 over each tool's name, parameter names, server name and description, with a query that is a tool's name putting that tool first. `QUERY` is at most 500 characters. `--limit` is 1 to 50, 10 by default; a larger one is a usage error. A server that cannot list its tools is left out of the ranking, as in `search_tools`, and is reported as in `tools list`: named on stderr, with `status: "fail"` in `servers`, and exit 1 with `listing_failed`.
 
 Without `--json`, a header and one line per tool: its name and the start of its description; `no tool matches "<query>"` when none does.
 
 ```json
-{"query": "read a document", "tools": [{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both"}]}
+{"query": "read a document", "servers": [{"name": "docs", "status": "ok", "tools": 3}], "tools": [{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both"}]}
 ```
 
-- `query` is the query as given; `tools` has the fields of `tools list`'s entries.
+- `query` is the query as given; `tools` has the fields of `tools list`'s entries; `servers` is as in `tools list`.
 
 ### `callgate tools show <TOOL> [--config <FILE>] [--json]`
 
@@ -277,9 +277,8 @@ Without `--json`: the tool's name, server, labels (with the line that they have 
 |---|---|---|
 | `io_error` | 1 | No config is found, or it cannot be read |
 | `config_invalid` | 1 | The discovered config is not valid |
-| `listing_failed` | 1 | `list`: a server could not list its tools, and the others' are listed; `show`: the tool's server could not list its tools |
+| `listing_failed` | 1 | `list`, `search`: a server could not list its tools (it did not start or answer, or a secret it refers to cannot be resolved), and the others' are shown; `show`: the tool's server could not list its tools |
 | `no_such_tool` | 1 | `show`: no configured server lists the tool, or the name is not `server.tool` with a configured server |
-| `secret_missing`, `backend_unavailable` and the store's other codes | 1 | A secret a server refers to cannot be resolved, or the backend cannot be opened |
 
 A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 characters is a usage error, exit 2.
 

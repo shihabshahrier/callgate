@@ -147,9 +147,7 @@ pub(crate) async fn open(
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(&loaded, &secrets_loaded, redaction)
-        .await
-        .map_err(|failure| ServeError(failure.message))?;
+    let secrets = open_secrets(&loaded, &secrets_loaded, redaction).await?;
 
     let mut config = JournalConfig::default().redact(loaded.journal.redact.iter().cloned());
     if let Some(capacity) = loaded.journal.queue_capacity {
@@ -202,46 +200,41 @@ pub(crate) async fn open(
     ))
 }
 
-/// Why the servers' secrets could not be opened or loaded: the store's code
-/// (`secret_missing`, `backend_unavailable`, …), and a message for the
-/// operator that names the backend, the server and the secret, never a
-/// value.
-#[derive(Debug, Clone)]
-pub(crate) struct SecretsFailure {
-    pub(crate) code: &'static str,
-    pub(crate) message: String,
-}
-
-impl fmt::Display for SecretsFailure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
 /// The secrets backend `loaded` names, when `needed`, with every value it
 /// hands out joining `seen`, so it is redacted from what the model gets and
 /// from the journal (CRD-003). Every secret the servers refer to is loaded
 /// first, so redacted before any request is answered, including those of
 /// servers that start later; one that cannot be resolved is an error (fail
 /// closed).
-pub(crate) async fn open_secrets(
+async fn open_secrets(
     loaded: &Loaded,
     seen: &Arc<LoadedSecrets>,
     needed: bool,
-) -> Result<Option<Arc<dyn SecretStore>>, SecretsFailure> {
+) -> Result<Option<Arc<dyn SecretStore>>, ServeError> {
     if !needed {
         return Ok(None);
     }
-    let backend = crate::secrets::open(&loaded.secrets).map_err(|error| SecretsFailure {
-        code: error.code(),
-        message: format!(
+    let store = secrets_store(loaded, seen).map_err(|error| {
+        ServeError(format!(
             "cannot open the `{}` secrets backend: {error}",
             loaded.secrets.backend
-        ),
+        ))
     })?;
-    let store: Arc<dyn SecretStore> = Arc::new(Recording::new(backend.into_shared(), seen.clone()));
     load_secrets(&loaded.servers, store.as_ref()).await?;
     Ok(Some(store))
+}
+
+/// The secrets backend `loaded` names, opened, with every value it hands
+/// out joining `seen`; nothing is read yet.
+pub(crate) fn secrets_store(
+    loaded: &Loaded,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Arc<dyn SecretStore>, callgate_secrets::SecretError> {
+    let backend = crate::secrets::open(&loaded.secrets)?;
+    Ok(Arc::new(Recording::new(
+        backend.into_shared(),
+        seen.clone(),
+    )))
 }
 
 /// The dispatcher for `servers`, resolving their `secret:` references in
@@ -306,31 +299,25 @@ async fn open_store(
 async fn load_secrets(
     servers: &[callgate_mcp::ServerConfig],
     store: &dyn SecretStore,
-) -> Result<(), SecretsFailure> {
+) -> Result<(), ServeError> {
     let mut seen = std::collections::BTreeSet::new();
     for server in servers {
         for reference in server.secret_references() {
             if !seen.insert(reference) {
                 continue;
             }
-            let name = SecretName::parse(reference).map_err(|error| SecretsFailure {
-                code: error.code(),
-                message: format!(
+            let name = SecretName::parse(reference).map_err(|error| {
+                ServeError(format!(
                     "server `{}`: `secret:{reference}` is not a secret name: {error}",
                     server.name()
-                ),
+                ))
             })?;
-            store
-                .get(&name, None)
-                .await
-                .map_err(|error| SecretsFailure {
-                    code: error.code(),
-                    message: format!(
-                        "server `{}` needs secret `{reference}`, which cannot be resolved: \
-                         {error}",
-                        server.name()
-                    ),
-                })?;
+            store.get(&name, None).await.map_err(|error| {
+                ServeError(format!(
+                    "server `{}` needs secret `{reference}`, which cannot be resolved: {error}",
+                    server.name()
+                ))
+            })?;
         }
     }
     Ok(())
