@@ -7,7 +7,7 @@
 //! is limited to [`MAX_CONFIG_BYTES`], and every problem is reported with its
 //! position, the key it concerns and, where one exists, a hint.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
@@ -18,6 +18,7 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use callgate_policy::labels::{self, LabelRule, Labels};
 use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
 use toml::Spanned;
@@ -486,7 +487,7 @@ pub fn check_with(
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Summary, Vec<Diagnostic>> {
-    analyze(main, bytes, read).map(|(summary, _)| summary)
+    analyze(main, bytes, read).map(|(summary, _, _)| summary)
 }
 
 /// [`check_with`], and the policy the gate compiles from every `[[rule]]`.
@@ -494,7 +495,7 @@ fn analyze(
     main: &Path,
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
-) -> Result<(Summary, Policy), Vec<Diagnostic>> {
+) -> Result<(Summary, Policy, Labels), Vec<Diagnostic>> {
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
     let mut checker = Checker::new(source, main.display().to_string());
@@ -534,6 +535,7 @@ fn analyze(
     checker.policy();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
+    let labels = checker.compiled_labels.take().unwrap_or_default();
     checker.finish().map(|()| {
         (
             Summary {
@@ -541,6 +543,7 @@ fn analyze(
                 ..summary
             },
             policy,
+            labels,
         )
     })
 }
@@ -611,6 +614,12 @@ pub struct Loaded {
     pub servers: Vec<ServerConfig>,
     /// Every `[[rule]]`, of the main file and the included ones, compiled.
     pub policy: Policy,
+    /// Every `[[label]]`, of the main file and the included ones, compiled
+    /// (GAT-003). The gate does not use them yet (Phase 2).
+    pub labels: Labels,
+    /// The servers with `trust_annotations = true`, whose MCP annotations
+    /// give their tools' labels when no operator entry does.
+    pub trusted_servers: BTreeSet<String>,
     /// `[expose] mode`.
     pub expose: ExposeMode,
     /// `[journal]`.
@@ -641,7 +650,7 @@ pub fn load_with(
     bytes: &[u8],
     read: &mut dyn FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> Result<Loaded, Vec<Diagnostic>> {
-    let (summary, policy) = analyze(main, bytes, read)?;
+    let (summary, policy, labels) = analyze(main, bytes, read)?;
     // `analyze` accepted the file, so every value below has its checked type.
     let source = decode(bytes).map_err(|d| vec![d])?;
     let root = DeTable::parse(source).map_err(|err| vec![syntax_error(source, &err)])?;
@@ -682,6 +691,7 @@ pub fn load_with(
     let env = |name: &str| std::env::var_os(name);
     let mut uses_secrets = false;
     let mut servers = Vec::new();
+    let mut trusted_servers = BTreeSet::new();
     if let Some(entries) = table(root, "server") {
         // A table iterates by key; the file's order is the order of the spans.
         let mut entries: Vec<_> = entries.iter().collect();
@@ -691,6 +701,12 @@ pub fn load_with(
                 continue;
             };
             let name = name.get_ref().to_string();
+            if matches!(
+                entry.get("trust_annotations").map(|v| v.get_ref()),
+                Some(DeValue::Boolean(true))
+            ) {
+                trusted_servers.insert(name.clone());
+            }
             let mut server = if let Some(command) = text(entry, "command") {
                 let mut server = ServerConfig::stdio(&name, command)
                     .args(strings(entry, "args"))
@@ -781,6 +797,8 @@ pub fn load_with(
     Ok(Loaded {
         servers,
         policy,
+        labels,
+        trusted_servers,
         expose,
         journal,
         execute_limits,
@@ -866,12 +884,19 @@ struct Checker {
     rule_ids: HashMap<String, String>,
     /// Each declared custom label: its kind, its file and where it is declared.
     label_kinds: HashMap<String, (&'static str, Option<PathBuf>, String)>,
-    /// Each tool pattern given labels by an entry without `when`, and where.
-    operator_labels: HashMap<String, String>,
+    /// Each tool pattern given labels by an entry without `when`: the
+    /// entry (numbered across files) and where.
+    operator_labels: Vec<(String, usize, String)>,
+    /// `[[label]]` entries seen so far, across files.
+    label_entries: usize,
+    /// Every complete `[[label]]`, across files, for the label resolver.
+    label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
     /// The compiled policy, once [`Checker::policy`] has built it.
     compiled: Option<Policy>,
+    /// The compiled labels, once [`Checker::policy`] has built them.
+    compiled_labels: Option<Labels>,
     /// Warnings, by file order like the errors.
     warnings: Vec<(usize, Diagnostic)>,
 }
@@ -886,9 +911,12 @@ impl Checker {
             diagnostics: Vec::new(),
             rule_ids: HashMap::new(),
             label_kinds: HashMap::new(),
-            operator_labels: HashMap::new(),
+            operator_labels: Vec::new(),
+            label_entries: 0,
+            label_rules: Vec::new(),
             policy_rules: Vec::new(),
             compiled: None,
+            compiled_labels: None,
             warnings: Vec::new(),
         }
     }
@@ -1630,7 +1658,10 @@ impl Checker {
             let Some(table) = self.table(entry, &ctx) else {
                 continue;
             };
+            let number = self.label_entries;
+            self.label_entries += 1;
             self.unknown_keys(table, &format!("in {ctx}"), LABEL_KEYS);
+            let errors_before = self.diagnostics.len();
 
             match table.get("tools") {
                 None => self.error(
@@ -1643,7 +1674,7 @@ impl Checker {
                     self.non_empty(tools, &what, "name at least one tool pattern");
                     self.tool_patterns(tools, &what);
                     if !table.contains_key("when") {
-                        self.operator_label_patterns(tools);
+                        self.operator_label_patterns(tools, number);
                     }
                 }
             }
@@ -1682,14 +1713,40 @@ impl Checker {
                     }
                 }
             }
-            if let Some((when, span)) = self.optional_string(table, "when", &ctx)
-                && when.trim().is_empty()
-            {
-                self.error(
-                    Some(span),
-                    format!("`when` in {ctx} is empty"),
-                    Some("leave `when` out to label the tools on every call".into()),
-                );
+            let strings = |key: &str| -> Vec<String> {
+                table
+                    .get(key)
+                    .and_then(|v| v.get_ref().as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut rule = LabelRule::new(strings("tools"), strings("add"));
+            if let Some((when, span)) = self.optional_string(table, "when", &ctx) {
+                if when.trim().is_empty() {
+                    self.error(
+                        Some(span),
+                        format!("`when` in {ctx} is empty"),
+                        Some("leave `when` out to label the tools on every call".into()),
+                    );
+                } else {
+                    // The label resolver's own compiler (GAT-003): a label's
+                    // condition is a rule's, without labels or taint.
+                    let one = LabelRule::new(["*"], ["untrusted"]).when(when.clone());
+                    if let Err(error) = Labels::new(vec![one]) {
+                        self.error(Some(span), format!("{ctx}: {}", error.message), None);
+                    }
+                    rule = rule.when(when);
+                }
+            }
+            // An entry with no problem goes to the resolver with the others,
+            // once every file is read.
+            if self.diagnostics.len() == errors_before {
+                self.label_rules.push(rule);
             }
         }
     }
@@ -1741,7 +1798,7 @@ impl Checker {
 
     /// An entry without `when` sets a tool's operator labels, so each tool
     /// pattern may have only one such entry across the merged config.
-    fn operator_label_patterns(&mut self, tools: &Value<'_>) {
+    fn operator_label_patterns(&mut self, tools: &Value<'_>, entry: usize) {
         let Some(items) = tools.get_ref().as_array() else {
             return;
         };
@@ -1753,25 +1810,28 @@ impl Checker {
                 continue;
             }
             let here = self.location(&item.span());
-            match self.operator_labels.get(pattern) {
-                Some(first) => {
-                    let first = first.clone();
+            // An exact repeat, or a pattern as specific that can match the
+            // same tool: neither would win (#40, answer 6).
+            let tie = self
+                .operator_labels
+                .iter()
+                .find(|(first, other, _)| *other != entry && labels::patterns_tie(first, pattern))
+                .map(|(first, _, at)| (first.clone(), at.clone()));
+            match tie {
+                Some((first, at)) => {
+                    let message = labels::tie_message(pattern, &first);
                     self.error(
                         Some(item.span()),
-                        format!(
-                            "`{pattern}` already has operator labels from an entry without \
-                             `when` at {first}"
-                        ),
+                        format!("{message} (the other entry is at {at})"),
                         Some(
-                            "give a tool pattern one entry without `when`: merge the two, or \
-                             add `when` to one of them"
+                            "give a tool one most specific entry without `when`: merge the \
+                             two, make one pattern more specific (an exact `server.tool` beats \
+                             `server.*`, which beats `*`), or add `when` to one of them"
                                 .into(),
                         ),
                     );
                 }
-                None => {
-                    self.operator_labels.insert(pattern.to_owned(), here);
-                }
+                None => self.operator_labels.push((pattern.to_owned(), entry, here)),
             }
         }
     }
@@ -2004,6 +2064,20 @@ impl Checker {
         match Policy::new(std::mem::take(&mut self.policy_rules)) {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
+        }
+        // Each entry was checked on its own, ties included; this catches
+        // anything only the whole set shows.
+        match Labels::new(std::mem::take(&mut self.label_rules)) {
+            Ok(labels) => self.compiled_labels = Some(labels),
+            Err(error) => self.push(
+                0,
+                Diagnostic {
+                    file: None,
+                    position: None,
+                    message: format!("the labels cannot be loaded: {error}"),
+                    hint: None,
+                },
+            ),
         }
     }
 
@@ -2560,6 +2634,51 @@ mod tests {
 
     /// #31: a config that differs only in one rule is accepted by `check`
     /// exactly when the gate loads that rule.
+    /// GAT-003 (#40, answer 6): two `when`-less entries whose patterns are
+    /// equally specific and can match the same tool are an error at the
+    /// second; a more specific one is not. A label's `when` compiles with
+    /// the resolver's compiler, at its position.
+    #[test]
+    fn gat_003_check_refuses_label_ties_and_bad_label_conditions() {
+        let config = |entries: &str| {
+            format!("version = 1\n\n[server.svc]\ncommand = \"svc\"\n\n{entries}")
+        };
+        let tie = config(
+            "[[label]]\ntools = [\"svc.read*\"]\nadd = [\"write\"]\n\n[[label]]\ntools = [\"svc.*_doc\"]\nadd = []\n",
+        );
+        let errors = check(Path::new("callgate.toml"), tie.as_bytes()).expect_err("a tie");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].position.map(|p| p.line), Some(11), "{errors:?}");
+        assert!(errors[0].message.contains("equally specific"), "{errors:?}");
+
+        let specific = config(
+            "[[label]]\ntools = [\"svc.*\"]\nadd = [\"write\"]\n\n[[label]]\ntools = [\"svc.read_doc\"]\nadd = []\n",
+        );
+        let loaded = load(Path::new("callgate.toml"), specific.as_bytes()).expect("loads");
+        let resolved = loaded.labels.resolve("svc.read_doc", false, None);
+        assert!(resolved.labels().is_empty());
+
+        for (when, needle) in [
+            (r#""write" in tool.sinks"#, "reads labels"),
+            ("args.owner ==", "invalid condition"),
+        ] {
+            let text = config(&format!(
+                "[[label]]\ntools = [\"svc.x\"]\nadd = [\"private\"]\nwhen = '{when}'\n"
+            ));
+            let errors = check(Path::new("callgate.toml"), text.as_bytes()).expect_err(when);
+            assert_eq!(errors[0].position.map(|p| p.line), Some(9), "{errors:?}");
+            assert!(errors[0].message.contains(needle), "{when}: {errors:?}");
+        }
+    }
+
+    /// GAT-003: a server's `trust_annotations` is what the resolver gets.
+    #[test]
+    fn gat_003_trusted_servers_are_loaded() {
+        let text = "version = 1\n\n[server.a]\ncommand = \"a\"\ntrust_annotations = true\n\n[server.b]\ncommand = \"b\"\ntrust_annotations = false\n\n[server.c]\ncommand = \"c\"\n";
+        let loaded = load(Path::new("callgate.toml"), text.as_bytes()).expect("loads");
+        assert_eq!(loaded.trusted_servers.iter().collect::<Vec<_>>(), ["a"]);
+    }
+
     #[test]
     fn gat_002_check_accepts_exactly_the_rules_the_gate_loads() {
         let config = |tools: &str, when: &str| {

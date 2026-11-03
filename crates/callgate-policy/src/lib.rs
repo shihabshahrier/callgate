@@ -22,6 +22,8 @@ use cel::{Context, Env, ExecutionError, Program};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value as Json;
 
+pub mod labels;
+
 /// A rule's or a decision's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
