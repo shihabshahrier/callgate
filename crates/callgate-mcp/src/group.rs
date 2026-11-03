@@ -396,6 +396,29 @@ mod tests {
         drop(groups);
     }
 
+    /// #140's design review (tester): dropping a group, with no
+    /// `stop_owned` or `stop_all` after it, ends it on its own: SIGTERM,
+    /// which this group ignores, then SIGKILL from `Drop`'s thread after the
+    /// grace. A `Drop` that did nothing would leave it running.
+    #[tokio::test]
+    async fn con_003_dropping_a_group_ends_it_without_a_stop() {
+        let _serial = SERIAL.lock().await;
+        let id = wrapper("trap '' TERM; sleep 300 & while :; do sleep 1; done");
+        let dropped = group(id, owner());
+        let began = Instant::now();
+        drop(dropped);
+        let deadline = began + GRACE + Duration::from_secs(1);
+        while alive(id) && Instant::now() < deadline {
+            tokio::time::sleep(POLL).await;
+        }
+        assert!(!alive(id), "a dropped group outlived the grace plus 1 s");
+        assert!(
+            began.elapsed() >= GRACE - POLL,
+            "SIGKILL came before the grace: {:?}",
+            began.elapsed()
+        );
+    }
+
     /// #140's design review: a stop whose future is dropped part way leaves
     /// the group registered, and its `Drop` still ends it.
     #[tokio::test]

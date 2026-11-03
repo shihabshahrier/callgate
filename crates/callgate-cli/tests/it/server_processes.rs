@@ -299,11 +299,25 @@ fn signal(pid: u32, signal: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_sigterm_to_serve_stdio_ends_its_servers() {
     // SIGTERM stops `serve --stdio` as its client leaving does, while the
-    // client still holds stdin open: serve exits 0, and nothing of the
-    // server is left.
+    // client still holds stdin open: serve exits 0, nothing of the server
+    // is left, and the journal holds the call.
+    //
+    // The server's background child ignores SIGTERM (#140's design
+    // review), so only serve's own stop, which sends SIGKILL after the
+    // grace, ends it: a serve that skipped `service.stop()` on a signal and
+    // left the groups to `Drop` would leave it running, since `Drop`'s
+    // SIGKILL thread dies with the process. The journal check catches a
+    // serve that exits without flushing.
     let project = tempfile::tempdir().expect("project");
     let mark = marker(5);
-    let (_mock, path) = answering_wrapper(project.path(), &mark);
+    let (_mock, command) = svc();
+    let path = project.path().join("stubborn.sh");
+    executable(
+        &path,
+        &format!(
+            "#!/bin/sh\ntrap '' TERM\nsleep {mark} < /dev/null > /dev/null 2>&1 &\ntrap - TERM\nexec {command}\n"
+        ),
+    );
     config(
         project.path(),
         "passthrough",
@@ -352,6 +366,41 @@ async fn con_003_sigterm_to_serve_stdio_ends_its_servers() {
         "serve did not stop cleanly on SIGTERM: {status:?}"
     );
     assert!(left.is_empty(), "left after serve's SIGTERM: {left:?}");
+
+    // The call is in the journal: serve flushed it before it exited.
+    let home = tempfile::tempdir().expect("home");
+    let listed = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[],
+        &["runs", "list", "--json"],
+    );
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
+    let runs: serde_json::Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let ids: Vec<&str> = runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        1,
+        "the journal does not hold the one call's run: {runs}"
+    );
+    let shown = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[],
+        &["runs", "show", ids[0], "--json"],
+    );
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let run: serde_json::Value = serde_json::from_str(&shown.stdout).expect("runs show --json");
+    assert_eq!(run["calls"][0]["tool"], "svc.ping", "{run}");
+    assert_eq!(
+        run["calls"][0]["result"]["status"], "ok",
+        "the call's result is not journaled: {run}"
+    );
 }
 
 #[test]
