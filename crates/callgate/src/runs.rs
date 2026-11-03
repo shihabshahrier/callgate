@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 pub use callgate_journal::JournalReader as Reader;
 
 /// Shortest run id prefix the text view shows.
-pub const SHORT_ID_CHARS: usize = 12;
+pub const SHORT_ID_CHARS: usize = 16;
 
 /// Shortest prefix `runs show` takes.
 pub const MIN_PREFIX_CHARS: usize = 6;
@@ -212,8 +212,9 @@ impl Default for Filter {
     }
 }
 
-/// A listed run, and the shortest prefix of its id, of at least
-/// [`SHORT_ID_CHARS`] characters, that no other run in the journal has.
+/// A listed run, and its short id: a prefix of at least
+/// [`SHORT_ID_CHARS`] characters that no other run in the journal has, as
+/// long as every other run's in the listing, so they line up.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
     /// The run.
@@ -240,21 +241,25 @@ pub async fn list(reader: &JournalReader, filter: &Filter) -> Result<Vec<Listed>
     // Newest first; ids start with their time, so they break ties in order.
     runs.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(b.id.cmp(&a.id)));
     runs.truncate(filter.limit);
+    let chars = runs
+        .iter()
+        .filter_map(|run| short.get(run.id.as_str()))
+        .copied()
+        .max()
+        .unwrap_or(SHORT_ID_CHARS);
     Ok(runs
         .into_iter()
         .map(|summary| Listed {
-            short_id: short
-                .get(summary.id.as_str())
-                .cloned()
-                .unwrap_or_else(|| summary.id.clone()),
+            short_id: summary.id.chars().take(chars).collect(),
             summary,
         })
         .collect())
 }
 
-/// For each id, its shortest prefix of at least [`SHORT_ID_CHARS`]
-/// characters that no other id starts with (the whole id if none is).
-fn short_ids<'a>(ids: &[&'a str]) -> HashMap<&'a str, String> {
+/// For each id, the length in characters of its shortest prefix of at
+/// least [`SHORT_ID_CHARS`] that no other id starts with (the whole id if
+/// none is).
+fn short_ids<'a>(ids: &[&'a str]) -> HashMap<&'a str, usize> {
     let mut sorted: Vec<&str> = ids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
@@ -263,8 +268,10 @@ fn short_ids<'a>(ids: &[&'a str]) -> HashMap<&'a str, String> {
     for (i, id) in sorted.iter().enumerate() {
         let before = i.checked_sub(1).map_or(0, |j| common(sorted[j], id));
         let after = sorted.get(i + 1).map_or(0, |next| common(next, id));
-        let chars = (before.max(after) + 1).max(SHORT_ID_CHARS);
-        short.insert(*id, id.chars().take(chars).collect());
+        let chars = (before.max(after) + 1)
+            .max(SHORT_ID_CHARS)
+            .min(id.chars().count());
+        short.insert(*id, chars);
     }
     short
 }
@@ -580,10 +587,10 @@ mod tests {
             "run_01ZZZZZZZZZZZZZZZZZZZZZZZZ",
         ];
         let short = short_ids(&ids);
-        assert_eq!(short[ids[0]], ids[0], "differs only at the end");
-        assert_eq!(short[ids[1]], ids[1]);
-        assert_eq!(short[ids[2]], "run_01ZZZZZZ", "at least 12 characters");
-        assert_eq!(short_ids(&["run_short"])["run_short"], "run_short");
+        assert_eq!(short[ids[0]], ids[0].len(), "differs only at the end");
+        assert_eq!(short[ids[1]], ids[1].len());
+        assert_eq!(short[ids[2]], SHORT_ID_CHARS, "at least 16 characters");
+        assert_eq!(short_ids(&["run_short"])["run_short"], "run_short".len());
     }
 
     #[test]

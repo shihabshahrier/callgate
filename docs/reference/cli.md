@@ -96,7 +96,7 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 
 Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. `--limit` is 1 to 10,000, 20 by default.
 
-Without `--json`, a header and one line per run: the id's shortest prefix of at least 12 characters that no other run in the journal has, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
+Without `--json`, a header and one line per run: the id's shortest prefix of at least 16 characters (its time, and the start of its random part) that no other run in the journal has, as long for every run listed, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
 
 ```json
 {"runs": [{"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 2, "denials": 0, "duration_ms": 41}]}
