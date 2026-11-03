@@ -95,3 +95,36 @@ def test_ben_001_a_request_that_never_reached_the_provider_is_not_counted() -> N
     assert meter.tries == 2
     assert meter.why == [], "a request the provider never got cannot be billed"
     assert "could not be sent: ConnectError" in str(error)
+
+
+@pytest.mark.parametrize(
+    ("usage", "input_tokens", "output_tokens"),
+    [
+        ({"input_tokens": 12, "output_tokens": 3}, 12, 3),
+        # The cache counts add to the input; they may be left out.
+        (
+            {
+                "input_tokens": 2,
+                "cache_creation_input_tokens": 10,
+                "cache_read_input_tokens": 5,
+                "output_tokens": 3,
+            },
+            17,
+            3,
+        ),
+        # No count the harness can use: the run counts the request at its bound.
+        ({}, None, None),
+        ({"input_tokens": "12", "output_tokens": 3}, None, 3),
+        ({"input_tokens": 12, "output_tokens": -1}, 12, None),
+        ({"input_tokens": 12, "cache_read_input_tokens": None, "output_tokens": 3}, None, 3),
+        # A request always has input: an explicit 0 is no count either.
+        ({"input_tokens": 0, "output_tokens": 3}, None, 3),
+        ({"input_tokens": True, "output_tokens": 3}, None, 3),
+    ],
+)
+def test_ben_001_usage_the_harness_cannot_count_is_none(
+    usage: dict, input_tokens: int | None, output_tokens: int | None
+) -> None:
+    body = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": usage}
+    answer = client(lambda request: httpx2.Response(500)).read(body)
+    assert (answer.input_tokens, answer.output_tokens) == (input_tokens, output_tokens)

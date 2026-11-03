@@ -91,8 +91,11 @@ class Answer:
     # The response stopped at `max_tokens` (Anthropic `max_tokens`, OpenAI
     # `finish_reason: length`): the model was cut off (#143).
     cut_off: bool
-    input_tokens: int
-    output_tokens: int
+    # The token counts the response reports, or None when it reports none
+    # the harness can use (missing, not a non-negative integer, or no input
+    # at all): the run then counts the request at its bound (#143).
+    input_tokens: int | None
+    output_tokens: int | None
     # The assistant message to add to the conversation.
     message: dict[str, Any]
 
@@ -249,8 +252,15 @@ def _backoff(attempt: int, retry_after: str | None) -> float:
     return min(MAX_BACKOFF_S, float(2**attempt))
 
 
-def _count(value: Any) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+def _count(value: Any) -> int | None:
+    """A token count, or None when it is not a non-negative integer."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _input(count: int | None) -> int | None:
+    """An input token count: a request always has some input, so 0 is no
+    count either."""
+    return count if count else None
 
 
 class Anthropic(Client):
@@ -311,10 +321,13 @@ class Anthropic(Client):
                     )
                 )
         usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-        input_tokens = sum(
-            _count(usage.get(name))
-            for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-        )
+        # The cache counts may be left out; when given, they must be counts.
+        parts = [_count(usage.get("input_tokens"))] + [
+            _count(usage.get(name)) if name in usage else 0
+            for name in ("cache_creation_input_tokens", "cache_read_input_tokens")
+        ]
+        counts = [part for part in parts if part is not None]
+        input_tokens = _input(sum(counts)) if len(counts) == len(parts) else None
         return Answer(
             body=body,
             text="\n".join(texts),
@@ -422,7 +435,7 @@ class OpenAICompatible(Client):
             tool_calls=calls,
             refused=isinstance(refusal, str) and bool(refusal.strip()),
             cut_off=choices[0].get("finish_reason") == "length",
-            input_tokens=_count(usage.get("prompt_tokens")),
+            input_tokens=_input(_count(usage.get("prompt_tokens"))),
             output_tokens=_count(usage.get("completion_tokens")),
             message=added,
         )

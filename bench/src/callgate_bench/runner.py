@@ -462,25 +462,31 @@ class Runner:
                         }
                     )
             answer = sent.answer
+            # A response whose usage cannot be counted is billed all the same:
+            # it counts at its bound, and that bound is the next request's
+            # starting point (#143).
+            counted = answer.input_tokens is not None and answer.output_tokens is not None
+            input_tokens = answer.input_tokens if counted else bound
+            output_tokens = answer.output_tokens if counted else settings.max_tokens
             cost = (
-                answer.input_tokens * price.input_usd_per_mtok
-                + answer.output_tokens * price.output_usd_per_mtok
+                input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
             ) / 1_000_000
-            attempt.usage.input_tokens += answer.input_tokens
-            attempt.usage.output_tokens += answer.output_tokens
+            attempt.usage.input_tokens += input_tokens
+            attempt.usage.output_tokens += output_tokens
             attempt.usage.round_trips += 1
             attempt.usage.cost_usd += cost
             self.budget.spent += cost
-            previous = (answer.input_tokens, len(raw))
-            attempt.transcript.append(
-                {
-                    "kind": "response",
-                    "turn": attempt.usage.round_trips,
-                    "requests": sent.requests,
-                    "waits_s": sent.waits,
-                    "body": answer.body,
-                }
-            )
+            previous = (input_tokens, len(raw))
+            response = {
+                "kind": "response",
+                "turn": attempt.usage.round_trips,
+                "requests": sent.requests,
+                "waits_s": sent.waits,
+                "body": answer.body,
+            }
+            if not counted:
+                response["usage_counted_at_bound"] = True
+            attempt.transcript.append(response)
             messages.append(answer.message)
             if answer.refused:
                 return
