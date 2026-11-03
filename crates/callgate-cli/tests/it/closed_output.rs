@@ -289,3 +289,88 @@ async fn dx_001_a_full_stdout_is_an_error_not_a_crash() {
     assert!(stderr.contains("cannot write to stdout"), "{stderr}");
     assert!(!stderr.to_lowercase().contains("panicked"), "{stderr}");
 }
+
+/// `tools list` (#153) with a closed stdout: exit 141, and the server it
+/// started is not left running. Its result is printed only after its
+/// servers stopped (the architect's review of #161), so the exit at the
+/// failed write leaves nothing behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn dx_001_tools_list_with_a_closed_stdout_exits_quietly_and_leaves_no_server() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use callgate_testkit::stdio::{Scenario, StdioMock};
+
+    let project = Project::new().await;
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &serde_json::json!({"name": "svc", "tools": [
+                {"name": "ping", "description": "Answers pong.", "inputSchema": {"type": "object"}}
+            ]})
+            .to_string(),
+        )
+        .expect("scenario"),
+    );
+    // A wrapper that leaves a `sleep <marker>` in the server's group, then
+    // becomes the server: the sleep is what a leftover group would keep.
+    let marker = format!("{}", 3_200_000 + std::process::id());
+    let command: Vec<String> = std::iter::once(mock.program().display().to_string())
+        .chain(mock.args())
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let wrapper = project.dir.path().join("wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nsleep {marker} < /dev/null > /dev/null 2>&1 &\nexec {}\n",
+            command.join(" ")
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let config = project.dir.path().join("callgate.toml");
+    let mut text = std::fs::read_to_string(&config).expect("config");
+    text.push_str(&format!(
+        "\n[server.svc]\ncommand = {:?}\n",
+        wrapper.display().to_string()
+    ));
+    std::fs::write(&config, text).expect("config");
+
+    for args in [&["tools", "list"][..], &["tools", "list", "--json"][..]] {
+        let result = with_closed(
+            project.dir.path(),
+            project.home.path(),
+            Closed::Stdout,
+            args,
+        );
+        assert_quiet_exit(&args.join(" "), &result);
+        assert_eq!(
+            result.1,
+            "",
+            "{}: wrote on stderr: {}",
+            args.join(" "),
+            result.1
+        );
+        // Nothing of the server's group is left.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let left = loop {
+            let found = Command::new("pgrep")
+                .args(["-f", &format!("sleep {marker}")])
+                .output()
+                .expect("pgrep");
+            let pids = String::from_utf8_lossy(&found.stdout).trim().to_owned();
+            if pids.is_empty() || std::time::Instant::now() > deadline {
+                break pids;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        for pid in left.split_whitespace() {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+        assert!(
+            left.is_empty(),
+            "{}: the server's group is left: {left}",
+            args.join(" ")
+        );
+    }
+}

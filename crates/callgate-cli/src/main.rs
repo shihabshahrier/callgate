@@ -1,5 +1,9 @@
 //! The callgate command-line tool.
 
+// Every write goes through `output` (#155): a stray `print!` would panic on
+// a closed stdout.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read, Write as _};
 use std::net::SocketAddr;
@@ -292,7 +296,30 @@ fn cli() -> Command {
 }
 
 fn main() -> ExitCode {
-    let matches = cli().get_matches();
+    // Help, `--version` and usage errors go through `output` too, so a
+    // closed stdout or stderr exits 141 there as well (#161 review).
+    let matches = match cli().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            let rendered = error.render();
+            // As clap colors on its own: on a terminal, unless NO_COLOR is set.
+            let color = |terminal: bool| {
+                terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+            };
+            if error.use_stderr() {
+                if color(io::stderr().is_terminal()) {
+                    err!("{}", rendered.ansi());
+                } else {
+                    err!("{rendered}");
+                }
+            } else if color(io::stdout().is_terminal()) {
+                out!("{}", rendered.ansi());
+            } else {
+                out!("{rendered}");
+            }
+            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+        }
+    };
     let output = Output::from(&matches);
     match matches.subcommand() {
         Some(("check", args)) => match args.get_one::<PathBuf>("file") {
