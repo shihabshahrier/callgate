@@ -151,12 +151,14 @@ impl Setup {
                 "unknown fields: {check}"
             );
             let status = check["status"].as_str().unwrap_or("");
-            assert!(["ok", "warn", "fail"].contains(&status), "{check}");
+            // `skip`: a check that needs a config that is missing or not
+            // valid (decision on #133).
+            assert!(["ok", "warn", "fail", "skip"].contains(&status), "{check}");
             assert!(
                 check["message"].as_str().is_some_and(|m| !m.is_empty()),
                 "no message: {check}"
             );
-            if status != "ok" {
+            if status == "warn" || status == "fail" {
                 assert!(
                     check["fix"].as_str().is_some_and(|f| !f.is_empty()),
                     "a check that is not ok has no fix: {check}"
