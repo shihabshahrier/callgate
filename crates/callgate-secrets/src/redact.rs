@@ -94,6 +94,25 @@ impl Redactor {
         longest
     }
 
+    /// How many bytes at the start of `text` are the end of a secret (of
+    /// any form matched), cut short: what a cut before `text` left of one.
+    /// The mirror of [`partial_suffix`](Self::partial_suffix), for text whose
+    /// front was cut away, such as the last bytes of a stream (#147
+    /// review). The longest such prefix, always on a character boundary; 0
+    /// when there is none.
+    pub fn partial_prefix(&self, text: &str) -> usize {
+        let mut longest = 0;
+        for pattern in &self.inner.texts {
+            for (start, _) in pattern.char_indices().skip(1) {
+                let suffix = &pattern[start..];
+                if suffix.len() > longest && text.starts_with(suffix) {
+                    longest = suffix.len();
+                }
+            }
+        }
+        longest
+    }
+
     /// `text` with every secret replaced by its marker.
     pub fn redact(&self, text: &str) -> String {
         self.redact_until(text, text.len()).0
@@ -305,6 +324,23 @@ mod tests {
         let base64 = STANDARD.encode("tok-CANARY-straddle-0123456789abcdef");
         assert_eq!(redactor.partial_suffix(&format!("x {}", &base64[..10])), 10);
         assert_eq!(Redactor::new([]).partial_suffix("anything"), 0);
+    }
+
+    #[test]
+    fn crd_003_partial_prefix_finds_the_end_of_a_secret_at_the_start() {
+        let redactor = Redactor::new([(
+            SecretName::parse("tok").expect("name"),
+            SecretString::from("tok-CANARY-straddle-0123456789abcdef"),
+        )]);
+        assert_eq!(redactor.partial_prefix("dle-0123456789abcdef 0000"), 20);
+        assert_eq!(redactor.partial_prefix("f 0000"), 1);
+        assert_eq!(redactor.partial_prefix("x-abcdef 0000"), 0);
+        // A whole secret is not a partial one; redaction replaces it.
+        assert_eq!(
+            redactor.partial_prefix("tok-CANARY-straddle-0123456789abcdef"),
+            0
+        );
+        assert_eq!(Redactor::new([]).partial_prefix("anything"), 0);
     }
 
     #[test]

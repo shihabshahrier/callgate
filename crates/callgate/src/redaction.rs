@@ -164,6 +164,11 @@ impl callgate_mcp::LineRedactor for LoadedSecrets {
         self.text(line)
     }
 
+    fn partial_prefix(&self, text: &str) -> usize {
+        self.redactor()
+            .map_or(0, |redactor| redactor.partial_prefix(text))
+    }
+
     fn partial_suffix(&self, text: &str) -> usize {
         self.redactor()
             .map_or(0, |redactor| redactor.partial_suffix(text))

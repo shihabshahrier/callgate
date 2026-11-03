@@ -66,6 +66,8 @@ pub(crate) struct Scripts {
     /// for that start instead of beginning another.
     state: tokio::sync::Mutex<PoolState>,
     outputs: Outputs,
+    /// What workers' stderr is redacted with before an error quotes it.
+    redact: Option<Arc<dyn callgate_proto::text::Redact>>,
 }
 
 /// Where the pool is.
@@ -105,7 +107,16 @@ impl Scripts {
             limits,
             state: tokio::sync::Mutex::new(PoolState::Idle),
             outputs,
+            redact: None,
         }
+    }
+
+    /// Redacts what the workers write on stderr with `secrets` (the values
+    /// loaded so far, and later) before an error quotes it (#147 review).
+    #[must_use]
+    pub(crate) fn redacting(mut self, secrets: Arc<LoadedSecrets>) -> Self {
+        self.redact = Some(secrets);
+        self
     }
 
     /// Starts the pool in the background (`serve`'s start-up).
@@ -128,7 +139,11 @@ impl Scripts {
             PoolState::Failed { retry, .. } => Some(*retry),
             PoolState::Idle => None,
         };
-        match WorkerPool::start(Sandbox::new(&self.worker), self.size).await {
+        let mut sandbox = Sandbox::new(&self.worker);
+        if let Some(redact) = &self.redact {
+            sandbox = sandbox.redacting(redact.clone());
+        }
+        match WorkerPool::start(sandbox, self.size).await {
             Ok(started) => {
                 tracing::info!(workers = self.size, "the script sandbox is ready");
                 *state = PoolState::Ready(started.clone());
@@ -253,6 +268,9 @@ impl Scripts {
                 message,
                 ..
             }) => {
+                // The worker's stderr in it is redacted already; the rest
+                // can quote what the worker sent (#147 review).
+                let message = calls.secrets().text(&message);
                 tracing::warn!(run_id = %run_id, error = %message, "a script's worker failed");
                 (internal(&run_id, &summary, false), RunEnd::Failed, None)
             }

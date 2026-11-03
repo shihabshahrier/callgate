@@ -47,6 +47,14 @@ pub trait Redact: Send + Sync {
         let _ = text;
         0
     }
+
+    /// How many bytes at the start of `text` are the end of a secret cut
+    /// short, on a character boundary: what to drop from text whose front
+    /// was cut away. None by default.
+    fn partial_prefix(&self, text: &str) -> usize {
+        let _ = text;
+        0
+    }
 }
 
 /// `text` redacted with `redact`, then cut to at most `max_chars`
