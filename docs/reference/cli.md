@@ -12,7 +12,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 |---|---|---|
 | `config_invalid` | 1 | The config is not valid; its problems are printed first, as `callgate check` prints them |
 | `io_error` | 1 | A file or directory callgate needs cannot be read, or one of its own files (a new `callgate.toml`, `init`'s undo record) cannot be written |
-| `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped the command before it finished, and it cleaned up first (#138). The document has none of the command's own fields. `doctor` uses it; `serve` does not, because a signal is its normal shutdown |
+| `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped the command before it finished, and it cleaned up first (#138). The document has none of the command's own fields. `doctor` and `tools` use it; `serve` does not, because a signal is its normal shutdown |
 
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
@@ -218,6 +218,8 @@ Lists, searches and shows the tools of the discovered config's servers (DX-001).
 Descriptions and schemas are the servers' own text, so they are untrusted. Text views escape every control and invisible character and show each field on one line, a description's line breaks included (`\n`). With `--json`, those characters are `\u` escapes inside the document's strings.
 
 Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool calling modes arrive with EXP-004 (Phase 2).
+
+**Ctrl-C and SIGTERM** (#138). Each server `tools` starts runs in a process group of its own, so a terminal's Ctrl-C reaches `tools` only. It then ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, or as the `--json` document.
 
 ### `callgate tools list [--config <FILE>] [--json]`
 

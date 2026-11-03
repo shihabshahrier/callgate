@@ -30,10 +30,11 @@ server.tool. Descriptions and schemas are the servers' own text, redacted and
 shown escaped.
 
 Exit status:
-  0  done
-  1  the config is not valid, a secret cannot be resolved, a server could not
-     list its tools (list), or there is no such tool (show)
-  2  usage error";
+  0    done
+  1    the config is not valid, a secret cannot be resolved, a server could
+       not list its tools (list), or there is no such tool (show)
+  2    usage error
+  130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped";
 
 /// `callgate tools`'s command line.
 pub(crate) fn command() -> Command {
@@ -138,24 +139,59 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             );
         }
     };
+    // Ctrl-C or SIGTERM stops the command (#138). The servers it started
+    // are in process groups of their own, so the signal does not reach
+    // them: every group is ended before it exits 130 (143 on SIGTERM).
     let result = runtime.block_on(async {
-        let tools = Tools::open(loaded).await.map_err(|error| match error {
-            OpenError::Secrets { code, message } => Failure::new(code, message),
-            OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
-        })?;
-        let done = match name {
-            "list" => list(&tools, &what, output).await,
-            "search" => search(&tools, sub, output).await,
-            _ => show(&tools, sub, output).await,
-        };
-        tools.stop().await;
-        done
+        tokio::select! {
+            done = work(loaded, name, sub, &what, output) => Ok(done),
+            stop = crate::stop_signal() => Err(stop),
+        }
     });
+    let done = match result {
+        Ok(done) => done,
+        Err(stop) => {
+            runtime.block_on(callgate::stop_all_servers());
+            runtime.shutdown_background();
+            let message = format!(
+                "stopped by {}; the servers it started were stopped",
+                stop.name()
+            );
+            if output.json {
+                let document = json!({"error": {"code": code::INTERRUPTED, "message": message}});
+                println!("{}", escape::json(&document.to_string()));
+            } else {
+                eprintln!("{what}: {}: {message}", output.label("error"));
+            }
+            return ExitCode::from(stop.status());
+        }
+    };
     runtime.shutdown_background();
-    match result {
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => fail(&what, &failure, output),
     }
+}
+
+/// The command `name`, on `loaded`'s servers, which are stopped after it.
+async fn work(
+    loaded: config::Loaded,
+    name: &str,
+    sub: &ArgMatches,
+    what: &str,
+    output: Output,
+) -> Result<(), Failure> {
+    let tools = Tools::open(loaded).await.map_err(|error| match error {
+        OpenError::Secrets { code, message } => Failure::new(code, message),
+        OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
+    })?;
+    let done = match name {
+        "list" => list(&tools, what, output).await,
+        "search" => search(&tools, sub, output).await,
+        _ => show(&tools, sub, output).await,
+    };
+    tools.stop().await;
+    done
 }
 
 /// Prints `failure` on stderr, and with `--json` as the one document's

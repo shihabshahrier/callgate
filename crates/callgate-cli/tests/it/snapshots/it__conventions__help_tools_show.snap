@@ -24,7 +24,8 @@ server.tool. Descriptions and schemas are the servers' own text, redacted and
 shown escaped.
 
 Exit status:
-  0  done
-  1  the config is not valid, a secret cannot be resolved, a server could not
-     list its tools (list), or there is no such tool (show)
-  2  usage error
+  0    done
+  1    the config is not valid, a secret cannot be resolved, a server could
+       not list its tools (list), or there is no such tool (show)
+  2    usage error
+  130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped

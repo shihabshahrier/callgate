@@ -726,3 +726,86 @@ async fn con_003_sigterm_answers_a_call_in_flight() {
     );
     drop(client);
 }
+
+#[test]
+fn con_003_ctrl_c_to_tools_list_ends_a_server_that_ignores_it() {
+    // As for doctor: `callgate tools list` starts the servers, so Ctrl-C to
+    // its process group (a terminal's) makes it end a server that ignores
+    // SIGINT, SIGTERM and end of input, and exit 130; with `--json`, SIGTERM
+    // makes it exit 143 with the `interrupted` error document.
+    use std::os::unix::process::CommandExt as _;
+    for (json, signal_name, status) in [(false, "-INT", 130), (true, "-TERM", 143)] {
+        let project = tempfile::tempdir().expect("project");
+        let home = tempfile::tempdir().expect("home");
+        let mark = marker(if json { 8 } else { 7 });
+        let stubborn = project.path().join("stubborn.sh");
+        executable(
+            &stubborn,
+            &format!(
+                "#!/bin/sh\ntrap '' INT TERM\nsleep {mark} < /dev/null > /dev/null 2>&1 &\nwhile :; do sleep 1; done\n"
+            ),
+        );
+        config(
+            project.path(),
+            "code",
+            &format!(
+                "[server.svc]\ncommand = {:?}\n",
+                stubborn.display().to_string()
+            ),
+        );
+        let mut args = vec!["tools", "list"];
+        if json {
+            args.push("--json");
+        }
+        let tools = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(&args)
+            .current_dir(project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("tools");
+        let group = tools.id();
+        // The server has started once its `sleep` is there.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let found = std::process::Command::new("pgrep")
+                .args(["-f", &format!("sleep {mark}")])
+                .status()
+                .expect("pgrep");
+            if found.success() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::process::Command::new("kill")
+            .args([signal_name, "--", &format!("-{group}")])
+            .status();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(tools.wait_with_output());
+        });
+        let output = rx.recv_timeout(Duration::from_secs(15));
+        let left_sleep = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+        let left_server = left_after(&stubborn.display().to_string(), Duration::from_secs(1));
+        let output = output.expect("tools exits on the signal").expect("wait");
+        assert_eq!(output.status.code(), Some(status), "tools {signal_name}");
+        if json {
+            let document: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("one JSON document");
+            assert_eq!(document["error"]["code"], "interrupted", "{document}");
+            assert!(document.get("tools").is_none(), "{document}");
+        }
+        assert!(
+            left_server.is_empty(),
+            "the server is still running: {left_server:?}"
+        );
+        assert!(
+            left_sleep.is_empty(),
+            "the server's child is still running: {left_sleep:?}"
+        );
+    }
+}
