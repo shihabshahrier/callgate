@@ -602,29 +602,39 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
 }
 
 /// What the condition reads that may not be known yet: taint (any `seen()`
-/// call, or `conv`) and labels (`tool.sources`, `tool.sinks`, or `tool` used
-/// other than as `tool.name` and `tool.server`).
+/// call, `conv`, or `run` used other than as `run.calls`) and labels
+/// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
+/// and `tool.server`). `callgate check` warns from this same analysis, so
+/// it warns for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
     use cel::common::ast::Expr;
     let mut needs = Needs::default();
     let (mut tool_uses, mut name_uses) = (0, 0);
+    let (mut run_uses, mut calls_uses) = (0, 0);
     for node in nodes(root) {
         match &node.expr {
             Expr::Call(call) if call.func_name == "seen" => needs.taint = true,
             Expr::Ident(name) if name == "conv" => needs.taint = true,
             Expr::Ident(name) if name == "tool" => tool_uses += 1,
+            Expr::Ident(name) if name == "run" => run_uses += 1,
             Expr::Select(select) => {
-                if let Expr::Ident(operand) = &select.operand.expr
-                    && operand == "tool"
-                    && matches!(select.field.as_str(), "name" | "server")
-                {
+                let Expr::Ident(operand) = &select.operand.expr else {
+                    continue;
+                };
+                if operand == "tool" && matches!(select.field.as_str(), "name" | "server") {
                     name_uses += 1;
+                }
+                if operand == "run" && select.field == "calls" {
+                    calls_uses += 1;
                 }
             }
             _ => {}
         }
     }
     needs.labels = tool_uses > name_uses;
+    // `run.calls` is tracked; any other use of `run` (`run.seen` as a field,
+    // `"pii" in run.seen`, `has(run.seen)`) reads the run's taint (#163).
+    needs.taint |= run_uses > calls_uses;
     needs
 }
 
@@ -1262,6 +1272,79 @@ mod tests {
                 .expect_err(&condition);
             assert!(error.message.contains(who), "{pattern}: {error}");
         }
+    }
+
+    /// #163: every form of reading taint or labels is seen as what it
+    /// needs, so `check` warns for each, and the gate evaluates each
+    /// fail-closed; `run.calls` and `tool.name` are tracked.
+    #[test]
+    fn gat_002_every_form_of_taint_and_labels_is_needed() {
+        let needs = |condition: &str| {
+            Policy::new(vec![Rule::new("r", Verdict::Deny).when(condition)])
+                .unwrap_or_else(|error| panic!("{condition}: {error}"))
+                .needs("r")
+                .expect("the rule")
+        };
+        for condition in [
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
+            r#"run.calls > 3 && "pii" in run.seen"#,
+        ] {
+            let needs = needs(condition);
+            assert!(needs.taint, "{condition}: {needs:?}");
+        }
+        for condition in [
+            r#""write" in tool.sinks"#,
+            "tool.sinks.size() > 0",
+            "has(tool.sinks)",
+            r#""untrusted" in tool.sources"#,
+            "tool.sources.size() == 0",
+            "has(tool.sources)",
+        ] {
+            let needs = needs(condition);
+            assert!(needs.labels && !needs.taint, "{condition}: {needs:?}");
+        }
+        for condition in [
+            "run.calls > 3",
+            "has(run.calls)",
+            r#"tool.name == "x" && tool.server == "y""#,
+            r#"args.x == "y""#,
+        ] {
+            let needs = needs(condition);
+            assert!(!needs.any(), "{condition}: {needs:?}");
+        }
+        // A comprehension is refused, whatever it reads.
+        for condition in [
+            r#"run.seen.exists(x, x == "pii")"#,
+            r#"tool.sinks.exists(x, x == "write")"#,
+        ] {
+            assert!(
+                Policy::new(vec![Rule::new("r", Verdict::Deny).when(condition)]).is_err(),
+                "{condition}"
+            );
+        }
+    }
+
+    /// #163: a deny rule on `run.seen` read as a field applies (fail-closed),
+    /// as the gate always did; an allow rule on it does not.
+    #[test]
+    fn gat_002_a_field_read_of_run_seen_is_fail_closed() {
+        let call = CallFacts::new("a.b", serde_json::json!({}));
+        assert_eq!(
+            verdict_of(Verdict::Deny, r#""pii" in run.seen"#, &call),
+            Verdict::Deny
+        );
+        let allow = Policy::new(vec![
+            Rule::new("r", Verdict::Allow).when(r#"!("pii" in run.seen)"#),
+        ])
+        .expect("valid");
+        assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
     }
 
     /// #149: of two bad patterns, the error is about the one written first.
