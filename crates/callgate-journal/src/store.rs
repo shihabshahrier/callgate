@@ -331,6 +331,29 @@ LIMIT ?6")
     };
 }
 
+/// `CALLGATE_TEST_RUNS_SHOW_PAUSE=<dir>` (test-hooks builds only, #148):
+/// between [`JournalReader::run`]'s two reads, create `<dir>/paused`, then
+/// wait until `<dir>/resume` exists, at most a minute, so a test can end
+/// the run there and see that the second read is of the first one's
+/// snapshot.
+#[cfg(feature = "test-hooks")]
+async fn pause_between_reads() {
+    let Some(dir) = std::env::var_os("CALLGATE_TEST_RUNS_SHOW_PAUSE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    if std::fs::write(dir.join("paused"), b"").is_err() {
+        return;
+    }
+    let resume = dir.join("resume");
+    for _ in 0..3000 {
+        if resume.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// [`runs_query`] over every run.
 const RUNS_ALL: &str = runs_query!("");
 /// [`runs_query`] over run `?7` alone.
@@ -380,6 +403,8 @@ impl JournalReader {
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
+        #[cfg(feature = "test-hooks")]
+        pause_between_reads().await;
         let entries = Self::entries_on(&mut *transaction, run_id).await?;
         transaction.commit().await.map_err(sql)?;
         Ok(Some((row, entries)))
