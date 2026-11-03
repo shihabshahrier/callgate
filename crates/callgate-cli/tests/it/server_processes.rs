@@ -66,6 +66,15 @@ fn wrapper(path: &Path, marker: &str, rest: &str) {
 
 /// A testkit stdio server behind a wrapper: a real MCP server that answers.
 fn answering_wrapper(dir: &Path, marker: &str) -> (StdioMock, std::path::PathBuf) {
+    let (mock, command) = svc();
+    let path = dir.join("wrapper.sh");
+    wrapper(&path, marker, &command);
+    (mock, path)
+}
+
+/// The testkit server `svc` (its tool `ping` answers `pong`) and its
+/// command line, quoted for `sh`.
+fn svc() -> (StdioMock, String) {
     let mock = StdioMock::new(
         &Scenario::from_json(
             &json!({"name": "svc",
@@ -80,9 +89,7 @@ fn answering_wrapper(dir: &Path, marker: &str) -> (StdioMock, std::path::PathBuf
         .chain(mock.args().iter().cloned())
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
         .collect();
-    let path = dir.join("wrapper.sh");
-    wrapper(&path, marker, &quoted.join(" "));
-    (mock, path)
+    (mock, quoted.join(" "))
 }
 
 fn config(dir: &Path, mode: &str, servers: &str) {
@@ -391,4 +398,108 @@ fn con_003_sigterm_to_doctor_json_is_an_interrupted_error() {
     assert!(document["error"]["message"].is_string(), "{document}");
     assert!(document.get("checks").is_none(), "{document}");
     assert!(left.is_empty(), "left after doctor's SIGTERM: {left:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
+    // Four servers that log their own shutdown: once its input closes, each
+    // writes 15 long lines on its stderr (under the 4 KiB cut, the
+    // 100-a-second limit and a pipe's 64 KiB buffer) and exits, well within
+    // the grace. serve logs every line before it exits. Found on #140:
+    // shutdown ended before the servers' stderr was read to its end.
+    let project = tempfile::tempdir().expect("project");
+    let (_mock, command) = svc();
+    let long = "x".repeat(4000);
+    let names = ["svc1", "svc2", "svc3", "svc4"];
+    let mut servers = String::new();
+    for name in names {
+        let path = project.path().join(format!("{name}.sh"));
+        executable(
+            &path,
+            &format!(
+                "#!/bin/sh\n{command}\ni=1\nwhile [ \"$i\" -le 15 ]; do\n  printf '{name} goodbye {long} %s\\n' \"$i\" >&2\n  i=$((i + 1))\ndone\n"
+            ),
+        );
+        servers.push_str(&format!(
+            "[server.{name}]\ncommand = {:?}\n\n",
+            path.display().to_string()
+        ));
+    }
+    std::fs::write(
+        project.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n{servers}[[rule]]\nid = \"all\"\ntools = [{}]\nverdict = \"allow\"\n",
+            format!("sqlite:{}", project.path().join("journal.db").display()),
+            names
+                .iter()
+                .map(|n| format!("\"{n}.ping\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    )
+    .expect("config");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio", "--log-level", "debug"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let logs = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await;
+        text
+    });
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    for name in names {
+        let answer = client
+            .call_tool(rmcp::model::CallToolRequestParams::new(format!(
+                "{name}__ping"
+            )))
+            .await
+            .expect("ping");
+        assert_ne!(answer.is_error, Some(true), "{name}: {answer:?}");
+    }
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("serve exits when its client leaves")
+        .expect("wait");
+    let logs = tokio::time::timeout(Duration::from_secs(30), logs)
+        .await
+        .expect("serve's stderr closes")
+        .expect("stderr reader");
+    assert!(status.success(), "serve: {status}\n{logs}");
+    let missing: Vec<String> = names
+        .iter()
+        .flat_map(|name| (1..=15).map(move |n| format!("{name} {n}")))
+        .filter(|line| {
+            let (name, n) = line.split_once(' ').expect("name and number");
+            !logs.contains(&format!("{name} goodbye {long} {n}"))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lines servers wrote as they exited were not logged: {missing:?}"
+    );
 }
