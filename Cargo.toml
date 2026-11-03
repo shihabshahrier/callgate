@@ -63,6 +63,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 cel = { version = "0.15.0", default-features = false }
 # Linear-time regular expressions (no backtracking, so no ReDoS) for matches().
 regex = "1.13.1"
+# The syntax tree of a matches() pattern, to refuse escapes with a Unicode
+# meaning (#149). Already in the tree through `regex`.
+regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 # Header names and values for rmcp's `custom_headers` (`[server] headers`, #17).

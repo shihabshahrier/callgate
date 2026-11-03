@@ -152,6 +152,18 @@ pub fn assert_valid(run: &Run, file: &str) {
 /// nothing else (no error).
 #[track_caller]
 pub fn assert_valid_with_warnings(run: &Run, file: &str, warnings: &[(&str, u32)]) {
+    let warnings: Vec<(&str, u32, &str)> = warnings
+        .iter()
+        .map(|(warned_file, line)| (*warned_file, *line, "fail-closed"))
+        .collect();
+    assert_valid_with_warnings_saying(run, file, &warnings);
+}
+
+/// A valid config with exactly one warning per `(file, line, text)` in
+/// `warnings`, each at its position and containing `text`, and nothing else
+/// (no error).
+#[track_caller]
+pub fn assert_valid_with_warnings_saying(run: &Run, file: &str, warnings: &[(&str, u32, &str)]) {
     assert_no_panic(run);
     assert_eq!(
         run.code,
@@ -181,12 +193,12 @@ pub fn assert_valid_with_warnings(run: &Run, file: &str, warnings: &[(&str, u32)
         warnings.len(),
         run.stderr
     );
-    for (warned_file, line) in warnings {
+    for (warned_file, line, text) in warnings {
         assert!(
             warning_lines
                 .iter()
-                .any(|l| names_position(l, warned_file, *line) && l.contains("fail-closed")),
-            "no fail-closed warning at {warned_file}:{line}:\n{}",
+                .any(|l| names_position(l, warned_file, *line) && l.contains(text)),
+            "no warning saying {text:?} at {warned_file}:{line}:\n{}",
             run.stderr
         );
     }
