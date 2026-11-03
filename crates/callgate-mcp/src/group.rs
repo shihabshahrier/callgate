@@ -543,7 +543,9 @@ mod tests {
     #[tokio::test]
     async fn con_003_a_group_seen_gone_is_never_signalled_again() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("sleep 0.1");
+        // Longer than `wrapper`'s 100 ms check that the group started, with
+        // room for a loaded machine.
+        let id = wrapper("sleep 0.6");
         let group = group(id, owner());
         let deadline = Instant::now() + GRACE;
         while alive(id) && Instant::now() < deadline {
