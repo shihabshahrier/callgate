@@ -450,8 +450,8 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             ),
         )
         .fix(if backend == Some("keychain") {
-            "your secrets are in the keychain already; keep other credentials out of the \
-             environment of the processes you run"
+            "your `[secrets]` backend keeps callgate's secrets out of environment variables \
+             already; keep other credentials out of them too"
         } else {
             "keep secrets in the keychain (`[secrets] backend = \"keychain\"`), not in \
              environment variables"
