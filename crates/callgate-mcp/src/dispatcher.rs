@@ -74,6 +74,16 @@ struct Inner {
     progress_dropped: AtomicU64,
 }
 
+impl Inner {
+    /// What redacts a server's stderr and the messages it sends back.
+    fn redactor(&self) -> Option<Arc<dyn LineRedactor>> {
+        self.stderr
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 impl fmt::Debug for Dispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut names: Vec<&str> = self.inner.servers.keys().map(String::as_str).collect();
@@ -127,8 +137,10 @@ impl Dispatcher {
     }
 
     /// What redacts each line a stdio server writes on its stderr before
-    /// callgate logs it (#103, CRD-003), and each progress message before a
-    /// client sees it (#19). Without one, both go on as they are.
+    /// callgate logs it (#103, CRD-003), each progress message before a
+    /// client sees it (#19), and each message a server sends back in an
+    /// error before it is cut and shown (#133). Without one, they go on as
+    /// they are.
     pub fn with_stderr_redactor(self, redactor: Arc<dyn LineRedactor>) -> Self {
         *self
             .inner
@@ -155,13 +167,14 @@ impl Dispatcher {
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
         let server = self.server(server)?;
         let lease = self.lease(server).await?;
+        let redactor = self.inner.redactor();
         let mut tools = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor
                 .take()
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-            let page = request(server, lease.peer.list_tools(params)).await?;
+            let page = request(server, redactor.as_deref(), lease.peer.list_tools(params)).await?;
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -242,13 +255,21 @@ impl Dispatcher {
         };
 
         let lease = self.lease(server).await?;
+        let redactor = self.inner.redactor();
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.
         let response = match progress {
-            None => request(server, lease.peer.call_tool_once(params)).await?,
+            None => {
+                request(
+                    server,
+                    redactor.as_deref(),
+                    lease.peer.call_tool_once(params),
+                )
+                .await?
+            }
             Some(sink) => {
                 let redactor = self
                     .inner
@@ -263,7 +284,7 @@ impl Dispatcher {
                     sink,
                     redactor.as_deref(),
                 );
-                let (response, dropped) = request(server, followed).await?;
+                let (response, dropped) = request(server, redactor.as_deref(), followed).await?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped
@@ -329,7 +350,8 @@ impl Dispatcher {
     /// does not answer is stopped, and the next request starts it again. A
     /// server that was never started is reported as such, and not started.
     pub async fn health(&self, server: &str) -> Result<Health, DispatchError> {
-        Ok(self.server(server)?.health().await)
+        let redactor = self.inner.redactor();
+        Ok(self.server(server)?.health(redactor.as_deref()).await)
     }
 
     /// Stops every started server: closes connections and ends stdio
@@ -411,7 +433,7 @@ async fn health_checks(inner: Weak<Inner>) {
                 let name = name.clone();
                 checks.spawn(async move {
                     if let Some(server) = dispatcher.servers.get(&name) {
-                        server.health().await;
+                        server.health(dispatcher.redactor().as_deref()).await;
                     }
                 });
             }
@@ -495,10 +517,11 @@ impl Drop for Abandoned {
 /// One request to `server`, bounded by its timeout.
 async fn request<T>(
     server: &Server,
+    redactor: Option<&dyn LineRedactor>,
     request: impl Future<Output = Result<T, ServiceError>>,
 ) -> Result<T, DispatchError> {
     match tokio::time::timeout(server.timeout(), request).await {
-        Ok(result) => result.map_err(|error| service_error(server.name(), error)),
+        Ok(result) => result.map_err(|error| service_error(server.name(), error, redactor)),
         Err(_) => Err(timed_out(server.name(), server.timeout())),
     }
 }
