@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+server_unavailable: The call to `crashy.go` failed: server `crashy` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
+
+{
+  "code": "server_unavailable",
+  "message": "The call to `crashy.go` failed: server `crashy` is unavailable.",
+  "next": "The call may or may not have taken effect; check before you repeat it.",
+  "reason": "callgate could not start or reach the server, or the connection closed."
+}

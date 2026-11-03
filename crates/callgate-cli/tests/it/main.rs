@@ -11,6 +11,7 @@ mod headers;
 mod init;
 mod isolation;
 mod meta_tools;
+mod model_errors;
 mod output;
 mod passthrough;
 mod redteam;

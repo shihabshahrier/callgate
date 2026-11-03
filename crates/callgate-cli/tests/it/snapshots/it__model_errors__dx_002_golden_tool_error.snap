@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+tool_error: `svc.fails` reported an error. Repository acme/site not found. Check the arguments against the tool's stub (`get_tool`), or try another tool.
+
+{
+  "code": "tool_error",
+  "message": "`svc.fails` reported an error.",
+  "next": "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+  "reason": "Repository acme/site not found."
+}
