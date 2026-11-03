@@ -4,8 +4,9 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 ## Shared conventions
 
-- **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below).
+- **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below). `141`: stdout or stderr closed (below).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr.
+- **A closed stdout or stderr** (#155), as when `| head` has read what it wanted and gone, is not a crash: the command stops writing and exits `141` (128 + SIGPIPE, what a shell reports for a process SIGPIPE ended), with no message and whether or not its work was done. Commands write their results after their work, with their servers stopped, so nothing is left running. Any other failed write (a full disk under a redirected stdout) is said on stderr and is exit `1`.
 - **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Three are shared:
 
 | Code | Exit | Meaning |

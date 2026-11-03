@@ -260,3 +260,32 @@ fn dx_001_cli_md_says_what_a_closed_output_does() {
         "cli.md does not say what a closed stdout or stderr does, or with which status"
     );
 }
+
+/// Another failed write is not a closed output: a full disk under a
+/// redirected stdout (`/dev/full` gives ENOSPC) is said on stderr and is
+/// exit 1, still with no panic.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dx_001_a_full_stdout_is_an_error_not_a_crash() {
+    let project = Project::new().await;
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("/dev/full");
+    let output = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["check"])
+        .current_dir(project.dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("callgate");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot write to stdout"), "{stderr}");
+    assert!(!stderr.to_lowercase().contains("panicked"), "{stderr}");
+}

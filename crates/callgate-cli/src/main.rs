@@ -18,11 +18,50 @@ const DEFAULT_CONFIG: &str = "callgate.toml";
 /// At most this many problems are printed; the rest are counted.
 const MAX_SHOWN: usize = 50;
 
+// What the CLI prints goes through `output` (#155): a closed stdout or
+// stderr ends the command quietly with 141, not a panic. `print!`,
+// `println!`, `eprint!` and `eprintln!` are not used.
+
+/// `print!`, to stdout through [`output::stdout`].
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::stdout(format_args!($($arg)*))
+    };
+}
+
+/// `println!`, to stdout through [`output::stdout`].
+macro_rules! outln {
+    () => {
+        $crate::output::stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+/// `eprint!`, to stderr through [`output::stderr`].
+macro_rules! err {
+    ($($arg:tt)*) => {
+        $crate::output::stderr(format_args!($($arg)*))
+    };
+}
+
+/// `eprintln!`, to stderr through [`output::stderr`].
+macro_rules! errln {
+    () => {
+        $crate::output::stderr(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::stderr(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 mod codes;
 mod doctor;
 mod escape;
 mod init;
 mod logs;
+mod output;
 mod runs;
 // Called on macOS only; the rest of unix builds and tests it.
 #[cfg(unix)]
@@ -260,7 +299,7 @@ fn main() -> ExitCode {
         },
         Some(("serve", args)) => match args.get_one::<SocketAddr>("http").copied() {
             Some(address) if !address.ip().is_loopback() => {
-                eprintln!(
+                errln!(
                     "callgate serve: {}: --http {address} is not a loopback address; use \
                      127.0.0.1 or ::1 (callgate does not authenticate its clients yet)",
                     output.label("error")
@@ -371,7 +410,7 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
             message,
             hint,
         };
-        eprint!("{}", render(&name, &diagnostic, "error", output));
+        err!("{}", render(&name, &diagnostic, "error", output));
         if output.json {
             let error = (codes::IO_ERROR, diagnostic.message.clone());
             print_check_json(&name, None, &[diagnostic], &[], Some(error));
@@ -391,12 +430,12 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
     match config::check(path, &bytes) {
         Ok(summary) => {
             for warning in &summary.warnings {
-                eprint!("{}", render(&name, warning, "warning", output));
+                err!("{}", render(&name, warning, "warning", output));
             }
             if output.json {
                 print_check_json(&name, Some(&summary), &[], &summary.warnings, None);
             } else if !output.quiet {
-                println!(
+                outln!(
                     "{name}: ok ({}, {})",
                     plural(summary.servers, "server"),
                     plural(summary.rules, "rule")
@@ -405,7 +444,7 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(diagnostics) => {
-            eprint!("{}", render_all(&name, &diagnostics, output));
+            err!("{}", render_all(&name, &diagnostics, output));
             if output.json {
                 let message = format!(
                     "{name} is not a valid config: {}",
@@ -452,7 +491,7 @@ fn print_check_json(
     if let Some((code, message)) = error {
         document["error"] = serde_json::json!({ "code": code, "message": message });
     }
-    println!("{}", escape::json(&document.to_string()));
+    outln!("{}", escape::json(&document.to_string()));
 }
 
 /// The config file at `path`, or `None` once the problem is printed.
@@ -464,12 +503,12 @@ fn read(path: &Path, default: bool, missing_hint: &str, output: Output) -> Optio
     match config::read_config(path) {
         Ok(bytes) => Some(bytes),
         Err(err) if default && err.kind() == io::ErrorKind::NotFound => {
-            eprintln!("{name}: {error}: there is no {DEFAULT_CONFIG} in the current directory");
-            eprintln!("  {}: {missing_hint}", output.label("hint"));
+            errln!("{name}: {error}: there is no {DEFAULT_CONFIG} in the current directory");
+            errln!("  {}: {missing_hint}", output.label("hint"));
             None
         }
         Err(err) => {
-            eprintln!("{name}: {error}: cannot read the file: {err}");
+            errln!("{name}: {error}: cannot read the file: {err}");
             None
         }
     }
@@ -491,22 +530,22 @@ fn serve(
     // exec-time environment, where another process could read it (#111).
     #[cfg(target_os = "macos")]
     if let Err(message) = reexec::without_env_secrets() {
-        eprintln!("callgate serve: {error}: {message}");
+        errln!("callgate serve: {error}: {message}");
         return ExitCode::FAILURE;
     }
     let redaction = Redaction::default();
     if let Some(warning) = logs::install(logging, redaction.clone()) {
-        eprintln!("callgate serve: {}: {warning}", output.label("warning"));
+        errln!("callgate serve: {}: {warning}", output.label("warning"));
     }
     let path = match config::discover(config) {
         Ok((path, _)) => path,
         Err(looked) => {
             let looked: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
-            eprintln!(
+            errln!(
                 "callgate serve: {error}: no config found; looked for {}",
                 looked.join(" and ")
             );
-            eprintln!(
+            errln!(
                 "  {}: pass `--config <FILE>`, or set CALLGATE_CONFIG",
                 output.label("hint")
             );
@@ -520,12 +559,12 @@ fn serve(
     let loaded = match config::load(&path, &bytes) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            eprint!("{}", render_all(&name, &diagnostics, output));
+            err!("{}", render_all(&name, &diagnostics, output));
             return ExitCode::FAILURE;
         }
     };
     for warning in &loaded.warnings {
-        eprint!("{}", render(&name, warning, "warning", output));
+        err!("{}", render(&name, warning, "warning", output));
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -533,7 +572,7 @@ fn serve(
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("callgate serve: {error}: cannot start the async runtime: {err}");
+            errln!("callgate serve: {error}: cannot start the async runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -569,7 +608,7 @@ fn serve(
             }
             Some(address) => match front.serve_http(address).await {
                 Ok(server) => {
-                    println!("listening {}", server.url());
+                    outln!("listening {}", server.url());
                     let _ = io::stdout().flush();
                     stop_signal().await;
                     server.shutdown().await
@@ -589,7 +628,7 @@ fn serve(
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("callgate serve: {error}: {err}");
+            errln!("callgate serve: {error}: {err}");
             ExitCode::FAILURE
         }
     }
@@ -679,7 +718,7 @@ fn secrets(args: &ArgMatches, output: Output) -> ExitCode {
     match run_secrets(command, sub, args, output, &mut backend_name) {
         Ok(action) => {
             if let (Some(action), true) = (action, json) {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({ "backend": backend_name, "name": name, "action": action })
                 );
@@ -687,13 +726,13 @@ fn secrets(args: &ArgMatches, output: Output) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            eprintln!(
+            errln!(
                 "callgate secrets {command}: {}: {}",
                 output.label("error"),
                 failure.message
             );
             if let Some(hint) = failure.hint {
-                eprintln!("  {}: {hint}", output.label("hint"));
+                errln!("  {}: {hint}", output.label("hint"));
             }
             if json {
                 let mut document = serde_json::json!({
@@ -703,7 +742,7 @@ fn secrets(args: &ArgMatches, output: Output) -> ExitCode {
                 if command != "list" {
                     document["name"] = serde_json::json!(name);
                 }
-                println!("{document}");
+                outln!("{document}");
             }
             ExitCode::from(failure.exit)
         }
@@ -779,7 +818,7 @@ fn secrets_settings(flag: Option<&Path>, output: Output) -> Option<SecretsSettin
     let bytes = match config::read_config(&path) {
         Ok(bytes) => bytes,
         Err(err) => {
-            eprintln!(
+            errln!(
                 "{name}: {}: cannot read the file: {err}",
                 output.label("error")
             );
@@ -789,7 +828,7 @@ fn secrets_settings(flag: Option<&Path>, output: Output) -> Option<SecretsSettin
     match config::check(&path, &bytes) {
         Ok(_) => Some(config::secrets_settings(&bytes)),
         Err(diagnostics) => {
-            eprint!("{}", render_all(&name, &diagnostics, output));
+            err!("{}", render_all(&name, &diagnostics, output));
             None
         }
     }
@@ -812,13 +851,13 @@ fn print_secrets(backend: &Backend, output: Output) -> Result<(), SecretsFailure
             .iter()
             .map(|entry| serde_json::json!({ kind: entry }))
             .collect();
-        println!(
+        outln!(
             "{}",
             serde_json::json!({ "backend": backend_name, "secrets": secrets })
         );
     } else if !output.quiet {
         for entry in &entries {
-            println!("{entry}\t{backend_name}");
+            outln!("{entry}\t{backend_name}");
         }
     }
     Ok(())
