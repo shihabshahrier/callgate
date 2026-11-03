@@ -10,5 +10,8 @@
 
 ### Fixed
 
+- A stdio server's processes end with callgate: each server runs in its own process group,
+  which `serve` and `doctor` end on shutdown, timeout and Ctrl-C, so a wrapper's children
+  (`sh`, `npx`, `uvx`) are not left running (#138).
 - The connection manager's health-check tests wait for the hung server to exit instead of
   betting on timings, so they no longer fail on a loaded machine (#96).
