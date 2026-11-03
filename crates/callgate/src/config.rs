@@ -2640,9 +2640,8 @@ mod tests {
     /// the resolver's compiler, at its position.
     #[test]
     fn gat_003_check_refuses_label_ties_and_bad_label_conditions() {
-        let config = |entries: &str| {
-            format!("version = 1\n\n[server.svc]\ncommand = \"svc\"\n\n{entries}")
-        };
+        let config =
+            |entries: &str| format!("version = 1\n\n[server.svc]\ncommand = \"svc\"\n\n{entries}");
         let tie = config(
             "[[label]]\ntools = [\"svc.read*\"]\nadd = [\"write\"]\n\n[[label]]\ntools = [\"svc.*_doc\"]\nadd = []\n",
         );
