@@ -248,10 +248,34 @@ async fn dx_005_a_healthy_setup_passes_every_check() {
             .unwrap_or_else(|| panic!("no line for {name}, in order:\n{}", text.stdout));
         at += found + name.len();
     }
+    // The sandbox line is `ok` on Linux and `warn`, with a fix, on macOS
+    // (asserted above and in the macOS test), so the snapshot holds the
+    // other lines and `[SANDBOX]` in its place.
     insta::assert_snapshot!(
         "dx_005_doctor_text_healthy",
-        normalize(&text.stdout, &setup)
+        without_the_sandbox_line(&normalize(&text.stdout, &setup))
     );
+}
+
+/// `text` with the sandbox check's line, and its `fix:` line if any,
+/// replaced by `[SANDBOX]`.
+fn without_the_sandbox_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_sandbox = false;
+    for line in text.lines() {
+        if line.split_whitespace().nth(1) == Some("sandbox") {
+            out.push_str("[SANDBOX]\n");
+            in_sandbox = true;
+            continue;
+        }
+        if in_sandbox && line.trim_start().starts_with("fix:") {
+            continue;
+        }
+        in_sandbox = false;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// `text` with timings, the mock's port and the test's directories replaced.

@@ -3,7 +3,7 @@ source: crates/callgate-cli/tests/it/doctor.rs
 expression: "normalize(&text.stdout, &setup)"
 ---
 ok    config         ./callgate.toml: 2 servers, 1 rule
-ok    sandbox        a worker started in [DURATION] and ran a script in [DURATION]
+[SANDBOX]
 ok    servers        2 servers answered: svc (2026-07-28, 1 tool, [DURATION]), web (2026-07-28, 1 tool, [DURATION])
 ok    secrets        1 secret found in the `env` backend: svc-token
 ok    policy         1 rule compiled, none that allows everything
