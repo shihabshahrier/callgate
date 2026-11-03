@@ -13,6 +13,7 @@ mod connection;
 mod dispatcher;
 mod error;
 mod front;
+mod progress;
 mod server;
 mod stderr;
 
@@ -22,5 +23,6 @@ pub use error::DispatchError;
 pub use front::{
     CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, Session, Surface, error_result,
 };
+pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

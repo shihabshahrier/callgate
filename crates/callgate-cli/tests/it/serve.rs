@@ -354,22 +354,33 @@ async fn exp_001_http_binds_only_to_loopback() {
     }
 }
 
-/// #19 (architect): a request with an `Origin` header is refused, on top
-/// of the Host check (a browser page on any site could otherwise call the
-/// local server).
+/// #19 (architect's decision for #123): a browser page reaches the server
+/// only from serve's own loopback origin, on the port it bound: that is
+/// `http://127.0.0.1:<port>`, `http://localhost:<port>` or
+/// `http://[::1]:<port>`. Every other `Origin` is refused with 403, so a
+/// DNS-rebinding page or another site cannot call the local server. A
+/// request without `Origin` (not a browser) is served, and the Host check
+/// stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exp_001_http_refuses_requests_with_an_origin_header() {
+async fn exp_001_http_accepts_only_its_own_loopback_origins() {
     let serve = HttpServe::start(CONFIG).await;
     let host = serve.base()["http://".len()..].to_owned();
+    let port: u16 = host
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in {host}"));
+    let other_port = if port == u16::MAX { port - 1 } else { port + 1 };
     let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
 
+    let mut wrong = Vec::new();
     let plain = raw_status(&serve.url, &host, initialize).await;
-    let mut refused = Vec::new();
+    if !(200..300).contains(&plain) {
+        wrong.push(format!("no Origin: {plain}, not served"));
+    }
     for origin in [
-        "http://localhost:3000",
-        "https://attacker.example",
-        "null",
-        &serve.base(),
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
     ] {
         let status = raw_status_with(
             &serve.url,
@@ -378,17 +389,33 @@ async fn exp_001_http_refuses_requests_with_an_origin_header() {
             initialize,
         )
         .await;
-        if !(400..500).contains(&status) {
-            refused.push(format!("{origin}: {status}"));
+        if !(200..300).contains(&status) {
+            wrong.push(format!("{origin}: {status}, not served"));
         }
     }
-
-    assert!(
-        (200..300).contains(&plain),
-        "a request without Origin was refused: {plain}"
-    );
-    assert!(
-        refused.is_empty(),
-        "requests with an Origin header were served: {refused:?}"
-    );
+    for origin in [
+        // The decision's look-alikes.
+        format!("http://127.0.0.1.evil.example:{port}"),
+        format!("http://127.0.0.1:{other_port}"),
+        format!("https://127.0.0.1:{port}"),
+        // Another site, another local port, no port, and no origin at all.
+        "https://attacker.example".to_owned(),
+        "http://localhost:3000".to_owned(),
+        "http://127.0.0.1".to_owned(),
+        format!("http://localhost.evil.example:{port}"),
+        format!("http://evil.example:{port}"),
+        "null".to_owned(),
+    ] {
+        let status = raw_status_with(
+            &serve.url,
+            &host,
+            &format!("Origin: {origin}\r\n"),
+            initialize,
+        )
+        .await;
+        if status != 403 {
+            wrong.push(format!("{origin}: {status}, not 403"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

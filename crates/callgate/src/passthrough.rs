@@ -105,9 +105,19 @@ impl Passthrough {
                 return calls.reject(MODE, name, arguments, &error, from).await;
             }
         };
-        // The result goes back unchanged.
+        // The result goes back unchanged, and so does the server's progress,
+        // when the client asked for it (decision on #19).
         calls
-            .run(MODE, name, server, &found, arguments, from, |result| result)
+            .run(
+                MODE,
+                name,
+                server,
+                &found,
+                arguments,
+                from,
+                from.progress(),
+                |result| result,
+            )
             .await
     }
 }

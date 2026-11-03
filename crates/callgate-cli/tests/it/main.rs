@@ -14,6 +14,7 @@ mod meta_tools;
 mod model_errors;
 mod output;
 mod passthrough;
+mod progress;
 mod redteam;
 mod schema;
 mod secrets;

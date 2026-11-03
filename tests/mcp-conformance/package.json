@@ -1,0 +1,9 @@
+{
+  "name": "callgate-mcp-conformance",
+  "private": true,
+  "description": "The official MCP conformance suite against callgate serve (EXP-001, #19). Run with `cargo xtask mcp-conformance`.",
+  "devDependencies": {
+    "@modelcontextprotocol/conformance": "0.2.0-alpha.12",
+    "@modelcontextprotocol/server-everything": "2.1.0"
+  }
+}

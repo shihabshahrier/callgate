@@ -10,9 +10,12 @@ use std::time::Duration;
 use callgate_gate::{Call, Permit, args_hash};
 use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, PaginatedRequestParams, Tool,
+    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
+    CancelledNotificationParam, ClientRequest, PaginatedRequestParams, RequestId, ServerResult,
+    Tool,
 };
-use rmcp::service::ServiceError;
+use rmcp::service::{PeerRequestOptions, ServiceError};
+use rmcp::{Peer, RoleClient};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -20,6 +23,7 @@ use tokio::task::JoinSet;
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
+use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
 use crate::stderr::LineRedactor;
 
@@ -66,6 +70,8 @@ struct Inner {
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
+    /// Progress notifications dropped over the rate or a full queue (#19).
+    progress_dropped: AtomicU64,
 }
 
 impl fmt::Debug for Dispatcher {
@@ -101,6 +107,7 @@ impl Dispatcher {
                 servers: map,
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
+                progress_dropped: AtomicU64::new(0),
                 secrets: std::sync::RwLock::new(None),
                 stderr: std::sync::RwLock::new(None),
             }),
@@ -120,8 +127,8 @@ impl Dispatcher {
     }
 
     /// What redacts each line a stdio server writes on its stderr before
-    /// callgate logs it (#103, CRD-003). Without one, lines are logged as
-    /// they are.
+    /// callgate logs it (#103, CRD-003), and each progress message before a
+    /// client sees it (#19). Without one, both go on as they are.
     pub fn with_stderr_redactor(self, redactor: Arc<dyn LineRedactor>) -> Self {
         *self
             .inner
@@ -175,6 +182,23 @@ impl Dispatcher {
     /// is an `Ok` result. A call whose server dies under it fails
     /// (`server_unavailable`) and is not sent again: its outcome is unknown.
     pub async fn call(&self, permit: Permit, call: Call) -> Result<CallToolResult, DispatchError> {
+        self.call_reporting(permit, call, None).await
+    }
+
+    /// [`call`](Self::call), with the server's `notifications/progress` for
+    /// it sent to `progress` (decision on #19): at most
+    /// [`MAX_PER_SECOND`](crate::MAX_PER_SECOND) a second, the excess
+    /// dropped and counted, each message redacted by the stderr redactor,
+    /// its control characters escaped, and cut at
+    /// [`MAX_MESSAGE_CHARS`](crate::MAX_MESSAGE_CHARS) characters. Those
+    /// that arrive before the answer are sent before it returns. Without
+    /// `progress`, the server's notifications go nowhere.
+    pub async fn call_reporting(
+        &self,
+        permit: Permit,
+        call: Call,
+        progress: Option<&dyn ProgressSink>,
+    ) -> Result<CallToolResult, DispatchError> {
         // data.md, "Dispatcher", step 1: the call must be the permitted one,
         // the same tool (#30) with the same arguments.
         let server = call.tool().split_once('.').map(|(server, _)| server);
@@ -223,7 +247,38 @@ impl Dispatcher {
             params = params.with_arguments(arguments);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.
-        match request(server, lease.peer.call_tool_once(params)).await? {
+        let response = match progress {
+            None => request(server, lease.peer.call_tool_once(params)).await?,
+            Some(sink) => {
+                let redactor = self
+                    .inner
+                    .stderr
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let followed = call_followed(
+                    &lease.peer,
+                    &lease.routes,
+                    params,
+                    sink,
+                    redactor.as_deref(),
+                );
+                let (response, dropped) = request(server, followed).await?;
+                if dropped > 0 {
+                    self.inner
+                        .progress_dropped
+                        .fetch_add(dropped, Ordering::Relaxed);
+                    tracing::debug!(
+                        server = %server_name,
+                        tool,
+                        dropped,
+                        "progress notifications past 10 a second were dropped"
+                    );
+                }
+                response
+            }
+        };
+        match response {
             CallToolResponse::Complete(result) => Ok(result),
             CallToolResponse::InputRequired(_) => Err(unsupported_response(
                 server_name,
@@ -260,6 +315,13 @@ impl Dispatcher {
             tools,
             round_trip: began.elapsed(),
         })
+    }
+
+    /// How many of the servers' progress notifications were dropped so far:
+    /// past [`MAX_PER_SECOND`](crate::MAX_PER_SECOND) a second for their
+    /// call, or while its queue was full.
+    pub fn progress_dropped(&self) -> u64 {
+        self.inner.progress_dropped.load(Ordering::Relaxed)
     }
 
     /// Checks `server` now: `ping` on a 2025-era connection, `server/discover`
@@ -356,6 +418,77 @@ async fn health_checks(inner: Weak<Inner>) {
         }
         drop(dispatcher);
         while checks.join_next().await.is_some() {}
+    }
+}
+
+/// One `tools/call` on `peer` whose progress notifications go to `sink`, as
+/// [`Dispatcher::call_reporting`] says, and how many of them were dropped.
+/// Dropped before its answer (the timeout), it sends
+/// `notifications/cancelled`, as `call_tool_once` does.
+async fn call_followed(
+    peer: &Peer<RoleClient>,
+    routes: &Arc<Routes>,
+    params: CallToolRequestParams,
+    sink: &dyn ProgressSink,
+    redactor: Option<&dyn LineRedactor>,
+) -> Result<(CallToolResponse, u64), ServiceError> {
+    let handle = peer
+        .send_request_with_option(
+            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let mut route = routes.follow(handle.progress_token.clone());
+    let mut abandoned = Abandoned {
+        peer: peer.clone(),
+        id: Some(handle.id.clone()),
+    };
+    let mut forward = Forward::new(sink, redactor);
+    let answer = handle.await_response();
+    tokio::pin!(answer);
+    let answer = loop {
+        tokio::select! {
+            // What came before the answer goes before it.
+            biased;
+            Some(notification) = route.updates.recv() => forward.pass(notification).await,
+            answer = &mut answer => break answer,
+        }
+    };
+    while let Ok(notification) = route.updates.try_recv() {
+        forward.pass(notification).await;
+    }
+    abandoned.id = None;
+    let dropped = forward.dropped + route.dropped();
+    let response = match answer? {
+        ServerResult::CallToolResult(result) => CallToolResponse::Complete(result),
+        ServerResult::InputRequiredResult(result) => CallToolResponse::InputRequired(result),
+        ServerResult::CreateTaskResult(result) => CallToolResponse::Task(result),
+        _ => return Err(ServiceError::UnexpectedResponse),
+    };
+    Ok((response, dropped))
+}
+
+/// A request given up before its answer: dropped with its `id` still set,
+/// it tells the server with `notifications/cancelled`.
+struct Abandoned {
+    peer: Peer<RoleClient>,
+    id: Option<RequestId>,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let peer = self.peer.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let reason = "request abandoned by the caller".to_owned();
+                let _ = peer
+                    .notify_cancelled(CancelledNotificationParam::new(Some(id), Some(reason)))
+                    .await;
+            });
+        }
     }
 }
 
@@ -841,5 +974,88 @@ mod tests {
             .find_map(|r| r.headers.get("authorization"))
             .expect("an Authorization header");
         assert_eq!(authorization, &format!("Bearer {TOKEN}"));
+    }
+
+    /// What the sink got, in order.
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<crate::Update>>);
+
+    #[async_trait::async_trait]
+    impl ProgressSink for Recorded {
+        async fn progress(&self, update: crate::Update) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(update);
+        }
+    }
+
+    async fn allowed(call: &Call) -> Permit {
+        let policy = callgate_policy::Policy::new(vec![callgate_policy::Rule::new(
+            "allow-all",
+            callgate_policy::Verdict::Allow,
+        )])
+        .expect("a valid policy");
+        let gate =
+            callgate_gate::Gate::new(policy, Arc::new(callgate_gate::MemoryDecisionLog::new()));
+        match gate
+            .check(call, &callgate_gate::RunState::new("run_progress"))
+            .await
+        {
+            callgate_gate::Outcome::Allowed(permit) => permit,
+            other => panic!("not allowed: {other:?}"),
+        }
+    }
+
+    /// #19: a server's progress reaches the sink in the order the server
+    /// sent it, all of it before the call returns, though rmcp handles each
+    /// notification in a task of its own; and only for a call that has a
+    /// sink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exp_001_progress_reaches_the_sink_in_order_before_the_answer() {
+        let notices: Vec<serde_json::Value> = (1..=crate::MAX_PER_SECOND)
+            .map(|n| json!({"progress": {"progress": n, "total": 10, "message": format!("n{n}")}}))
+            .collect();
+        let scenario = Scenario::from_json(
+            &json!({
+                "name": "svc",
+                "tools": [{"name": "steps", "inputSchema": {"type": "object"}}],
+                "responses": {"steps": {"notify": {"notices": notices, "then": {"text": "done"}}}}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario");
+        let mock = StdioMock::new(&scenario);
+        let dispatcher = Dispatcher::new(vec![
+            ServerConfig::stdio("svc", mock.program()).args(mock.args()),
+        ])
+        .expect("dispatcher");
+        let expected: Vec<f64> = (1..=crate::MAX_PER_SECOND)
+            .map(|n| f64::from(u32::try_from(n).expect("small")))
+            .collect();
+        for round in 0..20 {
+            let sink = Recorded::default();
+            let call = Call::new("svc.steps", json!({}));
+            let permit = allowed(&call).await;
+            let result = dispatcher
+                .call_reporting(permit, call, Some(&sink))
+                .await
+                .expect("answered");
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+            let got = sink.0.lock().expect("lock").clone();
+            let progress: Vec<f64> = got.iter().map(|u| u.progress).collect();
+            assert_eq!(progress, expected, "round {round}: {got:?}");
+            assert!(got.iter().all(|u| u.total == Some(10.0)), "{got:?}");
+            assert_eq!(got[2].message.as_deref(), Some("n3"));
+            // The next round must not see this one's notifications: tokens
+            // are the connection's own, one per request.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatcher.progress_dropped(), 0);
+        // Without a sink, nothing is followed, and nothing waits for it.
+        let call = Call::new("svc.steps", json!({}));
+        let permit = allowed(&call).await;
+        dispatcher.call(permit, call).await.expect("answered");
+        dispatcher.shutdown().await;
     }
 }

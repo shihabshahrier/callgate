@@ -12,7 +12,9 @@ use async_trait::async_trait;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ListPromptsRequestMethod, ListPromptsResult, ListResourceTemplatesRequestMethod,
+    ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -20,6 +22,8 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+use crate::progress::{ClientProgress, ProgressSink};
 
 /// The path of the Streamable HTTP endpoint.
 pub const HTTP_PATH: &str = "/mcp";
@@ -41,10 +45,21 @@ pub enum Session {
 }
 
 /// What the front end knows about who sent a call.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct CallContext {
     client: Option<String>,
     session: Option<Session>,
+    progress: Option<Arc<dyn ProgressSink>>,
+}
+
+impl fmt::Debug for CallContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallContext")
+            .field("client", &self.client)
+            .field("session", &self.session)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
 }
 
 impl CallContext {
@@ -82,6 +97,19 @@ impl CallContext {
     /// request, which has no session.
     pub fn session(&self) -> Option<&Session> {
         self.session.as_ref()
+    }
+
+    /// A call whose client asked for its progress (`_meta.progressToken`),
+    /// which goes to `sink`.
+    pub fn with_progress(mut self, sink: Arc<dyn ProgressSink>) -> Self {
+        self.progress = Some(sink);
+        self
+    }
+
+    /// Where the call's progress goes, when its client asked for it. Only
+    /// passthrough forwards a server's progress (decision on #19).
+    pub fn progress(&self) -> Option<&dyn ProgressSink> {
+        self.progress.as_deref()
     }
 }
 
@@ -198,8 +226,10 @@ impl FrontEnd {
 
     /// Serves Streamable HTTP at `address`, which must be a loopback address
     /// (`127.0.0.1`, `::1`), until [`HttpFrontEnd::shutdown`]. Requests must
-    /// name a loopback host and carry no `Origin` header, so neither a
-    /// DNS-rebinding page nor any other web page can reach it.
+    /// name a loopback host, and a request with an `Origin` header must come
+    /// from callgate's own loopback origin on the port it bound
+    /// ([`own_origins`]), so neither a DNS-rebinding page nor any other web
+    /// page can reach it (decision on #19).
     pub async fn serve_http(self, address: SocketAddr) -> Result<HttpFrontEnd, FrontEndError> {
         if !address.ip().is_loopback() {
             return Err(FrontEndError(format!(
@@ -207,6 +237,12 @@ impl FrontEnd {
                  only, until it authenticates its clients"
             )));
         }
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|error| FrontEndError(format!("cannot listen on {address}: {error}")))?;
+        let bound = listener
+            .local_addr()
+            .map_err(|error| FrontEndError(format!("cannot read the bound address: {error}")))?;
         let cancel = CancellationToken::new();
         let front = self;
         let service: StreamableHttpService<FrontEnd, LocalSessionManager> =
@@ -218,17 +254,15 @@ impl FrontEnd {
                     // A request with neither protocol metadata nor a session
                     // is refused, not served as an old revision.
                     .with_stateless_protocol_metadata_required(true)
-                    // The Host allowlist stays rmcp's loopback default.
+                    // The Host allowlist stays rmcp's loopback default. An
+                    // `Origin` must match one of these by scheme, host and
+                    // port (RFC 6454); a request without one is no
+                    // browser's and passes.
+                    .with_allowed_origins(own_origins(bound.port()))
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
         let router = axum::Router::new().nest_service(HTTP_PATH, service);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .map_err(|error| FrontEndError(format!("cannot listen on {address}: {error}")))?;
-        let bound = listener
-            .local_addr()
-            .map_err(|error| FrontEndError(format!("cannot read the bound address: {error}")))?;
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -243,10 +277,55 @@ impl FrontEnd {
     }
 }
 
+/// The front end answers what it declares (EXP-001; the MCP conformance
+/// suite, #19): tools. It forwards no prompts or resources in Phase 1
+/// (#16), so their methods are not found, as for any capability a server
+/// does not declare.
 impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
+    /// callgate sends a client no log messages, and forwards no downstream
+    /// server's in Phase 1, so no level has anything to filter. It does not
+    /// declare `logging`, which only a server that sends log messages must,
+    /// and which SEP-2577 deprecates (2026-07-28 removes it). Its own logs go
+    /// to its stderr (#103).
+    #[allow(deprecated)]
+    async fn set_level(
+        &self,
+        _request: rmcp::model::SetLevelRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        Ok(())
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Err(ErrorData::method_not_found::<ListPromptsRequestMethod>())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        Err(ErrorData::method_not_found::<ListResourcesRequestMethod>())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Err(ErrorData::method_not_found::<
+            ListResourceTemplatesRequestMethod,
+        >())
     }
 
     async fn list_tools(
@@ -274,6 +353,9 @@ impl ServerHandler for FrontEnd {
         }
         if let Some(session) = session_of(&context.extensions) {
             from = from.with_session(session);
+        }
+        if let Some(token) = context.meta.get_progress_token() {
+            from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
         }
         self.surface.call_tool(request, &from).await.map(Into::into)
     }
@@ -303,6 +385,18 @@ impl HttpFrontEnd {
             Err(error) => Err(FrontEndError(format!("HTTP server task: {error}"))),
         }
     }
+}
+
+/// The origins of a page served from callgate's own loopback address on
+/// `port`: the only origins `serve --http` accepts (decision on #19, the MCP
+/// transport's guidance against DNS rebinding). Each names its port, so a
+/// page on another local port is refused too.
+fn own_origins(port: u16) -> [String; 3] {
+    [
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ]
 }
 
 /// The front end could not start or stopped with an error.
@@ -352,6 +446,76 @@ mod tests {
             .expect("an HTTP status line")
     }
 
+    /// #19: a 2025-11-25 client's `logging/setLevel` is accepted, and the
+    /// capabilities callgate does not declare (prompts, resources) answer
+    /// -32601, as the conformance suite requires.
+    #[tokio::test]
+    async fn exp_001_undeclared_capabilities_are_not_found_and_set_level_is_accepted() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (server_end, client_end) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(server_end);
+        let server = tokio::spawn(async move {
+            if let Ok(running) = FrontEnd::default().serve((read, write)).await {
+                let _ = running.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(client_end);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut send = async |line: &str| {
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("send");
+        };
+        send(INITIALIZE).await;
+        let initialized = lines.next_line().await.expect("read").expect("a line");
+        let initialized: serde_json::Value = serde_json::from_str(&initialized).expect("JSON");
+        assert!(
+            initialized["result"]["capabilities"]["tools"].is_object(),
+            "{initialized}"
+        );
+        for undeclared in ["logging", "prompts", "resources"] {
+            assert!(
+                initialized["result"]["capabilities"][undeclared].is_null(),
+                "{undeclared} declared: {initialized}"
+            );
+        }
+        send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).await;
+        send(r#"{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"info"}}"#)
+            .await;
+        for (id, method) in [
+            (3, "prompts/list"),
+            (4, "resources/list"),
+            (5, "resources/templates/list"),
+        ] {
+            send(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}"}}"#
+            ))
+            .await;
+        }
+        let mut answers = std::collections::BTreeMap::new();
+        while answers.len() < 4 {
+            let line = lines.next_line().await.expect("read").expect("a line");
+            let answer: serde_json::Value = serde_json::from_str(&line).expect("JSON");
+            if let Some(id) = answer["id"].as_u64() {
+                answers.insert(id, answer);
+            }
+        }
+        assert_eq!(
+            answers[&2]["result"],
+            serde_json::json!({}),
+            "{:?}",
+            answers[&2]
+        );
+        for id in [3, 4, 5] {
+            assert_eq!(answers[&id]["error"]["code"], -32601, "{:?}", answers[&id]);
+        }
+        drop(send);
+        drop(lines);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn exp_001_http_binds_loopback_addresses_only() {
         for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
@@ -370,8 +534,10 @@ mod tests {
 
     #[tokio::test]
     async fn exp_001_http_refuses_requests_that_carry_an_origin() {
-        // A web page (any Origin, even a loopback one) must not reach the
-        // front end; MCP clients outside a browser send no Origin.
+        // A web page must not reach the front end: any Origin but serve's
+        // own loopback origins on the port it bound is refused, a loopback
+        // one without that port included (decision on #19). MCP clients
+        // outside a browser send no Origin.
         let server = FrontEnd::default()
             .serve_http("127.0.0.1:0".parse().expect("an address"))
             .await
@@ -385,6 +551,96 @@ mod tests {
         assert_eq!(from_page, 403);
         assert_eq!(from_local_page, 403);
         server.shutdown().await.expect("shutdown");
+    }
+
+    /// The status code of one raw POST of `INITIALIZE` to `server`, naming
+    /// `host` in its `Host` header and `origin` in its `Origin` header.
+    async fn status_from(server: &HttpFrontEnd, host: &str, origin: &str) -> u16 {
+        let authority = server
+            .url()
+            .strip_prefix("http://")
+            .and_then(|rest| rest.strip_suffix(HTTP_PATH))
+            .expect("an http URL ending in the endpoint path");
+        let mut stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .expect("connect");
+        let request = format!(
+            "POST {HTTP_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{INITIALIZE}",
+            INITIALIZE.len()
+        );
+        stream.write_all(request.as_bytes()).await.expect("send");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("read");
+        response
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("an HTTP status line")
+    }
+
+    /// Decision on #19 (the conformance suite's `dns-rebinding-protection`):
+    /// a page served from callgate's own loopback origin, on the port
+    /// `serve` bound, may reach it, in each of its three forms. Every other
+    /// `Origin` is refused: look-alike hosts, another port, another scheme,
+    /// another loopback address. The `Host` must still be loopback.
+    #[tokio::test]
+    async fn exp_001_http_accepts_only_its_own_loopback_origins() {
+        let server = FrontEnd::default()
+            .serve_http("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("serve");
+        let port: u16 = server
+            .url()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix(HTTP_PATH))
+            .and_then(|port| port.parse().ok())
+            .expect("a loopback URL with a port");
+        let other = if port == u16::MAX { port - 1 } else { port + 1 };
+        let host = format!("127.0.0.1:{port}");
+
+        let mut wrong = Vec::new();
+        for origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+        ] {
+            let status = status_from(&server, &host, &origin).await;
+            if status != 200 {
+                wrong.push(format!("{origin}: {status}, not accepted"));
+            }
+            // Its own origin from a page whose Host is not loopback: a
+            // rebinding page.
+            let status = status_from(&server, &format!("attacker.example:{port}"), &origin).await;
+            if status != 403 {
+                wrong.push(format!(
+                    "{origin} with a foreign Host: {status}, not refused"
+                ));
+            }
+        }
+        for origin in [
+            format!("http://127.0.0.1.evil.example:{port}"),
+            format!("http://localhost.evil.example:{port}"),
+            format!("http://evil.example:{port}"),
+            format!("http://127.0.0.1:{other}"),
+            format!("http://localhost:{other}"),
+            format!("http://[::1]:{other}"),
+            "http://127.0.0.1".to_owned(),
+            "http://localhost".to_owned(),
+            format!("https://127.0.0.1:{port}"),
+            format!("https://localhost:{port}"),
+            format!("http://127.0.0.2:{port}"),
+            format!("http://0.0.0.0:{port}"),
+            "null".to_owned(),
+        ] {
+            let status = status_from(&server, &host, &origin).await;
+            if status != 403 {
+                wrong.push(format!("{origin}: {status}, not refused"));
+            }
+        }
+        server.shutdown().await.expect("shutdown");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
