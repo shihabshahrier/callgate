@@ -622,8 +622,9 @@ fn dx_001_tools_show_an_unknown_tool_is_an_error() {
 #[test]
 fn dx_001_tools_search_limits_its_results_and_its_query() {
     // Confirmed on #40: `--limit` defaults to 10, as `search_tools`; a query
-    // is at most 500 characters, as `search_tools` takes. Twelve tools match
-    // the query here.
+    // is at most 500 characters, as `search_tools` takes. Decided on #153:
+    // `--limit` is at most 50 (`search_tools`' own maximum), and a larger
+    // one is a usage error that names it. Twelve tools match the query here.
     let tools: Vec<Value> = (1..=12)
         .map(|n| {
             json!({"name": format!("keep_note_{n:02}"), "description": "Keep a note for later.",
@@ -642,6 +643,9 @@ fn dx_001_tools_search_limits_its_results_and_its_query() {
     assert_eq!(found(&["keep a note"]), 10, "the default limit");
     assert_eq!(found(&["keep a note", "--limit", "3"]), 3);
     assert_eq!(found(&["keep a note", "--limit", "12"]), 12);
+    // The base tools match too: the largest limit gives more than 12.
+    let all = found(&["keep a note", "--limit", "50"]);
+    assert!(all > 12, "--limit 50 gave {all} tools");
     assert_eq!(
         found(&[&"note ".repeat(100)]),
         10,
@@ -658,6 +662,15 @@ fn dx_001_tools_search_limits_its_results_and_its_query() {
             Some(2),
             "tools search {:?}: {}",
             &args[1..],
+            run.stderr
+        );
+    }
+    for limit in ["51", "100"] {
+        let run = setup.tools(&["search", "keep a note", "--limit", limit]);
+        assert_eq!(run.code, Some(2), "--limit {limit}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("50"),
+            "--limit {limit}: the error does not name the maximum: {}",
             run.stderr
         );
     }
