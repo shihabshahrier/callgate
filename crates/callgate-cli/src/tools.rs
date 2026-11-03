@@ -142,15 +142,43 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // Ctrl-C or SIGTERM stops the command (#138). The servers it started
     // are in process groups of their own, so the signal does not reach
     // them: every group is ended before it exits 130 (143 on SIGTERM).
-    let result = runtime.block_on(async {
+    let ended = runtime.block_on(async {
+        let tools = tokio::select! {
+            opened = open(loaded) => match opened {
+                Ok(tools) => tools,
+                Err(failure) => return Ended::Done(Err(failure)),
+            },
+            stop = crate::stop_signal() => return Ended::Stopped(stop),
+        };
+        let done = tokio::select! {
+            done = subcommand(&tools, name, sub, &what, output) => done,
+            stop = crate::stop_signal() => return Ended::Stopped(stop),
+        };
+        // The command's result is out (or `fail` prints it below): a signal
+        // while the servers stop ends them, and the command with its status,
+        // with no second document.
         tokio::select! {
-            done = work(loaded, name, sub, &what, output) => Ok(done),
-            stop = crate::stop_signal() => Err(stop),
+            () = tools.stop() => Ended::Done(done),
+            stop = crate::stop_signal() => Ended::After(done, stop),
         }
     });
-    let done = match result {
-        Ok(done) => done,
-        Err(stop) => {
+    match ended {
+        Ended::Done(done) => {
+            runtime.shutdown_background();
+            match done {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(failure) => fail(&what, &failure, output),
+            }
+        }
+        Ended::After(done, stop) => {
+            runtime.block_on(callgate::stop_all_servers());
+            runtime.shutdown_background();
+            if let Err(failure) = done {
+                fail(&what, &failure, output);
+            }
+            ExitCode::from(stop.status())
+        }
+        Ended::Stopped(stop) => {
             runtime.block_on(callgate::stop_all_servers());
             runtime.shutdown_background();
             let message = format!(
@@ -163,35 +191,42 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             } else {
                 eprintln!("{what}: {}: {message}", output.label("error"));
             }
-            return ExitCode::from(stop.status());
+            ExitCode::from(stop.status())
         }
-    };
-    runtime.shutdown_background();
-    match done {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failure) => fail(&what, &failure, output),
     }
 }
 
-/// The command `name`, on `loaded`'s servers, which are stopped after it.
-async fn work(
-    loaded: config::Loaded,
+/// How `run`'s work ended.
+enum Ended {
+    /// The command ran, and its servers stopped.
+    Done(Result<(), Failure>),
+    /// A signal stopped it before its result.
+    Stopped(crate::Stop),
+    /// A signal came while its servers stopped, after its result.
+    After(Result<(), Failure>, crate::Stop),
+}
+
+/// `loaded`'s servers, ready to list.
+async fn open(loaded: config::Loaded) -> Result<Tools, Failure> {
+    Tools::open(loaded).await.map_err(|error| match error {
+        OpenError::Secrets { code, message } => Failure::new(code, message),
+        OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
+    })
+}
+
+/// The command `name`, on `tools`.
+async fn subcommand(
+    tools: &Tools,
     name: &str,
     sub: &ArgMatches,
     what: &str,
     output: Output,
 ) -> Result<(), Failure> {
-    let tools = Tools::open(loaded).await.map_err(|error| match error {
-        OpenError::Secrets { code, message } => Failure::new(code, message),
-        OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
-    })?;
-    let done = match name {
-        "list" => list(&tools, what, output).await,
-        "search" => search(&tools, sub, output).await,
-        _ => show(&tools, sub, output).await,
-    };
-    tools.stop().await;
-    done
+    match name {
+        "list" => list(tools, what, output).await,
+        "search" => search(tools, sub, output).await,
+        _ => show(tools, sub, output).await,
+    }
 }
 
 /// Prints `failure` on stderr, and with `--json` as the one document's
