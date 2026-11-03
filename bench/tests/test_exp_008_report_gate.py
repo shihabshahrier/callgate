@@ -89,6 +89,26 @@ def test_exp_008_report_gives_the_share_over_tasks_and_gates_on_both(
     assert gate == [f"  {MODEL['provider']}/{MODEL['id']} C2: fail"], result.out
 
 
+def test_exp_008_report_a_task_is_routed_only_when_most_of_its_repetitions_are(
+    run_cli, tmp_path: Path
+) -> None:
+    # Re-verification of 1ddc14c: "most" is more than half. 10 tasks: 6
+    # routed in 2 of 3 repetitions (routed), 2 in 1 of 3 (not routed), and 2
+    # in 2 of 4 (half, not routed). So 6/10 tasks; counting a task routed
+    # when any repetition is would give 10/10, and when half are, 8/10.
+    plan = [(2, 3)] * 6 + [(1, 3)] * 2 + [(2, 4)] * 2
+    records = []
+    for task_id, (routed, repetitions) in zip(single_ids(10), plan, strict=True):
+        for repetition in range(repetitions):
+            route = "call_tool" if repetition < routed else None
+            records.append(record(task_id, route, repetition=repetition))
+    result = run_cli("report", write(tmp_path / "r", records))
+    assert result.code == 0, result.err
+    (row,) = lines_with(result.out, MODEL["id"], "C2", "single")
+    assert "18/32" in row, row
+    assert "6/10 60.0%" in row, row
+
+
 def test_exp_008_report_passes_the_gate_at_80_percent(run_cli, tmp_path: Path) -> None:
     ids = single_ids(10)
     records = [record(i, "call_tool" if n < 8 else "execute_code") for n, i in enumerate(ids)]

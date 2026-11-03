@@ -8,18 +8,20 @@ Assumptions from the builder's proposal 5 on #142: the attempt the stop cuts
 short is recorded with a ``harness_error`` that says so, and ``bench run``
 exits 5.
 
-The fake provider reports at most a quarter of a request's bytes as its input
-tokens and 20 output tokens (``max_tokens`` is 100), so any sound bound on a
-request's cost holds. The round's estimate is 1 token an attempt: the budget
+The fake provider reports as many input tokens as a request has bytes, the
+most a sound bound may assume, and 20 output tokens (``max_tokens`` is 100),
+and it bills every request it answered with a 200, even one the harness gave
+up on or could not read. The round's estimate is 1 token an attempt: the budget
 is enforced on real usage, not on the estimate.
 """
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
-from fakes import ANTHROPIC, MODEL_IDS, real_run, reference_model, usage
+from fakes import ANTHROPIC, MODEL_IDS, Delay, real_run, reference_model, usage
 
 # Expensive input, so a few attempts reach a small budget; cheap output, so
 # the worst case of an answer (max_tokens) is close to what it costs.
@@ -144,4 +146,75 @@ def test_ben_001_run_the_budget_bound_counts_what_a_turn_adds(tmp_path: Path) ->
     served = sum(spent(r) for r in requests)
     assert served <= budget, f"the second request was sent: ${served:.6f} spent of ${budget:.6f}"
     assert len(requests) == 1, f"{len(requests)} requests"
+    assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
+
+
+def test_ben_001_run_every_try_timing_out_keeps_the_count_at_or_above_the_bill(
+    tmp_path: Path,
+) -> None:
+    # Re-verification of 1ddc14c: every try answers after the timeout, and
+    # the provider bills each. The run counts each try at its bound, so its
+    # count stays at or above the bill, the bill within the budget, and the
+    # run stops on the budget.
+    from callgate_bench.dogfood import load_tasks
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:6]
+    base = reference_model(chosen)
+    options = {
+        "task_ids": [t.id for t in chosen],
+        "prices": PRICES,
+        "run": {"max_tokens": 100, "request_timeout_s": 1.0, "max_retries": 1},
+    }
+    calibration = real_run(tmp_path / "calibration", base, budget_usd=1000.0, **options)
+    costs = [r["efficiency"]["cost_usd"] for r in calibration.records()]
+    budget = round(2.5 * max(costs), 6)
+    run = real_run(
+        tmp_path / "limited", lambda talk: Delay(1.5, base(talk)), budget_usd=budget, **options
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    served = sum(spent(r) for r in run.fake.model_requests())
+    recorded = sum(r["efficiency"]["cost_usd"] for r in run.records())
+    assert served <= budget, f"the provider billed ${served:.6f} against a ${budget:.6f} budget"
+    assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
+    assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
+
+
+def test_ben_001_run_checks_the_budget_before_each_retry(tmp_path: Path) -> None:
+    # Re-verification of 1ddc14c: the budget is checked before every try,
+    # not only the first. The budget has room for one try of the first
+    # request at its bound, not two; the first try times out and is counted
+    # at its bound, so the retry is not sent.
+    from callgate_bench.dogfood import load_tasks
+    from callgate_bench.runner import FRAMING_TOKENS
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:1]
+    base = reference_model(chosen)
+    options = {
+        "task_ids": [t.id for t in chosen],
+        "prices": PRICES,
+        "run": {"max_tokens": 100, "request_timeout_s": 1.0, "max_retries": 2},
+    }
+    calibration = real_run(tmp_path / "calibration", base, budget_usd=1000.0, **options)
+    first = len(calibration.fake.model_requests()[0].raw)
+    # The first request's bound: its size plus the provider's framing, and
+    # max_tokens of output.
+    bound = (
+        (first + FRAMING_TOKENS) * PRICE["input_usd_per_mtok"] + 100 * PRICE["output_usd_per_mtok"]
+    ) / 1_000_000
+    budget = round(1.5 * bound, 6)
+    seen: set = set()
+    lock = threading.Lock()
+
+    def model(talk):
+        key = (talk.prompt, talk.turns)
+        with lock:
+            fresh = key not in seen
+            seen.add(key)
+        step = base(talk)
+        return Delay(1.5, step) if fresh else step
+
+    run = real_run(tmp_path / "limited", model, budget_usd=budget, **options)
+    assert "Traceback" not in run.done.err, run.done.err
+    requests = run.fake.model_requests()
+    assert len(requests) == 1, f"{len(requests)} tries of a request with room for one"
     assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"

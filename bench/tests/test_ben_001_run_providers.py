@@ -15,6 +15,7 @@ key), and ``[run]`` with ``max_turns``, ``request_timeout_s`` and
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from fakes import (
     PROVIDERS,
     Call,
     Delay,
+    Raw,
     Refusal,
     Status,
     cost,
@@ -241,7 +243,10 @@ def test_ben_001_run_a_nan_from_the_model_is_not_fatal(tmp_path: Path, provider:
     # #143's review, item 1: a model whose tool arguments hold NaN (in the
     # body for Anthropic, in the arguments' JSON text for OpenAI) neither
     # crashes the round nor loses an attempt: both attempts are recorded,
-    # and the other task passes.
+    # and the other task passes. JSON has no NaN, so the harness reads
+    # strictly (re-verification of 1ddc14c): Anthropic's body is not JSON,
+    # which ends the attempt with a harness_error; OpenAI's arguments are not
+    # JSON, which the model is told as the tool call's error.
     from callgate_bench.dogfood import load_tasks
 
     chosen = [t for t in load_tasks() if t.kind == "single"][:2]
@@ -260,3 +265,139 @@ def test_ben_001_run_a_nan_from_the_model_is_not_fatal(tmp_path: Path, provider:
     records = {r["task_id"]: r for r in run.records()}
     assert set(records) == {t.id for t in chosen}, records.keys()
     assert records[chosen[1].id]["success"]["passed"] is True
+    bad = records[chosen[0].id]
+    # The attempt's files were written: the record holds no NaN.
+    assert ".unwritten" not in json.dumps(bad), bad
+    if provider == ANTHROPIC:
+        assert bad["harness_error"] and "not JSON" in bad["harness_error"], bad
+    else:
+        assert bad["harness_error"] is None, bad
+        tools = [e for e in run.raw(bad["transcript"]) if e.get("kind") == "tool"]
+        assert tools and "not JSON" in tools[0]["error"], tools
+
+
+def cut_off_body(provider: str, with_tool: bool) -> dict[str, Any]:
+    """A 200 that stopped at ``max_tokens``: some text and, ``with_tool``, a
+    tool call (whose arguments, for OpenAI, are cut short)."""
+    if provider == ANTHROPIC:
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": "Let me think about this at length"}
+        ]
+        if with_tool:
+            content.append({"type": "tool_use", "id": "toolu_x1", "name": "call_tool", "input": {}})
+        return {
+            "id": "msg_x",
+            "type": "message",
+            "role": "assistant",
+            "model": MODEL_IDS[ANTHROPIC],
+            "content": content,
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 10, "output_tokens": 100},
+        }
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": "Let me think about this at length",
+    }
+    if with_tool:
+        message["tool_calls"] = [
+            {
+                "id": "call_x1",
+                "type": "function",
+                "function": {"name": "call_tool", "arguments": '{"tool": "notes.li'},
+            }
+        ]
+    return {
+        "id": "chatcmpl_x",
+        "object": "chat.completion",
+        "model": MODEL_IDS[OPENAI],
+        "choices": [{"index": 0, "message": message, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 100},
+    }
+
+
+@pytest.mark.parametrize("with_tool", [False, True], ids=["text", "tool-call"])
+def test_ben_001_run_a_cut_off_response_is_its_own_outcome(
+    tmp_path: Path, provider: str, with_tool: bool
+) -> None:
+    # #143's review: a response cut off at max_tokens (Anthropic's
+    # `stop_reason: max_tokens`, OpenAI's `finish_reason: length`) ends the
+    # attempt as cut off, and no tool call in it is made. `bench report`
+    # leaves it out of the shares and counts it.
+    from fakes import run_bench
+
+    from callgate_bench.dogfood import load_tasks
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:2]
+    base = reference_model(chosen)
+
+    def model(talk):
+        if chosen[0].prompt in talk.prompt and talk.turns == 0:
+            return Raw(200, cut_off_body(provider, with_tool))
+        return base(talk)
+
+    run = real_run(tmp_path, model, provider=provider, task_ids=[t.id for t in chosen])
+    assert "Traceback" not in run.done.err, run.done.err
+    assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
+    records = {r["task_id"]: r for r in run.records()}
+    cut = records[chosen[0].id]
+    assert cut["harness_error"] and cut["harness_error"].startswith("cut off:"), cut
+    assert cut["routing"]["route"] is None, cut["routing"]
+    assert cut["burden"]["tool_calls"] == 0, cut["burden"]
+    assert records[chosen[1].id]["success"]["passed"] is True
+    report = run_bench("report", run.out)
+    assert report.code == 0, report.err
+    assert "1 attempts left out: a response was cut off at max_tokens" in report.out, report.out
+
+
+def test_ben_001_run_reaches_a_loopback_provider_without_the_proxy(
+    tmp_path: Path, provider: str
+) -> None:
+    # #143's review: a provider on this machine is never reached through a
+    # proxy. The proxies point at a closed port and NO_PROXY is empty, so
+    # only a direct connection reaches the fake.
+    task = a_task()
+    run = real_run(
+        tmp_path,
+        reference_model([task]),
+        provider=provider,
+        env={"NO_PROXY": "", "no_proxy": ""},
+        task_ids=[task.id],
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
+    (record,) = run.records()
+    assert record["harness_error"] is None, record
+    assert record["success"]["passed"] is True
+    assert run.fake.model_requests()
+
+
+def test_ben_001_run_records_an_attempt_whose_files_cannot_be_written(
+    tmp_path: Path, provider: str
+) -> None:
+    # #143's review: an attempt whose raw files cannot be written is still
+    # recorded, with its spend and a harness_error that says why, and the
+    # round goes on. Here the first attempt's transcript file already exists
+    # (raw files are never overwritten), at the path a round with room for
+    # both attempts gives it.
+    from callgate_bench.dogfood import load_tasks
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:2]
+    ids = [t.id for t in chosen]
+    model = reference_model(chosen)
+    calibration = real_run(tmp_path / "calibration", model, provider=provider, task_ids=ids)
+    assert calibration.done.code == 0, calibration.done.err
+    first = {r["task_id"]: r for r in calibration.records()}[chosen[0].id]
+    taken = tmp_path / "run" / "results" / first["transcript"]["path"]
+    taken.parent.mkdir(parents=True)
+    taken.write_text("{}\n")
+
+    run = real_run(tmp_path / "run", model, provider=provider, task_ids=ids)
+    assert "Traceback" not in run.done.err, run.done.err
+    assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
+    records = {r["task_id"]: r for r in run.records()}
+    assert set(records) == set(ids), records.keys()
+    bad = records[chosen[0].id]
+    assert bad["harness_error"] and "could not be written" in bad["harness_error"], bad
+    assert bad["efficiency"]["cost_usd"] > 0, bad["efficiency"]
+    assert records[chosen[1].id]["success"]["passed"] is True
+    assert taken.read_text() == "{}\n", "a raw file was overwritten"
