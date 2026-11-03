@@ -190,10 +190,18 @@ impl CodeMode {
             .output_schema
             .as_ref()
             .map(|schema| Value::Object((**schema).clone()));
+        // Code mode forwards no server's progress (decision on #19).
         calls
-            .run(MODE, name, server, &found, call_arguments, from, |result| {
-                normalized(name, &result, output_schema.as_ref())
-            })
+            .run(
+                MODE,
+                name,
+                server,
+                &found,
+                call_arguments,
+                from,
+                None,
+                |result| normalized(name, &result, output_schema.as_ref()),
+            )
             .await
     }
 

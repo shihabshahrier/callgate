@@ -89,6 +89,7 @@ impl Bench {
             server,
             tool,
             caller: Caller::Direct,
+            progress: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
