@@ -102,7 +102,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 
 ## `callgate doctor [--config <FILE>] [--timeout <DURATION>] [--json]`
 
-Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` or `fail`, with a fix for anything that is not `ok`; the checks that need a config are `skip` when it is missing or not valid (decision on #133). Exit `0` when no check fails (warnings allowed), `1` when one does, `2` for a usage error. Secret values are never printed.
+Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` or `fail`, with a fix for anything that is not `ok`; the checks that need a config are `skip` when it is missing or not valid (decision on #133). Exit `0` when no check fails (warnings allowed), `1` when one does, `2` for a usage error, `130` on Ctrl-C and `143` on SIGTERM (below). Secret values are never printed.
 
 | Check | What it does |
 |---|---|
