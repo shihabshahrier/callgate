@@ -67,6 +67,27 @@ impl fmt::Debug for CallContext {
     }
 }
 
+/// Whether `error` comes from writing to a stdout whose reader went away
+/// (EPIPE): on the stdio transport, the client left.
+fn client_left(error: &ServerInitializeError) -> bool {
+    match error {
+        ServerInitializeError::TransportError { error, .. } => {
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error.error.as_ref());
+            while let Some(error) = cause {
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+                {
+                    return true;
+                }
+                cause = error.source();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 impl CallContext {
     /// A call from an unnamed client.
     pub fn new() -> Self {
@@ -241,6 +262,9 @@ impl FrontEnd {
             started = &mut session => match started {
                 Ok(running) => running,
                 Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+                // Its stdout closed: the client left (#155), as when its
+                // input closes.
+                Err(error) if client_left(&error) => return Ok(()),
                 Err(error) => return Err(FrontEndError(format!("stdio session: {error}"))),
             },
             // Stopped before the client finished its handshake.

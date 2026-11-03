@@ -374,3 +374,49 @@ async fn dx_001_tools_list_with_a_closed_stdout_exits_quietly_and_leaves_no_serv
         );
     }
 }
+
+/// `serve --stdio`: stdout is the MCP transport, so a closed stdout means
+/// the client left. The session ends as when its input closes: exit 0, and
+/// no error (the architect's review of #161).
+#[tokio::test]
+async fn dx_001_serve_stdio_with_a_closed_stdout_ends_as_the_client_left() {
+    use std::io::Write as _;
+
+    let project = Project::new().await;
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "closed-stdout", "version": "1"}},
+    });
+    let mut stdin = serve.stdin.take().expect("stdin");
+    writeln!(stdin, "{initialize}").expect("write initialize");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(serve.wait_with_output());
+        drop(stdin);
+    });
+    let output = receive
+        .recv_timeout(Duration::from_secs(60))
+        .expect("serve exits once it cannot answer")
+        .expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        !stderr.contains("error") && !stderr.to_lowercase().contains("panicked"),
+        "{stderr}"
+    );
+}
