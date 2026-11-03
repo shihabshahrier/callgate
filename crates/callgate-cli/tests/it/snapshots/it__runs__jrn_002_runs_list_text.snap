@@ -2,8 +2,8 @@
 source: crates/callgate-cli/tests/it/runs.rs
 expression: normalize(&text.stdout)
 ---
-RUN            STARTED (UTC)        CLIENT  MODE         STATUS  CALLS  DURATION
+RUN               STARTED (UTC)        CLIENT  MODE         STATUS  CALLS  DURATION
 [RUN]  [TIME]  rmcp    passthrough  ok      1      [DURATION]
 [RUN]  [TIME]  rmcp    code         error   1      [DURATION]
 [RUN]  [TIME]  rmcp    direct       denied  1      [DURATION]
-[RUN]   [TIME]  rmcp    code         ok      2      [DURATION]
+[RUN]  [TIME]  rmcp    code         ok      2      [DURATION]
