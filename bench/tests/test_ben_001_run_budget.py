@@ -21,7 +21,20 @@ import threading
 from pathlib import Path
 
 import pytest
-from fakes import ANTHROPIC, MODEL_IDS, Call, Delay, Raw, Reset, real_run, reference_model, usage
+from fakes import (
+    ANTHROPIC,
+    MODEL_IDS,
+    PROVIDERS,
+    Answer,
+    Call,
+    Delay,
+    Raw,
+    Reset,
+    real_run,
+    reference_model,
+    render,
+    usage,
+)
 
 # Expensive input, so a few attempts reach a small budget; cheap output, so
 # the worst case of an answer (max_tokens) is close to what it costs.
@@ -292,3 +305,77 @@ def test_ben_001_run_a_response_cut_mid_body_counts_against_the_budget(tmp_path:
     served = sum(spent(r) for r in requests)
     recorded = record["efficiency"]["cost_usd"]
     assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
+
+
+def unusable_usage(provider: str, step, talk, how: str) -> Raw:
+    """``step`` as a 200 the harness can read, but whose usage it cannot
+    count: no ``usage``, or token counts that are not numbers."""
+    status, headers, body = render(provider, step, talk.model, 1)
+    if how == "missing":
+        del body["usage"]
+    else:
+        body["usage"] = {name: str(value) for name, value in body["usage"].items()}
+    return Raw(status, body, {k: v for k, v in headers.items() if k.lower() != "content-length"})
+
+
+@pytest.mark.parametrize("how", ["missing", "not-numbers"])
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_ben_001_run_a_200_without_usable_usage_counts_against_the_budget(
+    tmp_path: Path, provider: str, how: str
+) -> None:
+    # Tester's re-review of ee7f8c5: a 200 the harness can read but whose
+    # usage it cannot count (an openai-compatible server may leave usage
+    # out) is billed all the same, so it is counted at its bound, as an
+    # unreadable 200 is. At ee7f8c5 it is counted as 0 tokens.
+    from callgate_bench.dogfood import load_tasks
+
+    task = next(t for t in load_tasks() if t.kind == "single")
+    run = real_run(
+        tmp_path,
+        lambda talk: unusable_usage(provider, Answer("done"), talk, how),
+        provider=provider,
+        budget_usd=1000.0,
+        task_ids=[task.id],
+        prices={provider: {MODEL_IDS[provider]: PRICE}},
+        run={"max_tokens": 100},
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    (record,) = run.records()
+    served = sum(spent(r) for r in run.fake.model_requests())
+    recorded = record["efficiency"]["cost_usd"]
+    assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
+
+
+def test_ben_001_run_a_200_without_usage_does_not_shrink_the_next_bound(tmp_path: Path) -> None:
+    # Tester's re-review of ee7f8c5: the next request's bound starts from
+    # the previous answer's input tokens. When that answer had no usage, the
+    # bound must not start from 0. The budget has room for the first request
+    # at its bound, not for a second request as large as the first; at
+    # ee7f8c5 the second is sent, and the provider bills past the budget.
+    from callgate_bench.dogfood import load_tasks
+    from callgate_bench.runner import FRAMING_TOKENS
+
+    task = next(t for t in load_tasks() if t.kind == "single")
+
+    def model(talk):
+        if talk.turns == 0:
+            return unusable_usage(
+                ANTHROPIC, Call("search_tools", {"query": "notes"}), talk, "missing"
+            )
+        return Answer("done")
+
+    options = {"task_ids": [task.id], "prices": PRICES, "run": {"max_tokens": 100}}
+    calibration = real_run(tmp_path / "calibration", model, budget_usd=1000.0, **options)
+    first, second = (len(r.raw) for r in calibration.fake.model_requests()[:2])
+    assert second >= first, (first, second)
+    bound = (
+        (first + FRAMING_TOKENS) * PRICE["input_usd_per_mtok"] + 100 * PRICE["output_usd_per_mtok"]
+    ) / 1_000_000
+    budget = round(1.2 * bound, 6)
+    run = real_run(tmp_path / "limited", model, budget_usd=budget, **options)
+    assert "Traceback" not in run.done.err, run.done.err
+    requests = run.fake.model_requests()
+    served = sum(spent(r) for r in requests)
+    assert served <= budget, f"the provider billed ${served:.6f} against a ${budget:.6f} budget"
+    assert len(requests) == 1, f"{len(requests)} requests"
+    assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
