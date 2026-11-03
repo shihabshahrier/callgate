@@ -37,7 +37,7 @@ pub fn fake_worker_path() -> PathBuf {
 /// path. The host starts workers without arguments or environment, so the
 /// directory's name is the mode, and the file's name is the real worker's,
 /// so process listings find it as one. Modes: `log-flood`, `unknown-name`,
-/// `bad-seq`, `oversized`, `malformed` and `scripted` (see the binary;
+/// `bad-seq`, `oversized`, `malformed`, `scripted` and `allowed-probes` (see the binary;
 /// [`install_scripted`] writes the script).
 pub fn install(mode: &str, dir: &Path) -> PathBuf {
     let home = dir.join(mode);

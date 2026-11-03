@@ -21,6 +21,8 @@
 
 pub mod config;
 
+pub mod doctor;
+
 pub mod runs;
 
 pub mod serve;

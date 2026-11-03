@@ -1,0 +1,1173 @@
+//! DX-005 (#42): `callgate doctor` checks the config, the sandbox, the
+//! servers, the secrets, the policy and the clients' wiring. It prints one
+//! line per check (`ok`, `warn` or `fail`, with a fix for anything not ok),
+//! `--json` gives the same as data, and it exits 0 when nothing fails, 1
+//! otherwise.
+//!
+//! The architect's answers on #42:
+//! - `--json` is `{"checks": [{"name", "status", "message", "fix"?,
+//!   "details"}]}`, with the names `config`, `sandbox`, `servers`,
+//!   `secrets`, `policy` and `client_wiring`;
+//! - `--timeout <duration>`, from `1s` to `60s` (default `10s`), bounds
+//!   each server;
+//! - in builds with `test-hooks`, `CALLGATE_TEST_SANDBOX=unavailable|partial`
+//!   forces the sandbox's outcome;
+//! - on macOS the sandbox check warns that another process's environment
+//!   can be read (`KERN_PROCARGS2`) and recommends the keychain backend.
+//!
+//! Servers are testkit mocks: a stdio process and an in-process HTTP
+//! server.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{HttpServer, MockServer, MockTool, Response};
+use serde_json::{Value, json};
+
+use crate::support::{Run, callgate_with_env};
+
+const TOKEN: &str = "tok-CANARY-doctor-58a2";
+const CHECKS: [&str; 6] = [
+    "config",
+    "sandbox",
+    "servers",
+    "secrets",
+    "policy",
+    "client_wiring",
+];
+
+/// A project, its own home, and the servers it may use.
+struct Setup {
+    project: tempfile::TempDir,
+    home: tempfile::TempDir,
+    stdio: StdioMock,
+    http: HttpServer,
+}
+
+impl Setup {
+    async fn new() -> Setup {
+        let stdio = StdioMock::new(
+            &Scenario::from_json(
+                &json!({"name": "svc",
+                        "tools": [{"name": "ping", "description": "Answers pong.",
+                                   "inputSchema": {"type": "object"}}],
+                        "responses": {"ping": {"text": "pong"}}})
+                .to_string(),
+            )
+            .expect("svc"),
+        );
+        let http = MockServer::builder("web")
+            .tool(MockTool::new("fetch").respond(Response::text("page")))
+            .build()
+            .serve_http()
+            .await
+            .expect("serve the HTTP mock");
+        Setup {
+            project: tempfile::tempdir().expect("project"),
+            home: tempfile::tempdir().expect("home"),
+            stdio,
+            http,
+        }
+    }
+
+    /// The stdio server `svc`, with its credential from the secret store.
+    fn svc(&self) -> String {
+        let args: Vec<String> = self.stdio.args().iter().map(|a| format!("{a:?}")).collect();
+        format!(
+            "[server.svc]\ncommand = {:?}\nargs    = [{}]\nenv     = {{ SVC_TOKEN = \"secret:svc-token\" }}\n",
+            self.stdio.program().display().to_string(),
+            args.join(", ")
+        )
+    }
+
+    /// The HTTP server `web`.
+    fn web(&self) -> String {
+        format!("[server.web]\nurl = {:?}\n", self.http.url())
+    }
+
+    /// `callgate.toml` with `servers` and `rest` (rules, presets).
+    fn config(&self, servers: &str, rest: &str) {
+        let config = format!(
+            "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
+            format!(
+                "sqlite:{}",
+                self.project.path().join("journal.db").display()
+            )
+        );
+        std::fs::write(self.project.path().join("callgate.toml"), config).expect("write config");
+    }
+
+    /// A healthy config: both servers, and a rule for each.
+    fn healthy(&self) {
+        self.config(
+            &format!("{}\n{}", self.svc(), self.web()),
+            "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+        );
+    }
+
+    /// Claude Code and Cursor, both wired to callgate as `callgate init`
+    /// leaves them.
+    fn wired(&self) {
+        let entry = json!({"mcpServers": {"callgate": {
+            "command": env!("CARGO_BIN_EXE_callgate"), "args": ["serve", "--stdio"]}}});
+        write_json(&self.home.path().join(".claude.json"), &entry);
+        write_json(&self.home.path().join(".cursor/mcp.json"), &entry);
+    }
+
+    /// `callgate doctor <args>` with the credential set, plus `env`.
+    fn doctor(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut all = vec!["doctor"];
+        all.extend_from_slice(args);
+        let mut vars = vec![("CALLGATE_SECRET_SVC_TOKEN", TOKEN)];
+        vars.extend_from_slice(env);
+        callgate_with_env(self.project.path(), self.home.path(), &vars, &all)
+    }
+
+    /// `doctor --json --timeout 2s`, parsed; also checks the document's shape.
+    fn report(&self, env: &[(&str, &str)]) -> (Run, Vec<Value>) {
+        let run = self.doctor(&["--json", "--timeout", "2s"], env);
+        let document: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+            panic!(
+                "doctor --json is not one JSON document ({e}):\n{}\nstderr:\n{}",
+                run.stdout, run.stderr
+            )
+        });
+        assert_secret_never_printed(&run);
+        let checks = document["checks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no `checks` list: {document}"))
+            .clone();
+        let names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(names, CHECKS, "every check, in order: {document}");
+        for check in &checks {
+            let keys: Vec<&str> = check
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            assert!(
+                keys.iter()
+                    .all(|k| ["name", "status", "message", "fix", "details"].contains(k)),
+                "unknown fields: {check}"
+            );
+            let status = check["status"].as_str().unwrap_or("");
+            // `skip`: a check that needs a config that is missing or not
+            // valid (decision on #133).
+            assert!(["ok", "warn", "fail", "skip"].contains(&status), "{check}");
+            assert!(
+                check["message"].as_str().is_some_and(|m| !m.is_empty()),
+                "no message: {check}"
+            );
+            if status == "warn" || status == "fail" {
+                assert!(
+                    check["fix"].as_str().is_some_and(|f| !f.is_empty()),
+                    "a check that is not ok has no fix: {check}"
+                );
+            }
+        }
+        (run, checks)
+    }
+}
+
+fn write_json(path: &Path, value: &Value) {
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(path, serde_json::to_vec_pretty(value).expect("json")).expect("write");
+}
+
+fn assert_secret_never_printed(run: &Run) {
+    assert!(
+        !run.stdout.contains(TOKEN) && !run.stderr.contains(TOKEN),
+        "the secret's value was printed:\n{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+fn check<'a>(checks: &'a [Value], name: &str) -> &'a Value {
+    checks
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check"))
+}
+
+/// The sandbox check's status on a machine whose sandbox works: `warn` on
+/// macOS (another process's environment is readable), `ok` elsewhere.
+fn sandbox_when_working() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "warn"
+    } else {
+        "ok"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_healthy_setup_passes_every_check() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    for name in CHECKS {
+        let want = if name == "sandbox" {
+            sandbox_when_working()
+        } else {
+            "ok"
+        };
+        assert_eq!(
+            check(&checks, name)["status"],
+            want,
+            "{name}: {}",
+            check(&checks, name)
+        );
+    }
+
+    // Each server: its protocol revision, tool count and round trip.
+    let servers = check(&checks, "servers").to_string();
+    for name in ["svc", "web"] {
+        assert!(servers.contains(name), "{name} is not reported: {servers}");
+    }
+    assert!(
+        servers.contains("2026-07-28") || servers.contains("2025-11-25"),
+        "no negotiated revision: {servers}"
+    );
+    // The sandbox ran a real script and says how long the worker took.
+    let sandbox = check(&checks, "sandbox");
+    assert!(
+        sandbox["details"].is_object(),
+        "the sandbox check has no details (start-up time): {sandbox}"
+    );
+
+    // The text view: one line per check, in order, with its status.
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_secret_never_printed(&text);
+    let mut at = 0;
+    for name in CHECKS {
+        let found = text.stdout[at..]
+            .find(name)
+            .unwrap_or_else(|| panic!("no line for {name}, in order:\n{}", text.stdout));
+        at += found + name.len();
+    }
+    // The sandbox line is `ok` on Linux and `warn`, with a fix, on macOS
+    // (asserted above and in the macOS test), so the snapshot holds the
+    // other lines and `[SANDBOX]` in its place.
+    insta::assert_snapshot!(
+        "dx_005_doctor_text_healthy",
+        without_the_sandbox_line(&normalize(&text.stdout, &setup))
+    );
+}
+
+/// `text` with the sandbox check's line, and its `fix:` line if any,
+/// replaced by `[SANDBOX]`.
+fn without_the_sandbox_line(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_sandbox = false;
+    for line in text.lines() {
+        if line.split_whitespace().nth(1) == Some("sandbox") {
+            out.push_str("[SANDBOX]\n");
+            in_sandbox = true;
+            continue;
+        }
+        if in_sandbox && line.trim_start().starts_with("fix:") {
+            continue;
+        }
+        in_sandbox = false;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` with timings, the mock's port and the test's directories replaced.
+fn normalize(text: &str, setup: &Setup) -> String {
+    let mut out = text
+        .replace(&setup.home.path().display().to_string(), "[HOME]")
+        .replace(setup.http.url(), "[WEB]")
+        .replace(&setup.stdio.program().display().to_string(), "[SVC]");
+    // Numbers followed by a unit of time.
+    let mut normalized = String::new();
+    let chars: Vec<char> = out.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let starts_word = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        if starts_word && chars[i].is_ascii_digit() {
+            let mut j = i;
+            while chars
+                .get(j)
+                .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+            {
+                j += 1;
+            }
+            let k = if chars.get(j) == Some(&' ') { j + 1 } else { j };
+            let unit = ["ms", "s"].into_iter().find(|unit| {
+                let unit: Vec<char> = unit.chars().collect();
+                chars.get(k..k + unit.len()) == Some(&unit[..])
+                    && chars
+                        .get(k + unit.len())
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())
+            });
+            if let Some(unit) = unit {
+                normalized.push_str("[DURATION]");
+                i = k + unit.len();
+                continue;
+            }
+        }
+        normalized.push(chars[i]);
+        i += 1;
+    }
+    out = normalized;
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_missing_or_invalid_config_fails() {
+    // No config anywhere in the discovery order.
+    let setup = Setup::new().await;
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        check(&checks, "config")["status"],
+        "fail",
+        "{}",
+        check(&checks, "config")
+    );
+    assert_skipped_without_a_config(&checks);
+
+    // A config `callgate check` refuses: the check names the problem.
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        "version = 1\n\n[server.a]\ncommand = \"a\"\narg = 1\n",
+    )
+    .expect("write");
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let config = check(&checks, "config");
+    assert_eq!(config["status"], "fail", "{config}");
+    assert!(
+        config.to_string().contains("arg"),
+        "the problem is not named: {config}"
+    );
+    assert_skipped_without_a_config(&checks);
+}
+
+/// Decision on #133: without a valid config, the checks that need one are
+/// `skip`; the sandbox and the clients' wiring are still checked.
+fn assert_skipped_without_a_config(checks: &[Value]) {
+    for name in ["servers", "secrets", "policy"] {
+        assert_eq!(
+            check(checks, name)["status"],
+            "skip",
+            "{}",
+            check(checks, name)
+        );
+    }
+    for name in ["sandbox", "client_wiring"] {
+        assert_ne!(
+            check(checks, name)["status"],
+            "skip",
+            "{}",
+            check(checks, name)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_sandbox_that_is_unavailable_fails_and_a_partial_one_warns() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[("CALLGATE_TEST_SANDBOX", "unavailable")]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        check(&checks, "sandbox")["status"],
+        "fail",
+        "{}",
+        check(&checks, "sandbox")
+    );
+
+    let (run, checks) = setup.report(&[("CALLGATE_TEST_SANDBOX", "partial")]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a warning alone is exit 0: {}",
+        run.stderr
+    );
+    assert_eq!(
+        check(&checks, "sandbox")["status"],
+        "warn",
+        "{}",
+        check(&checks, "sandbox")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_server_that_cannot_be_reached_fails_with_its_error() {
+    // `svc` is up. `gone` has no such command, `closed` is a port nothing
+    // listens on, and `mute` never answers: with `--timeout 1s` doctor gives
+    // up on it after about a second, not the default 10.
+    let setup = Setup::new().await;
+    let missing = setup.project.path().join("bin/missing-mcp");
+    setup.config(
+        &format!(
+            "{}\n[server.gone]\ncommand = {:?}\n\n[server.closed]\nurl = \"http://127.0.0.1:1/mcp\"\n\n[server.mute]\ncommand = \"sleep\"\nargs = [\"30\"]\n",
+            setup.svc(),
+            missing.display().to_string()
+        ),
+        "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n",
+    );
+    setup.wired();
+    let started = Instant::now();
+    let run = setup.doctor(&["--json", "--timeout", "1s"], &[]);
+    let took = started.elapsed();
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", run.stdout));
+    let servers = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "servers"))
+        .unwrap_or_else(|| panic!("no servers check: {document}"));
+    assert_eq!(servers["status"], "fail", "{servers}");
+    let said = servers.to_string();
+    for name in ["svc", "gone", "closed", "mute"] {
+        assert!(said.contains(name), "{name} is not reported: {servers}");
+    }
+    assert!(
+        took < Duration::from_secs(8),
+        "doctor took {took:?} with --timeout 1s"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_missing_secret_fails_by_name_only() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    // Without the credential in the `env` store.
+    let run = callgate_with_env(
+        setup.project.path(),
+        setup.home.path(),
+        &[],
+        &["doctor", "--json", "--timeout", "2s"],
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", run.stdout));
+    let secrets = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "secrets"))
+        .unwrap_or_else(|| panic!("no secrets check: {document}"));
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        secrets.to_string().contains("svc-token"),
+        "the secret is not named: {secrets}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_policy_lint_warnings_warn_and_an_unknown_preset_fails() {
+    let setup = Setup::new().await;
+    setup.wired();
+    // An `allow` rule on `*` without `when`: a lint warning.
+    setup.config(
+        &setup.svc(),
+        "[[rule]]\nid      = \"everything\"\ntools   = [\"*\"]\nverdict = \"allow\"\n",
+    );
+    let (run, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    assert_eq!(policy["status"], "warn", "{policy}");
+    assert!(
+        policy.to_string().contains("everything"),
+        "the rule is not named: {policy}"
+    );
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a warning alone is exit 0: {}",
+        run.stderr
+    );
+
+    // A preset callgate does not know.
+    setup.config(
+        &setup.svc(),
+        "[policy]\npresets = [\"no-such-preset\"]\n\n[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n",
+    );
+    let (run, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    assert_eq!(policy["status"], "fail", "{policy}");
+    assert!(policy.to_string().contains("no-such-preset"), "{policy}");
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_client_not_wired_to_callgate_warns_with_the_init_command() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    // Claude Code still runs its own server; Cursor is wired.
+    write_json(
+        &setup.home.path().join(".claude.json"),
+        &json!({"mcpServers": {"notes": {"command": "notes-mcp"}}}),
+    );
+    let wired = json!({"mcpServers": {"callgate": {
+        "command": env!("CARGO_BIN_EXE_callgate"), "args": ["serve", "--stdio"]}}});
+    write_json(&setup.home.path().join(".cursor/mcp.json"), &wired);
+    let (_, checks) = setup.report(&[]);
+    let wiring = check(&checks, "client_wiring");
+    assert_eq!(wiring["status"], "warn", "{wiring}");
+    assert!(
+        wiring["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("callgate init")),
+        "the fix is not `callgate init`: {wiring}"
+    );
+    assert!(
+        wiring.to_string().contains("Claude Code"),
+        "the client is not named: {wiring}"
+    );
+}
+
+#[test]
+fn dx_005_the_timeout_is_1s_to_60s() {
+    let dir = tempfile::tempdir().expect("dir");
+    // The bounds themselves are accepted: whatever the checks find, it is
+    // not a usage error.
+    for timeout in ["1s", "60s"] {
+        let run = callgate_with_env(
+            dir.path(),
+            dir.path(),
+            &[],
+            &["doctor", "--timeout", timeout],
+        );
+        assert!(
+            matches!(run.code, Some(0 | 1)),
+            "--timeout {timeout} is refused: exit {:?}: {}",
+            run.code,
+            run.stderr
+        );
+    }
+    for timeout in ["0s", "61s", "500ms", "soon", "-1s"] {
+        let run = callgate_with_env(
+            dir.path(),
+            dir.path(),
+            &[],
+            &["doctor", "--timeout", timeout],
+        );
+        assert_eq!(run.code, Some(2), "--timeout {timeout}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("timeout"),
+            "--timeout {timeout}: the error does not name the flag: {}",
+            run.stderr
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_macos_warns_that_other_processes_environments_can_be_read() {
+    // #111: Seatbelt does not mediate `KERN_PROCARGS2`, so the sandbox
+    // check warns and recommends the keychain backend over `env`.
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (_, checks) = setup.report(&[]);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    assert!(
+        sandbox["fix"]
+            .as_str()
+            .is_some_and(|f| f.contains("keychain")),
+        "{sandbox}"
+    );
+}
+
+// --- design review on #133 -----------------------------------------------------------
+
+/// A character a terminal must not get raw from untrusted text: a control
+/// character other than newline (C0, DEL, C1), or a bidi, zero-width or other
+/// invisible format character (callgate-catalog's `is_invisible` set).
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && c != '\n')
+        || matches!(
+            u32::from(c),
+            0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064
+                | 0x2066..=0x206F | 0xFEFF
+        )
+}
+
+/// The unsafe characters in `text`, as `U+XXXX`.
+fn raw_chars(text: &str) -> Vec<String> {
+    text.chars()
+        .filter(|c| unsafe_char(*c))
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect()
+}
+
+/// Untrusted text: an OSC title, SGR, a carriage return, a bidi override,
+/// a zero-width space, a line separator, C1's CSI and DEL.
+const HOSTILE: &str =
+    "\u{1b}]0;owned\u{7}\u{1b}[31mRED\r\u{202e}FORGED\u{200b}\u{2028}\u{9b}2J\u{7f}";
+
+#[cfg(unix)]
+fn executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_probe_that_gets_through_fails_the_sandbox_check() {
+    // A worker whose sandbox lets every probe through (the testkit's fake
+    // worker, mode `allowed-probes`): the sandbox check fails, naming the
+    // probe, whatever else is fine.
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let worker = callgate_testkit::fake_worker::install("allowed-probes", setup.project.path());
+    let (run, checks) = setup.report(&[("CALLGATE_WORKER", &worker.display().to_string())]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "fail", "{sandbox}");
+    assert!(
+        sandbox["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("allowed")),
+        "the probe that got through is not named: {sandbox}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_every_server_is_checked_at_once() {
+    // Five servers that never answer, `--timeout 1s`: checked together,
+    // doctor is done in well under five seconds; one at a time it would take
+    // at least five.
+    let setup = Setup::new().await;
+    let servers: String = (1..=5)
+        .map(|n| format!("[server.mute{n}]\ncommand = \"sleep\"\nargs = [\"30\"]\n\n"))
+        .collect();
+    setup.config(&servers, "");
+    setup.wired();
+    let started = Instant::now();
+    let run = setup.doctor(&["--json", "--timeout", "1s"], &[]);
+    let took = started.elapsed();
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        took < Duration::from_secs(5),
+        "doctor took {took:?} for 5 servers at --timeout 1s"
+    );
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    let servers = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "servers"))
+        .expect("the servers check")
+        .to_string();
+    for n in 1..=5 {
+        assert!(
+            servers.contains(&format!("mute{n}")),
+            "mute{n} is not reported: {servers}"
+        );
+    }
+}
+
+/// A stdio MCP server as a shell script: it refuses `server/discover`,
+/// answers `initialize`, then answers `tools/list` with an error whose
+/// message is `message`: the inside of a JSON string, in which the shell
+/// expands `$VARIABLES`.
+#[cfg(unix)]
+fn error_server(path: &Path, message: &str) {
+    executable(
+        path,
+        &format!(
+            "#!/bin/sh\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}'\n\
+             read -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"echo\",\"version\":\"1\"}}}}}}'\n\
+             read -r line\nread -r line\nprintf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"error\\\":{{\\\"code\\\":-32001,\\\"message\\\":\\\"{message}\\\"}}}}\"\n\
+             cat > /dev/null\n"
+        ),
+    );
+}
+
+/// [`error_server`] whose error quotes its credential (`$TOK`) among
+/// hostile characters.
+#[cfg(unix)]
+fn echo_server(path: &Path) {
+    let hostile = serde_json::to_string(&format!("bad token $TOK {HOSTILE}")).expect("json");
+    // `$TOK` is expanded by the shell inside the double-quoted JSON.
+    error_server(path, &hostile.replace('"', ""));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_server_error_is_redacted_and_escaped() {
+    // Design review on #133, item 1 and 2: the server quotes the credential
+    // doctor gave it, among hostile characters. Text and `--json` show the
+    // error, redacted and escaped.
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("echo-server.sh");
+    echo_server(&server);
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\nenv = {{ TOK = \"secret:echo-token\" }}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    setup.wired();
+    let mut problems = Vec::new();
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("bad token"),
+            "{what}: the error is not shown:\n{}",
+            run.stdout
+        );
+        if run.stdout.contains(TOKEN) || run.stderr.contains(TOKEN) {
+            problems.push(format!("{what}: the secret's value is printed"));
+        }
+        if !run.stdout.contains("[REDACTED:echo-token]") {
+            problems.push(format!("{what}: no redaction marker"));
+        }
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("{what} ({stream}): raw {raw:?}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_client_server_names_and_config_diagnostics_are_escaped() {
+    // Design review on #133, item 2: a project-local `.mcp.json` (a cloned
+    // repository controls it) names a server with hostile characters, and a
+    // config quotes a hostile key. Neither reaches the terminal raw.
+    let setup = Setup::new().await;
+    write_json(
+        &setup.project.path().join(".mcp.json"),
+        &json!({"mcpServers": {format!("evil{HOSTILE}"): {"command": "x"}}}),
+    );
+    let key = toml_basic(&format!("k{HOSTILE}"));
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!("version = 1\n\n[server.a]\ncommand = \"a\"\n{key} = 1\n"),
+    )
+    .expect("write");
+    let mut problems = Vec::new();
+    for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
+        let run = setup.doctor(&args, &[]);
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("doctor {} ({stream}): raw {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_failing_doctor_json_has_an_error_document() {
+    // Decision on #108 (DX-001), design review on #133 item 4: a failing
+    // `doctor --json` adds `{"error": {"code": "checks_failed", "message"}}`
+    // next to `checks`, the message naming the failed checks. A run with
+    // only warnings has no error document.
+    let setup = Setup::new().await;
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(1));
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    assert_eq!(document["error"]["code"], "checks_failed", "{document}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    for check in &checks {
+        if check["status"] == "fail" {
+            let name = check["name"].as_str().expect("a name");
+            assert!(
+                message.contains(name),
+                "{name} failed but is not named: {message}"
+            );
+        }
+    }
+    assert!(
+        document["checks"].is_array(),
+        "`checks` is gone: {document}"
+    );
+
+    // Only a warning: an `allow` rule on `*` without `when`.
+    setup.config(
+        &setup.svc(),
+        "[[rule]]\nid      = \"everything\"\ntools   = [\"*\"]\nverdict = \"allow\"\n",
+    );
+    let (run, _) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    assert!(
+        document.get("error").is_none(),
+        "an error document with only warnings: {document}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_macos_does_not_recommend_the_keychain_when_it_is_in_use() {
+    // Design review on #133: the macOS warning recommends moving secrets to
+    // the keychain; a config already on the keychain gets no such fix.
+    let setup = Setup::new().await;
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        "version = 1\n\n[secrets]\nbackend = \"keychain\"\n",
+    )
+    .expect("write");
+    setup.wired();
+    let (_, checks) = setup.report(&[("CALLGATE_TEST_KEYCHAIN", "mock")]);
+    let sandbox = check(&checks, "sandbox");
+    assert!(
+        !sandbox["fix"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keychain"),
+        "the keychain is recommended to a config that uses it: {sandbox}"
+    );
+}
+
+/// `text` as a TOML basic string, every control or non-ASCII character as
+/// `\uXXXX`, so the TOML parses and the value holds the characters.
+fn toml_basic(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            c => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The prefixes of `secret` of 8 characters or more that `text` holds.
+fn partial_secrets(text: &str, secret: &str) -> Vec<String> {
+    (8..=secret.len())
+        .map(|n| &secret[..n])
+        .filter(|prefix| text.contains(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A 36-character credential the 500-character cut of a server's message
+/// splits after 19 characters.
+const STRADDLE: &str = "tok-CANARY-straddle-0123456789abcdef";
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_secret_the_message_cut_splits_is_not_printed() {
+    // Re-verification on #133, item 1: callgate-mcp cuts a server's message
+    // to 500 characters before doctor redacts it, and the redactor matches
+    // whole values. 480 zeros and a space come before the credential, so
+    // the cut keeps 19 of its 36 characters. No part of it is printed.
+    assert_eq!(STRADDLE.len(), 36);
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("straddle-server.sh");
+    error_server(&server, &format!("{} $TOK", "0".repeat(480)));
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\nenv = {{ TOK = \"secret:echo-token\" }}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ECHO_TOKEN", STRADDLE)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("00000"),
+            "{what}: the error is not shown:\n{}",
+            run.stdout
+        );
+        let found = partial_secrets(&format!("{}{}", run.stdout, run.stderr), STRADDLE);
+        assert!(
+            found.is_empty(),
+            "{what} prints part of the secret: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_server_that_echoes_another_servers_secret_is_redacted() {
+    // Re-verification on #133: server `aaa` quotes the credential doctor
+    // gives server `zzz`. Every secret any server is started with is
+    // redacted from every server's answer (doctor reads them all first).
+    const OTHER: &str = "tok-CANARY-other-server-77c1";
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("aaa-server.sh");
+    error_server(&server, &format!("I was told {OTHER}"));
+    let args: Vec<String> = setup
+        .stdio
+        .args()
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect();
+    setup.config(
+        &format!(
+            "[server.aaa]\ncommand = {:?}\n\n[server.zzz]\ncommand = {:?}\nargs    = [{}]\nenv     = {{ ZZZ_TOKEN = \"secret:zzz-token\" }}\n",
+            server.display().to_string(),
+            setup.stdio.program().display().to_string(),
+            args.join(", ")
+        ),
+        "",
+    );
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ZZZ_TOKEN", OTHER)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("I was told"),
+            "{what}: aaa's error is not shown:\n{}",
+            run.stdout
+        );
+        let found = partial_secrets(&format!("{}{}", run.stdout, run.stderr), OTHER);
+        assert!(found.is_empty(), "{what} prints zzz's secret: {found:?}");
+        assert!(
+            run.stdout.contains("[REDACTED:zzz-token]"),
+            "{what}: no redaction marker for zzz's secret:\n{}",
+            run.stdout
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
+    // Re-verification on #133: a backend that never answers (a keychain
+    // waiting on a prompt) must not hang doctor past `--timeout`. The mock
+    // keychain reads its file on every read; a FIFO with no writer never
+    // opens.
+    let setup = Setup::new().await;
+    let journal = format!(
+        "sqlite:{}",
+        setup.project.path().join("journal.db").display()
+    );
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n{}",
+            setup.svc()
+        ),
+    )
+    .expect("config");
+    // The mock keychain's file in the user data directory: XDG's on Linux,
+    // Application Support on macOS.
+    for data in [".local/share", "Library/Application Support"] {
+        let dir = setup.home.path().join(data).join("callgate");
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("test-keychain"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo");
+    }
+    let started = Instant::now();
+    let run = crate::support::run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+            "doctor",
+            "--json",
+            "--timeout",
+            "1s",
+        ]),
+        setup.project.path(),
+        setup.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        Duration::from_secs(30),
+    );
+    let took = started.elapsed();
+    assert!(
+        run.code.is_some(),
+        "doctor hung on a secrets backend that never answers (killed after {took:?})"
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "doctor took {took:?} with --timeout 1s"
+    );
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    let checks = document["checks"].as_array().expect("checks").clone();
+    assert_eq!(check(&checks, "secrets")["status"], "fail", "{document}");
+    assert_eq!(check(&checks, "servers")["status"], "fail", "{document}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_newline_in_a_server_error_forges_no_check_line() {
+    // Re-verification on #133, item 3: a message shown on one line escapes
+    // `\n` too (`escape::line`). The error `bad\nok    FORGED …` would
+    // otherwise print a forged `ok` line, in text and with `--quiet`.
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("newline-server.sh");
+    error_server(&server, "bad\\nok    FORGED         all probes refused");
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    for args in [
+        vec!["--timeout", "3s", "--color", "never"],
+        vec!["--timeout", "3s", "--color", "never", "--quiet"],
+    ] {
+        let run = setup.doctor(&args, &[]);
+        let what = format!("doctor {}", args.join(" "));
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        let all = format!("{}{}", run.stdout, run.stderr);
+        assert!(
+            all.contains("FORGED"),
+            "{what}: the error is not shown:\n{all}"
+        );
+        for line in all.lines() {
+            assert!(
+                !(line.contains("FORGED") && !line.contains("bad")),
+                "{what}: a newline in the server's error forged the line {line:?}:\n{all}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_each_keychain_secret_is_read_once() {
+    // Re-verification on #133, item 4: on macOS each read of a keychain item
+    // by a binary the item does not trust can prompt, so doctor reads each
+    // secret once, however many servers name it and whichever checks need
+    // it. Two servers share `svc-token`, one also has `other-token`: two
+    // reads. The mock keychain reads its file on every read; here the file
+    // is a FIFO, and a writer counts how often it is opened.
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const OTHER: &str = "tok-CANARY-other-read-once-3d9";
+    let setup = Setup::new().await;
+    let journal = format!(
+        "sqlite:{}",
+        setup.project.path().join("journal.db").display()
+    );
+    let args: Vec<String> = setup
+        .stdio
+        .args()
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect();
+    let program = setup.stdio.program().display().to_string();
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [server.svc]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\", OTHER = \"secret:other-token\" }}\n\n\
+             [server.svc2]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\" }}\n",
+            args = args.join(", ")
+        ),
+    )
+    .expect("config");
+    let hex = |value: &str| {
+        value
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let content = format!(
+        "callgate/svc-token\t{}\ncallgate/other-token\t{}\n",
+        hex(TOKEN),
+        hex(OTHER)
+    );
+    // The user data directory: Application Support on macOS, XDG's
+    // elsewhere.
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    };
+    let dir = setup.home.path().join(data).join("callgate");
+    std::fs::create_dir_all(&dir).expect("data dir");
+    let fifo = dir.join("test-keychain");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (fifo, reads, stop) = (fifo.clone(), reads.clone(), stop.clone());
+        std::thread::spawn(move || {
+            loop {
+                // Blocks until a reader opens the FIFO: one read.
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&fifo)
+                    .expect("open the FIFO to write");
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = file.write_all(content.as_bytes());
+                drop(file);
+                reads.fetch_add(1, Ordering::SeqCst);
+                // The reader closes the FIFO once it has read to the end,
+                // in microseconds. Opening again before that would pair with
+                // the same reader and count it twice; a next reader just
+                // waits. (Any probe of whether a reader is still there, such
+                // as a non-blocking open, would wake the next reader with
+                // nothing to read.)
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let run = crate::support::run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+            "doctor",
+            "--json",
+            "--timeout",
+            "5s",
+        ]),
+        setup.project.path(),
+        setup.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        Duration::from_secs(60),
+    );
+    // Release the writer: it is waiting for the next reader.
+    stop.store(true, Ordering::SeqCst);
+    drop(std::fs::File::open(&fifo).expect("open the FIFO to read"));
+    writer.join().expect("the writer");
+
+    let document: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON document ({e}):\n{}\n{}",
+            run.stdout, run.stderr
+        )
+    });
+    let checks = document["checks"].as_array().expect("checks").clone();
+    assert_eq!(check(&checks, "servers")["status"], "ok", "{document}");
+    assert_eq!(check(&checks, "secrets")["status"], "ok", "{document}");
+    assert!(!run.stdout.contains(TOKEN) && !run.stdout.contains(OTHER));
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "doctor read the keychain {} times for 2 secrets",
+        reads.load(Ordering::SeqCst)
+    );
+}

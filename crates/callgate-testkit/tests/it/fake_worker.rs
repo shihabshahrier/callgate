@@ -84,3 +84,25 @@ fn the_scripted_fake_worker_sends_its_script_and_reports_the_results() {
     drop(input);
     let _ = child.wait();
 }
+
+/// In mode `allowed-probes`, `callgate-worker probe <name> [port]` reports
+/// that the sandbox let `<name>` through, in the probe report's format.
+#[test]
+fn the_allowed_probes_fake_worker_reports_every_probe_allowed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let worker = callgate_testkit::fake_worker::install("allowed-probes", dir.path());
+    for args in [vec!["probe", "exec"], vec!["probe", "connect", "4242"]] {
+        let output = std::process::Command::new(&worker)
+            .args(&args)
+            .output()
+            .expect("run the fake worker");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("one JSON line");
+        assert_eq!(
+            report,
+            serde_json::json!({"probe": args[1], "result": "allowed", "errno": null}),
+            "{args:?}"
+        );
+    }
+}
