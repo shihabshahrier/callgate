@@ -93,23 +93,30 @@ mod tests {
     }
 
     /// The codes docs/reference/cli.md's failure tables list: each word in
-    /// backticks in the first cell of a row that starts with one.
+    /// backticks in the first cell of the rows of a table whose header's
+    /// first cell is `Code`.
     fn documented() -> BTreeSet<String> {
         let cli = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md"),
         )
         .expect("cli.md");
-        cli.lines()
-            .filter(|line| line.starts_with("| `"))
-            .filter_map(|line| line.trim_start_matches('|').split('|').next())
-            .flat_map(|cell| {
-                cell.split('`')
-                    .skip(1)
-                    .step_by(2)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        let mut codes = BTreeSet::new();
+        let mut in_codes = false;
+        for line in cli.lines() {
+            if !line.starts_with('|') {
+                in_codes = false;
+                continue;
+            }
+            let first = line.trim_start_matches('|').split('|').next().unwrap_or("");
+            if first.trim() == "Code" {
+                in_codes = true;
+                continue;
+            }
+            if in_codes {
+                codes.extend(first.split('`').skip(1).step_by(2).map(str::to_owned));
+            }
+        }
+        codes
     }
 
     /// Every code is documented, and every documented code is one a command
