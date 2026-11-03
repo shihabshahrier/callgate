@@ -830,7 +830,7 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
     let project = tempfile::tempdir().expect("project");
     let home = tempfile::tempdir().expect("home");
     let mark = marker(10);
-    let (_mock, command) = svc();
+    let (mock, command) = svc();
     let lingering = project.path().join("lingering.sh");
     executable(
         &lingering,
@@ -859,8 +859,27 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
     let mut stdout = std::io::BufReader::new(tools.stdout.take().expect("stdout"));
     let mut first = String::new();
     stdout.read_line(&mut first).expect("the document");
-    // The document is out; the stop is now waiting out the grace.
-    std::thread::sleep(Duration::from_millis(300));
+    // The stop has begun once it closed the server's input and the mock
+    // ended (not after a fixed time, #157). The script lingers, so the stop
+    // now waits out the grace.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let pids = mock.pids();
+        let running = pids.iter().any(|pid| {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        if !pids.is_empty() && !running {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stop did not begin within 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     signal(tools.id(), "-TERM");
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut stdout, &mut rest).expect("the rest");
