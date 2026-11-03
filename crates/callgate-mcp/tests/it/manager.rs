@@ -622,3 +622,109 @@ async fn con_003_shutdown_stops_stdio_processes() {
         .success();
     assert!(!alive, "process {pid} still runs after shutdown");
 }
+
+// --- a server's stderr at shutdown ---------------------------------------------------
+
+/// A process-wide `tracing` subscriber that counts the events whose message
+/// holds [`DRAIN_MARK`]: the server's stderr lines as callgate logs them.
+mod logged {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Metadata, Subscriber, span};
+
+    pub static LINES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counter;
+    struct Message(String);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl Subscriber for Counter {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            if message.0.contains(super::DRAIN_MARK) {
+                LINES.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    pub fn install() {
+        let _ = tracing::subscriber::set_global_default(Counter);
+    }
+}
+
+const DRAIN_MARK: &str = "drain-140-line";
+
+/// A redactor that takes 20 ms a line, so the lines are still being logged
+/// well after the server has answered.
+struct SlowRedactor;
+
+impl callgate_mcp::LineRedactor for SlowRedactor {
+    fn redact_line(&self, line: &str) -> String {
+        std::thread::sleep(Duration::from_millis(20));
+        line.to_owned()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
+    // #140's design review (optional item): `Dispatcher::shutdown` waits for
+    // each server's stderr to be read and logged. The server writes 50 lines
+    // before it answers; at 20 ms a line, logging them takes about a second
+    // after the answer. When `shutdown` returns, all 50 are logged.
+    use std::sync::atomic::Ordering;
+
+    use callgate_testkit::StderrLine;
+    use callgate_testkit::stdio::ResponseSpec;
+
+    logged::install();
+    let mock = github_scenario(|s| {
+        s.tools
+            .push(json!({"name": "noisy", "description": "Talks on stderr.",
+                            "inputSchema": {"type": "object"}}));
+        s.responses.insert(
+            "noisy".into(),
+            ResponseSpec::Stderr {
+                lines: vec![StderrLine::Numbered {
+                    text: DRAIN_MARK.into(),
+                    count: 50,
+                }],
+                then: Box::new(ResponseSpec::Text("ok".into())),
+            },
+        );
+    });
+    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)])
+        .expect("a valid config")
+        .with_stderr_redactor(std::sync::Arc::new(SlowRedactor));
+    let noisy = call("github.noisy", json!({}));
+    let permit = permit(&noisy).await;
+    within(dispatcher.call(permit, noisy))
+        .await
+        .expect("noisy answers");
+    let before = logged::LINES.load(Ordering::SeqCst);
+    within(dispatcher.shutdown()).await;
+    let after = logged::LINES.load(Ordering::SeqCst);
+    assert!(
+        before < 50,
+        "every line was logged before shutdown began: {before}"
+    );
+    assert_eq!(after, 50, "lines logged when shutdown returned");
+}
