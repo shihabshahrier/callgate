@@ -15,16 +15,7 @@ use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
-use crate::Output;
-
-/// The codes of `runs`' failures (docs/reference/cli.md, #108).
-mod code {
-    pub(super) const CONFIG_INVALID: &str = "config_invalid";
-    pub(super) const IO_ERROR: &str = "io_error";
-    pub(super) const JOURNAL_MISSING: &str = "journal_missing";
-    pub(super) const RUN_NOT_FOUND: &str = "run_not_found";
-    pub(super) const AMBIGUOUS_RUN: &str = "ambiguous_run";
-}
+use crate::{Output, codes as code};
 
 /// Most runs one listing shows.
 const MAX_LIMIT: u32 = 10_000;
