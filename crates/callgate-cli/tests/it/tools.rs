@@ -18,8 +18,11 @@
 //!
 //! Interfaces these tests expect (proposed on #40):
 //! - `tools list --json`: `{"tools": [{"name", "server", "description",
-//!   "labels", "calling_mode"}], "servers": [{"name", "status", "tools"}]}`,
-//!   tools sorted by name, `labels` a sorted list of label names. A server
+//!   "labels", "conditional_labels", "labels_in_effect", "calling_mode"}],
+//!   "servers": [{"name", "status", "tools"}]}`, tools sorted by name,
+//!   `labels` a sorted list of label names. `conditional_labels` lists the
+//!   entries with `when` as `[{"labels", "when"}]`, and `labels_in_effect`
+//!   is false until the gate uses labels (answers 2 and 3 on #40). A server
 //!   that cannot be listed: its entry has `status: "fail"` and `error`, the
 //!   other servers' tools are listed, and the command exits 1 with an error
 //!   document.
@@ -28,7 +31,8 @@
 //! - `tools search <query> [--limit N] --json`: `{"query", "tools":
 //!   [{"name"}]}`, best first.
 //! - `tools show <tool> --json`: `{"name", "description", "stub",
-//!   "input_schema", "output_schema", "labels", "calling_mode"}`. An unknown
+//!   "input_schema", "output_schema", "labels", "conditional_labels",
+//!   "labels_in_effect", "calling_mode"}`. An unknown
 //!   tool exits 1 with the error code `no_such_tool` (`unknown_tool` is a model-facing
 //!   code, errors.md, which the CLI's codes never reuse).
 
@@ -149,11 +153,18 @@ impl Setup {
     }
 }
 
-/// The operator's `when`-less label entries: neither the first nor the last
-/// matching entry is the most specific for every `svc` tool.
+/// The operator's label entries. Of the `when`-less ones, neither the first
+/// nor the last matching entry is the most specific for every `svc` tool.
+/// The last has `when` ([`WHEN`]).
 const LABELS: &str = "[[label]]\ntools = [\"svc.delete_*\"]\nadd = [\"destructive\", \"write\"]\n\n\
                       [[label]]\ntools = [\"svc.*\"]\nadd = [\"write\"]\n\n\
-                      [[label]]\ntools = [\"svc.read_doc\"]\nadd = []\n";
+                      [[label]]\ntools = [\"svc.read_doc\"]\nadd = []\n\n\
+                      [[label]]\ntools = [\"svc.write_doc\"]\nwhen = '''args.doc_id ==\n  \"secret\"'''\n\
+                      add = [\"private\"]\n";
+
+/// The condition of the entry with `when`: `svc.write_doc` is `private` for
+/// one document. It spans two lines, which every text view shows on one.
+const WHEN: &str = "args.doc_id ==\n  \"secret\"";
 
 /// The labels gate.md gives each tool of the setup.
 fn expected_labels() -> Vec<(&'static str, Vec<&'static str>)> {
@@ -270,6 +281,71 @@ fn dx_001_tools_list_text_has_a_line_per_tool() {
             lines[0].contains("both"),
             "{name}'s line lacks its calling mode: {}",
             lines[0]
+        );
+    }
+}
+
+#[test]
+fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
+    // Answers 2 and 3 on #40: `labels` holds what applies to every call and
+    // `conditional_labels` the entries with `when`; `labels_in_effect` is
+    // false until the gate uses labels (GAT-003, Phase 2). Text views show
+    // `private (when …)`, escaped on one line, and say that labels have no
+    // effect on decisions yet.
+    assert!(LABELS.contains(&format!("when = '''{WHEN}'''")), "{LABELS}");
+    let setup = Setup::new();
+    let conditional = json!([{"labels": ["private"], "when": WHEN}]);
+    let listed = document("tools list --json", &setup.tools(&["list", "--json"]));
+    for tool in listed["tools"].as_array().expect("tools") {
+        let expected = if tool["name"] == "svc.write_doc" {
+            conditional.clone()
+        } else {
+            json!([])
+        };
+        assert_eq!(tool["conditional_labels"], expected, "{tool}");
+        assert_eq!(tool["labels_in_effect"], false, "{tool}");
+    }
+    let shown = document(
+        "tools show svc.write_doc --json",
+        &setup.tools(&["show", "svc.write_doc", "--json"]),
+    );
+    assert_eq!(shown["conditional_labels"], conditional, "{shown}");
+    assert_eq!(shown["labels_in_effect"], false, "{shown}");
+    // `private` is added per call, so it is not one of the tool's labels.
+    assert_eq!(strings(&shown["labels"]), ["write"], "{shown}");
+
+    for args in [&["list"][..], &["show", "svc.write_doc"][..]] {
+        let what = format!("tools {}", args.join(" "));
+        let run = setup.tools(args);
+        assert_eq!(run.code, Some(0), "{what}: {}", run.stderr);
+        let lines: Vec<&str> = run
+            .stdout
+            .lines()
+            .filter(|line| line.contains("secret"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "{what}: the condition is not on one line:\n{}",
+            run.stdout
+        );
+        assert!(
+            lines[0].contains("private (when args.doc_id =="),
+            "{what}: {}",
+            lines[0]
+        );
+        if args == ["list"] {
+            assert_eq!(
+                lines[0].split_whitespace().next(),
+                Some("svc.write_doc"),
+                "{what}: not on svc.write_doc's line: {}",
+                lines[0]
+            );
+        }
+        assert!(
+            run.stdout.contains("no effect on decisions") && run.stdout.contains("GAT-003"),
+            "{what}: no line says that labels have no effect yet:\n{}",
+            run.stdout
         );
     }
 }
