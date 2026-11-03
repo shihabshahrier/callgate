@@ -52,6 +52,9 @@ jsonschema = { version = "0.60.2", default-features = false, features = ["arbitr
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
+# Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
+# tree through Monty, with these features.
+jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or its

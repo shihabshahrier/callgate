@@ -21,6 +21,8 @@
 
 pub mod config;
 
+pub mod runs;
+
 pub mod serve;
 
 #[cfg(feature = "bench")]

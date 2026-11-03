@@ -113,18 +113,25 @@ The journal MAC key is the secret `callgate.journal-mac` (32 random bytes, base6
 
 | Record | Fields |
 |---|---|
-| Run | id, mode (`code`, `direct` or `passthrough`), client, user, conversation, language (none for a direct or passthrough call), tier, script hash, script (redacted, optional), state, timings, output size, escalations |
+| Run | id, mode (`code`, `direct` or `passthrough`), client, user, conversation, language (none for a direct or passthrough call), tier, script hash, script (redacted, optional), state, timings, output (redacted) and output size, escalations |
 | Call | run id, sequence, idempotency key, tool, caller kind, arguments (redacted) and their hash, source position |
-| Decision | id, call, verdict, rule ids, labels used, policy hash, time |
+| Decision | id, call (its sequence), verdict, rule ids, labels used, policy hash, time |
 | Approval | id, request, items, approver, response, latency, channel |
-| Result | call, status, result hash, size, labels added, duration |
+| Result | call, status, result hash, size, labels added, duration, error code |
 | Read output | run id, sequence, handle, status, source run id, offset, bytes |
 
 A call refused before the gate (a name that is no offered tool, or a tool that could not be looked up) is a call record with `status: rejected` and its code: the name as requested (control characters dropped, at most 256 characters), the caller, and only the hash of its arguments (their MAC when redaction applies), never the arguments. It admits no decision, and its run ends `rejected`. A call whose arguments its tool's input schema refuses, or whose tool's schema does not compile (#113), is the same record with code `invalid_arguments` or `tool_schema_invalid` and `reason: schema`; in a script, the run goes on. A script's worker that breaks the sandbox protocol (threat model A3) leaves one such record in its run, with code `protocol_violation`, `violation` (`unknown_name`, `bad_seq`, `oversized` or `malformed`) and, for a call, the name it asked for (redacted, control characters escaped, cut at 128 characters); the run ends `failed`. A message a worker sends outside a run (#135; runtime.md, "Worker pool") is the same record with `reason` `after_end`, in the run it had just ended, after that run's last request, or `before_start`, in the run whose checkout found it, with `sequence` 0. That run keeps its outcome.
 
 A call still waiting for its answer when its run reaches the wall-time deadline (EXE-003) gets a result record with `status: abandoned` and `reason: run_wall_time`, and no result hash or size, because no result arrived; a call left waiting when its run ends for any other reason (another limit, a worker that died) gets `reason: run_ended`. These records are written before the run's `run_finished`, which names the limit that ended a run in `limit` (`wall_time`, `cpu_time`, `memory`, `tool_calls`, `output`, `recursion`, `message_size` or `suspensions`). If the server's answer comes later, it is dropped and never journaled as that call's result (decision on #107). So every call that has a decision also has an outcome.
 
-A script's `callgate.read_output` (EXE-004) is no call, so it has no decision or result: it is one `read_output` record in the reading run, with the run's `sequence` for it, `function: "callgate.read_output"`, the handle (control characters dropped, at most 128 characters) and `status`. For `ok` it names the run that printed the output (`source_run_id`) and the range returned (`offset`, `bytes`), the link the source run's taint will follow (GAT-004); for `unknown_handle` it has neither. The output itself is never journaled; the source run's `run_finished` has its size.
+A script's `callgate.read_output` (EXE-004) is no call, so it has no decision or result: it is one `read_output` record in the reading run, with the run's `sequence` for it, `function: "callgate.read_output"`, the handle (control characters dropped, at most 128 characters) and `status`. For `ok` it names the run that printed the output (`source_run_id`) and the range returned (`offset`, `bytes`), the link the source run's taint will follow (GAT-004); for `unknown_handle` it has neither. The kept output itself is never journaled; the source run's `run_finished` has what the client was shown of it, and the size of the answer.
+
+What `callgate runs show` (JRN-002) reads, per record (all stored redacted, CRD-003):
+- `run_started` of a script holds the `script`, at most its first 1 MiB (the cap on a script's shown output; #131), and `script_hash`, the SHA-256 of the whole script after redaction, so no hash of a secret in it is kept, and `tier`. A longer script is cut on a character boundary and marked `script_truncated: true`, with its size after redaction, in bytes, in `script_bytes`. Every `run_started` holds `wall_ms` when the run's limit is known: a script's `wall_ms`, or a call's server timeout. A reader counts a run with no end as abandoned once that limit and 60 s have passed (decision on #131); nothing is written for it.
+- A call record holds its `caller` (`direct` or `code`).
+- A decision holds the `sequence` of the call record it decided: of the call records with its tool and arguments still waiting for a decision, the earliest.
+- A result of a call that did not succeed holds `error_code`, the model-facing code (DX-002): `tool_error`, or the dispatch error's code, such as `timeout`.
+- A script's `run_finished` holds `output`: what the client was shown of what it printed (cut at `output_kb`), or for a failed script what it printed before it failed. A worker that failed leaves none.
 
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 

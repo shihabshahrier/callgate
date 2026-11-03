@@ -348,8 +348,12 @@ impl ServerHandler for FrontEnd {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let mut from = CallContext::new();
+        // A 2025-11-25 client named itself in `initialize`; a 2026-07-28
+        // client names itself in each request's `_meta` (#36).
         if let Some(info) = context.peer.peer_info() {
             from = from.with_client(&info.client_info.name);
+        } else if let Some(info) = context.meta.client_info() {
+            from = from.with_client(&info.name);
         }
         if let Some(session) = session_of(&context.extensions) {
             from = from.with_session(session);

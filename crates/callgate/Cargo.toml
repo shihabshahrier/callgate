@@ -36,6 +36,9 @@ async-trait.workspace = true
 # The journal MAC key is stored base64 (data.md, "Redaction").
 base64.workspace = true
 getrandom.workspace = true
+# `callgate runs` (JRN-002): run start times as RFC 3339 in UTC, and
+# `--since <time>` parsed strictly.
+jiff.workspace = true
 # The MCP types a passthrough surface lists and answers with; no features.
 rmcp.workspace = true
 serde_json.workspace = true

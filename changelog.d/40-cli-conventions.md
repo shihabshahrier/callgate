@@ -18,3 +18,10 @@
 
 - The command-line tests build without warnings on macOS: helpers used only by Linux-only
   tests are compiled only on Linux.
+
+### Security
+
+- What the CLI prints from untrusted text (a config's keys, a server's messages in the
+  logs) reaches the terminal with every control character but newline, and every invisible
+  or reordering character (bidi controls, zero-width characters, line separators),
+  escaped. `--json` output escapes DEL, C1 and those characters as `\uXXXX` (#131, #133).
