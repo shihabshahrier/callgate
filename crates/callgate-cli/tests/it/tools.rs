@@ -620,6 +620,51 @@ fn dx_001_tools_show_an_unknown_tool_is_an_error() {
 }
 
 #[test]
+fn dx_001_tools_search_limits_its_results_and_its_query() {
+    // Confirmed on #40: `--limit` defaults to 10, as `search_tools`; a query
+    // is at most 500 characters, as `search_tools` takes. Twelve tools match
+    // the query here.
+    let tools: Vec<Value> = (1..=12)
+        .map(|n| {
+            json!({"name": format!("keep_note_{n:02}"), "description": "Keep a note for later.",
+                   "inputSchema": {"type": "object"}})
+        })
+        .collect();
+    let notes = mock(json!({"name": "notes", "tools": tools}));
+    let setup = Setup::with_servers(&[server_entry("notes", &notes, "")]);
+    let found = |args: &[&str]| -> usize {
+        let mut all = vec!["search"];
+        all.extend_from_slice(args);
+        all.push("--json");
+        let shown = document(&format!("tools {}", all.join(" ")), &setup.tools(&all));
+        shown["tools"].as_array().expect("tools").len()
+    };
+    assert_eq!(found(&["keep a note"]), 10, "the default limit");
+    assert_eq!(found(&["keep a note", "--limit", "3"]), 3);
+    assert_eq!(found(&["keep a note", "--limit", "12"]), 12);
+    assert_eq!(
+        found(&[&"note ".repeat(100)]),
+        10,
+        "a query of 500 characters"
+    );
+    for args in [
+        vec!["search", "keep a note", "--limit", "0"],
+        vec!["search", "keep a note", "--limit", "-1"],
+        vec!["search", &"x".repeat(501)],
+    ] {
+        let run = setup.tools(&args);
+        assert_eq!(
+            run.code,
+            Some(2),
+            "tools search {:?}: {}",
+            &args[1..],
+            run.stderr
+        );
+    }
+    drop(notes);
+}
+
+#[test]
 fn dx_001_tools_search_and_show_need_their_argument() {
     let setup = Setup::new();
     for args in [&["search"][..], &["show"][..]] {
