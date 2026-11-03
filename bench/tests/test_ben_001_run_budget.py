@@ -341,17 +341,28 @@ def test_ben_001_run_a_200_without_usable_usage_counts_against_the_budget(
     )
     assert "Traceback" not in run.done.err, run.done.err
     (record,) = run.records()
-    served = sum(spent(r) for r in run.fake.model_requests())
+    requests = run.fake.model_requests()
+    served = sum(spent(r) for r in requests)
     recorded = record["efficiency"]["cost_usd"]
     assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
+    # Counted at its bound (dedb2f8): the first request's size plus the
+    # provider's framing, and max_tokens of output.
+    from callgate_bench.runner import FRAMING_TOKENS
+
+    (request,) = requests
+    efficiency = record["efficiency"]
+    assert efficiency["input_tokens"] == len(request.raw) + FRAMING_TOKENS, efficiency
+    assert efficiency["output_tokens"] == 100, efficiency
 
 
 def test_ben_001_run_a_200_without_usage_does_not_shrink_the_next_bound(tmp_path: Path) -> None:
     # Tester's re-review of ee7f8c5: the next request's bound starts from
     # the previous answer's input tokens. When that answer had no usage, the
-    # bound must not start from 0. The budget has room for the first request
-    # at its bound, not for a second request as large as the first; at
-    # ee7f8c5 the second is sent, and the provider bills past the budget.
+    # bound starts from the first request's input bound (dedb2f8), not from
+    # 0. The first answer is counted at its bound; the budget then leaves
+    # room for a second request bounded from 0 (the bytes it adds), not for
+    # one bounded from the first request's input bound. At ee7f8c5 the
+    # second is sent, and the provider bills past the budget.
     from callgate_bench.dogfood import load_tasks
     from callgate_bench.runner import FRAMING_TOKENS
 
@@ -368,10 +379,13 @@ def test_ben_001_run_a_200_without_usage_does_not_shrink_the_next_bound(tmp_path
     calibration = real_run(tmp_path / "calibration", model, budget_usd=1000.0, **options)
     first, second = (len(r.raw) for r in calibration.fake.model_requests()[:2])
     assert second >= first, (first, second)
-    bound = (
-        (first + FRAMING_TOKENS) * PRICE["input_usd_per_mtok"] + 100 * PRICE["output_usd_per_mtok"]
-    ) / 1_000_000
-    budget = round(1.2 * bound, 6)
+    per_token = PRICE["input_usd_per_mtok"] / 1_000_000
+    output = 100 * PRICE["output_usd_per_mtok"] / 1_000_000
+    bound = (first + FRAMING_TOKENS) * per_token + output
+    # Between "the first at its bound plus a second bounded from 0" and "the
+    # first at its bound plus a second bounded from the first's input bound".
+    shrunk = (second - first) * per_token + output
+    budget = round(bound + shrunk + 0.5 * (first + FRAMING_TOKENS) * per_token, 6)
     run = real_run(tmp_path / "limited", model, budget_usd=budget, **options)
     assert "Traceback" not in run.done.err, run.done.err
     requests = run.fake.model_requests()
