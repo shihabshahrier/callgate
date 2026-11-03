@@ -1,0 +1,30 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+List runs, newest first
+
+Usage: callgate runs list [OPTIONS]
+
+Options:
+      --config <FILE>    The config file whose [journal] store to read [default: see below]
+      --json             Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+      --since <WHEN>     Only runs started since WHEN: a duration ago (90s, 30m, 1h, 2d) or an RFC 3339 time (2026-11-02T23:40:00Z)
+  -q, --quiet            Print nothing on stdout on success; problems still go to stderr
+      --status <STATUS>  Only runs with this status [possible values: ok, error, denied, waiting, running]
+      --store <URL>      The journal to read, as sqlite:<path>, instead of the config's
+      --color <WHEN>     Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+      --limit <N>        At most N runs, the newest [default: 20]
+  -h, --help             Print help
+
+The journal is the config's [journal] store (the config is found as for every
+command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
+directory), or --store sqlite:<path>. It is read read-only, and works while
+callgate serve writes it. A run's status is ok, error, denied, waiting (for an
+approval) or running (not ended: in flight, or callgate stopped before it ended).
+
+Exit status:
+  0  done
+  1  no journal, the journal cannot be read, the config is not valid, or (show)
+     no run or several runs match
+  2  usage error
