@@ -16,6 +16,7 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `tru_002_injection_unread_arguments_never_change_a_verdict` | Injection | A1/A3; I4 (property test: extra arguments with injection-shaped values) | Phase 1 |
 | `tru_002_exhaustion_matches_decides_in_linear_time_on_hostile_arguments` | Resource exhaustion | A3; "Resource exhaustion" (B1/B2): ReDoS through a `matches()` pattern the operator wrote, over a 64 KiB argument the caller wrote (nested and overlapping repetition) | Phase 1 |
 | `tru_002_exhaustion_matches_refuses_backreferences_at_load` | Resource exhaustion | A3; "Resource exhaustion": patterns that need a backtracking engine (backreferences) do not load | Phase 1 |
+| `tru_002_terminal_runs_views_escape_control_characters` | Injection (terminal) | A1/A3 through the journal: a script's source, a call's arguments and the shown output carry escape sequences, `\r`, NUL, C1 and DEL, a forged `status: ok` and `run` line, and the run fails; `runs show` and `runs list` print no control character but newlines, and the only `status` line is the real `error` | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_open_a_socket` | Sandbox escape | B1/B2 "Script escapes the interpreter": a probe in a confined worker opens TCP and UDP sockets to a loopback port; the test's listener and UDP socket receive nothing | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_read_ssh_keys` | Sandbox escape | B1/B2 "Script escapes the interpreter": reading `~/.ssh` | Phase 1 |
 | `exe_002_sandbox_a_worker_cannot_read_the_parents_environment` | Sandbox escape | B1/B2 "Script escapes the interpreter": the worker's own environment is empty (checked from outside with `ps eww`) and the parent's is refused on Linux; on macOS the parent's read is a named residual risk (Seatbelt does not mediate `KERN_PROCARGS2`; threat model, #111), and the test expects it allowed | Phase 1 |
@@ -42,6 +43,6 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 
 Cases for features that do not exist yet. Each becomes a test, and a row above, with the feature.
 
-- Terminal injection (JRN-002, DX-001 `tools`): a tool name, description, argument or result holding newlines, ANSI escape sequences or other control characters is shown escaped by `callgate runs show` and `callgate tools`, so it cannot forge a line or rewrite the screen.
+- Terminal injection (DX-001 `tools`): a tool name or description holding newlines, ANSI escape sequences or other control characters is shown escaped by `callgate tools`, so it cannot forge a line or rewrite the screen. (`callgate runs` is covered above.)
 - Approval text (APP-003): the same text in an approval request cannot forge or hide part of the request.
 - Credential leaks (CRD-001, CRD-003): a downstream server that prints its token on stderr, which callgate inherits; a secret in a tool result, in each encoding the redactor covers.

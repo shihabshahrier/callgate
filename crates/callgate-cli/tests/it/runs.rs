@@ -1065,3 +1065,59 @@ async fn jrn_002_a_rejected_run_lists_as_error_and_shows_why() {
         "no rejection code: {document}"
     );
 }
+
+/// TRU-002, terminal injection (redteam.md): text a script, its calls or
+/// its tools put in the journal cannot forge a line of `callgate runs show`
+/// or `runs list`, or rewrite the screen. In a module named `redteam`, so
+/// the red-team profile runs it.
+mod redteam {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tru_002_terminal_runs_views_escape_control_characters() {
+        // The script carries a raw escape sequence in its source, passes
+        // control characters to a tool (which echoes them back), prints a
+        // forged `status: ok` line and a terminal title sequence, then
+        // fails: the run's real status is `error`.
+        let setup = Setup::new();
+        let (child, client) = setup.serve().await;
+        let before = run_ids(&setup).await;
+        let code = "# \u{1b}[2J\u{1b}[H cleared\n\
+                    svc.echo(text='a\\x1b[31mred\\rover\\x00nul\\u009bC1\\x7fdel')\n\
+                    print('\\x1b]0;owned\\x07')\n\
+                    print('\\nstatus: ok\\nrun run_FORGED000000000000')\n\
+                    1 / 0\n";
+        let answer = call(&client, "execute_code", json!({"code": code})).await;
+        assert_eq!(answer["isError"], json!(true), "{answer}");
+        child_flush().await;
+        let id = new_run(&before, &run_ids(&setup).await);
+        stop(child, client).await;
+
+        for args in [vec!["runs", "show", id.as_str()], vec!["runs", "list"]] {
+            let run = setup.callgate(&args);
+            let what = args.join(" ");
+            assert_eq!(run.code, Some(0), "{what}: {}", run.stderr);
+            let raw: Vec<char> = run
+                .stdout
+                .chars()
+                .filter(|c| c.is_control() && *c != '\n')
+                .collect();
+            assert!(
+                raw.is_empty(),
+                "{what}: control characters reached the terminal: {raw:?}\n{}",
+                run.stdout
+            );
+        }
+        let shown = setup.callgate(&["runs", "show", &id]).stdout;
+        let statuses: Vec<&str> = shown.lines().filter(|l| l.starts_with("status")).collect();
+        assert_eq!(
+            statuses,
+            ["status: error"],
+            "a status line was forged:\n{shown}"
+        );
+        assert!(
+            !shown.lines().any(|l| l.starts_with("run run_FORGED")),
+            "a run line was forged:\n{shown}"
+        );
+    }
+}
