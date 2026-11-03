@@ -236,6 +236,8 @@ struct Compiled {
     when: Option<Arc<Program>>,
     /// What the condition reads that may not be known yet.
     needs: Needs,
+    /// The condition's `matches()` patterns that set the `i` flag.
+    case_insensitive: Vec<String>,
     reason: Option<String>,
     /// The rule as written, for [`Policy::canonical`].
     source: Rule,
@@ -284,14 +286,19 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let (when, needs) = match rule.when.as_deref() {
+            let (when, needs, case_insensitive) = match rule.when.as_deref() {
                 Some(source) => {
                     let (program, patterns) = compile_condition(source).map_err(error)?;
+                    let case_insensitive = patterns
+                        .iter()
+                        .filter(|(pattern, _)| sets_case_insensitive(pattern))
+                        .map(|(pattern, _)| pattern.clone())
+                        .collect();
                     regexes.extend(patterns);
                     let needs = condition_needs(program.expression());
-                    (Some(Arc::new(program)), needs)
+                    (Some(Arc::new(program)), needs, case_insensitive)
                 }
-                None => (None, Needs::default()),
+                None => (None, Needs::default(), Vec::new()),
             };
             compiled.push(Compiled {
                 id: rule.id.clone(),
@@ -299,6 +306,7 @@ impl Policy {
                 tools,
                 when,
                 needs,
+                case_insensitive,
                 reason: rule.reason.clone(),
                 source: rule,
             });
@@ -336,6 +344,18 @@ impl Policy {
     /// The policy with no rules: it denies every call.
     pub fn empty() -> Policy {
         Policy::default()
+    }
+
+    /// The `matches()` patterns of rule `id`'s condition that set the `i`
+    /// flag, in the order written: `(?i)` folds case by Unicode's simple
+    /// case folding, so `k` also matches `K` (U+212A) and `s` matches `ſ`
+    /// (#150). Harmless in a deny rule; `callgate check` warns about them in
+    /// an allow rule.
+    pub fn case_insensitive_patterns(&self, id: &str) -> &[String] {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map_or(&[], |rule| &rule.case_insensitive)
     }
 
     /// What rule `id`'s condition reads that is not tracked yet, so it
@@ -660,6 +680,45 @@ fn matches_patterns(root: &cel::IdedExpr) -> Result<Vec<(String, Regex)>, String
         patterns.push((pattern, regex));
     }
     Ok(patterns)
+}
+
+/// Whether `pattern` (one that compiles) turns on case-insensitive
+/// matching anywhere: `(?i)`, or a group such as `(?i:…)`.
+fn sets_case_insensitive(pattern: &str) -> bool {
+    use regex_syntax::ast::{self, Ast, Flag, GroupKind, Visitor};
+
+    /// Stops at the first flag set that turns `i` on.
+    struct Find;
+
+    impl Visitor for Find {
+        type Output = ();
+        type Err = ();
+
+        fn finish(self) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn visit_pre(&mut self, ast: &Ast) -> Result<(), ()> {
+            let flags = match ast {
+                Ast::Flags(set) => &set.flags,
+                Ast::Group(group) => match &group.kind {
+                    GroupKind::NonCapturing(flags) => flags,
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
+            };
+            match flags.flag_state(Flag::CaseInsensitive) {
+                Some(true) => Err(()),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    ast::parse::ParserBuilder::new()
+        .nest_limit(MAX_REGEX_NESTING)
+        .build()
+        .parse(pattern)
+        .is_ok_and(|tree| ast::visit(&tree, Find).is_err())
 }
 
 /// Refuses a pattern (one that compiles) that uses an escape `regex` gives a

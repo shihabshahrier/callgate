@@ -1903,6 +1903,8 @@ impl Checker {
                 self.tool_patterns(tools, &what);
             }
             let when = self.optional_string(table, "when", &ctx);
+            // `matches()` patterns that set the `i` flag (#150).
+            let mut case_insensitive = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -1925,6 +1927,7 @@ impl Checker {
                             if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
                                 self.fail_closed_warning(span.clone(), &ctx, needs);
                             }
+                            case_insensitive = policy.case_insensitive_patterns("check").to_vec();
                         }
                     }
                 }
@@ -1950,6 +1953,11 @@ impl Checker {
                         }
                     }
                 }
+            }
+            if verdict == Some(Verdict::Allow)
+                && let (false, Some((_, span))) = (case_insensitive.is_empty(), &when)
+            {
+                self.case_insensitive_warning(span.clone(), &ctx, &case_insensitive);
             }
             // A rule with no problem so far goes to the gate's compiler
             // with the others, once every file is read.
@@ -2010,6 +2018,28 @@ impl Checker {
                 if named.len() == 1 { "has" } else { "have" }
             ),
             hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Warns that the allow rule `ctx`, whose condition is at `span`, has
+    /// `matches()` patterns that fold case by Unicode's rules (#150).
+    fn case_insensitive_warning(&mut self, span: Range<usize>, ctx: &str, patterns: &[String]) {
+        let quoted: Vec<String> = patterns.iter().map(|p| format!("`{p}`")).collect();
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} allows on a `matches()` pattern that sets the `i` flag ({}): `(?i)` folds \
+                 case by Unicode's rules, so `k` also matches `K` (U+212A) and `s` matches `ſ`, \
+                 and the rule allows a few look-alike values too",
+                quoted.join(", ")
+            ),
+            hint: Some(
+                "to bound what an allow rule admits exactly, write the cases out with classes, \
+                 such as `[Ee][Vv][Ii][Ll]` (gate.md, \"Expression context\")"
+                    .into(),
+            ),
         };
         self.warnings.push((self.order, diagnostic));
     }
@@ -2607,6 +2637,51 @@ mod tests {
 
     /// #31: a config that differs only in one rule is accepted by `check`
     /// exactly when the gate loads that rule.
+    /// #150: an allow rule whose `matches()` pattern sets the `i` flag is
+    /// valid, with a warning that names the rule and the pattern; a deny
+    /// rule with the same pattern, or an allow rule without the flag, gets
+    /// none.
+    #[test]
+    fn gat_002_an_allow_rule_with_a_case_insensitive_pattern_warns() {
+        let config = |verdict: &str, pattern: &str| {
+            format!(
+                "version = 1\n\n[[rule]]\nid = \"shop\"\ntools = [\"shop.*\"]\nwhen = 'args.host.matches(\"{pattern}\")'\nverdict = \"{verdict}\"\n"
+            )
+        };
+        for pattern in ["(?i)^shop\\\\.test$", "^(?i:shop)\\\\.test$", "(?i)a(?-i)b"] {
+            let text = config("allow", pattern);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert_eq!(
+                summary.warnings.len(),
+                1,
+                "{pattern}: {:?}",
+                summary.warnings
+            );
+            let warning = &summary.warnings[0].message;
+            assert!(
+                warning.contains("[[rule]] `shop`") && warning.contains("`i` flag"),
+                "{warning}"
+            );
+            assert_eq!(summary.warnings[0].position.map(|p| p.line), Some(6));
+            let denied = config("deny", pattern);
+            let summary = check(Path::new("callgate.toml"), denied.as_bytes()).expect("valid");
+            assert!(
+                summary.warnings.is_empty(),
+                "{pattern}: {:?}",
+                summary.warnings
+            );
+        }
+        for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
+            let text = config("allow", pattern);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert!(
+                summary.warnings.is_empty(),
+                "{pattern}: {:?}",
+                summary.warnings
+            );
+        }
+    }
+
     #[test]
     fn gat_002_check_accepts_exactly_the_rules_the_gate_loads() {
         let config = |tools: &str, when: &str| {

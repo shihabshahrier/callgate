@@ -9,3 +9,6 @@
   Phase 2.
 - A condition on `user.*` is refused until team mode (Phase 4), and a rule's `unless` key is
   refused with a pointer to `when`; both errors say so (#149).
+- `callgate check` warns about an allow rule whose `matches()` pattern sets the `i` flag:
+  `(?i)` folds case by Unicode's rules (`k` also matches U+212A), so it admits a few
+  look-alike values (#150).

@@ -130,6 +130,7 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
   | `\b` before a word | `(?:^\|[^A-Za-z0-9_])` | the same, with a Unicode class |
 
   An escaped backslash before one of those letters (`\\d`: a backslash, then `d`) is not an escape and loads.
+- **`(?i)` folds case by Unicode's simple case folding,** so `(?i)k` also matches `K` (U+212A, the Kelvin sign) and `(?i)s` matches `ſ` (U+017F, the long s). In a deny rule that only widens what is denied. In an allow rule it admits a few look-alike values too, so do not rely on `(?i)` to bound an allowed set: to bound one exactly, write the cases out with classes, or compare `lowerAscii` output once that function exists. `callgate check` warns about an `allow` rule with a `matches()` pattern that sets the `i` flag (`(?i)` or `(?i:…)`), naming the rule and the pattern.
 - Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
 - **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
   - Taint is `run.seen()` and `conv.seen()`.
