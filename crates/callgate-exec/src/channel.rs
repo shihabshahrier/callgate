@@ -133,6 +133,28 @@ where
         Ok(())
     }
 
+    /// What the worker has sent that the host has not read, waiting for
+    /// nothing: `None` when there is nothing; else the next message, or the
+    /// error reading it (its end of the pipe closed), or, for part of a
+    /// frame, [`ExecError::Truncated`]. Between runs a worker must send
+    /// nothing (#135), so anything here breaks the protocol.
+    pub async fn pending(&mut self) -> Option<Result<WorkerMessage, ExecError>> {
+        // Unconstrained: the task's cooperative budget must not make a
+        // ready read look empty.
+        let now = tokio::task::unconstrained(tokio::time::timeout(
+            std::time::Duration::ZERO,
+            self.recv(),
+        ))
+        .await;
+        match now {
+            Ok(result) => Some(result),
+            Err(_) if !self.buffer.is_empty() => Some(Err(ExecError::Truncated {
+                received: self.buffer.len(),
+            })),
+            Err(_) => None,
+        }
+    }
+
     /// Receives the next message.
     pub async fn recv(&mut self) -> Result<WorkerMessage, ExecError> {
         loop {
@@ -200,6 +222,54 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     use super::WorkerChannel;
+
+    /// #135: `pending` says what a worker sent that the host has not read,
+    /// without waiting: nothing, a whole message, part of one, or a closed
+    /// pipe.
+    #[tokio::test]
+    async fn exe_001_pending_finds_what_a_worker_sent_without_waiting() {
+        use super::ExecError;
+
+        let (host, mut worker) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(host);
+        let ready = WorkerMessage::Ready {
+            protocol: PROTOCOL_VERSION,
+            engines: vec![Language::Python],
+        };
+        worker
+            .write_all(&ready.encode().expect("encode"))
+            .await
+            .expect("write");
+        let (mut channel, _) = WorkerChannel::handshake(read, write)
+            .await
+            .expect("handshake");
+        assert!(channel.pending().await.is_none(), "nothing was sent");
+
+        let log = WorkerMessage::Log {
+            stream: Stream::Stdout,
+            chunk: "stray".into(),
+        };
+        let frame = log.encode().expect("encode");
+        worker.write_all(&frame).await.expect("write");
+        // Sent before the host looks: found at once.
+        tokio::task::yield_now().await;
+        assert!(matches!(channel.pending().await, Some(Ok(message)) if message == log));
+        assert!(channel.pending().await.is_none(), "read once");
+
+        let (head, _) = frame.split_at(frame.len() / 2);
+        worker.write_all(head).await.expect("write");
+        tokio::task::yield_now().await;
+        assert!(
+            matches!(
+                channel.pending().await,
+                Some(Err(ExecError::Truncated { .. }))
+            ),
+            "part of a frame is something sent"
+        );
+
+        drop(worker);
+        assert!(channel.pending().await.is_some(), "a closed pipe");
+    }
 
     /// A `recv` dropped while a frame is half received loses nothing and adds
     /// nothing: the next `recv` returns that frame whole.

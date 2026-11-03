@@ -13,6 +13,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
 - **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
 - **Secret values are never printed**, in any mode and in no error message.
+- **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
 - **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
@@ -129,6 +130,12 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 - The checks always come in this order, all six, `skip` included.
 - A check has `name`, `status`, `message` and `details` (an object, perhaps empty), and `fix` only when it is `warn` or `fail`. No other field appears.
 - `details` is for people and tools to read; its fields may grow.
+- Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it.
+- When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
 
 ## `callgate secrets`
 

@@ -28,6 +28,9 @@ pub(crate) const INVALID_CLIENT_FILE: &str = "invalid_client_file";
 /// `init --undo`: no `init` changed a client file here.
 pub(crate) const NOTHING_TO_UNDO: &str = "nothing_to_undo";
 
+/// `doctor`: a check failed.
+pub(crate) const CHECKS_FAILED: &str = "checks_failed";
+
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
 /// `secrets set`: the value read is empty.
@@ -62,6 +65,7 @@ pub(crate) const ALL: &[&str] = &[
     INVALID_SERVER,
     INVALID_CLIENT_FILE,
     NOTHING_TO_UNDO,
+    CHECKS_FAILED,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
