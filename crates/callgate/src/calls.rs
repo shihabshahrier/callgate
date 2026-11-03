@@ -105,6 +105,11 @@ impl Calls {
         &self.secrets
     }
 
+    /// The same secrets, shared: they grow as servers start.
+    pub(crate) fn shared_secrets(&self) -> Arc<LoadedSecrets> {
+        self.secrets.clone()
+    }
+
     /// Keeps `tools` as `server`'s listing.
     fn keep(&self, server: &str, tools: &[Tool]) {
         lock(&self.tools).insert(server.to_owned(), tools.to_vec());
@@ -278,7 +283,7 @@ impl Calls {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
         if let Some(client) = from.client() {
-            run = run.client(client);
+            run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
         self.journal.run_started(run).await;
         run_id
@@ -301,10 +306,10 @@ impl Calls {
             .tier(0)
             .wall_ms(wall_ms);
         if let Some(client) = from.client() {
-            run = run.client(client);
+            run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
         if let Some(conversation) = conversation {
-            run = run.conversation(conversation);
+            run = run.conversation(conversation_id(conversation, &self.secrets));
         }
         self.journal.run_started(run).await;
         run_id
@@ -358,32 +363,42 @@ impl Calls {
                 message,
                 value,
             } => {
+                // The pointer is made of the caller's keys: quoted whole or
+                // not at all (#146).
                 let place = if pointer.is_empty() {
                     "the top level".to_owned()
-                } else {
+                } else if quotable(&pointer) {
                     format!("`{pointer}`")
+                } else {
+                    format!("a pointer of {} characters", pointer.chars().count())
                 };
-                ModelError::new(
+                // Redacted and cut by `check_redacted` (#146); fitted here so
+                // the rendering cuts it no more.
+                ModelError::with_outside_reason(
                     ErrorCode::InvalidArguments,
                     format!(
                         "`{name}` was not called: its arguments do not match its input schema at {place}."
                     ),
-                    sentence(&format!("{message} (the value: {value})")),
+                    &sentence(&format!("{message} (the value: {value})")),
                     "Fix the arguments to match the tool's schema (`get_tool` shows it) and call \
                      it again.",
+                    Some(self.secrets.as_ref()),
                 )
             }
-            ArgumentsError::SchemaInvalid { reason } => ModelError::new(
+            // Redacted and cut by `check_redacted` (#146); fitted here so the
+            // rendering cuts it no more.
+            ArgumentsError::SchemaInvalid { reason } => ModelError::with_outside_reason(
                 ErrorCode::ToolSchemaInvalid,
                 format!("`{name}` cannot be called: its input schema does not compile."),
-                format!(
+                &format!(
                     "callgate checks every call against its tool's schema and never skips a broken \
                      one: {}.",
-                    self.secrets.text(&reason).trim_end_matches('.')
+                    reason.trim_end_matches('.')
                 ),
                 format!(
                     "Use another tool, or tell the user that the server `{server}` must fix the tool's schema."
                 ),
+                Some(self.secrets.as_ref()),
             ),
         }
     }
@@ -478,7 +493,12 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
-        if let Err(refusal) = self.schemas.check(&tool.input_schema, &arguments) {
+        // The error quotes the server's schema and the caller's value:
+        // redacted before it is cut (#146).
+        if let Err(refusal) =
+            self.schemas
+                .check_redacted(&tool.input_schema, &arguments, Some(self.secrets.as_ref()))
+        {
             let error = self.schema_error(name, server, refusal);
             let call =
                 RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
@@ -710,12 +730,42 @@ fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
 /// The model named no tool that is offered: `reason` says why, `next`
 /// what to do instead.
 pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
-    ModelError::new(
-        ErrorCode::UnknownTool,
-        format!("There is no tool `{name}`."),
-        reason,
-        next,
-    )
+    // The model's text, quoted whole or not at all: the answer is redacted
+    // only after, and a cut before that could split a secret (#146).
+    let what = if quotable(name) {
+        format!("There is no tool `{name}`.")
+    } else {
+        format!(
+            "There is no tool by that name ({} characters).",
+            name.chars().count()
+        )
+    };
+    ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// The longest text of the model's own (a tool or server name, a JSON
+/// pointer of its keys) an error quotes, in bytes; tool names are far
+/// shorter. In bytes, because each sentence of an error, and its text
+/// rendering, is cut at 1,024 bytes (`ModelError::new`) before the answer
+/// is redacted: three quoted names this long, and the rest of the error,
+/// fit, so no cut can split one (#146).
+const MAX_QUOTED_NAME_BYTES: usize = 256;
+
+/// Whether an error quotes `text`, the model's own, whole. Text that is
+/// longer is described by its length, never cut.
+pub(crate) fn quotable(text: &str) -> bool {
+    text.len() <= MAX_QUOTED_NAME_BYTES
+}
+
+/// Why `name`, a call to `server`'s `tool`, names no tool: `server` lists
+/// none by that name. The tool part is quoted when the model's whole name
+/// is (#147 review).
+pub(crate) fn not_listed(name: &str, server: &str, tool: &str) -> String {
+    if quotable(name) {
+        format!("Server `{server}` does not list a tool `{tool}`.")
+    } else {
+        format!("Server `{server}` does not list a tool by that name.")
+    }
 }
 
 /// What the model is told about a call the gate did not allow. A denial
@@ -784,31 +834,45 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
 /// [`dispatch_error`], from the error's code, server and message.
 fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> ModelError {
     let server = server.unwrap_or("?");
+    // The model's name, quoted whole or not at all: the answer is redacted
+    // only after, and `ModelError::new` cuts each sentence (#147 review).
+    let call = if quotable(name) {
+        format!("The call to `{name}`")
+    } else {
+        format!(
+            "The call to the tool named in {} characters",
+            name.chars().count()
+        )
+    };
     let may_have_run = "The call may or may not have taken effect; check before you repeat it.";
     match code {
         "server_unavailable" => ModelError::new(
             ErrorCode::ServerUnavailable,
-            format!("The call to `{name}` failed: server `{server}` is unavailable."),
+            format!("{call} failed: server `{server}` is unavailable."),
             "callgate could not start or reach the server, or the connection closed.",
             may_have_run,
         ),
         "timeout" => ModelError::new(
             ErrorCode::Timeout,
-            format!("The call to `{name}` failed: server `{server}` did not answer in time."),
+            format!("{call} failed: server `{server}` did not answer in time."),
             "Each request to a server has a time limit (`timeout` in its config).",
             may_have_run,
         ),
-        "protocol_error" => ModelError::new(
+        // The server's message, redacted and cut where callgate-mcp made the
+        // error (#133, #146): fitted here so the rendering cuts it no more.
+        "protocol_error" => ModelError::with_outside_reason(
             ErrorCode::ProtocolError,
-            format!("The call to `{name}` failed with a protocol error."),
-            sentence(message),
+            format!("{call} failed with a protocol error."),
+            &sentence(message),
             "Check the arguments against the tool's input schema, then try again.",
+            None,
         ),
-        "unsupported_response" => ModelError::new(
+        "unsupported_response" => ModelError::with_outside_reason(
             ErrorCode::UnsupportedResponse,
-            format!("The call to `{name}` got an answer callgate cannot pass on."),
-            sentence(message),
+            format!("{call} got an answer callgate cannot pass on."),
+            &sentence(message),
             "Use another tool, or ask the user to make this call without callgate.",
+            None,
         ),
         "invalid_name"
         | "secret_missing"
@@ -820,13 +884,13 @@ fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> M
         | "invalid_entry"
         | "backend_unavailable" => ModelError::new(
             ErrorCode::CredentialsUnavailable,
-            format!("The call to `{name}` failed: server `{server}` has no usable credentials."),
+            format!("{call} failed: server `{server}` has no usable credentials."),
             "callgate could not read the secret this server's settings refer to.",
             "Ask the user to set up the server's secret (`callgate secrets set`).",
         ),
         _ => ModelError::new(
             ErrorCode::InternalError,
-            format!("The call to `{name}` failed inside callgate."),
+            format!("{call} failed inside callgate."),
             "This is not caused by the call.",
             "Tell the user; callgate's log has the details.",
         ),
@@ -893,9 +957,177 @@ impl RunIds {
 const LOW_80: u128 = (1 << 80) - 1;
 pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Characters of a client's name a run records.
+const MAX_RECORDED_CLIENT_CHARS: usize = 128;
+
+/// Characters of a conversation id a run records, as of the other ids the
+/// journal records from outside (a refused tool's name).
+const MAX_RECORDED_CONVERSATION_CHARS: usize = 256;
+
+/// A conversation id, the client's or the model's own text, as a run
+/// records it (#147 review): redacted, then cut at
+/// [`MAX_RECORDED_CONVERSATION_CHARS`] characters, the start of a secret at
+/// the cut dropped. Ids that long are not real ones; one cut short still
+/// names the same conversation for every run that sends it.
+fn conversation_id(id: &str, secrets: &LoadedSecrets) -> String {
+    callgate_proto::text::redact_and_cut_chars(
+        id,
+        MAX_RECORDED_CONVERSATION_CHARS,
+        "…",
+        Some(secrets),
+    )
+}
+
+/// A client's name as a run records it (#146): redacted, then cut at
+/// [`MAX_RECORDED_CLIENT_CHARS`] characters, the start of a secret at the
+/// cut dropped. A name the front end `cut` at
+/// [`MAX_CLIENT_NAME_CHARS`](callgate_mcp::MAX_CLIENT_NAME_CHARS), before
+/// anything could redact it, loses the start of a secret at that cut too.
+fn client_name(name: &str, cut: bool, secrets: &LoadedSecrets) -> String {
+    let mut redacted = secrets.text(name);
+    if cut {
+        let partial = crate::redaction::partial_suffix(secrets, &redacted);
+        let mut end = redacted.len().saturating_sub(partial);
+        while !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        redacted.truncate(end);
+    }
+    callgate_proto::text::redact_and_cut_chars(
+        &redacted,
+        MAX_RECORDED_CLIENT_CHARS,
+        "…",
+        Some(secrets),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #146: a client's name is redacted before it is cut, at the front
+    /// end's cut and at the run's.
+    #[test]
+    fn crd_003_a_client_name_is_redacted_before_it_is_cut() {
+        const SECRET: &str = "tok-CANARY-rvstraddle-0123456789";
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        for n in 100..130 {
+            let name = format!("{} {SECRET}", "c".repeat(n));
+            let shown = client_name(&name, false, &secrets);
+            assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+            assert!(
+                shown.chars().count() <= MAX_RECORDED_CLIENT_CHARS,
+                "{n}: {shown}"
+            );
+        }
+    }
+
+    /// #147 review: a name the front end cut and then trimmed (a leading
+    /// space) is shorter than the cut, and still loses the start of a
+    /// secret at the cut. Redacting the first secret shrinks the name, so
+    /// the run's own cut is not reached.
+    #[test]
+    fn crd_003_a_cut_then_trimmed_client_name_drops_a_partial_secret() {
+        let first = format!("tok-LONG-{}", "q".repeat(4011));
+        const SECOND: &str = "tok-CANARY-trimmed-0123456789abc";
+        let secrets = LoadedSecrets::default();
+        for (name, value) in [("long", first.as_str()), ("tok", SECOND)] {
+            secrets.add(
+                &callgate_secrets::SecretName::parse(name).expect("name"),
+                &callgate_secrets::SecretString::from(value),
+            );
+        }
+        for n in 42..=72 {
+            let from =
+                CallContext::new().with_client(&format!(" {first} {} {SECOND}", "d".repeat(n)));
+            assert!(from.client_was_cut(), "{n}");
+            let client = from.client().expect("a name");
+            let shown = client_name(client, from.client_was_cut(), &secrets);
+            let leaked = (0..=SECOND.len() - 8).find(|at| shown.contains(&SECOND[*at..at + 8]));
+            assert_eq!(leaked, None, "{n}: {shown}");
+        }
+    }
+
+    /// #147 review: an unknown-tool error quotes the model's own names whole
+    /// or not at all, whatever their characters, so no cut of the error
+    /// (each sentence and the text at 1,024 bytes, before redaction) splits
+    /// a secret in them.
+    #[test]
+    fn crd_003_unknown_tool_errors_quote_names_whole_or_not_at_all() {
+        const SECRET: &str = "tok-CANARY-unknown-0123456789";
+        for fill in ["x", "é", "😀"] {
+            for n in 0..1100 {
+                let tool = format!("{}{SECRET}", fill.repeat(n));
+                let name = format!("echo.{tool}");
+                let error = unknown_tool(&name, &not_listed(&name, "echo", &tool), "Search.");
+                for text in [error.text(), error.structured().to_string()] {
+                    // What redaction, which matches whole values, leaves.
+                    let redacted = text.replace(SECRET, "[REDACTED:tok]");
+                    let partial =
+                        (0..=SECRET.len() - 8).any(|at| redacted.contains(&SECRET[at..at + 8]));
+                    assert!(!partial, "{fill} × {n}: part of the secret: {redacted}");
+                }
+            }
+        }
+    }
+
+    /// #147 review: every error for a call whose server failed quotes the
+    /// model's name whole or not at all, so no cut splits a secret in it.
+    #[test]
+    fn crd_003_dispatch_errors_quote_the_name_whole_or_not_at_all() {
+        const SECRET: &str = "tok-CANARY-dispatch-0123456789ab";
+        let codes = [
+            "server_unavailable",
+            "timeout",
+            "protocol_error",
+            "unsupported_response",
+            "secret_missing",
+            "backend_unavailable",
+            "something_else",
+        ];
+        for code in codes {
+            for fill in ["x", "é", "😀"] {
+                for n in 0..1100 {
+                    let name = format!("broken.{}{SECRET}", fill.repeat(n));
+                    let error = shown_error(&name, code, Some("broken"), "it broke");
+                    for text in [error.text(), error.structured().to_string()] {
+                        let redacted = text.replace(SECRET, "[REDACTED:tok]");
+                        let partial =
+                            (0..=SECRET.len() - 8).any(|at| redacted.contains(&SECRET[at..at + 8]));
+                        assert!(!partial, "{code}, {fill} × {n}: {redacted}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #147 review: a conversation id is bounded, redacted before it is
+    /// cut, and loses the start of a secret at the cut, at every offset.
+    #[test]
+    fn crd_003_a_conversation_id_is_bounded_and_redacted_before_it_is_cut() {
+        const SECRET: &str = "tok-CANARY-conversation-0123456789";
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        assert_eq!(conversation_id("conv-7", &secrets), "conv-7");
+        let long = conversation_id(&"c".repeat(100_000), &secrets);
+        assert_eq!(long.chars().count(), MAX_RECORDED_CONVERSATION_CHARS);
+        for n in 200..260 {
+            let shown = conversation_id(&format!("{} {SECRET}", "c".repeat(n)), &secrets);
+            let leaked = (0..=SECRET.len() - 8).find(|at| shown.contains(&SECRET[*at..at + 8]));
+            assert_eq!(leaked, None, "{n}: {shown}");
+            assert!(
+                shown.chars().count() <= MAX_RECORDED_CONVERSATION_CHARS,
+                "{n}"
+            );
+        }
+    }
 
     #[test]
     fn exp_003_run_ids_are_ulids_and_differ() {

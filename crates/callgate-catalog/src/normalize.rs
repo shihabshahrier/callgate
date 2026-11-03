@@ -2,6 +2,7 @@
 //! a script, or a `call_tool` caller, gets back from a tool.
 
 use base64::Engine as _;
+use callgate_proto::text::{Redact, redact_and_cut_chars};
 use rmcp::model::CallToolResult;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -24,7 +25,8 @@ pub enum Normalized {
     Value(Value),
     /// The tool reported an error (`isError: true`), with its message.
     ToolError {
-        /// The tool's own message, cut at [`MAX_ERROR_CHARS`] characters.
+        /// The tool's own message, redacted when a redactor is given, then
+        /// cut at [`MAX_ERROR_CHARS`] characters and marked.
         message: String,
     },
 }
@@ -43,6 +45,18 @@ pub enum Normalized {
 ///    becomes a list of parts, where images, audio and blobs are described
 ///    (`type`, `mime_type`, `size`, `sha256`) and never passed on.
 pub fn normalize(result: &CallToolResult, output_schema: Option<&Value>) -> Normalized {
+    normalize_redacted(result, output_schema, None)
+}
+
+/// [`normalize`], with a tool error's message redacted with `redact` before
+/// it is cut, and the start of a secret at the cut dropped (CRD-003, #146):
+/// what callgate shows a model or a script. Values are left as they are;
+/// the caller redacts them whole.
+pub fn normalize_redacted(
+    result: &CallToolResult,
+    output_schema: Option<&Value>,
+    redact: Option<&dyn Redact>,
+) -> Normalized {
     // The wire shape: independent of how the SDK models content.
     let blocks = match serde_json::to_value(&result.content) {
         Ok(Value::Array(blocks)) => blocks,
@@ -50,7 +64,7 @@ pub fn normalize(result: &CallToolResult, output_schema: Option<&Value>) -> Norm
     };
     if result.is_error == Some(true) {
         return Normalized::ToolError {
-            message: error_message(&blocks),
+            message: error_message(&blocks, redact),
         };
     }
     if let Some(structured) = &result.structured_content
@@ -61,17 +75,16 @@ pub fn normalize(result: &CallToolResult, output_schema: Option<&Value>) -> Norm
     Normalized::Value(content_value(&blocks))
 }
 
-/// The text blocks, joined, cut at [`MAX_ERROR_CHARS`] with a marker.
-fn error_message(blocks: &[Value]) -> String {
+/// The text blocks, joined, redacted, then cut at [`MAX_ERROR_CHARS`] with
+/// a marker.
+fn error_message(blocks: &[Value], redact: Option<&dyn Redact>) -> String {
     let texts: Vec<&str> = blocks.iter().filter_map(block_text).collect();
     let message = texts.join("\n");
     if message.is_empty() {
         return NO_MESSAGE.to_owned();
     }
-    match message.char_indices().nth(MAX_ERROR_CHARS) {
-        Some((cut, _)) => format!("{}{TRUNCATED}", &message[..cut]),
-        None => message,
-    }
+    let marker = TRUNCATED.chars().count();
+    redact_and_cut_chars(&message, MAX_ERROR_CHARS + marker, TRUNCATED, redact)
 }
 
 /// Whether `instance` is valid against `schema`, compiled without fetching

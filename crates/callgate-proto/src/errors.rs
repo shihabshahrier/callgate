@@ -163,6 +163,36 @@ impl ModelError {
         }
     }
 
+    /// As [`new`](Self::new), for an error whose `reason` comes from outside
+    /// callgate (a tool's or a server's own message). The reason is
+    /// redacted with `redact` first, then cut so that neither it nor the
+    /// text rendering needs another cut, dropping the start of a secret at
+    /// the cut (CRD-003, #146). A cut before the redaction could leave part
+    /// of a secret that the redactor, which matches whole values, misses.
+    pub fn with_outside_reason(
+        code: ErrorCode,
+        message: impl Into<String>,
+        reason: &str,
+        next: impl Into<String>,
+        redact: Option<&dyn crate::text::Redact>,
+    ) -> Self {
+        let message = cut(message.into(), MAX_TEXT_BYTES);
+        let next = cut(next.into(), MAX_TEXT_BYTES);
+        // The text rendering besides the reason: `<code>:`, then a space
+        // before each sentence.
+        let sentence = |text: &str| if text.is_empty() { 0 } else { 1 + text.len() };
+        let around = code.as_str().len() + 1 + sentence(&message) + 1 + sentence(&next);
+        let room = MAX_TEXT_BYTES.saturating_sub(around);
+        let reason = crate::text::redact_and_cut_bytes(reason, room, TRUNCATED, redact);
+        Self {
+            code,
+            message,
+            reason,
+            next,
+            details: None,
+        }
+    }
+
     /// Adds `details`. Details longer than [`MAX_DETAILS_BYTES`] serialized
     /// become their serialized text, cut and marked [`TRUNCATED`].
     pub fn details(mut self, details: Value) -> Self {
@@ -256,6 +286,54 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Replaces one secret, and reports a cut-short start of it.
+    struct One(&'static str);
+
+    impl crate::text::Redact for One {
+        fn redact(&self, text: &str) -> String {
+            text.replace(self.0, "[REDACTED:tok]")
+        }
+
+        fn partial_suffix(&self, text: &str) -> usize {
+            (1..self.0.len())
+                .rev()
+                .find(|n| text.ends_with(&self.0[..*n]))
+                .unwrap_or(0)
+        }
+    }
+
+    /// #146: an outside reason is redacted, then fits the text rendering,
+    /// wherever a secret falls.
+    #[test]
+    fn crd_003_an_outside_reason_is_redacted_then_fits_the_text() {
+        const SECRET: &str = "tok-CANARY-rvstraddle-0123456789";
+        for n in 850..1100 {
+            let reason = format!("{} {SECRET}", "0".repeat(n));
+            let error = ModelError::with_outside_reason(
+                ErrorCode::ToolError,
+                "`echo.cut` reported an error.",
+                &reason,
+                "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+                Some(&One(SECRET)),
+            );
+            let text = error.text();
+            assert!(text.len() <= MAX_TEXT_BYTES, "{n}: {} bytes", text.len());
+            for shown in [text.as_str(), error.reason()] {
+                assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+            }
+            // The rendering is the sentences as they are: no second cut.
+            assert_eq!(
+                text,
+                format!(
+                    "tool_error: {} {} {}",
+                    error.message(),
+                    error.reason(),
+                    error.next()
+                )
+            );
+        }
+    }
 
     #[test]
     fn dx_002_codes_are_unique_snake_case() {

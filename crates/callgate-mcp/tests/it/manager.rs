@@ -697,7 +697,7 @@ const DRAIN_MARK: &str = "drain-140-line";
 struct SlowRedactor;
 
 impl callgate_mcp::LineRedactor for SlowRedactor {
-    fn redact_line(&self, line: &str) -> String {
+    fn redact(&self, line: &str) -> String {
         std::thread::sleep(Duration::from_millis(20));
         line.to_owned()
     }

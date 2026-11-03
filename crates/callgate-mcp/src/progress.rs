@@ -294,7 +294,7 @@ impl<'a> Forward<'a> {
 /// [`MAX_MESSAGE_CHARS`] characters, before an escape that would not fit.
 pub(crate) fn clean(message: &str, redactor: Option<&dyn LineRedactor>) -> String {
     let redacted = match redactor {
-        Some(redactor) => redactor.redact_line(message),
+        Some(redactor) => redactor.redact(message),
         None => message.to_owned(),
     };
     let mut out = String::with_capacity(redacted.len().min(MAX_MESSAGE_CHARS * 4));
@@ -309,6 +309,13 @@ pub(crate) fn clean(message: &str, redactor: Option<&dyn LineRedactor>) -> Strin
         };
         let width = escaped.chars().count();
         if chars + width > MAX_MESSAGE_CHARS {
+            // Cut here: the start of a secret before the cut goes too (#146).
+            let partial = redactor.map_or(0, |redactor| redactor.partial_suffix(&out));
+            let mut end = out.len().saturating_sub(partial);
+            while !out.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.truncate(end);
             break;
         }
         chars += width;
@@ -336,7 +343,7 @@ mod tests {
     struct Masks(&'static str);
 
     impl LineRedactor for Masks {
-        fn redact_line(&self, line: &str) -> String {
+        fn redact(&self, line: &str) -> String {
             line.replace(self.0, "[REDACTED:t]")
         }
     }
