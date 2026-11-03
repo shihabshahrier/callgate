@@ -275,14 +275,19 @@ impl Calls {
         run_id
     }
 
-    /// Starts the run of a Python script (`execute_code`, mode `code`).
+    /// Starts the run of the Python script `code` (`execute_code`, mode
+    /// `code`), in Tier 0. The journal stores the script redacted.
     pub(crate) async fn start_script(
         &self,
+        code: &str,
         conversation: Option<&str>,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
-        let mut run = RunRecord::new(&run_id, "python").mode("code");
+        let mut run = RunRecord::new(&run_id, "python")
+            .mode("code")
+            .script(code)
+            .tier(0);
         if let Some(client) = from.client() {
             run = run.client(client);
         }
@@ -462,7 +467,7 @@ impl Calls {
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision.
         self.journal
-            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()))
+            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
         let call = Call::new(&namespaced, arguments).caller(caller);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
@@ -509,15 +514,15 @@ impl Calls {
         let started = Instant::now();
         let outcome = self.dispatcher.call(permit, call).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (status, recorded, end) = match outcome {
+        let (status, recorded, code, end) = match outcome {
             Ok(result) => {
-                let status = if result.is_error == Some(true) {
-                    CallStatus::ToolError
+                let (status, code) = if result.is_error == Some(true) {
+                    (CallStatus::ToolError, Some(ErrorCode::ToolError))
                 } else {
-                    CallStatus::Ok
+                    (CallStatus::Ok, None)
                 };
                 let recorded = serde_json::to_value(&result).unwrap_or(Value::Null);
-                (status, recorded, CallEnd::Answered(result))
+                (status, recorded, code, CallEnd::Answered(result))
             }
             Err(error) => {
                 tracing::warn!(tool = %namespaced, error = %error, "a call failed");
@@ -525,14 +530,17 @@ impl Calls {
                 (
                     CallStatus::Failed,
                     error.structured(),
+                    Some(error.code()),
                     CallEnd::Failed(error),
                 )
             }
         };
         let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
-        self.journal
-            .result(ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms))
-            .await;
+        let mut record = ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms);
+        if let Some(code) = code {
+            record = record.error_code(code.as_str());
+        }
+        self.journal.result(record).await;
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
         // Sizes only, never values (data.md, "Telemetry").
         tracing::debug!(
@@ -560,9 +568,24 @@ impl Calls {
             .await;
     }
 
-    /// Ends a script's run that failed on `limit` (EXE-003).
-    pub(crate) async fn finish_on_limit(&self, run_id: &str, answer: &CallToolResult, limit: &str) {
-        let record = finished(run_id, RunEnd::Failed, answer).limit(limit);
+    /// Ends a script's run: its answer, what the script printed as the
+    /// client was shown it (`None` when the worker failed), and the limit
+    /// that stopped it (EXE-003).
+    pub(crate) async fn finish_script(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        answer: &CallToolResult,
+        output: Option<&str>,
+        limit: Option<&str>,
+    ) {
+        let mut record = finished(run_id, end, answer);
+        if let Some(output) = output {
+            record = record.output(output);
+        }
+        if let Some(limit) = limit {
+            record = record.limit(limit);
+        }
         self.journal.run_finished(record).await;
     }
 }

@@ -1,0 +1,584 @@
+//! `callgate runs list` and `callgate runs show <id>` (JRN-002): the
+//! journal's runs, read read-only. The journal is the discovered config's
+//! `[journal] store`, or `--store <url>`. It holds everything redacted
+//! already, so `runs` resolves no secret and starts no server; text views
+//! escape control characters, since scripts, outputs and client names are
+//! untrusted text.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use callgate::config;
+use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
+use clap::{Arg, ArgMatches, Command, value_parser};
+use serde_json::{Value, json};
+
+use crate::Output;
+
+/// The codes of `runs`' failures (docs/reference/cli.md, #108).
+mod code {
+    pub(super) const CONFIG_INVALID: &str = "config_invalid";
+    pub(super) const IO_ERROR: &str = "io_error";
+    pub(super) const JOURNAL_MISSING: &str = "journal_missing";
+    pub(super) const RUN_NOT_FOUND: &str = "run_not_found";
+    pub(super) const AMBIGUOUS_RUN: &str = "ambiguous_run";
+}
+
+/// Most runs one listing shows.
+const MAX_LIMIT: u32 = 10_000;
+
+const RUNS_HELP: &str = "\
+The journal is the config's [journal] store (the config is found as for every
+command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
+directory), or --store sqlite:<path>. It is read read-only, and works while
+callgate serve writes it. A run's status is ok, error, denied, waiting (for an
+approval) or running (not ended: in flight, or callgate stopped before it ended).
+
+Exit status:
+  0  done
+  1  no journal, the journal cannot be read, the config is not valid, or (show)
+     no run or several runs match
+  2  usage error";
+
+/// `callgate runs`'s command line.
+pub(crate) fn command() -> Command {
+    Command::new("runs")
+        .about("List and show the runs in the journal; reads it read-only")
+        .subcommand_required(true)
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .global(true)
+                .help("The config file whose [journal] store to read [default: see below]"),
+        )
+        .arg(
+            Arg::new("store")
+                .long("store")
+                .value_name("URL")
+                .global(true)
+                .value_parser(parse_store)
+                .help("The journal to read, as sqlite:<path>, instead of the config's"),
+        )
+        .after_help(RUNS_HELP)
+        .subcommand(
+            Command::new("list")
+                .about("List runs, newest first")
+                .after_help(RUNS_HELP)
+                .arg(
+                    Arg::new("since")
+                        .long("since")
+                        .value_name("WHEN")
+                        .value_parser(parse_since)
+                        .help(
+                            "Only runs started since WHEN: a duration ago (90s, 30m, 1h, 2d) \
+                             or an RFC 3339 time (2026-11-02T23:40:00Z)",
+                        ),
+                )
+                .arg(
+                    Arg::new("status")
+                        .long("status")
+                        .value_name("STATUS")
+                        .value_parser(["ok", "error", "denied", "waiting", "running"])
+                        .help("Only runs with this status"),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(value_parser!(u32).range(1..=i64::from(MAX_LIMIT)))
+                        .default_value("20")
+                        .help("At most N runs, the newest"),
+                ),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Show one run in full: its script, calls, decisions and output")
+                .after_help(RUNS_HELP)
+                .arg(
+                    Arg::new("id")
+                        .value_name("ID")
+                        .required(true)
+                        .value_parser(parse_prefix)
+                        .help("The run's id, or a prefix of it of at least 6 characters"),
+                ),
+        )
+}
+
+/// A `--store` URL, as given.
+fn parse_store(text: &str) -> Result<String, String> {
+    match text.strip_prefix("sqlite:") {
+        Some(path) if !path.is_empty() => Ok(text.to_owned()),
+        _ => Err("must be sqlite:<path>".to_owned()),
+    }
+}
+
+/// When `--since` starts: a time, or a duration before now.
+#[derive(Debug, Clone, Copy)]
+enum Since {
+    At(u64),
+    Ago(Duration),
+}
+
+fn parse_since(text: &str) -> Result<Since, String> {
+    if let Some(duration) = config::parse_duration(text) {
+        return Ok(Since::Ago(duration));
+    }
+    runs::parse_time(text).map(Since::At).ok_or_else(|| {
+        "must be a duration (90s, 30m, 1h, 2d) or an RFC 3339 time with an offset \
+         (2026-11-02T23:40:00Z)"
+            .to_owned()
+    })
+}
+
+/// A run id or a prefix of one: at least 6 characters, letters, digits
+/// and `_` only.
+fn parse_prefix(text: &str) -> Result<String, String> {
+    if text.chars().count() < runs::MIN_PREFIX_CHARS {
+        return Err(format!(
+            "must be a run id or a prefix of one of at least {} characters",
+            runs::MIN_PREFIX_CHARS
+        ));
+    }
+    if text.len() > 128 || !text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err("a run id has only letters, digits and `_`".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// Why `runs` failed.
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// `callgate runs list|show`.
+pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
+    let (name, sub) = args.subcommand().expect("clap requires a subcommand");
+    let what = format!("callgate runs {name}");
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return fail(
+                &what,
+                &Failure::new(code::IO_ERROR, format!("cannot start a runtime: {error}")),
+                output,
+            );
+        }
+    };
+    let result = runtime.block_on(async {
+        let reader = open(args, output).await?;
+        match name {
+            "list" => list(&reader, sub, output).await,
+            _ => show(&reader, sub, output).await,
+        }
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => fail(&what, &failure, output),
+    }
+}
+
+/// Prints `failure` on stderr, and with `--json` as the one document.
+fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
+    eprintln!("{what}: {}: {}", output.label("error"), failure.message);
+    if output.json {
+        println!(
+            "{}",
+            json!({"error": {"code": failure.code, "message": failure.message}})
+        );
+    }
+    ExitCode::FAILURE
+}
+
+/// The journal `--store` or the config names, opened read-only.
+async fn open(args: &ArgMatches, output: Output) -> Result<Reader, Failure> {
+    let path = journal_path(args, output)?;
+    if !path.exists() {
+        return Err(Failure::new(
+            code::JOURNAL_MISSING,
+            format!(
+                "there is no journal at {}; callgate serve writes it, and runs never creates \
+                 one",
+                path.display()
+            ),
+        ));
+    }
+    runs::open(&path)
+        .await
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))
+}
+
+fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
+    let cwd = std::env::current_dir().map_err(|error| {
+        Failure::new(
+            code::IO_ERROR,
+            format!("cannot read the current directory: {error}"),
+        )
+    })?;
+    if let Some(store) = args.get_one::<String>("store") {
+        return config::journal_path(store, &cwd)
+            .ok_or_else(|| Failure::new(code::JOURNAL_MISSING, "--store must be sqlite:<path>"));
+    }
+    let flag = args.get_one::<PathBuf>("config").map(PathBuf::as_path);
+    let path = match config::discover(flag) {
+        Ok((path, _)) => path,
+        // No config: the default journal, as serve would write it.
+        Err(_) => {
+            return config::default_journal_path().ok_or_else(|| {
+                Failure::new(
+                    code::JOURNAL_MISSING,
+                    "no config and no user data directory: pass --store sqlite:<path>",
+                )
+            });
+        }
+    };
+    let name = path.display().to_string();
+    let bytes = config::read_config(&path)
+        .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot read {name}: {error}")))?;
+    let loaded = config::load(&path, &bytes).map_err(|diagnostics| {
+        eprint!("{}", crate::render_all(&name, &diagnostics, output));
+        Failure::new(
+            code::CONFIG_INVALID,
+            format!("{name} is not a valid config; pass --store to read a journal anyway"),
+        )
+    })?;
+    loaded.journal.path.ok_or_else(|| {
+        Failure::new(
+            code::JOURNAL_MISSING,
+            format!("{name} names no journal, and no user data directory is known"),
+        )
+    })
+}
+
+async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let since_ms = args.get_one::<Since>("since").map(|since| match since {
+        Since::At(ms) => *ms,
+        Since::Ago(ago) => {
+            now_ms().saturating_sub(u64::try_from(ago.as_millis()).unwrap_or(u64::MAX))
+        }
+    });
+    let filter = Filter {
+        since_ms,
+        status: args
+            .get_one::<String>("status")
+            .and_then(|status| Status::parse(status)),
+        limit: args
+            .get_one::<u32>("limit")
+            .map_or(20, |limit| usize::try_from(*limit).unwrap_or(usize::MAX)),
+    };
+    let listed = runs::list(reader, &filter)
+        .await
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+    if output.json {
+        let runs: Vec<Value> = listed.iter().map(|run| run.summary.json()).collect();
+        println!("{}", json!({ "runs": runs }));
+    } else if !output.quiet {
+        print!("{}", list_text(&listed));
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The text view of a listing: a header, then one aligned line per run.
+fn list_text(listed: &[Listed]) -> String {
+    if listed.is_empty() {
+        return "no runs\n".to_owned();
+    }
+    let header = [
+        "RUN",
+        "STARTED (UTC)",
+        "CLIENT",
+        "MODE",
+        "STATUS",
+        "CALLS",
+        "DURATION",
+    ];
+    let rows: Vec<[String; 7]> = listed
+        .iter()
+        .map(|run| {
+            let summary = &run.summary;
+            [
+                run.short_id.clone(),
+                summary.started_ms.map_or_else(|| "-".to_owned(), when),
+                escaped(summary.client.as_deref().unwrap_or("-")),
+                escaped(summary.mode.as_deref().unwrap_or("-")),
+                summary.status.as_str().to_owned(),
+                summary.calls.to_string(),
+                summary.duration_ms.map_or_else(|| "-".to_owned(), took),
+            ]
+        })
+        .collect();
+    let mut widths = header.map(|h| h.chars().count());
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let line = |cells: &[String]| {
+        let mut out = String::new();
+        for (i, (cell, width)) in cells.iter().zip(widths).enumerate() {
+            if i + 1 == cells.len() {
+                out.push_str(cell);
+            } else {
+                let _ = write!(out, "{cell:width$}  ");
+            }
+        }
+        out.push('\n');
+        out
+    };
+    let mut out = line(&header.map(str::to_owned));
+    for row in &rows {
+        out.push_str(&line(row));
+    }
+    out
+}
+
+/// A time for people: `2026-11-02 23:40:01`, UTC.
+fn when(ms: u64) -> String {
+    runs::rfc3339(ms).map_or_else(|| "-".to_owned(), |time| time[..19].replacen('T', " ", 1))
+}
+
+/// A duration for people: `12 ms`, `1.5 s`.
+fn took(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let seconds = ms as f64 / 1000.0;
+        format!("{seconds:.1} s")
+    }
+}
+
+/// `text` with every control character but newline and tab escaped
+/// (`\r`, `\u{1b}`), so untrusted text cannot drive the terminal.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Each line of `text`, escaped and indented by two spaces.
+fn indented(text: &str) -> String {
+    let mut out = String::new();
+    for line in escaped(text).lines() {
+        let _ = writeln!(out, "  {line}");
+    }
+    out
+}
+
+async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let prefix = args.get_one::<String>("id").expect("clap requires an id");
+    let id = match runs::find(reader, prefix)
+        .await
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
+    {
+        Lookup::Found(id) => id,
+        Lookup::Missing => {
+            return Err(Failure::new(
+                code::RUN_NOT_FOUND,
+                format!("no run in the journal starts with `{prefix}`"),
+            ));
+        }
+        Lookup::Ambiguous(ids, more) => {
+            let mut message = format!("`{prefix}` starts more than one run; give more of it:");
+            for id in &ids {
+                let _ = write!(message, "\n  {id}");
+            }
+            if more {
+                message.push_str("\n  …");
+            }
+            return Err(Failure::new(code::AMBIGUOUS_RUN, message));
+        }
+    };
+    let detail = runs::show(reader, &id)
+        .await
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
+        .ok_or_else(|| Failure::new(code::RUN_NOT_FOUND, format!("run `{id}` has no entries")))?;
+    if output.json {
+        println!("{}", detail.json());
+    } else if !output.quiet {
+        print!("{}", show_text(&detail));
+    }
+    Ok(())
+}
+
+/// The text view of one run: the run, its script, each call with its
+/// decision and result, then its output and status.
+fn show_text(detail: &Detail) -> String {
+    let summary = &detail.summary;
+    let mut out = String::new();
+    let _ = writeln!(out, "run      {}", summary.id);
+    let _ = writeln!(
+        out,
+        "started  {}",
+        summary
+            .started_ms
+            .map_or_else(|| "-".to_owned(), |ms| format!("{} UTC", when(ms)))
+    );
+    let _ = writeln!(
+        out,
+        "client   {}",
+        escaped(summary.client.as_deref().unwrap_or("-"))
+    );
+    let mut mode = escaped(summary.mode.as_deref().unwrap_or("-"));
+    if let Some(language) = &detail.language {
+        let _ = write!(mode, " ({}", escaped(language));
+        if let Some(tier) = detail.tier {
+            let _ = write!(mode, ", tier {tier}");
+        }
+        mode.push(')');
+    }
+    let _ = writeln!(out, "mode     {mode}");
+    let _ = writeln!(
+        out,
+        "took     {}",
+        summary.duration_ms.map_or_else(|| "-".to_owned(), took)
+    );
+    if let Some(script) = &detail.script {
+        let hash = detail.script_hash.as_deref().unwrap_or("-");
+        let _ = writeln!(out, "\nscript (sha256 {hash}):");
+        out.push_str(&indented(script));
+    }
+    let _ = writeln!(
+        out,
+        "\ncalls: {}, {} not allowed",
+        summary.calls, summary.denials
+    );
+    for call in &detail.calls {
+        let caller = call.caller.as_deref().unwrap_or("-");
+        let _ = writeln!(out, "  #{} {} ({caller})", call.seq, escaped(&call.tool));
+        if !call.arguments.is_null() {
+            let redacted = if call.redacted { " (redacted)" } else { "" };
+            let _ = writeln!(
+                out,
+                "     arguments  {}{redacted}",
+                escaped(&call.arguments.to_string())
+            );
+        }
+        match &call.decision {
+            Some(decision) => {
+                let mut line = escaped(&decision.verdict);
+                if !decision.rules.is_empty() {
+                    let _ = write!(line, ", rules {}", escaped(&decision.rules.join(", ")));
+                }
+                if let Some(code) = &decision.code {
+                    let _ = write!(line, " ({})", escaped(code));
+                }
+                if !decision.labels.is_empty() {
+                    let _ = write!(line, ", labels {}", escaped(&decision.labels.join(", ")));
+                }
+                let _ = writeln!(out, "     decision   {line}");
+            }
+            None => {
+                let _ = writeln!(out, "     decision   none: refused before the gate");
+            }
+        }
+        match &call.result {
+            Some(result) => {
+                let mut line = escaped(&result.status);
+                if let Some(code) = &result.error_code {
+                    let _ = write!(line, " ({})", escaped(code));
+                }
+                if let Some(size) = result.size {
+                    let _ = write!(line, ", {size} bytes");
+                }
+                if let Some(ms) = result.duration_ms {
+                    let _ = write!(line, ", {}", took(ms));
+                }
+                let _ = writeln!(out, "     result     {line}");
+            }
+            None => {
+                let _ = writeln!(out, "     result     none");
+            }
+        }
+    }
+    match &detail.output {
+        Some(text) => {
+            let size = detail
+                .output_size
+                .map_or_else(String::new, |size| format!(", the answer was {size} bytes"));
+            let _ = writeln!(out, "\noutput{size}:");
+            out.push_str(&indented(text));
+        }
+        None => {
+            let _ = writeln!(out, "\noutput: none");
+        }
+    }
+    let mut status = summary.status.as_str().to_owned();
+    if let Some(limit) = &detail.limit {
+        let _ = write!(status, " (limit: {})", escaped(limit));
+    }
+    let _ = writeln!(out, "\nstatus: {status}");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jrn_002_text_escapes_control_characters() {
+        assert_eq!(escaped("a\tb\nc"), "a\tb\nc");
+        assert_eq!(
+            escaped("x\r\u{1b}[2J\u{7f}\u{9b}"),
+            "x\\r\\u{1b}[2J\\u{7f}\\u{9b}"
+        );
+        assert_eq!(indented("one\n\u{1b}two"), "  one\n  \\u{1b}two\n");
+    }
+
+    #[test]
+    fn jrn_002_times_and_durations_for_people() {
+        assert_eq!(when(1_793_662_801_123), "2026-11-02 23:40:01");
+        assert_eq!(took(12), "12 ms");
+        assert_eq!(took(1500), "1.5 s");
+        assert_eq!(took(61_049), "61.0 s");
+    }
+
+    #[test]
+    fn jrn_002_arguments_are_checked_before_anything_runs() {
+        assert!(parse_prefix("run_0").is_err(), "5 characters");
+        assert!(parse_prefix("run_01").is_ok());
+        assert!(parse_prefix("run_01%").is_err());
+        assert!(parse_prefix("run_01\u{1b}").is_err());
+        assert!(parse_store("sqlite:j.db").is_ok());
+        assert!(parse_store("sqlite:").is_err());
+        assert!(parse_store("postgres://x").is_err());
+        assert!(matches!(parse_since("1h"), Ok(Since::Ago(d)) if d == Duration::from_secs(3600)));
+        assert!(matches!(
+            parse_since("2026-11-02T23:40:01.123Z"),
+            Ok(Since::At(1_793_662_801_123))
+        ));
+        assert!(parse_since("yesterday").is_err());
+        assert!(parse_since("0s").is_err());
+    }
+}
