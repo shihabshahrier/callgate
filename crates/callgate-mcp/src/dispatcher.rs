@@ -72,6 +72,8 @@ struct Inner {
     health_checks_started: AtomicBool,
     /// Progress notifications dropped over the rate or a full queue (#19).
     progress_dropped: AtomicU64,
+    /// This dispatcher, as the owner of its stdio servers' process groups.
+    owner: u64,
 }
 
 impl fmt::Debug for Dispatcher {
@@ -108,6 +110,7 @@ impl Dispatcher {
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
                 progress_dropped: AtomicU64::new(0),
+                owner: crate::group::owner(),
                 secrets: std::sync::RwLock::new(None),
                 stderr: std::sync::RwLock::new(None),
             }),
@@ -333,15 +336,20 @@ impl Dispatcher {
     }
 
     /// Stops every started server: closes connections and ends stdio
-    /// processes (killed if they do not exit after their stdin closes).
+    /// servers' process groups (#138). A stdio server whose input closes
+    /// has [`SERVER_STOP_GRACE`](crate::SERVER_STOP_GRACE) to exit; then its
+    /// group gets SIGTERM, and SIGKILL after another grace. The groups of
+    /// servers that failed to start are ended too. Returns once they are
+    /// gone.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
-            if let Some(client) = server.take_for_shutdown().await {
-                stopping.spawn(client.cancel());
+            if let Some(connection) = server.take_for_shutdown().await {
+                stopping.spawn(connection.stop());
             }
         }
         while stopping.join_next().await.is_some() {}
+        crate::group::stop_owned(self.inner.owner).await;
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
@@ -369,6 +377,7 @@ impl Dispatcher {
         let start = Start {
             secrets: secrets.as_deref(),
             stderr: stderr.as_ref(),
+            owner: self.inner.owner,
         };
         let lease = server.lease(start).await?;
         self.start_health_checks();

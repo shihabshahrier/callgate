@@ -40,6 +40,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tracing.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# A stdio server's whole process group ends with it (#138): SIGTERM, then
+# SIGKILL, to the group, safely.
+rustix = { workspace = true, features = ["process"] }
+
 [dev-dependencies]
 # Path only, no version: cargo strips such dev-dependencies when publishing,
 # and the test kit is never published.

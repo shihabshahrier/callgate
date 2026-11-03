@@ -12,6 +12,12 @@
 
 - A stdio server's processes end with callgate: each server runs in its own process group,
   which `serve` and `doctor` end on shutdown, timeout and Ctrl-C, so a wrapper's children
-  (`sh`, `npx`, `uvx`) are not left running (#138).
+  (`sh`, `npx`, `uvx`) are not left running (#138). A server's input is closed first; one
+  that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that.
+  `callgate::stop_all_servers` ends every group at once. On Windows only the server's own
+  process is ended, until the Phase 3 platform work.
+- `callgate doctor` stops on Ctrl-C (exit 130) and SIGTERM (exit 143) with the new
+  `interrupted` error, and `callgate serve --stdio` stops on SIGINT and SIGTERM as when its
+  client leaves, so both end their servers first (#138).
 - The connection manager's health-check tests wait for the hung server to exit instead of
   betting on timings, so they no longer fail on a loaded machine (#96).

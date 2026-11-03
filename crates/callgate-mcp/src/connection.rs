@@ -23,6 +23,7 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, unavailable};
+use crate::group::ProcessGroup;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -114,15 +115,32 @@ struct State {
 pub(crate) struct Start<'a> {
     pub(crate) secrets: Option<&'a dyn SecretStore>,
     pub(crate) stderr: Option<&'a Arc<dyn LineRedactor>>,
+    /// The dispatcher, as the owner of a stdio server's process group.
+    pub(crate) owner: u64,
 }
 
-struct Connection {
+pub(crate) struct Connection {
     client: Client,
+    /// A stdio server's process group (#138), ended with the connection.
+    group: Option<ProcessGroup>,
     /// Where this connection's progress notifications go (#19). Each
     /// connection numbers its requests' tokens afresh, so it has its own.
     routes: Arc<Routes>,
     started_at: Instant,
     generation: u64,
+}
+
+impl Connection {
+    /// Closes the connection. A stdio server's input is closed, and its
+    /// process group is ended if it has not exited within
+    /// [`GRACE`](crate::SERVER_STOP_GRACE) (#138).
+    pub(crate) async fn stop(self) {
+        let closing = self.client.cancel();
+        match self.group {
+            Some(group) => group.stop(closing).await,
+            None => drop(closing.await),
+        }
+    }
 }
 
 /// What one request holds: a handle to the server, where its progress
@@ -197,8 +215,9 @@ impl Server {
             state.ended(self.is_stdio(), lived);
             state.stopped_because = Some("the connection closed".into());
             tracing::info!(server = %self.name(), "the server stopped: its connection closed");
-            // Its transport is gone; cancelling reaps a stdio child.
-            tokio::spawn(closed.client.cancel());
+            // Its transport is gone; stopping reaps a stdio child and ends
+            // what is left of its group.
+            tokio::spawn(closed.stop());
         }
         state.may_start(self.name())?;
 
@@ -219,11 +238,12 @@ impl Server {
             )),
         };
         match started {
-            Ok(client) => {
+            Ok((client, group)) => {
                 let peer = client.peer().clone();
                 state.generation += 1;
                 state.connection = Some(Connection {
                     client,
+                    group,
                     routes: Arc::clone(&routes),
                     started_at,
                     generation: state.generation,
@@ -293,19 +313,19 @@ impl Server {
             .is_some_and(|connection| connection.generation == generation)
             && let Some(connection) = state.connection.take()
         {
-            tokio::spawn(connection.client.cancel());
+            tokio::spawn(connection.stop());
             state.stopped_because = Some(reason.to_owned());
             tracing::info!(server = %self.name(), reason, "the server stopped");
         }
     }
 
     /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown).
-    pub(crate) async fn take_for_shutdown(&self) -> Option<Client> {
+    pub(crate) async fn take_for_shutdown(&self) -> Option<Connection> {
         let mut state = self.state.lock().await;
         let connection = state.connection.take()?;
         state.stopped_because = Some("callgate shut it down".into());
         tracing::info!(server = %self.name(), "the server stopped: callgate shut it down");
-        Some(connection.client)
+        Some(connection)
     }
 }
 
@@ -375,14 +395,20 @@ async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
 
 /// Starts `config`'s server and sets up the MCP lifecycle; the server's
 /// progress notifications go to `routes`. `secret:` references are resolved
-/// here, in this process only (#16).
+/// here, in this process only (#16). A stdio server comes with its process
+/// group, which ends if the start fails or is dropped (#138).
 async fn connect(
     config: &ServerConfig,
     start: Start<'_>,
     routes: Arc<Routes>,
-) -> Result<Client, DispatchError> {
-    let Start { secrets, stderr } = start;
+) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
+    let Start {
+        secrets,
+        stderr,
+        owner,
+    } = start;
     let name = config.name.as_str();
+    let mut group = None;
     let started = match &config.transport {
         Transport::Stdio {
             command,
@@ -397,6 +423,10 @@ async fn connect(
                 .envs(inherited_env())
                 .envs(set_env(inherit.iter().map(String::as_str)))
                 .kill_on_drop(true);
+            // A group of its own (#138): its children end with it, and a
+            // terminal's Ctrl-C reaches callgate only, which ends the group.
+            #[cfg(unix)]
+            process.process_group(0);
             for (key, value) in env {
                 match value.strip_prefix(SECRET_PREFIX) {
                     Some(reference) => {
@@ -418,6 +448,7 @@ async fn connect(
                         format!("could not start `{}`: {error}", command.display()),
                     )
                 })?;
+            group = ProcessGroup::of(transport.id(), owner);
             if let Some(pipe) = pipe {
                 tokio::spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
@@ -465,7 +496,7 @@ async fn connect(
         .peer()
         .set_response_cache_config(ClientCacheConfig::disabled())
         .await;
-    Ok(running)
+    Ok((running, group))
 }
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets
