@@ -143,23 +143,28 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // are in process groups of their own, so the signal does not reach
     // them: every group is ended before it exits 130 (143 on SIGTERM).
     let ended = runtime.block_on(async {
+        // One listener for all three stages: a listener made anew for each
+        // could miss a signal sent between one stage's end and the next's
+        // start, and the command would then neither stop nor exit.
+        let stop = crate::stop_signal();
+        tokio::pin!(stop);
         let tools = tokio::select! {
             opened = open(loaded) => match opened {
                 Ok(tools) => tools,
                 Err(failure) => return Ended::Done(Err(failure)),
             },
-            stop = crate::stop_signal() => return Ended::Stopped(stop),
+            stop = &mut stop => return Ended::Stopped(stop),
         };
         let done = tokio::select! {
             done = subcommand(&tools, name, sub, &what, output) => done,
-            stop = crate::stop_signal() => return Ended::Stopped(stop),
+            stop = &mut stop => return Ended::Stopped(stop),
         };
         // The command's result is out (or `fail` prints it below): a signal
         // while the servers stop ends them, and the command with its status,
         // with no second document.
         tokio::select! {
             () = tools.stop() => Ended::Done(done),
-            stop = crate::stop_signal() => Ended::After(done, stop),
+            stop = &mut stop => Ended::After(done, stop),
         }
     });
     match ended {
