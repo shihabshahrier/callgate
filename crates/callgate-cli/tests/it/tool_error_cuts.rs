@@ -161,7 +161,7 @@ verdict = "allow"
 }
 
 /// `tool` with `arguments`: the whole answer the model gets, as JSON text.
-async fn call(client: &Client, tool: &str, arguments: Value) -> String {
+async fn call(client: &rmcp::Peer<RoleClient>, tool: &str, arguments: Value) -> String {
     let mut request = CallToolRequestParams::new(tool.to_owned());
     request.arguments = arguments.as_object().cloned();
     let answer = tokio::time::timeout(LIMIT, client.call_tool(request))
@@ -173,7 +173,7 @@ async fn call(client: &Client, tool: &str, arguments: Value) -> String {
 
 /// Stops `child` (its stdin closed, so it flushes the journal) and returns
 /// what it logged.
-async fn stop(mut child: Child, client: Client, logs: JoinHandle<String>) -> String {
+async fn stop(mut child: Child, client: impl Sized, logs: JoinHandle<String>) -> String {
     drop(client);
     let _ = tokio::time::timeout(LIMIT, child.wait()).await;
     tokio::time::timeout(LIMIT, logs)
@@ -502,4 +502,477 @@ async fn crd_003_an_http_error_body_is_cut_in_doctor_and_the_logs() {
         problems.push(format!("serve's logs show the credential {found:?}"));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+// --- #147's review, item 5, and the wiring of each fix ---------------------------------
+//
+// A cut that redaction comes before is safe when the secret is whole in
+// the text. A cut made earlier (by the worker, at stderr's 64 KiB read)
+// leaves a partial secret that only a partial drop removes, and these
+// tests see it only when a long loaded secret comes first: redacting it
+// shrinks the text, so the partial lands below the later cut and reaches
+// what is shown. The wiring tests check, through `serve`, each place a fix
+// is connected: they fail when that one connection is removed.
+
+/// A loaded secret of `len` characters.
+fn long_secret(len: usize) -> String {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut secret = String::from("tok-LONG-");
+    while secret.len() < len {
+        secret.push_str(alphabet);
+    }
+    secret.truncate(len);
+    secret
+}
+
+/// A config in `mode` whose server `echo` holds two loaded secrets, a long
+/// one (`long-token`) and [`TOKEN`] (`short-token`), plus `extra` servers
+/// and an allow-all rule.
+struct Project {
+    dir: tempfile::TempDir,
+    long: String,
+    _echo: StdioMock,
+    /// What the running `serve` has logged so far.
+    seen: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Project {
+    fn new(mode: &str, long_len: usize, extra: &str) -> Project {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut scenario = Scenario::builtin("echo-secret");
+        scenario.tools.push(json!({
+            "name": "strict",
+            "description": "Takes integer arguments only.",
+            "inputSchema": {"type": "object", "additionalProperties": {"type": "integer"}}
+        }));
+        let echo = StdioMock::new(&scenario);
+        let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n\
+             [server.echo]\ncommand = {:?}\nargs = [{}]\nenv = {{ L = \"secret:long-token\", S = \"secret:short-token\" }}\n\n{extra}\n\
+             [[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            format!("sqlite:{}", dir.path().join("journal.db").display()),
+            echo.program().display().to_string(),
+            args.join(", "),
+        );
+        std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
+        Project {
+            dir,
+            long: long_secret(long_len),
+            _echo: echo,
+            seen: std::sync::Arc::default(),
+        }
+    }
+
+    /// `serve --stdio --log-level debug` with both secrets, plus `env`, and
+    /// a client (named `client_name`, when given) on its pipes.
+    async fn serve(
+        &self,
+        env: &[(&str, &str)],
+        client_name: Option<&str>,
+    ) -> (
+        Child,
+        rmcp::service::RunningService<RoleClient, rmcp::model::ClientConfig>,
+        JoinHandle<String>,
+    ) {
+        let dir = self.dir.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio", "--log-level", "debug"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_SECRET_LONG_TOKEN", &self.long)
+            .env("CALLGATE_SECRET_SHORT_TOKEN", TOKEN)
+            .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let seen = std::sync::Arc::clone(&self.seen);
+        seen.lock().expect("seen").clear();
+        let logs = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        bytes.extend_from_slice(&chunk[..n]);
+                        *seen.lock().expect("seen") = String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        });
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let mut info = rmcp::model::ClientConfig::default();
+        if let Some(name) = client_name {
+            info.client_info = rmcp::model::Implementation::new(name, "1");
+        }
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle(info, transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client, logs)
+    }
+
+    fn journal(&self) -> String {
+        let mut bytes = Vec::new();
+        for name in ["journal.db", "journal.db-wal"] {
+            if let Ok(more) = std::fs::read(self.dir.path().join(name)) {
+                bytes.extend(more);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// `callgate runs list` and `runs list --json` on this project's journal.
+    fn runs_views(&self) -> String {
+        let mut out = String::new();
+        for args in [&["runs", "list"][..], &["runs", "list", "--json"]] {
+            let run =
+                crate::support::callgate_with_env(self.dir.path(), self.dir.path(), &[], args);
+            out.push_str(&run.stdout);
+            out.push_str(&run.stderr);
+        }
+        out
+    }
+}
+
+/// The suffixes of `secret` of 8 characters or more that `text` holds:
+/// what a front cut leaves.
+fn partial_suffixes(text: &str, secret: &str) -> Vec<String> {
+    (0..=secret.len() - 8)
+        .map(|n| &secret[n..])
+        .filter(|suffix| text.contains(suffix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where part of [`TOKEN`] (its start, or its end after a front cut) shows
+/// in each place, as a list of problems.
+fn leaks(places: &[(String, String)]) -> Vec<String> {
+    places
+        .iter()
+        .filter_map(|(what, text)| {
+            let start = partial_secrets(text, TOKEN).pop();
+            let end = || partial_suffixes(text, TOKEN).into_iter().next();
+            start.or_else(end).map(|found| format!("{what}: {found:?}"))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_a_script_failure_the_worker_cut_loses_no_secret() {
+    // Item 5: the worker cuts a failure message at 4,000 characters, and
+    // the host keeps 900 bytes of it. A 3,500-character loaded secret comes
+    // first, then `n` x's, then TOKEN across the worker's cut: redacting the
+    // long secret brings that point within the host's 900 bytes, so only
+    // the partial drop at the worker's cut keeps TOKEN out.
+    let project = Project::new("code", 3_500, "");
+    let (child, client, logs) = project.serve(&[], None).await;
+    let mut places = Vec::new();
+    for n in (380..=520).step_by(3) {
+        let message = format!("{}{}{TOKEN}", project.long, "x".repeat(n));
+        let code = format!("raise ValueError({message:?})\n");
+        let answer = call(&client, "execute_code", json!({"code": code})).await;
+        places.push((format!("{n} x's: the answer"), answer));
+    }
+    let logs = stop(child, client, logs).await;
+    places.push(("the logs".into(), logs));
+    places.push(("the journal".into(), project.journal()));
+    let found = leaks(&places);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_a_stderr_line_the_read_cut_splits_loses_no_secret() {
+    // Item 5: a server's stderr line is read up to 64 KiB, then redacted,
+    // then cut at 4 KiB for the log. A 62,000-character loaded secret comes
+    // first, then `n` x's, then TOKEN across the 64 KiB read cut: redacting
+    // the long secret brings that point within the 4 KiB logged, so only
+    // the partial drop at the read cut keeps TOKEN out of the log.
+    let long = long_secret(62_000);
+    let mut lines = String::new();
+    for n in 3_490..=3_540 {
+        // $L is the long secret and $S is TOKEN, as callgate gave them.
+        lines.push_str(&format!(
+            "printf '%s%s%s\\n' \"$L\" '{}' \"$S\" >&2\n",
+            "x".repeat(n)
+        ));
+    }
+    let project = Project::new("passthrough", 62_000, "");
+    assert_eq!(project.long, long);
+    // The echo server becomes a shell that writes the lines, then the mock.
+    let config = std::fs::read_to_string(project.dir.path().join("callgate.toml")).expect("config");
+    let script = project.dir.path().join("noisy.sh");
+    let mock = config
+        .lines()
+        .find_map(|l| l.strip_prefix("command = "))
+        .expect("command")
+        .to_owned();
+    let mock_args = config
+        .lines()
+        .find_map(|l| l.strip_prefix("args = "))
+        .expect("args")
+        .to_owned();
+    let mock_args: Vec<String> = serde_json::from_str(&mock_args).expect("args as JSON");
+    let mock: String = serde_json::from_str(&mock).expect("command as JSON");
+    let quoted: Vec<String> = std::iter::once(mock)
+        .chain(mock_args)
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\n{lines}exec {}\n", quoted.join(" ")),
+    )
+    .expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let config = config
+        .lines()
+        .map(|l| {
+            if l.starts_with("command = ") {
+                format!("command = {:?}", script.display().to_string())
+            } else if l.starts_with("args = ") {
+                "args = []".to_owned()
+            } else {
+                l.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(project.dir.path().join("callgate.toml"), config).expect("config");
+
+    let (child, client, logs) = project.serve(&[], None).await;
+    let answer = call(&client, "echo__echo", json!({"note": "start"})).await;
+    // At 100 lines a second the 51 lines take under a second to log.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let logs = stop(child, client, logs).await;
+    assert!(
+        logs.contains("[REDACTED:long-token]"),
+        "the long lines were not logged: {}",
+        &logs[..logs.len().min(2000)]
+    );
+    let found = leaks(&[("the logs".into(), logs), ("the answer".into(), answer)]);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_an_unknown_server_name_is_quoted_whole_or_not_at_all() {
+    // Wiring (passthrough.rs): a server name the model gave is quoted only
+    // when whole and at most 256 bytes. Here it ends in TOKEN, at lengths
+    // where the reason's 1,024-byte cut would split it.
+    let project = Project::new("passthrough", 32, "");
+    let (child, client, logs) = project.serve(&[], None).await;
+    let mut places = Vec::new();
+    for n in (900..=1010).step_by(2) {
+        let tool = format!("{}{TOKEN}__ping", "x".repeat(n));
+        places.push((format!("{n} x's"), call(&client, &tool, json!({})).await));
+    }
+    let logs = stop(child, client, logs).await;
+    places.push(("the logs".into(), logs));
+    let found = leaks(&places);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_a_schema_refusals_pointer_is_quoted_whole_or_not_at_all() {
+    // Wiring (calls.rs): the JSON pointer of a schema refusal names the
+    // model's argument key. Here the key ends in TOKEN and its value breaks
+    // the schema, at lengths where the 1,024-byte cut would split it.
+    let project = Project::new("passthrough", 32, "");
+    let (child, client, logs) = project.serve(&[], None).await;
+    let mut places = Vec::new();
+    for n in (900..=1010).step_by(2) {
+        let key = format!("{}{TOKEN}", "x".repeat(n));
+        let answer = call(&client, "echo__strict", json!({key: "not an integer"})).await;
+        assert!(
+            answer.contains("invalid_arguments"),
+            "not a schema refusal: {answer}"
+        );
+        places.push((format!("{n} x's"), answer));
+    }
+    let logs = stop(child, client, logs).await;
+    places.push(("the logs".into(), logs));
+    places.push(("the journal".into(), project.journal()));
+    let found = leaks(&places);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_serve_redacts_what_a_worker_writes_on_stderr() {
+    // Wiring (serve's `Scripts::redacting`): a worker that writes on its
+    // stderr and never gets ready. The host keeps the last 4 KiB of its
+    // stderr, a front cut, which here falls inside TOKEN: the serve log's
+    // own redaction matches whole secrets only, so only the sandbox's
+    // redactor, which drops the end of a secret at that cut, keeps the rest
+    // of TOKEN out of the log and the answer.
+    let project = Project::new("code", 32, "");
+    let worker = project.dir.path().join("callgate-worker");
+    std::fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\nprintf 'worker log: %s%s\\n' '{TOKEN}' '{}' >&2\nexit 3\n",
+            "y".repeat(4_080)
+        ),
+    )
+    .expect("worker");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let worker = worker.display().to_string();
+    let (child, client, logs) = project.serve(&[("CALLGATE_WORKER", &worker)], None).await;
+    let answer = call(&client, "execute_code", json!({"code": "print(1)\n"})).await;
+    // The pool retries a failed start at most once per backoff; wait until
+    // the worker's stderr has been logged, asking again each second.
+    let mut answer_again = String::new();
+    for _ in 0..20 {
+        if project.seen.lock().expect("seen").contains("yyyyyyyy") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        answer_again = call(&client, "execute_code", json!({"code": "print(2)\n"})).await;
+    }
+    let logs = stop(child, client, logs).await;
+    assert!(
+        logs.contains("yyyyyyyy"),
+        "the worker's stderr was not logged at all: {}",
+        &logs[..logs.len().min(3000)]
+    );
+    let found = leaks(&[
+        ("the logs".into(), logs),
+        ("the answer".into(), answer),
+        ("the second answer".into(), answer_again),
+        ("the journal".into(), project.journal()),
+    ]);
+    assert!(
+        found.is_empty(),
+        "the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_a_cut_then_trimmed_client_name_loses_no_secret() {
+    // Wiring (calls.rs, the front end's "was cut" flag): the client name is
+    // kept to 4,096 characters as it arrives, then trimmed. Here it is a
+    // space, a 4,020-character loaded secret, a space, `n` d's, a space and
+    // TOKEN across the 4,096 cut (the architect's repro). Redaction shrinks
+    // the long secret, so only the partial drop at the cut, which the flag
+    // decides, keeps TOKEN out of the journal and `runs list`.
+    let project = Project::new("passthrough", 4_020, "");
+    for n in 42..=72 {
+        let name = format!(" {} {} {TOKEN}", project.long, "d".repeat(n));
+        let (child, client, logs) = project.serve(&[], Some(&name)).await;
+        let _ = call(&client, "echo__echo", json!({"note": n.to_string()})).await;
+        let _ = stop(child, client, logs).await;
+    }
+    let journal = project.journal();
+    assert!(
+        journal.contains("[REDACTED:long-token]"),
+        "no client name was recorded with the long secret redacted"
+    );
+    let found = leaks(&[
+        ("the journal".into(), journal),
+        ("runs list".into(), project.runs_views()),
+    ]);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_003_a_conversation_id_is_redacted_before_it_is_recorded() {
+    // Wiring (calls.rs): a conversation id holding TOKEN, whole and across
+    // its 256-character cut, is recorded redacted, and a long one is kept to
+    // 256 characters.
+    let project = Project::new("code", 32, "");
+    let (child, client, logs) = project.serve(&[], None).await;
+    let mut ids = vec![format!("conv-{TOKEN}")];
+    ids.extend((230..=255).map(|n| format!("{}{TOKEN}", "c".repeat(n))));
+    for id in &ids {
+        let answer = call(
+            &client,
+            "execute_code",
+            json!({"code": "print(1)\n", "conversation_id": id}),
+        )
+        .await;
+        assert!(!answer.contains("\"isError\":true"), "{answer}");
+    }
+    let long_id = "l".repeat(1_000);
+    let answer = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(2)\n", "conversation_id": long_id}),
+    )
+    .await;
+    assert!(!answer.contains("\"isError\":true"), "{answer}");
+    let logs = stop(child, client, logs).await;
+    let listed = crate::support::callgate_with_env(
+        project.dir.path(),
+        project.dir.path(),
+        &[],
+        &["runs", "list", "--json", "--limit", "100"],
+    );
+    let runs: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let kept: Vec<usize> = runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|r| r["conversation_id"].as_str())
+        .filter(|id| id.starts_with('l'))
+        .map(|id| id.chars().count())
+        .collect();
+    assert_eq!(kept.len(), 1, "the long conversation id's run: {runs}");
+    assert!(
+        kept[0] <= 257,
+        "a {}-character conversation id was recorded",
+        kept[0]
+    );
+    let found = leaks(&[
+        ("the journal".into(), project.journal()),
+        ("runs list".into(), project.runs_views()),
+        ("the logs".into(), logs),
+    ]);
+    assert!(
+        found.is_empty(),
+        "part of the secret got through:\n{}",
+        found.join("\n")
+    );
 }
