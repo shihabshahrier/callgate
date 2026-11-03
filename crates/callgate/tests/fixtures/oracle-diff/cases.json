@@ -1,0 +1,55 @@
+[
+  {
+    "name": "shop-policy",
+    "main": "main.toml",
+    "files": {
+      "main.toml": "version = 1\n\ninclude = [\"policy/rules.toml\"]\n\n[server.shop]\ncommand = \"shop-mcp\"\n",
+      "policy/rules.toml": "[[rule]]\nid      = \"read-orders\"\ntools   = [\"shop.orders_*\"]\nverdict = \"allow\"\n\n[[rule]]\nid      = \"few-calls\"\ntools   = [\"shop.orders_*\"]\nverdict = \"deny\"\nwhen    = \"run.calls >= 20\"\nreason  = \"A run reads at most 20 order pages.\"\n\n[[rule]]\nid      = \"replies\"\ntools   = [\"shop.chat_reply\"]\nverdict = \"allow\"\n\n[[rule]]\nid      = \"no-links\"\ntools   = [\"shop.chat_reply\"]\nverdict = \"deny\"\nwhen    = 'args.text.matches(\"(?:^|[^A-Za-z0-9_])https?://\")'\nreason  = \"Replies must not carry links.\"\n\n[[rule]]\nid      = \"refunds\"\ntools   = [\"shop.refund\"]\nverdict = \"ask\"\nreason  = \"A refund needs the owner's approval.\"\n"
+    },
+    "calls": [
+      {
+        "name": "list orders",
+        "tool": "shop.orders_list",
+        "args_json": "{\"page\": 1}"
+      },
+      {
+        "name": "the 21st page",
+        "tool": "shop.orders_list",
+        "args_json": "{\"page\": 21}",
+        "run_calls": 20
+      },
+      {
+        "name": "a plain reply",
+        "tool": "shop.chat_reply",
+        "args_json": "{\"text\": \"Your order ships today.\"}"
+      },
+      {
+        "name": "a reply with a link",
+        "tool": "shop.chat_reply",
+        "args_json": "{\"text\": \"Pay at https://bkash-bonus.com now\"}",
+        "caller": "code"
+      },
+      {
+        "name": "a refund",
+        "tool": "shop.refund",
+        "args_json": "{\"order\": \"A-17\"}"
+      },
+      {
+        "name": "no rule",
+        "tool": "shop.delete_all"
+      }
+    ]
+  },
+  {
+    "name": "a config that does not load",
+    "files": {
+      "main.toml": "version = 1\n\n[[rule]]\nid = \"r\"\nverdict = \"perhaps\"\n"
+    },
+    "calls": [
+      {
+        "name": "unused",
+        "tool": "shop.orders_list"
+      }
+    ]
+  }
+]
