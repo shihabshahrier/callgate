@@ -82,6 +82,15 @@ pub struct Request {
     /// When the request arrived, on tokio's clock, measured from the
     /// recorder's creation.
     pub received_at: Duration,
+    /// When the request arrived, on tokio's clock, comparable across
+    /// recorders (and so across servers): for tests that ask whether two
+    /// servers' calls overlapped (#151). Not in the record file.
+    #[serde(skip)]
+    pub arrived: Option<Instant>,
+    /// When its outcome was first set, on the same clock: `None` until the
+    /// server answered. Not in the record file.
+    #[serde(skip)]
+    pub answered: Option<Instant>,
     /// How the server answered; `None` for notifications and for requests not
     /// answered (yet, or over an SSE stream the recorder does not read).
     pub outcome: Option<Outcome>,
@@ -106,6 +115,8 @@ impl Request {
             headers: BTreeMap::new(),
             channel: Channel::Pipe,
             received_at: Duration::ZERO,
+            arrived: None,
+            answered: None,
             outcome: None,
             response_index: None,
         }
@@ -210,6 +221,11 @@ impl Recorder {
     /// `received_at` are overwritten.
     pub fn record(&self, mut request: Request) -> usize {
         request.received_at = self.inner.started.elapsed();
+        let now = Instant::now();
+        request.arrived = Some(now);
+        if request.outcome.is_some() {
+            request.answered = Some(now);
+        }
         let index = {
             let mut log = self.lock();
             request.index = log.requests.len();
@@ -250,7 +266,11 @@ impl Recorder {
         let changed = {
             let mut log = self.lock();
             log.requests.get_mut(index).map(|request| {
+                let answered = request.outcome.is_some();
                 change(request);
+                if !answered && request.outcome.is_some() {
+                    request.answered = Some(Instant::now());
+                }
                 request.clone()
             })
         };
@@ -591,6 +611,43 @@ mod tests {
         assert!(
             text.contains(r#"tools/call a {"x":1} [2026-07-28] -> ok"#),
             "{text}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn arrival_and_answer_times_compare_across_recorders() {
+        // #151: two servers' recorders share one clock, so a test can ask
+        // whether their calls overlapped.
+        let (first, second) = (Recorder::new(), Recorder::new());
+        let a = first.record(Request::new("tools/call"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let b = second.record(Request::new("tools/call"));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        first.update(a, |r| r.outcome = Some(Outcome::Result));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        second.update(b, |r| r.outcome = Some(Outcome::Result));
+        // A later change does not move the answer time.
+        first.update(a, |r| r.protocol = Some("2026-07-28".into()));
+
+        let a = &first.requests()[0];
+        let b = &second.requests()[0];
+        let (a_in, a_out) = (a.arrived.expect("arrived"), a.answered.expect("answered"));
+        let (b_in, b_out) = (b.arrived.expect("arrived"), b.answered.expect("answered"));
+        assert_eq!(b_in - a_in, Duration::from_secs(1));
+        assert_eq!(a_out - a_in, Duration::from_secs(2));
+        assert_eq!(b_out - b_in, Duration::from_secs(2));
+        assert!(b_in < a_out, "the calls overlap");
+        // A request recorded with its outcome was answered as it arrived.
+        let mut done = Request::new("ping");
+        done.outcome = Some(Outcome::Result);
+        let index = first.record(done);
+        let done = &first.requests()[index];
+        assert_eq!(done.arrived, done.answered);
+        // Neither time is in the record file.
+        let line = serde_json::to_string(done).expect("json");
+        assert!(
+            !line.contains("arrived") && !line.contains("answered"),
+            "{line}"
         );
     }
 
