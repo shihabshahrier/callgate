@@ -1,0 +1,9 @@
+{
+  "status": 400,
+  "headers": {"content-type": "application/json", "request-id": "req_011CU7y3Nf6Tq0Ze4Mr1Bu5H"},
+  "body": {
+    "type": "error",
+    "error": {"type": "invalid_request_error", "message": "messages: at least one message is required"},
+    "request_id": "req_011CU7y3Nf6Tq0Ze4Mr1Bu5H"
+  }
+}
