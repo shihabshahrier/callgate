@@ -16,6 +16,7 @@ mod model_errors;
 mod output;
 mod passthrough;
 mod progress;
+mod protocol_version;
 mod redteam;
 mod schema;
 mod secrets;
