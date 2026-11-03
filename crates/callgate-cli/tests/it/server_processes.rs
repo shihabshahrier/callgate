@@ -272,3 +272,123 @@ fn con_003_ctrl_c_to_doctor_ends_a_server_that_ignores_it() {
         "the server's child is still running: {left_sleep:?}"
     );
 }
+
+/// Sends `signal` (`-TERM`, `-INT`) to the process `pid`.
+fn signal(pid: u32, signal: &str) {
+    let _ = std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_sigterm_to_serve_stdio_ends_its_servers() {
+    // SIGTERM stops `serve --stdio` as its client leaving does, while the
+    // client still holds stdin open: serve exits 0, and nothing of the
+    // server is left.
+    let project = tempfile::tempdir().expect("project");
+    let mark = marker(5);
+    let (_mock, path) = answering_wrapper(project.path(), &mark);
+    config(
+        project.path(),
+        "passthrough",
+        &format!("[server.svc]\ncommand = {:?}\n", path.display().to_string()),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    let answer = client
+        .call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
+        .await
+        .expect("svc__ping");
+    assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    signal(child.id().expect("pid"), "-TERM");
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    drop(client);
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not stop cleanly on SIGTERM: {status:?}"
+    );
+    assert!(left.is_empty(), "left after serve's SIGTERM: {left:?}");
+}
+
+#[test]
+fn con_003_sigterm_to_doctor_json_is_an_interrupted_error() {
+    // SIGTERM to `doctor --json` while a wrapper's server hangs in its
+    // start: exit 143, the DX-001 error document with `interrupted`, and
+    // nothing of the server left.
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let mark = marker(6);
+    let mute = project.path().join("mute.sh");
+    // Reads its input and never answers, with its stdout still open.
+    wrapper(&mute, &mark, "sh -c 'while read -r line; do :; done'");
+    config(
+        project.path(),
+        "code",
+        &format!("[server.svc]\ncommand = {:?}\n", mute.display().to_string()),
+    );
+    let doctor = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["doctor", "--json", "--timeout", "30s"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("doctor");
+    // The server has started once its `sleep` is there.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let found = std::process::Command::new("pgrep")
+            .args(["-f", &format!("sleep {mark}")])
+            .status()
+            .expect("pgrep");
+        if found.success() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    signal(doctor.id(), "-TERM");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(doctor.wait_with_output());
+    });
+    let output = rx.recv_timeout(Duration::from_secs(15));
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    let output = output.expect("doctor exits on SIGTERM").expect("wait");
+    let document: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(output.status.code(), Some(143), "{document}");
+    assert_eq!(document["error"]["code"], "interrupted", "{document}");
+    assert!(document["error"]["message"].is_string(), "{document}");
+    assert!(document.get("checks").is_none(), "{document}");
+    assert!(left.is_empty(), "left after doctor's SIGTERM: {left:?}");
+}
