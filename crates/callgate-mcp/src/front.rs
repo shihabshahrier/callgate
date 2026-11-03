@@ -691,7 +691,7 @@ mod tests {
             Some("ab[31m")
         );
         assert_eq!(CallContext::new().with_client(" \t ").client(), None);
-        let long = "x".repeat(1000);
+        let long = "x".repeat(10_000);
         let kept = CallContext::new().with_client(&long);
         assert_eq!(kept.client().map(str::len), Some(MAX_CLIENT_NAME_CHARS));
     }
