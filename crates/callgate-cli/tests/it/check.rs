@@ -2321,3 +2321,111 @@ fn toml_basic(text: &str) -> String {
     out.push('"');
     out
 }
+
+#[test]
+fn dx_001_check_refuses_an_unknown_preset() {
+    // #149, item 2: a preset name callgate does not know is an error at its
+    // position, naming the presets there are.
+    let result = check_text(&config_with(
+        "[policy]\npresets = [\"read-only\", \"no-such-preset\"]\n",
+    ));
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result.stderr.contains("no-such-preset"),
+        "the error does not name the preset:\n{}",
+        result.stderr
+    );
+    for known in ["read-only", "ask-on-write", "no-trifecta", "strict"] {
+        assert!(
+            result.stderr.contains(known),
+            "the error does not list the preset {known}:\n{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn dx_001_check_warns_that_named_presets_have_no_effect_yet() {
+    // #149, item 2: presets take effect with GAT-006 in Phase 2. A config
+    // that names one is valid, and `check` says, on stderr and in `--json`,
+    // that it has no effect yet, rather than only "ok, 0 rules".
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        config_with("[policy]\npresets = [\"read-only\"]\n"),
+    );
+    let text = callgate(dir.path(), &["check", "callgate.toml"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(text.stdout.contains("callgate.toml"), "{}", text.stdout);
+    let warning = text
+        .stderr
+        .lines()
+        .find(|line| line.contains("warning") && line.contains("read-only"))
+        .unwrap_or_else(|| panic!("no warning names the preset:\n{}", text.stderr));
+    assert!(
+        warning.contains("Phase 2") || text.stderr.contains("Phase 2"),
+        "the warning does not say when presets take effect:\n{}",
+        text.stderr
+    );
+
+    let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let document: serde_json::Value =
+        serde_json::from_str(&json.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], serde_json::json!(true), "{document}");
+    let warnings = document["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| {
+            let message = w["message"].as_str().unwrap_or_default();
+            message.contains("read-only") && message.contains("Phase 2")
+        }),
+        "--json has no warning about the preset: {document}"
+    );
+}
+
+#[test]
+fn dx_001_check_refuses_unless_and_points_to_when() {
+    // #149, item 1: rules take `when` only; `unless` is not a key, and the
+    // error says to write the negation in `when` (gate.md).
+    let result = check_text(&config_with(
+        "[[rule]]\nid      = \"reads\"\ntools   = [\"github.*\"]\nverdict = \"allow\"\nunless  = \"args.n > 3\"\n",
+    ));
+    assert_invalid(&result, "callgate.toml", Some(10));
+    assert!(result.stderr.contains("unless"), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("when") && result.stderr.contains("gate.md"),
+        "the error does not point to `when` and gate.md:\n{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_refuses_user_variables_until_team_mode() {
+    // #149, item 1: `user.*` is team mode (Phase 4), refused until then.
+    let result = check_text(&config_with(
+        "[[rule]]\nid      = \"team\"\ntools   = [\"github.*\"]\nverdict = \"allow\"\nwhen    = 'user.id == \"u1\"'\n",
+    ));
+    assert_invalid(&result, "callgate.toml", Some(10));
+    assert!(
+        result.stderr.contains("Phase 4") && result.stderr.contains("gate.md"),
+        "the error does not say `user` arrives with team mode in Phase 4 (gate.md):\n{}",
+        result.stderr
+    );
+}
+
+#[test]
+fn dx_001_check_refuses_a_unicode_ambiguous_regex_escape() {
+    // #149, item 3: BikroyBuddy's deny pattern `bkash-bonus\.com\b` lets
+    // `bkash-bonus.comএ` through, since `\b` is Unicode-aware. `check`
+    // refuses it at its position and names the escape.
+    let result = check_text(&config_with(
+        "[[rule]]\nid      = \"links\"\ntools   = [\"github.*\"]\nverdict = \"deny\"\nwhen    = 'args.url.matches(\"bkash-bonus\\\\.com\\\\b\")'\n",
+    ));
+    assert_invalid(&result, "callgate.toml", Some(10));
+    assert!(
+        result.stderr.contains(r"\b"),
+        "the error does not name the escape:\n{}",
+        result.stderr
+    );
+}
