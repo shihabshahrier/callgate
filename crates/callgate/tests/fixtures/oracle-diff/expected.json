@@ -1,0 +1,73 @@
+[
+  {
+    "calls": [
+      {
+        "code": "",
+        "name": "list orders",
+        "reason": "",
+        "rule": "",
+        "rules": [
+          "read-orders"
+        ],
+        "verdict": "allow"
+      },
+      {
+        "code": "denied_by_rule",
+        "name": "the 21st page",
+        "reason": "A run reads at most 20 order pages.",
+        "rule": "few-calls",
+        "rules": [
+          "few-calls",
+          "read-orders"
+        ],
+        "verdict": "deny"
+      },
+      {
+        "code": "",
+        "name": "a plain reply",
+        "reason": "",
+        "rule": "",
+        "rules": [
+          "replies"
+        ],
+        "verdict": "allow"
+      },
+      {
+        "code": "denied_by_rule",
+        "name": "a reply with a link",
+        "reason": "Replies must not carry links.",
+        "rule": "no-links",
+        "rules": [
+          "no-links",
+          "replies"
+        ],
+        "verdict": "deny"
+      },
+      {
+        "code": "approval_unavailable",
+        "name": "a refund",
+        "reason": "A refund needs the owner's approval.",
+        "rule": "refunds",
+        "rules": [
+          "refunds"
+        ],
+        "verdict": "ask"
+      },
+      {
+        "code": "no_matching_rule",
+        "name": "no rule",
+        "reason": "",
+        "rule": "",
+        "rules": [],
+        "verdict": "deny"
+      }
+    ],
+    "load": "ok",
+    "name": "shop-policy"
+  },
+  {
+    "calls": [],
+    "load": "error: unknown verdict `perhaps` in [[rule]] `r`",
+    "name": "a config that does not load"
+  }
+]

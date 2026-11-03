@@ -63,6 +63,7 @@ mod init;
 mod logs;
 mod output;
 mod runs;
+mod tools;
 // Called on macOS only; the rest of unix builds and tests it.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -252,6 +253,7 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(tools::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -328,6 +330,7 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("tools", args)) => tools::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),

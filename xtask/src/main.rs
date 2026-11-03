@@ -9,6 +9,7 @@ mod bench;
 mod changelog;
 mod ci;
 mod conformance;
+mod oracle;
 mod package;
 mod reconcile;
 mod worker;
@@ -41,6 +42,9 @@ commands:
   mcp-conformance                        run the official MCP conformance suite against
                                          callgate serve (passthrough, in front of the
                                          everything server) on both protocol revisions
+  oracle-diff <cases.json> <out.json>    decide BikroyBuddy's oracle cases with callgate's own
+                                         config loader and gate, and write the results
+                                         (docs/reference/oracle-diff.md)
   reconcile --journal <db> --calls <jsonl> [--server <name>]
                                          pair a gate run's downstream calls (BikroyBuddy's
                                          export-calls) with callgate's allow decisions (I1)
@@ -70,6 +74,7 @@ fn main() -> ExitCode {
         }
         ["disk"] => disk(&workspace_root()),
         ["mcp-conformance"] => conformance::run(&workspace_root()),
+        ["oracle-diff", cases, out] => oracle::run(&workspace_root(), cases, out),
         ["package", "--check"] => package::check(&workspace_root()),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
