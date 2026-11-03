@@ -729,43 +729,94 @@ fn sets_case_insensitive(pattern: &str) -> bool {
 /// as wrong for a Unicode-minded one. The error names the explicit forms, so
 /// a pattern means the same to everyone who reads it.
 fn unicode_escapes(pattern: &str) -> Result<(), String> {
-    use regex_syntax::ast::{self, AssertionKind, Ast, ClassPerl, ClassSetItem, Span, Visitor};
+    use regex_syntax::ast::{
+        self, AssertionKind, Ast, ClassPerl, ClassSetItem, Flag, GroupKind, Span, Visitor,
+    };
 
-    /// Stops at the first escape with a Unicode meaning: its span, what it
-    /// matches, and what to write instead.
-    struct Find;
+    /// Stops at the first escape with a Unicode meaning, keeping track of
+    /// the `u` flag: on by default, set by `(?u)`/`(?-u)` for the rest of
+    /// the group, and by `(?u:…)`/`(?-u:…)` inside it.
+    struct Find {
+        /// The `u` flag at each open group; the last is the current one.
+        unicode: Vec<bool>,
+    }
 
-    type Found = (Span, &'static str, &'static str);
+    /// What it found: the escape's span, what it matches, and what to
+    /// write instead.
+    type Found = (Span, String, &'static str);
 
-    fn perl(class: &ClassPerl) -> Found {
+    /// Who the escape's characters are: Unicode's, or ASCII's when the
+    /// `u` flag is off (still refused, so a pattern reads the same either
+    /// way; #150 review).
+    fn whose(unicode: bool) -> &'static str {
+        if unicode { "Unicode" } else { "ASCII" }
+    }
+
+    fn perl(class: &ClassPerl, unicode: bool) -> Found {
         use regex_syntax::ast::ClassPerlKind::{Digit, Space, Word};
+        let who = whose(unicode);
         let (what, instead) = match (&class.kind, class.negated) {
             (Digit, false) => (
-                "any Unicode decimal digit (`১` too)",
+                if unicode {
+                    "any Unicode decimal digit (`১` too)".to_owned()
+                } else {
+                    "any ASCII digit, since the `u` flag is off here".to_owned()
+                },
                 r"`[0-9]` for ASCII digits, or `\p{Nd}` for every script's",
             ),
             (Digit, true) => (
-                "anything but a Unicode decimal digit",
+                format!("anything but {} decimal digit", article(who)),
                 r"`[^0-9]`, or `\P{Nd}`",
             ),
             (Word, false) => (
-                "any Unicode word character (`এ` and `é` too)",
+                if unicode {
+                    "any Unicode word character (`এ` and `é` too)".to_owned()
+                } else {
+                    "any ASCII word character, since the `u` flag is off here".to_owned()
+                },
                 r"`[A-Za-z0-9_]` for ASCII, or a class such as `[\p{L}\p{Nd}_]`",
             ),
             (Word, true) => (
-                "anything but a Unicode word character",
+                format!("anything but {} word character", article(who)),
                 r"`[^A-Za-z0-9_]`, or a class such as `[^\p{L}\p{Nd}_]`",
             ),
             (Space, false) => (
-                "any Unicode white space (U+00A0 and U+3000 too)",
+                if unicode {
+                    "any Unicode white space (U+00A0 and U+3000 too)".to_owned()
+                } else {
+                    "any ASCII white space, since the `u` flag is off here".to_owned()
+                },
                 r"`[ \t\n\v\f\r]` for ASCII, or `\p{White_Space}`",
             ),
             (Space, true) => (
-                "anything but Unicode white space",
+                format!("anything but {who} white space"),
                 r"`[^ \t\n\v\f\r]`, or `\P{White_Space}`",
             ),
         };
         (class.span, what, instead)
+    }
+
+    /// `a Unicode` or `an ASCII`.
+    fn article(who: &str) -> String {
+        if who.starts_with('A') {
+            format!("an {who}")
+        } else {
+            format!("a {who}")
+        }
+    }
+
+    impl Find {
+        fn unicode(&self) -> bool {
+            self.unicode.last().copied().unwrap_or(true)
+        }
+
+        fn set(&mut self, flags: &ast::Flags) {
+            if let (Some(on), Some(current)) =
+                (flags.flag_state(Flag::Unicode), self.unicode.last_mut())
+            {
+                *current = on;
+            }
+        }
     }
 
     impl Visitor for Find {
@@ -777,8 +828,20 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
         }
 
         fn visit_pre(&mut self, ast: &Ast) -> Result<(), Found> {
+            let unicode = self.unicode();
             match ast {
-                Ast::ClassPerl(class) => Err(perl(class)),
+                Ast::Group(group) => {
+                    self.unicode.push(unicode);
+                    if let GroupKind::NonCapturing(flags) = &group.kind {
+                        self.set(flags);
+                    }
+                    Ok(())
+                }
+                Ast::Flags(set) => {
+                    self.set(&set.flags);
+                    Ok(())
+                }
+                Ast::ClassPerl(class) => Err(perl(class, unicode)),
                 Ast::Assertion(assertion) => match assertion.kind {
                     AssertionKind::StartLine
                     | AssertionKind::EndLine
@@ -786,7 +849,10 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
                     | AssertionKind::EndText => Ok(()),
                     AssertionKind::NotWordBoundary => Err((
                         assertion.span,
-                        "where two Unicode word characters, or two others, meet",
+                        format!(
+                            "where two {} word characters, or two others, meet",
+                            whose(unicode)
+                        ),
                         "the neighbouring character instead, such as `[A-Za-z0-9_]`",
                     )),
                     AssertionKind::WordBoundary
@@ -797,8 +863,15 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
                     | AssertionKind::WordBoundaryStartHalf
                     | AssertionKind::WordBoundaryEndHalf => Err((
                         assertion.span,
-                        "a boundary between a Unicode word character and another character \
-                         (there is none between `com` and `এ`)",
+                        if unicode {
+                            "a boundary between a Unicode word character and another character \
+                             (there is none between `com` and `এ`)"
+                                .to_owned()
+                        } else {
+                            "a boundary between an ASCII word character and another character, \
+                             since the `u` flag is off here"
+                                .to_owned()
+                        },
                         "the neighbour instead: `(?:^|[^A-Za-z0-9_])` before a word, \
                          `(?:[^A-Za-z0-9_]|$)` after one",
                     )),
@@ -807,9 +880,16 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
             }
         }
 
+        fn visit_post(&mut self, ast: &Ast) -> Result<(), Found> {
+            if let Ast::Group(_) = ast {
+                self.unicode.pop();
+            }
+            Ok(())
+        }
+
         fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<(), Found> {
             match item {
-                ClassSetItem::Perl(class) => Err(perl(class)),
+                ClassSetItem::Perl(class) => Err(perl(class, self.unicode())),
                 _ => Ok(()),
             }
         }
@@ -825,7 +905,13 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
             "the `matches()` pattern `{pattern}` is not a valid regular expression"
         ));
     };
-    ast::visit(&tree, Find).map_err(|(span, what, instead)| {
+    ast::visit(
+        &tree,
+        Find {
+            unicode: vec![true],
+        },
+    )
+    .map_err(|(span, what, instead)| {
         let escape = pattern
             .get(span.start.offset..span.end.offset)
             .unwrap_or_default();
@@ -1152,6 +1238,28 @@ mod tests {
             Policy::new(vec![Rule::new("r", Verdict::Deny).when(comment)]).is_ok(),
             "{comment}"
         );
+    }
+
+    /// #150 review: with the `u` flag off, the escape is still refused, and
+    /// the error says it matches ASCII's characters there. The flag lasts
+    /// to the end of its group, alternatives included.
+    #[test]
+    fn gat_002_an_escape_with_the_u_flag_off_is_described_as_ascii() {
+        for (pattern, who) in [
+            (r"(?-u)x\w", "ASCII word character"),
+            (r"(?-u:\d)", "ASCII digit"),
+            (r"(?-u)a|\b", "ASCII word character"),
+            (r"(?-u:a)\w", "Unicode word character"),
+            (r"(?-u)(?u:\s)", "Unicode white space"),
+            (r"(?-u)[a\s]", "ASCII white space"),
+            (r"\B", "two Unicode word characters"),
+            (r"(?-u)\B", "two ASCII word characters"),
+        ] {
+            let condition = format!(r#"args.url.matches("{}")"#, pattern.replace('\\', r"\\"));
+            let error = Policy::new(vec![Rule::new("r", Verdict::Deny).when(&condition)])
+                .expect_err(&condition);
+            assert!(error.message.contains(who), "{pattern}: {error}");
+        }
     }
 
     /// #149: of two bad patterns, the error is about the one written first.

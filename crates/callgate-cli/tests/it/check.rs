@@ -2436,3 +2436,47 @@ fn dx_001_check_refuses_a_unicode_ambiguous_regex_escape() {
         result.stderr
     );
 }
+
+#[test]
+fn gat_002_check_warns_about_a_case_insensitive_pattern() {
+    // #150: `(?i)` folds case by Unicode's rules, so `check` warns about a
+    // `matches()` pattern that sets the `i` flag, on stderr and in `--json`,
+    // naming the rule and the pattern, and the config stays valid.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        config_with(
+            "[[rule]]\nid      = \"shop-only\"\ntools   = [\"github.*\"]\nverdict = \"deny\"\nwhen    = '!args.host.matches(\"(?i)^shop\\\\.test$\")'\n",
+        ),
+    );
+    let text = callgate(dir.path(), &["check", "callgate.toml"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    let warning = text
+        .stderr
+        .lines()
+        .find(|line| line.contains("warning") && line.contains("`shop-only`"))
+        .unwrap_or_else(|| panic!("no warning names the rule:\n{}", text.stderr));
+    assert!(
+        crate::support::names_position(warning, "callgate.toml", 10),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("`i` flag") && warning.contains("(?i)^shop"),
+        "{warning}"
+    );
+
+    let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let document: serde_json::Value =
+        serde_json::from_str(&json.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], serde_json::json!(true), "{document}");
+    let warnings = document["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| {
+            let message = w["message"].as_str().unwrap_or_default();
+            message.contains("`shop-only`") && message.contains("`i` flag") && w["line"] == 10
+        }),
+        "--json has no warning about the pattern: {document}"
+    );
+}
