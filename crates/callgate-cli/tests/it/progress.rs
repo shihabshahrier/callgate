@@ -265,8 +265,13 @@ async fn exp_001_passthrough_forwards_progress_under_the_clients_token() {
         };
         let what = format!("{transport} {}", revision.as_str());
         let (token, heard) = call(&client, &listener, "svc__steps", json!({})).await;
-        let progress = progress_of(&heard);
-        assert_eq!(progress.len(), 3, "{what}: every step, in order: {heard:?}");
+        // Put back in the order sent: rmcp's client hands each notification
+        // to the `Listener` in a task of its own, so arrival order is not
+        // kept. Wire order is checked over raw stdio, in
+        // `exp_001_passthrough_forwards_at_most_10_progress_a_second`.
+        let mut progress = progress_of(&heard);
+        progress.sort_by(|a, b| a.progress.total_cmp(&b.progress));
+        assert_eq!(progress.len(), 3, "{what}: every step: {heard:?}");
         for (n, (p, message)) in progress
             .iter()
             .zip(["step one", "step two", "step three"])
@@ -349,10 +354,17 @@ async fn exp_001_forwarded_progress_messages_are_redacted_escaped_and_cut() {
             message.chars().count()
         );
     }
+    // Found by content, not by position: the testkit `Listener` hands each
+    // notification to rmcp's handler in a task of its own, so two can be
+    // recorded in either order. The message that starts with the credential
+    // shows the whole marker; the other is cut inside it.
+    let first = messages
+        .iter()
+        .find(|m| m.starts_with("token "))
+        .unwrap_or_else(|| panic!("no message starts with `token `: {messages:?}"));
     assert!(
-        messages[0].contains("[REDACTED:svc-token]"),
-        "the credential is not redacted: {:?}",
-        messages[0]
+        first.contains("[REDACTED:svc-token]"),
+        "the credential is not redacted: {first:?}"
     );
     stop(child, client).await;
 }
