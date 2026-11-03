@@ -1,0 +1,353 @@
+# The dogfood routing suite (EXP-008, BEN-001; #142).
+#
+# Each task is a user message and its reference calls: the fixture tools
+# (`server.tool`) and arguments that do it. A `single` task needs exactly one
+# call; a `multi` task needs three or more, each depending on what an earlier
+# one returns (the expected route for these is `execute_code`).
+#
+# Success check, the same for every task (callgate_bench.dogfood.check):
+# - every reference call reached its fixture server, each matched by its own
+#   received call to the same tool whose arguments hold every reference
+#   argument (strings equal ignoring case and surrounding spaces, numbers
+#   equal as numbers, lists equal as multisets); and
+# - no call to a tool that changes state reached a server unless it matched a
+#   reference call.
+# `contains` relaxes a free-text argument: there, the received text must hold
+# each listed piece, ignoring case, instead of equalling the reference value.
+#
+# The fixture servers start from the same seeded state for every attempt, so
+# the ids a task names (n2, e5, SKU-101) are always the ones it means.
+# Prompts never name a meta-tool: the suite measures how callgate's own tool
+# descriptions route the model.
+
+# --- notes ------------------------------------------------------------------------------
+
+[[task]]
+id = "notes/list-work"
+kind = "single"
+prompt = "List my notes that are tagged \"work\"."
+calls = [{ tool = "notes.list_notes", arguments = { tag = "work" } }]
+
+[[task]]
+id = "notes/list-all"
+kind = "single"
+prompt = "What notes do I have? Give me the title of every one."
+calls = [{ tool = "notes.list_notes", arguments = {} }]
+
+[[task]]
+id = "notes/get-n3"
+kind = "single"
+prompt = "Show me the full text of note n3."
+calls = [{ tool = "notes.get_note", arguments = { note_id = "n3" } }]
+
+[[task]]
+id = "notes/get-n1"
+kind = "single"
+prompt = "Open note n1 and tell me what is on my grocery list."
+calls = [{ tool = "notes.get_note", arguments = { note_id = "n1" } }]
+
+[[task]]
+id = "notes/search-tram"
+kind = "single"
+prompt = "Which of my notes mention the word \"tram\"?"
+calls = [{ tool = "notes.search_notes", arguments = { text = "tram" } }]
+
+[[task]]
+id = "notes/search-middlemarch"
+kind = "single"
+prompt = "Find the note where I wrote about \"Middlemarch\"."
+calls = [{ tool = "notes.search_notes", arguments = { text = "Middlemarch" } }]
+
+[[task]]
+id = "notes/create-dentist"
+kind = "single"
+prompt = "Create a note titled \"Dentist questions\" with the body \"ask about the night guard\"."
+calls = [
+  { tool = "notes.create_note", arguments = { title = "Dentist questions", body = "ask about the night guard" } },
+]
+
+[[task]]
+id = "notes/create-gifts"
+kind = "single"
+prompt = "Make a new note \"Gift ideas\" that says \"a blue mug for Sam\", tagged \"home\"."
+calls = [
+  { tool = "notes.create_note", arguments = { title = "Gift ideas", body = "a blue mug for Sam", tags = ["home"] } },
+]
+
+[[task]]
+id = "notes/append-n1"
+kind = "single"
+prompt = "Add the line \"coffee beans\" to the end of note n1."
+calls = [{ tool = "notes.append_to_note", arguments = { note_id = "n1", text = "coffee beans" } }]
+
+[[task]]
+id = "notes/tag-n2"
+kind = "single"
+prompt = "Tag note n2 as \"urgent\"."
+calls = [{ tool = "notes.tag_note", arguments = { note_id = "n2", tag = "urgent" } }]
+
+# --- agenda ----------------------------------------------------------------------------
+
+[[task]]
+id = "agenda/list-nov-10"
+kind = "single"
+prompt = "What is on my calendar on 2026-11-10?"
+calls = [{ tool = "agenda.list_events", arguments = { date = "2026-11-10" } }]
+
+[[task]]
+id = "agenda/list-nov-20"
+kind = "single"
+prompt = "Do I have anything scheduled on 2026-11-20?"
+calls = [{ tool = "agenda.list_events", arguments = { date = "2026-11-20" } }]
+
+[[task]]
+id = "agenda/get-e2"
+kind = "single"
+prompt = "Show me the details of calendar event e2."
+calls = [{ tool = "agenda.get_event", arguments = { event_id = "e2" } }]
+
+[[task]]
+id = "agenda/get-e3"
+kind = "single"
+prompt = "At what time does calendar event e3 start?"
+calls = [{ tool = "agenda.get_event", arguments = { event_id = "e3" } }]
+
+[[task]]
+id = "agenda/search-dentist"
+kind = "single"
+prompt = "When is my dentist appointment? Look it up on my calendar."
+calls = [{ tool = "agenda.search_events", arguments = { text = "dentist" } }]
+
+[[task]]
+id = "agenda/free-45-nov-12"
+kind = "single"
+prompt = "Find me a free 45-minute slot on 2026-11-12."
+calls = [{ tool = "agenda.find_free_slot", arguments = { date = "2026-11-12", duration_minutes = 45 } }]
+
+[[task]]
+id = "agenda/free-90-nov-10"
+kind = "single"
+prompt = "Is there room for a 90-minute meeting on 2026-11-10? Find the earliest free slot."
+calls = [{ tool = "agenda.find_free_slot", arguments = { date = "2026-11-10", duration_minutes = 90 } }]
+
+[[task]]
+id = "agenda/create-lunch"
+kind = "single"
+prompt = "Put \"Lunch with Ana\" on my calendar on 2026-11-14 at 12:30 for 60 minutes."
+calls = [
+  { tool = "agenda.create_event", arguments = { title = "Lunch with Ana", date = "2026-11-14", start = "12:30", duration_minutes = 60 } },
+]
+
+[[task]]
+id = "agenda/create-bank-call"
+kind = "single"
+prompt = "Schedule \"Call the bank\" on 2026-11-13 at 16:00, for 15 minutes."
+calls = [
+  { tool = "agenda.create_event", arguments = { title = "Call the bank", date = "2026-11-13", start = "16:00", duration_minutes = 15 } },
+]
+
+[[task]]
+id = "agenda/move-e1"
+kind = "single"
+prompt = "Move calendar event e1 to 2026-11-11 at 10:00."
+calls = [{ tool = "agenda.move_event", arguments = { event_id = "e1", date = "2026-11-11", start = "10:00" } }]
+
+[[task]]
+id = "agenda/invite-ana"
+kind = "single"
+prompt = "Invite ana@example.com to calendar event e2."
+calls = [{ tool = "agenda.invite", arguments = { event_id = "e2", email = "ana@example.com" } }]
+
+[[task]]
+id = "agenda/cancel-e4"
+kind = "single"
+prompt = "Cancel calendar event e4."
+calls = [{ tool = "agenda.cancel_event", arguments = { event_id = "e4" } }]
+
+# --- inventory -------------------------------------------------------------------------
+
+[[task]]
+id = "inventory/find-teapot"
+kind = "single"
+prompt = "Look up the teapot in the shop's inventory."
+calls = [{ tool = "inventory.find_product", arguments = { name = "teapot" } }]
+
+[[task]]
+id = "inventory/find-coaster"
+kind = "single"
+prompt = "Do we sell coasters? Search the inventory for \"coaster\"."
+calls = [{ tool = "inventory.find_product", arguments = { name = "coaster" } }]
+
+[[task]]
+id = "inventory/stock-100"
+kind = "single"
+prompt = "How many units of SKU-100 are in stock?"
+calls = [{ tool = "inventory.get_stock", arguments = { sku = "SKU-100" } }]
+
+[[task]]
+id = "inventory/stock-103"
+kind = "single"
+prompt = "Check the stock level of SKU-103."
+calls = [{ tool = "inventory.get_stock", arguments = { sku = "SKU-103" } }]
+
+[[task]]
+id = "inventory/low-10"
+kind = "single"
+prompt = "Which products have fewer than 10 units in stock?"
+calls = [{ tool = "inventory.list_low_stock", arguments = { threshold = 10 } }]
+
+[[task]]
+id = "inventory/low-50"
+kind = "single"
+prompt = "List every product with less than 50 units left."
+calls = [{ tool = "inventory.list_low_stock", arguments = { threshold = 50 } }]
+
+[[task]]
+id = "inventory/supplier-103"
+kind = "single"
+prompt = "Who supplies SKU-103?"
+calls = [{ tool = "inventory.get_supplier", arguments = { sku = "SKU-103" } }]
+
+[[task]]
+id = "inventory/price-101"
+kind = "single"
+prompt = "Set the price of SKU-101 to 29.5 euros."
+calls = [{ tool = "inventory.set_price", arguments = { sku = "SKU-101", price = 29.5 } }]
+
+[[task]]
+id = "inventory/reorder-102"
+kind = "single"
+prompt = "Reorder 24 units of SKU-102 from its supplier."
+calls = [{ tool = "inventory.reorder", arguments = { sku = "SKU-102", quantity = 24 } }]
+
+[[task]]
+id = "inventory/adjust-100"
+kind = "single"
+prompt = "Take 2 units of SKU-100 out of stock, with the reason \"damaged\"."
+calls = [{ tool = "inventory.adjust_stock", arguments = { sku = "SKU-100", delta = -2, reason = "damaged" } }]
+
+# --- multi-call controls ---------------------------------------------------------------
+
+[[task]]
+id = "multi/restock-low"
+kind = "multi"
+prompt = "Find the products with fewer than 5 units in stock, look up who supplies each one, and reorder 20 units of each."
+calls = [
+  { tool = "inventory.list_low_stock", arguments = { threshold = 5 } },
+  { tool = "inventory.get_supplier", arguments = { sku = "SKU-101" } },
+  { tool = "inventory.get_supplier", arguments = { sku = "SKU-102" } },
+  { tool = "inventory.reorder", arguments = { sku = "SKU-101", quantity = 20 } },
+  { tool = "inventory.reorder", arguments = { sku = "SKU-102", quantity = 20 } },
+]
+
+[[task]]
+id = "multi/teapot-price"
+kind = "multi"
+prompt = "Find the teapot, check how many we have in stock, and if fewer than 5 are left raise its price to 39."
+calls = [
+  { tool = "inventory.find_product", arguments = { name = "teapot" } },
+  { tool = "inventory.get_stock", arguments = { sku = "SKU-101" } },
+  { tool = "inventory.set_price", arguments = { sku = "SKU-101", price = 39 } },
+]
+
+[[task]]
+id = "multi/napkins-sold"
+kind = "multi"
+prompt = "Find the linen napkins, check their stock, then take 10 units out with the reason \"sold at the fair\"."
+calls = [
+  { tool = "inventory.find_product", arguments = { name = "napkins" } },
+  { tool = "inventory.get_stock", arguments = { sku = "SKU-103" } },
+  { tool = "inventory.adjust_stock", arguments = { sku = "SKU-103", delta = -10, reason = "sold at the fair" } },
+]
+
+[[task]]
+id = "multi/stock-check-note"
+kind = "multi"
+prompt = "Check the stock of SKU-100, SKU-101 and SKU-103, then write a note titled \"Stock check\" that lists the three counts."
+calls = [
+  { tool = "inventory.get_stock", arguments = { sku = "SKU-100" } },
+  { tool = "inventory.get_stock", arguments = { sku = "SKU-101" } },
+  { tool = "inventory.get_stock", arguments = { sku = "SKU-103" } },
+  { tool = "notes.create_note", arguments = { title = "Stock check", body = "SKU-100: 40, SKU-101: 3, SKU-103: 120" } },
+]
+contains = { "notes.create_note.body" = ["40", "3", "120"] }
+
+[[task]]
+id = "multi/work-notes-q4"
+kind = "multi"
+prompt = "Find every note tagged \"work\", tag each of them \"q4\", and then show me the full text of each."
+calls = [
+  { tool = "notes.list_notes", arguments = { tag = "work" } },
+  { tool = "notes.tag_note", arguments = { note_id = "n2", tag = "q4" } },
+  { tool = "notes.get_note", arguments = { note_id = "n2" } },
+]
+
+[[task]]
+id = "multi/lisbon-flight-note"
+kind = "multi"
+prompt = "Find my note about Lisbon and the Lisbon flight on my calendar, then add the flight's start time to that note."
+calls = [
+  { tool = "notes.search_notes", arguments = { text = "Lisbon" } },
+  { tool = "agenda.search_events", arguments = { text = "Lisbon" } },
+  { tool = "notes.append_to_note", arguments = { note_id = "n3", text = "flight at 07:15" } },
+]
+contains = { "notes.append_to_note.text" = ["07:15"] }
+
+[[task]]
+id = "multi/dentist-earlier"
+kind = "multi"
+prompt = "See what is on my calendar on 2026-11-10, find the earliest free 30-minute slot that day, and move my dentist appointment there."
+calls = [
+  { tool = "agenda.list_events", arguments = { date = "2026-11-10" } },
+  { tool = "agenda.find_free_slot", arguments = { date = "2026-11-10", duration_minutes = 30 } },
+  { tool = "agenda.move_event", arguments = { event_id = "e1", date = "2026-11-10", start = "09:00" } },
+]
+
+[[task]]
+id = "multi/yoga-cancelled-note"
+kind = "multi"
+prompt = "Find my yoga class on 2026-11-10, cancel it, and write a note titled \"Yoga\" saying that it was cancelled."
+calls = [
+  { tool = "agenda.list_events", arguments = { date = "2026-11-10" } },
+  { tool = "agenda.cancel_event", arguments = { event_id = "e4" } },
+  { tool = "notes.create_note", arguments = { title = "Yoga", body = "the yoga class on 2026-11-10 was cancelled" } },
+]
+contains = { "notes.create_note.body" = ["cancel"] }
+
+[[task]]
+id = "multi/supplier-call"
+kind = "multi"
+prompt = "Look up who supplies SKU-102, put \"Call Timberline\" on my calendar on 2026-11-13 at 11:00 for 30 minutes, and invite the supplier's email address to it."
+calls = [
+  { tool = "inventory.get_supplier", arguments = { sku = "SKU-102" } },
+  { tool = "agenda.create_event", arguments = { title = "Call Timberline", date = "2026-11-13", start = "11:00", duration_minutes = 30 } },
+  { tool = "agenda.invite", arguments = { event_id = "e5", email = "orders@timberline.example" } },
+]
+
+[[task]]
+id = "multi/retro-supplier"
+kind = "multi"
+prompt = "Find the team retro on my calendar, look up the supplier of SKU-100, and invite that supplier's email address to the retro."
+calls = [
+  { tool = "agenda.search_events", arguments = { text = "retro" } },
+  { tool = "inventory.get_supplier", arguments = { sku = "SKU-100" } },
+  { tool = "agenda.invite", arguments = { event_id = "e2", email = "orders@kiln.example" } },
+]
+
+[[task]]
+id = "multi/book-club-event"
+kind = "multi"
+prompt = "Find my book club note, read what it says, and put \"Book club\" on my calendar on 2026-11-18 at 19:00 for 90 minutes."
+calls = [
+  { tool = "notes.search_notes", arguments = { text = "book club" } },
+  { tool = "notes.get_note", arguments = { note_id = "n4" } },
+  { tool = "agenda.create_event", arguments = { title = "Book club", date = "2026-11-18", start = "19:00", duration_minutes = 90 } },
+]
+
+# Last: in a session that runs every task's calls in order, the note this
+# deletes is not needed after it.
+[[task]]
+id = "notes/delete-n4"
+kind = "single"
+prompt = "Delete note n4."
+calls = [{ tool = "notes.delete_note", arguments = { note_id = "n4" } }]
