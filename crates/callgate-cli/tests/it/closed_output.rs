@@ -16,7 +16,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use serde_json::Value;
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use serde_json::{Value, json};
 
 /// The status a closed output ends a command with (proposed on #155).
 const CLOSED: i32 = 141;
@@ -245,6 +246,102 @@ async fn dx_001_the_commands_write_to_the_output_the_tests_close() {
         !output.stderr.is_empty(),
         "check (invalid config): no stderr: {output:?}"
     );
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; any left are then killed, so a failure leaves none.
+#[cfg(unix)]
+fn left_after(pattern: &str, within: Duration) -> Vec<String> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let out = Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .expect("pgrep");
+        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if pids.is_empty() || std::time::Instant::now() > deadline {
+            for pid in &pids {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+            return pids;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dx_001_tools_list_with_a_closed_stdout_exits_quietly_and_stops_its_servers() {
+    // `tools list` (#153) starts the configured servers and prints after
+    // listing them. With its stdout closed it exits 141 quietly, and stops
+    // its servers first (the architect on #155: "stop any running servers
+    // first, as on a signal"), so nothing of a server's process group is
+    // left. The server is a shell that leaves a `sleep` behind in its group,
+    // then becomes the mock.
+    let project = Project::new().await;
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [
+                {"name": "ping", "description": "Answers.", "inputSchema": {"type": "object"}}
+            ]})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let command: Vec<String> = std::iter::once(mock.program().display().to_string())
+        .chain(mock.args())
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let config = project.dir.path().join("callgate.toml");
+    let base = std::fs::read_to_string(&config).expect("config");
+    for (n, args) in [
+        (1, &["tools", "list"][..]),
+        (2, &["tools", "list", "--json"][..]),
+    ] {
+        let mark = format!("{}", 3_300_000 + std::process::id() * 10 + n);
+        let server = project.dir.path().join(format!("svc{n}.sh"));
+        std::fs::write(
+            &server,
+            format!(
+                "#!/bin/sh\nsleep {mark} < /dev/null > /dev/null 2>&1 &\nexec {}\n",
+                command.join(" ")
+            ),
+        )
+        .expect("server");
+        std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        std::fs::write(
+            &config,
+            format!(
+                "{base}\n[server.svc]\ncommand = {:?}\n",
+                server.display().to_string()
+            ),
+        )
+        .expect("config");
+        let what = args.join(" ");
+        // With both outputs read, it lists the tool and leaves nothing.
+        let read = read_both(&project, args);
+        assert_eq!(read.status.code(), Some(0), "{what}: {read:?}");
+        assert!(
+            String::from_utf8_lossy(&read.stdout).contains("svc.ping"),
+            "{what}: {read:?}"
+        );
+        let left = left_after(&format!("sleep {mark}"), Duration::from_secs(5));
+        assert!(left.is_empty(), "{what}: left after a normal run: {left:?}");
+        // With stdout closed.
+        let result = project.run(Closed::Stdout, args);
+        let left = left_after(&format!("sleep {mark}"), Duration::from_secs(5));
+        assert_quiet_exit(&what, &result);
+        assert_eq!(result.1, "", "{what}: wrote on stderr: {}", result.1);
+        assert!(
+            left.is_empty(),
+            "{what}: left after a closed stdout: {left:?}"
+        );
+    }
+    drop(mock);
 }
 
 #[test]
