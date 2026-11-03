@@ -107,7 +107,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 | `run.seen(label)` | bool | Run taint contains the label |
 | `run.calls` | int | Calls made so far in this run |
 | `conv.seen(label)` | bool | Conversation taint contains the label |
-| `user.id`, `user.groups` | string, list | Caller identity (team mode) |
+| `user.id`, `user.groups` | string, list | Caller identity, in team mode (Phase 4). A condition that uses `user` is a load error until then |
 
 No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
 
@@ -115,6 +115,21 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
 - **`matches()`** (`s.matches("p")` or `matches(s, "p")`) takes a **string-literal** pattern in the syntax of Rust's `regex` crate. Matching is linear time, with no backtracking, so no ReDoS.
 - Each pattern is compiled once, when the policy loads. It must compile to at most 1 MiB and nest at most 64 deep.
 - A pattern that is not a literal, or does not compile, is a load error.
+- **`\b \B \d \D \w \W \s \S` are load errors in a pattern**, and so are the other word boundaries (`\b{start}`, `\b{end}`, `\b{start-half}`, `\b{end-half}`, `\<`, `\>`). Rust's `regex` gives them their Unicode meanings:
+  - `\d` matches Bengali digits as well as `0-9`;
+  - `\b` sees no boundary between `com` and `এ`, so `bkash-bonus\.com\b` does not match `bkash-bonus.comএ`.
+
+  An ASCII meaning would be just as wrong for someone who meant Unicode. So the pattern spells out the characters it means, and the error names the explicit form:
+
+  | Instead of | ASCII | Every script |
+  |---|---|---|
+  | `\d`, `\D` | `[0-9]`, `[^0-9]` | `\p{Nd}`, `\P{Nd}` |
+  | `\w`, `\W` | `[A-Za-z0-9_]`, `[^A-Za-z0-9_]` | a class such as `[\p{L}\p{Nd}_]` |
+  | `\s`, `\S` | `[ \t\n\v\f\r]`, `[^ \t\n\v\f\r]` | `\p{White_Space}`, `\P{White_Space}` |
+  | `\b` after a word | `(?:[^A-Za-z0-9_]\|$)` | the same, with a Unicode class |
+  | `\b` before a word | `(?:^\|[^A-Za-z0-9_])` | the same, with a Unicode class |
+
+  An escaped backslash before one of those letters (`\\d`: a backslash, then `d`) is not an escape and loads.
 - Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
 - **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
   - Taint is `run.seen()` and `conv.seen()`.
@@ -123,6 +138,8 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
   - A label condition evaluates normally once the call gives its labels.
 
 `callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
+
+A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key is a load error. A rule without `tools` applies to every tool. A rule without `when` applies to every call; `when = ""` (or only spaces) is a load error, not a condition that always holds. There is one way to write an exception: a negation in `when`, such as `when = '!(args.owner == "acme")'`.
 
 ## How a decision is made
 
@@ -139,7 +156,16 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
 
-Most-restrictive-wins makes rules order-independent and lets presets be combined safely. To carve out an exception, narrow the restrictive rule's `when` (or use `unless`), rather than adding a permissive rule that "wins".
+Most-restrictive-wins makes rules order-independent and lets presets be combined safely. To carve out an exception, narrow the restrictive rule's `when`, rather than adding a permissive rule that "wins".
+
+Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is the one with the smallest id among the most restrictive matching rules that have a `reason`, or, when none of them has one, the smallest id among the most restrictive. Its reason goes to the model. An allow has no deciding rule. The decision record lists every matching rule's id and, when the call was not allowed, a code:
+
+| Code | When |
+|---|---|
+| `no_matching_rule` | No rule matched (default deny) |
+| `denied_by_rule` | The most restrictive matching rule is a `deny` |
+| `approval_unavailable` | The verdict is ask, and approvals do not exist yet (Phase 1) |
+| `decision_log_unavailable` | The decision record could not be written, so the call is refused |
 
 A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
 

@@ -1102,7 +1102,7 @@ impl Checker {
         {
             self.unknown_keys(table, "in [policy]", POLICY_KEYS);
             if let Some(presets) = table.get("presets") {
-                self.strings(presets, "`presets` in [policy]");
+                self.presets(presets);
             }
         }
         if let Some(value) = root.get("rule") {
@@ -1972,6 +1972,48 @@ impl Checker {
         rules.len()
     }
 
+    /// `[policy] presets`: each entry names a preset callgate has (#149).
+    /// None is in effect before Phase 2, so naming one warns, rather than
+    /// letting `check` print "ok, 0 rules" for a file of presets.
+    fn presets(&mut self, value: &Value<'_>) {
+        let what = "`presets` in [policy]";
+        let Some(items) = self.array_of(value, what, "an array of strings") else {
+            return;
+        };
+        let mut named = Vec::new();
+        for item in items {
+            match item.get_ref() {
+                DeValue::String(name) if PRESETS.contains(&name.as_ref()) => {
+                    let name = format!("`{name}`");
+                    if !named.contains(&name) {
+                        named.push(name);
+                    }
+                }
+                DeValue::String(name) => self.error(
+                    Some(item.span()),
+                    format!("unknown preset `{name}` in [policy]"),
+                    Some(format!("callgate's presets are {}", list(PRESETS))),
+                ),
+                _ => self.wrong_type(item, &format!("each entry of {what}"), "a string"),
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), value.span().start)),
+            message: format!(
+                "{} {} no effect yet: presets arrive with GAT-006 (Phase 2), and until then \
+                 the gate loads only the config's own rules",
+                named.join(", "),
+                if named.len() == 1 { "has" } else { "have" }
+            ),
+            hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
     /// Warns that the condition at `span` reads what callgate does not track
     /// yet, so the gate evaluates it fail-closed (#31).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
@@ -2224,6 +2266,11 @@ impl Checker {
                 _ if name == "version" => {
                     "the file has one `version`, at the top level; sections have none".to_owned()
                 }
+                // #149: one way to write an exception.
+                _ if name == "unless" && known == RULE_KEYS => "a rule has no `unless`: write \
+                     the negation in `when`, such as `when = '!(args.owner == \"acme\")'` \
+                     (gate.md, \"Policy file\")"
+                    .to_owned(),
                 (Some(hint), _) => hint.to_owned(),
                 (None, Some(close)) => {
                     format!("did you mean `{close}`? Known keys: {}", list(known))

@@ -829,16 +829,13 @@ fn secrets_check(
     .details(details)
 }
 
-/// The policy compiled (the config check would have failed otherwise);
-/// each preset is one callgate knows; lint: an `allow` rule that matches
-/// every tool without a `when`.
+/// The policy compiled and each preset is one callgate has (the config
+/// check would have failed otherwise, #149); lint: an `allow` rule that
+/// matches every tool without a `when`, and presets, which have no effect
+/// yet.
 fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
     let presets = config::presets(bytes);
-    let unknown: Vec<&String> = presets
-        .iter()
-        .filter(|p| !config::PRESETS.contains(&p.as_str()))
-        .collect();
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
@@ -854,20 +851,6 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     let details = json!({
         "rules": rules.len(), "presets": presets, "broad_allows": broad,
     });
-    if !unknown.is_empty() {
-        let names: Vec<String> = unknown.iter().map(|p| format!("`{p}`")).collect();
-        return Check::new(
-            "policy",
-            Status::Fail,
-            format!(
-                "unknown preset {}: callgate's presets are {}",
-                names.join(", "),
-                config::PRESETS.join(", ")
-            ),
-        )
-        .fix("remove it from `[policy] presets`, or name a preset callgate has")
-        .details(details);
-    }
     let mut warnings = Vec::new();
     let mut fixes = Vec::new();
     for id in &broad {

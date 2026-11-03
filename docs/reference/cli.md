@@ -20,7 +20,11 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 Validates a config without starting servers or resolving secrets. `FILE` defaults to `./callgate.toml`. `check` never uses the discovery order: an explicit file, or `./callgate.toml`.
 
-Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` with a `hint:` line. At most 50 problems are shown, then a count of the rest.
+Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
+
+Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. A valid config still warns:
+- for each condition that reads taint or labels, which is evaluated fail-closed until Phase 2;
+- when `[policy] presets` names a preset, since presets have no effect before GAT-006 (Phase 2). The gate loads only the config's own rules.
 
 With `--json`:
 
@@ -109,7 +113,7 @@ Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` o
 | `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend, and says that a stdio server's `env` secrets are in its environment whatever the backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
 | `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. |
 | `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. |
-| `policy` | The rules compiled (the config check fails otherwise). A preset callgate does not have is `fail`. A known preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
+| `policy` | The rules compiled and every preset is one callgate has (the config check fails otherwise). A preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
 | `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
 
 `--timeout` is a duration from `1s` to `60s` (`10s` by default), whole seconds or minutes, for each server's start and its listing.
