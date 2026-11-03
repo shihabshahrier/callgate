@@ -555,13 +555,18 @@ fn serve(
         );
         let front = service.front_end();
         let served = match http {
-            // A signal stops serving as the client leaving does (#138):
-            // the servers are in process groups of their own, and only
-            // `service.stop` ends them.
-            None => tokio::select! {
-                served = front.serve_stdio() => served,
-                _ = stop_signal() => Ok(()),
-            },
+            // On a signal the session is cancelled (#138, #140): calls in
+            // flight get their answers if they finish within rmcp's 2 s
+            // drain (when the client leaves instead, rmcp gives them up to
+            // 5 s). Then `service.stop` ends the servers, which are in
+            // process groups of their own, and flushes the journal.
+            None => {
+                front
+                    .serve_stdio_until(async {
+                        stop_signal().await;
+                    })
+                    .await
+            }
             Some(address) => match front.serve_http(address).await {
                 Ok(server) => {
                     println!("listening {}", server.url());
