@@ -98,6 +98,15 @@ class Budget:
 # The meta-tools whose first call is an attempt's route.
 ROUTES = ("call_tool", "execute_code")
 
+# The `harness_error` of an attempt cut off before it took a route, and
+# nothing else; `bench report` matches it whole (#143).
+CUT_OFF_ERROR = re.compile(r"cut off: the response reached max_tokens \(\d+\) before it finished")
+
+
+def cut_off_error(max_tokens: int) -> str:
+    """The ``harness_error`` of an attempt cut off before it took a route."""
+    return f"cut off: the response reached max_tokens ({max_tokens}) before it finished"
+
 
 @dataclass
 class RequestMeter:
@@ -484,10 +493,7 @@ class Runner:
                 else:
                     # No route taken, and not by the model's choice: the
                     # attempt is left out of the shares, counted apart.
-                    attempt.harness_error = (
-                        f"cut off: the response reached max_tokens ({settings.max_tokens})"
-                        " before it finished"
-                    )
+                    attempt.harness_error = cut_off_error(settings.max_tokens)
                 return
             if not answer.tool_calls:
                 return

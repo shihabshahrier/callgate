@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.results import ResultValidationError, validate_record
+from callgate_bench.runner import CUT_OFF_ERROR
 
 # z for a two-sided 95% interval.
 Z = 1.959964
@@ -137,12 +138,9 @@ def _config_report(
             other += 1
             continue
         if record["harness_error"] is not None:
-            # Only a cut-off alone; an I1 mismatch or a journal error with it
-            # is the harness's failure, and wins (#143).
-            if (
-                record["harness_error"].startswith("cut off:")
-                and "; " not in record["harness_error"]
-            ):
+            # Only a cut-off alone, matched whole; an I1 mismatch or a journal
+            # error with it is the harness's failure, and wins (#143).
+            if CUT_OFF_ERROR.fullmatch(record["harness_error"]):
                 cut_off += 1
             else:
                 left_out += 1

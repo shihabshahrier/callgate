@@ -102,3 +102,13 @@ def test_exp_008_report_counts_a_late_cut_off_and_lets_an_i1_failure_win(
     assert "1 attempts left out: the harness could not finish them (harness_error)" in result.out, (
         result.out
     )
+
+
+def test_exp_008_the_report_matches_the_runners_cut_off_error_whole() -> None:
+    # The tester's note on ee7f8c5: the report recognises a cut-off by the
+    # runner's own message, matched whole, not by the absence of "; ".
+    from callgate_bench.runner import CUT_OFF_ERROR, cut_off_error
+
+    assert CUT_OFF_ERROR.fullmatch(cut_off_error(16000))
+    assert not CUT_OFF_ERROR.fullmatch(f"{cut_off_error(16000)}; I1 reconciliation failed: x")
+    assert not CUT_OFF_ERROR.fullmatch("cut off: something else")
