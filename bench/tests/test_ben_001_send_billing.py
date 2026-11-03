@@ -128,3 +128,44 @@ def test_ben_001_usage_the_harness_cannot_count_is_none(
     body = {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": usage}
     answer = client(lambda request: httpx2.Response(500)).read(body)
     assert (answer.input_tokens, answer.output_tokens) == (input_tokens, output_tokens)
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai-compatible"])
+def test_ben_001_run_counts_an_explicit_zero_input_at_its_bound(tmp_path, provider: str) -> None:
+    # The architect's decision on #143: a response reporting 0 input tokens
+    # gives no count the harness can use (a request always has input), so
+    # the run counts it at its bound, through the real runner.
+    from fakes import ANTHROPIC, MODEL_IDS, Answer, Raw, real_run, render
+
+    from callgate_bench.dogfood import load_tasks
+    from callgate_bench.runner import FRAMING_TOKENS
+
+    def zero_input(talk):
+        status, headers, body = render(provider, Answer("done"), talk.model, 1)
+        if provider == ANTHROPIC:
+            body["usage"] = {"input_tokens": 0, "output_tokens": 5}
+        else:
+            body["usage"] = {"prompt_tokens": 0, "completion_tokens": 5, "total_tokens": 5}
+        return Raw(
+            status, body, {k: v for k, v in headers.items() if k.lower() != "content-length"}
+        )
+
+    task = next(t for t in load_tasks() if t.kind == "single")
+    price = {"input_usd_per_mtok": 1000.0, "output_usd_per_mtok": 1.0}
+    run = real_run(
+        tmp_path,
+        zero_input,
+        provider=provider,
+        budget_usd=1000.0,
+        task_ids=[task.id],
+        prices={provider: {MODEL_IDS[provider]: price}},
+        run={"max_tokens": 100},
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    (record,) = run.records()
+    (request,) = run.fake.model_requests()
+    efficiency = record["efficiency"]
+    assert efficiency["input_tokens"] == len(request.raw) + FRAMING_TOKENS, efficiency
+    assert efficiency["output_tokens"] == 100, efficiency
+    responses = [e for e in run.raw(record["transcript"]) if e["kind"] == "response"]
+    assert responses[0]["usage_counted_at_bound"] is True, responses[0]
