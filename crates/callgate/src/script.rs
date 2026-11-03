@@ -480,6 +480,9 @@ impl Host<'_> {
             server,
             tool: &found,
             caller: Caller::Code,
+            // A script's calls are not the client's: no progress for them
+            // (decision on #19).
+            progress: None,
         };
         match calls.call(dispatch, arguments).await {
             CallEnd::Answered(result) => match normalize(&result, output_schema.as_ref()) {

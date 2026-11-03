@@ -23,6 +23,7 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, unavailable};
+use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
 
@@ -117,13 +118,18 @@ pub(crate) struct Start<'a> {
 
 struct Connection {
     client: Client,
+    /// Where this connection's progress notifications go (#19). Each
+    /// connection numbers its requests' tokens afresh, so it has its own.
+    routes: Arc<Routes>,
     started_at: Instant,
     generation: u64,
 }
 
-/// What one request holds: a handle to the server, and a concurrency slot.
+/// What one request holds: a handle to the server, where its progress
+/// notifications go, and a concurrency slot.
 pub(crate) struct Lease<'s> {
     pub(crate) peer: Peer<RoleClient>,
+    pub(crate) routes: Arc<Routes>,
     _slot: SemaphorePermit<'s>,
 }
 
@@ -163,17 +169,28 @@ impl Server {
             .acquire()
             .await
             .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
-        let peer = self.peer(start).await?;
-        Ok(Lease { peer, _slot: slot })
+        let (peer, routes) = self.peer(start).await?;
+        Ok(Lease {
+            peer,
+            routes,
+            _slot: slot,
+        })
     }
 
-    /// A handle for requests, starting the server first if it is not running.
-    async fn peer(&self, start: Start<'_>) -> Result<Peer<RoleClient>, DispatchError> {
+    /// A handle for requests and the connection's progress routes, starting
+    /// the server first if it is not running.
+    async fn peer(
+        &self,
+        start: Start<'_>,
+    ) -> Result<(Peer<RoleClient>, Arc<Routes>), DispatchError> {
         let mut state = self.state.lock().await;
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
         {
-            return Ok(connection.client.peer().clone());
+            return Ok((
+                connection.client.peer().clone(),
+                Arc::clone(&connection.routes),
+            ));
         }
         if let Some(closed) = state.connection.take() {
             let lived = closed.started_at.elapsed();
@@ -191,7 +208,9 @@ impl Server {
         // handshake must not hold this caller, or the callers queued behind
         // it on the state lock, for longer.
         let limit = self.config.timeout;
-        let started = match tokio::time::timeout(limit, connect(&self.config, start)).await {
+        let routes = Arc::new(Routes::default());
+        let connecting = connect(&self.config, start, Arc::clone(&routes));
+        let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
             Err(_) => Err(DispatchError::new(
                 "timeout",
@@ -205,12 +224,13 @@ impl Server {
                 state.generation += 1;
                 state.connection = Some(Connection {
                     client,
+                    routes: Arc::clone(&routes),
                     started_at,
                     generation: state.generation,
                 });
                 state.stopped_because = None;
                 tracing::info!(server = %self.name(), "the server started");
-                Ok(peer)
+                Ok((peer, routes))
             }
             Err(error) => {
                 state.ended(self.is_stdio(), Duration::ZERO);
@@ -353,9 +373,14 @@ async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
     }
 }
 
-/// Starts `config`'s server and sets up the MCP lifecycle.
-/// `secret:` references are resolved here, in this process only (#16).
-async fn connect(config: &ServerConfig, start: Start<'_>) -> Result<Client, DispatchError> {
+/// Starts `config`'s server and sets up the MCP lifecycle; the server's
+/// progress notifications go to `routes`. `secret:` references are resolved
+/// here, in this process only (#16).
+async fn connect(
+    config: &ServerConfig,
+    start: Start<'_>,
+    routes: Arc<Routes>,
+) -> Result<Client, DispatchError> {
     let Start { secrets, stderr } = start;
     let name = config.name.as_str();
     let started = match &config.transport {
@@ -396,6 +421,10 @@ async fn connect(config: &ServerConfig, start: Start<'_>) -> Result<Client, Disp
             if let Some(pipe) = pipe {
                 tokio::spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
+            let transport = Watched {
+                inner: transport,
+                routes,
+            };
             client_config()
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
@@ -420,6 +449,10 @@ async fn connect(config: &ServerConfig, start: Start<'_>) -> Result<Client, Disp
                 transport_config = transport_config.auth_header(token.expose_secret().to_owned());
             }
             let transport = StreamableHttpClientTransport::from_config(transport_config);
+            let transport = Watched {
+                inner: transport,
+                routes,
+            };
             client_config()
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
