@@ -503,3 +503,75 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
         "lines servers wrote as they exited were not logged: {missing:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_stderr() {
+    // A server whose child leaves the group (`setsid`) and keeps the
+    // server's stderr open: the stderr drain never reaches end of file, and
+    // serve still exits, after its bounded wait, not never (#140).
+    let project = tempfile::tempdir().expect("project");
+    let mark = marker(7);
+    let (_mock, command) = svc();
+    let path = project.path().join("escapes.sh");
+    executable(
+        &path,
+        &format!(
+            "#!/bin/sh\nperl -e 'use POSIX; POSIX::setsid(); exec \"sleep\", \"{mark}\"' < /dev/null > /dev/null &\nexec {command}\n"
+        ),
+    );
+    config(
+        project.path(),
+        "passthrough",
+        &format!("[server.svc]\ncommand = {:?}\n", path.display().to_string()),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio", "--log-level", "debug"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    let answer = client
+        .call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
+        .await
+        .expect("svc__ping");
+    assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    let started = Instant::now();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await;
+    let took = started.elapsed();
+    // The escaped process is outside what callgate can end; clean it up.
+    let escaped = left_after(&format!("sleep {mark}"), Duration::ZERO);
+    assert!(
+        !escaped.is_empty(),
+        "the process that leaves the group never ran"
+    );
+    let status = status
+        .expect("serve exits though a process outside the group holds the stderr pipe")
+        .expect("wait");
+    assert!(status.success(), "serve: {status}");
+    assert!(
+        took < Duration::from_secs(10),
+        "serve took {took:?} to exit"
+    );
+}
