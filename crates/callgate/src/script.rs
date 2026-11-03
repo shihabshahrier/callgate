@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use callgate_catalog::{Normalized, normalize};
 use callgate_exec::{
     Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    WorkerPool,
+    Violation, WorkerPool,
 };
 use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
@@ -230,7 +230,7 @@ impl Scripts {
                     .text(&shown_name(violation.name.as_deref().unwrap_or("")));
                 let seq = u64::from(stats.calls) + 1;
                 calls
-                    .violation(&run_id, seq, &name, violation.kind.as_str())
+                    .violation(&run_id, seq, &name, violation.kind.as_str(), None)
                     .await;
                 tracing::warn!(
                     run_id = %run_id,
@@ -361,6 +361,27 @@ impl Host<'_> {
 }
 
 impl ToolHost for Host<'_> {
+    /// #135: what the run's worker sent outside the run is journaled in the
+    /// run, as any protocol violation is (#102); the worker is already
+    /// killed, and the run keeps its outcome.
+    async fn stray(&self, seq: u64, violation: Violation) {
+        let outside = violation.outside.map(|o| o.as_str());
+        let name = self
+            .calls
+            .secrets()
+            .text(&shown_name(violation.name.as_deref().unwrap_or("")));
+        self.calls
+            .violation(self.run_id, seq, &name, violation.kind.as_str(), outside)
+            .await;
+        tracing::warn!(
+            run_id = %self.run_id,
+            violation = violation.kind.as_str(),
+            outside = outside.unwrap_or(""),
+            name = %name,
+            "a worker sent a message outside its run; it was killed",
+        );
+    }
+
     async fn call(
         &self,
         seq: u64,
@@ -1007,6 +1028,64 @@ mod tests {
         assert!(scripts.pool().await.is_err());
         let (again, _) = failed(&scripts).await;
         assert_eq!(again, first, "the second call started the pool again");
+    }
+
+    /// #135: a worker that sends a `call` after its `done` spoils no later
+    /// run. Each stray is caught after the run's end (`after_end`, in the
+    /// run that just ended) or before the next run's start (`before_start`,
+    /// in the run whose checkout found it). Either way the worker is killed
+    /// and journaled, and every run keeps the answer its own `done` gave.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exe_002_a_message_after_done_is_a_violation_and_spoils_no_run() {
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = callgate_testkit::fake_worker::install_scripted(
+            dir.path(),
+            &[
+                json!({"type": "done", "output": "finished\n", "value": null,
+                       "stats": {"duration_ms": 0, "calls": 0, "peak_memory_bytes": 0}}),
+                json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                       "position": {"line": 1, "column": 1}}),
+            ],
+        );
+        let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
+        let (calls, journal) = calls();
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let answer = scripts
+                .run(&calls, &format!("run {n}"), None, &CallContext::new())
+                .await;
+            let shown = serde_json::to_value(&answer).expect("json");
+            assert_eq!(
+                shown["structuredContent"]["output"], "finished\n",
+                "run {n} was spoiled: {shown}"
+            );
+            assert_eq!(shown["structuredContent"]["calls"], json!([]), "{shown}");
+            ids.push(
+                shown["structuredContent"]["run_id"]
+                    .as_str()
+                    .expect("id")
+                    .to_owned(),
+            );
+        }
+        journal.flush().await.expect("flush");
+        let mut caught = Vec::new();
+        for id in &ids {
+            for entry in journal.entries(id).await.expect("entries") {
+                if entry.data["code"] == "protocol_violation" {
+                    assert_eq!(entry.data["violation"], "malformed", "{}", entry.data);
+                    caught.push(entry.data["reason"].as_str().unwrap_or("").to_owned());
+                }
+            }
+        }
+        // Every run's stray but perhaps the last one's is caught.
+        assert!(caught.len() >= ids.len() - 1, "{caught:?}");
+        assert!(
+            caught
+                .iter()
+                .all(|r| r == "after_end" || r == "before_start"),
+            "{caught:?}"
+        );
     }
 
     /// A worker that breaks the protocol is killed, and the attempt is
