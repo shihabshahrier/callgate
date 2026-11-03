@@ -697,6 +697,7 @@ version = "0.0.1"
 dependencies = [
  "callgate-gate",
  "callgate-proto",
+ "landlock",
  "libc",
  "rustix",
  "serde_json",

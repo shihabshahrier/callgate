@@ -4,6 +4,7 @@
 mod check;
 mod conventions;
 mod dispatch;
+mod doctor;
 #[cfg(unix)]
 mod durability;
 mod headers;

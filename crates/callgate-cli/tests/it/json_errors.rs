@@ -5,7 +5,8 @@
 //! codes. The shared ones are `config_invalid` and `io_error`; `init` has
 //! `nothing_to_import`, `config_exists`, `secret_missing`, `file_changed`,
 //! `servers_changed` and `invalid_server` (decision on #108), plus
-//! `invalid_client_file` and `nothing_to_undo` (confirmed on #130).
+//! `invalid_client_file` and `nothing_to_undo` (confirmed on #130); `doctor`
+//! has `checks_failed` (design review on #133).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -229,6 +230,16 @@ fn cases() -> Vec<Case> {
         code: "nothing_to_undo",
         run: dirs.run(&["init", "--undo", "--json"]),
         keeps: &[],
+        portable: true,
+    });
+    // doctor (design review on #133): no config, so the config check fails.
+    let dirs = Dirs::new();
+    cases.push(Case {
+        what: "doctor: a check fails",
+        exit: 1,
+        code: "checks_failed",
+        run: dirs.run(&["doctor", "--json", "--timeout", "1s"]),
+        keeps: &["checks"],
         portable: true,
     });
     let dirs = Dirs::new().with_cursor_user(notes.clone());
