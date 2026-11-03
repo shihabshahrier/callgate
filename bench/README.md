@@ -1,20 +1,51 @@
 # callgate-bench
 
-The benchmark harness for callgate (requirement BEN-001; design in [docs/benchmark/plan.md](../docs/benchmark/plan.md#harness-design)). This is the skeleton. It reads a round config, prints the run matrix and an estimated cost, and defines the results format. Real model runs come later.
+The benchmark harness for callgate (requirement BEN-001; design in [docs/benchmark/plan.md](../docs/benchmark/plan.md#harness-design)). It reads a round config, prints the run matrix and an estimated cost, runs the dogfood routing suite for real through callgate (EXP-008, #142), and reports the results.
 
 ## Commands
 
 ```sh
 cd bench
-uv run bench run --dry-run round.toml          # run matrix, attempts, estimated cost, budget
-uv run bench run --dry-run --json round.toml   # the same plan as one JSON object
-uv run bench run round.toml                    # refuses if the estimate is over budget_usd
-uv run pytest -q                               # tests
+uv run bench run --dry-run round.toml                # run matrix, attempts, estimated cost, budget
+uv run bench run --dry-run --json round.toml         # the same plan as one JSON object
+uv run bench run --results results/<name> round.toml # a real run (below)
+uv run bench report results/<name>                   # routing shares and task success
+uv run pytest -q                                     # tests
 ```
 
-A dry run makes no network calls, starts no processes and reads no API keys.
+A dry run makes no network calls, starts no processes and reads no API keys. `bench report` reads only the results directory.
 
-Exit codes: `0` success; `1` a config, price table or estimates table is not valid; `2` bad usage; `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run, which is not implemented yet.
+Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: only `dogfood` in `C2` and `C3`, with the `anthropic` and `openai-compatible` providers, run for real); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation).
+
+## The Phase 1 routing run (the owner's command)
+
+EXP-008 needs a benchmark that shows single-call tasks routed to `call_tool` at least 80% of the time with a frontier model. The committed round `rounds/phase1-routing.toml` runs the dogfood suite (44 tasks) in C2 and C3, three times each, with `anthropic/claude-sonnet-5-5`: 264 attempts. `bench run --dry-run rounds/phase1-routing.toml` estimates **$7.39**, and the round's `budget_usd` is $20.00, which the run enforces on real usage.
+
+1. Build callgate: `cargo build --release -p callgate-cli` (from the repository root; it builds `callgate` and `callgate-worker`).
+2. Put the key in `~/.config/callgate-bench/keys.env` as `ANTHROPIC_API_KEY=<key>`, and `chmod 600` it.
+3. Run:
+
+```sh
+CALLGATE_BIN=../target/release/callgate uv run bench run --results results/phase1-routing rounds/phase1-routing.toml
+```
+
+Then `uv run bench report results/phase1-routing` prints the shares. Post the report on #22.
+
+## Real runs
+
+A real run exists for the `dogfood` suite in conditions `C2` and `C3`. Each attempt (one task, condition, model and repetition):
+
+1. Writes a temporary `callgate.toml`, outside the repository and removed afterwards: code mode, a journal of its own, the fixture servers, and the condition's policy. C2 allows every tool (`tools = ["*"]`). C3 allows each fixture tool by name, from the committed `src/callgate_bench/dogfood/c3-policy.toml`. Presets (GAT-006) and approvals arrive in Phase 2.
+2. Starts `CALLGATE_BIN serve --stdio` with that config, a cleared environment (`PATH`, and a temporary `HOME`) and no key, and gives the model callgate's tools as callgate lists them.
+3. Runs the model's tool-calling loop. The user message is the task's text, and the system text is one fixed line that names no meta-tool. Every tool call goes to callgate, and so through its gate. The loop ends at a final answer, a refusal, `max_turns`, or a failure.
+4. Reads callgate's journal (`callgate runs list` and `callgate runs show --json`), and checks that the calls the fixture servers received are exactly those callgate allowed: each received call pairs with one `allow` decision on the same tool and `args_hash`, and each `allow` with one call (I1, [docs/plan/phase-1-gate.md](../docs/plan/phase-1-gate.md)).
+5. Judges the task by what the servers received (`callgate_bench.dogfood.check`) and appends the record.
+
+- **`CALLGATE_BIN`** names the callgate binary to benchmark; `callgate-worker` must be next to it. Without it a real run stops before any call.
+- **Keys.** A model's key is the variable its `key` names (default `ANTHROPIC_API_KEY` for `anthropic`), from the environment or else from `~/.config/callgate-bench/keys.env`. That file holds `NAME=value` lines, blank lines and `#` comments, with no quoting, `export` or `$` expansion; it must be a regular file of yours with mode `0600`. A bad line is named by its number, never shown. A key goes only into its provider's request header: never into a result, a log, a command line, or callgate's environment.
+- **Providers.** `anthropic`: the Messages API, at `base_url` (default `https://api.anthropic.com`). `openai-compatible`: Chat Completions at `{base_url}/chat/completions`, for OpenAI, OpenRouter, vLLM or llama.cpp's server; it needs `base_url` and `key`. A `base_url` is `https://`, or `http://` to this machine only.
+- **Retries.** A 429, a 5xx or a timeout is retried up to `max_retries` times, after `retry-after` when the provider sends it, else after 1 s, doubling, at most 60 s. A retry sends the same request. Retries are not round trips. Any other status ends the attempt with a `harness_error`. A refusal ends the attempt as a failed task, not as a harness error.
+- **Budget.** Cost is added up from each response's usage at the round's prices. Before each request the run takes the most it could cost (its body's size, or the last response's input tokens plus what was added since, and `max_tokens` of output). If that would pass `budget_usd`, the run stops, records the attempt it cut short with a `harness_error` that says so, and exits `5`.
 
 ## Round config
 
@@ -22,21 +53,30 @@ Exit codes: `0` success; `1` a config, price table or estimates table is not val
 name = "2026-11-15-p0-baseline"   # round name, recorded in every result
 seed = 7
 repetitions = 3                   # attempts per task
-budget_usd = 25.0                 # a real run refuses a round whose estimate is higher
-suites = ["mcpmark", "mcp-universe"]
-conditions = ["C1", "C2", "C3", "C4"]
+budget_usd = 25.0                 # a real run refuses a round whose estimate is higher, and stops at it
+suites = ["dogfood"]
+conditions = ["C2", "C3"]
 prices = "prices.toml"            # optional, relative to this file
 estimates = "estimates.toml"      # optional, relative to this file
+task_ids = ["notes/list-work"]    # optional: some of the dogfood suite's tasks
 
 [[models]]
 provider = "anthropic"
 id = "exact-model-id"
+# base_url = "https://api.anthropic.com"   # optional for anthropic
+# key = "ANTHROPIC_API_KEY"                # the variable that holds the key
+
+[run]                             # optional; these are the defaults
+max_turns = 20                    # model responses an attempt may get
+request_timeout_s = 120           # one request, start to end
+max_retries = 5                   # after a 429, a 5xx or a timeout
+max_tokens = 4096                 # output tokens a response may have
 ```
 
 - **Suites:** `mcpmark`, `mcp-universe`, `livemcpbench`, `agentdojo`, `mcptox`, `mcpsecbench`, `sandboxescapebench`, `dogfood`.
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
-- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not.
+- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code.
 
 ### Price table
 
@@ -50,7 +90,7 @@ output_usd_per_mtok = 15.0
 
 ### Estimates table
 
-The estimates table gives the number of tasks for each suite, and the expected tokens for one task attempt under each condition. A missing estimate is an error, not zero.
+The estimates table gives the number of tasks for each suite, and the expected tokens for one task attempt under each condition. A missing estimate is an error, not zero. For `dogfood`, `tasks` must be the suite's size (44); with `task_ids`, the round runs only those.
 
 ```toml
 [mcpmark]
@@ -59,18 +99,33 @@ C1 = { input_tokens = 100000, output_tokens = 5000 }
 C2 = { input_tokens = 30000, output_tokens = 4000 }
 ```
 
-Without `prices` or `estimates`, the harness uses the tables in `src/callgate_bench/data/`. Both are empty until the first round pins its models and measures its estimates.
+Without `prices` or `estimates`, the harness uses the tables in `src/callgate_bench/data/`, which are empty. A committed round keeps its own next to it, as `rounds/` does.
+
+## The dogfood routing suite
+
+`src/callgate_bench/dogfood/`: 33 single-call tasks, each needing one named tool with arguments the message gives, and 11 multi-call controls, each needing three or more calls that depend on what earlier ones return. They run against three fixture MCP servers built with the MCP SDK pinned in `uv.lock`:
+
+- `notes`: a notebook;
+- `agenda`: a calendar;
+- `inventory`: a shop's stock.
+
+Each server starts from the same seeded state in every attempt, reaches no network, starts no process, and records every `tools/call` it receives. A task's check is its reference calls (`tasks.toml` says the rule): each must reach its server, and no call that changes state may reach a server unless it is one of them. No task's message names a meta-tool.
 
 ## Results
 
-The harness writes one JSON line per task attempt (`callgate_bench.results.append_result`) and validates each line against a JSON Schema (draft 2020-12, `result_schema()`).
+The harness writes one JSON line per task attempt (`callgate_bench.results.append_result`) and validates each line against a JSON Schema (draft 2020-12, `result_schema()`, `schema_version` 2).
 
 Each record carries:
 - the round, the config hash, the suite, the task, the condition, the model, the repetition, the seed and the start time
 - `harness_error`, so an attempt that failed in the harness is recorded rather than dropped
 - every measure from the plan, under `efficiency`, `success`, `safety`, `burden` and `runtime`
-- references to the `transcript` and, when callgate is in the path, the `journal` export: `{"path": "raw/<attempt-id>.jsonl", "sha256": "<hex>"}`
+- `routing`: each meta-tool the model called, in order, with the tool it named (or a script called, listed under its `execute_code`); the `route`, which is the first `call_tool` or `execute_code`, or `null`; whether the first meta-tool was `call_tool`; and callgate's run ids. It is `null` without callgate in the path.
+- references to the `transcript`, the `server_calls` the fixture servers received, and the `journal` export (one `callgate runs show --json` document per run): `{"path": "raw/<attempt-id>.jsonl", "sha256": "<hex>"}`
 
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
 
-Transcripts and journal exports are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
+Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
+
+## Report
+
+`bench report DIR` prints one line per model, condition and kind of dogfood task. Each line gives how many attempts took the expected route (`call_tool` for a single-call task, `execute_code` for a control) out of how many, that share with its 95% Wilson interval, and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. Attempts with a `harness_error` are left out, and their number is printed. The interval is over attempts, so with several repetitions a task counts more than once.

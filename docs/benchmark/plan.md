@@ -22,7 +22,7 @@ Good pieces exist; nothing measures what matters here.
 |---|---|---|
 | C1 | Direct | The model calls MCP tools one per turn (tool search on where the model supports it) |
 | C2 | Code mode | `search_tools` + `execute_code` with no policy (callgate with an allow-all policy, so the runtime is held constant) |
-| C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script |
+| C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script. Until presets (GAT-006) and approvals (APP) exist, a Phase 1 round's C3 is a policy that allows the suite's tools by name (#142); its hash is in the round's `config_hash` |
 | C4 | Reference runtime | Where feasible, a vendor or framework code mode (Anthropic or OpenAI programmatic tool calling, Pydantic AI CodeMode) for comparison |
 
 ### Models
@@ -58,7 +58,7 @@ Approvals per task is new. It measures approval fatigue directly, which is the m
 ### Harness design
 
 - A Python package under `bench/` (benchmarks and their graders are Python; reusing them unchanged is worth more than language purity). It drives the model, talks to callgate over MCP, and writes results.
-- Each benchmark task runs in a fresh container with its own copies of the MCP servers.
+- Each benchmark task runs in a fresh container with its own copies of the MCP servers. The dogfood suite (Phase 1) needs no container: each attempt gets a fresh `callgate serve` and fresh fixture servers, which start from seeded state, reach no network and start no process.
 - Every run writes one JSON Lines record per task: configuration hash, model and provider, condition, all measures, the callgate journal, and the full transcript.
 - Results live in `bench/results/<date>-<round>/` with a `manifest.json` (model versions, suite versions, git commit, seed). Raw transcripts are published with the report.
 - `callgate bench run <config>` and `callgate bench report <dir>` wrap the harness.
@@ -121,7 +121,7 @@ The suite ships a small set of instrumented MCP servers (they record every call 
 | Phase | Work |
 |---|---|
 | 0 | Harness skeleton; C1 vs C4 baseline on small MCPMark and MCP-Universe subsets; conformance check list drafted |
-| 1 | C2 runs end to end through callgate; BikroyBuddy scenarios added |
+| 1 | C2 runs end to end through callgate; the dogfood routing suite (EXP-008: single-call tasks routed to `call_tool`, multi-call controls to `execute_code`) runs for real in C2 and C3 through `callgate serve` (#142); BikroyBuddy scenarios added |
 | 2 | Security suites and escape suite; C3 runs; approvals per task |
 | 3 | Full rounds across models; conformance suite run on five harnesses; public report |
 | 4–5 | Rounds on every minor release; results tracked over time |
