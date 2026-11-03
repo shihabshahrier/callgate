@@ -100,6 +100,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 | Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
 | Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |
+| The journal shows what tools returned, or a secret, to whoever can read it | The journal keeps arguments and a script's text and shown output (which carries what its tools returned), all redacted of loaded secrets, and results only as hashes or MACs. `callgate serve` creates its missing directories readable only by the user. `callgate runs` opens it read-only, resolves no secret, and escapes control characters in what it prints | JRN-001, JRN-002, CRD-003 |
 
 ### B6: team mode
 
