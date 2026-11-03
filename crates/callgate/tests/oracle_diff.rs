@@ -284,6 +284,55 @@ async fn gat_002_oracle_diff_refuses_input_outside_the_format() {
             json!([{"name": "x", "files": ok_files, "calls": [{"name": "c", "tools": "a.b"}]}]),
             "call 0: unknown key `tools`",
         ),
+        // Tester's review of #160: the rest of the format.
+        (
+            json!([{"name": "x", "files": {"main.toml": 1}}]),
+            "the text of `main.toml` must be a string",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "main": 1}]),
+            "`main` must be a string",
+        ),
+        (
+            json!([{"name": "x", "files": {"./main.toml": "version = 1\n"}}]),
+            "`./main.toml` is not a relative path",
+        ),
+        (
+            json!([{"name": "x", "files": {"": "version = 1\n"}}]),
+            "`` is not a relative path",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": {"name": "c"}}]),
+            "`calls` must be an array",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": ["c"]}]),
+            "call 0: not a JSON object",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": [{"name": "c"}]}]),
+            "call 0: `tool` must be a string",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": [{"tool": "a.b"}]}]),
+            "call 0: `name` must be a string",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": [{"name": "c", "tool": "a.b", "args_json": {"k": 1}}]}]),
+            "call 0: `args_json` must be a string",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": [{"name": "c", "tool": "a.b", "args_json": "{"}]}]),
+            "call 0: `args_json` is not JSON",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files, "calls": [{"name": "c", "tool": "a.b", "run_calls": 1.5}]}]),
+            "call 0: `run_calls` must be a non-negative integer",
+        ),
+        (
+            json!([{"name": "x", "files": ok_files}, {"name": "y", "files": ok_files, "calls": [{"name": "c", "tool": "a.b", "caller": 1}]}]),
+            "case 1 (\"y\"): call 0: `caller` must be",
+        ),
     ];
     for (input, needle) in cases {
         let scratch = scratch();
@@ -308,4 +357,52 @@ async fn gat_002_oracle_diff_reports_a_config_that_does_not_load() {
         "{load}"
     );
     assert_eq!(results[0]["calls"], json!([]));
+}
+
+/// Tester's review of #160: each `caller` reaches the gate as itself, and
+/// `run_calls` as `run.calls`; a call's defaults are `direct` and 0.
+#[tokio::test]
+async fn gat_002_oracle_diff_passes_the_caller_and_the_run_calls() {
+    let rules = "version = 1\n\n\
+                 [[rule]]\nid = \"code\"\ntools = [\"a.b\"]\nverdict = \"allow\"\nwhen = 'caller == \"code\"'\n\n\
+                 [[rule]]\nid = \"adapter\"\ntools = [\"a.b\"]\nverdict = \"allow\"\nwhen = 'caller == \"adapter\"'\n\n\
+                 [[rule]]\nid = \"direct\"\ntools = [\"a.b\"]\nverdict = \"allow\"\nwhen = 'caller == \"direct\" && run.calls == 0'\n\n\
+                 [[rule]]\nid = \"third\"\ntools = [\"a.b\"]\nverdict = \"allow\"\nwhen = 'caller == \"direct\" && run.calls == 2'\n";
+    let cases = json!([{
+        "name": "callers",
+        "files": {"main.toml": rules},
+        "calls": [
+            {"name": "default", "tool": "a.b"},
+            {"name": "direct", "tool": "a.b", "caller": "direct", "run_calls": 0},
+            {"name": "code", "tool": "a.b", "caller": "code"},
+            {"name": "adapter", "tool": "a.b", "caller": "adapter"},
+            {"name": "third", "tool": "a.b", "run_calls": 2},
+            {"name": "second", "tool": "a.b", "run_calls": 1},
+        ],
+    }]);
+    let scratch = scratch();
+    let results = decide(&cases, scratch.path()).await.expect("decided");
+    assert_eq!(results[0]["load"], "ok", "{results}");
+    let rules: Vec<(String, Value)> = results[0]["calls"]
+        .as_array()
+        .expect("calls")
+        .iter()
+        .map(|call| {
+            (
+                call["name"].as_str().expect("name").to_owned(),
+                call["rules"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("default".to_owned(), json!(["direct"])),
+            ("direct".to_owned(), json!(["direct"])),
+            ("code".to_owned(), json!(["code"])),
+            ("adapter".to_owned(), json!(["adapter"])),
+            ("third".to_owned(), json!(["third"])),
+            ("second".to_owned(), json!([])),
+        ]
+    );
 }
