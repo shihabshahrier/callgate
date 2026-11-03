@@ -23,6 +23,7 @@ mod doctor;
 mod escape;
 mod init;
 mod logs;
+mod runs;
 // Called on macOS only; the rest of unix builds and tests it.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -211,6 +212,7 @@ fn cli() -> Command {
                 .after_help(SERVE_EXIT_STATUS),
         )
         .subcommand(doctor::command())
+        .subcommand(runs::command())
         .subcommand(
             Command::new("secrets")
                 .about("Manage secrets in the configured store; values are never printed")
@@ -286,6 +288,7 @@ fn main() -> ExitCode {
         },
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
+        Some(("runs", args)) => runs::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {
                 dry_run: args.get_flag("dry-run"),

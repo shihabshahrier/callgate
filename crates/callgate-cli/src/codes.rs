@@ -31,6 +31,13 @@ pub(crate) const NOTHING_TO_UNDO: &str = "nothing_to_undo";
 /// `doctor`: a check failed.
 pub(crate) const CHECKS_FAILED: &str = "checks_failed";
 
+/// `runs`: no journal is at the path, or none is known.
+pub(crate) const JOURNAL_MISSING: &str = "journal_missing";
+/// `runs show`: no run starts with the id.
+pub(crate) const RUN_NOT_FOUND: &str = "run_not_found";
+/// `runs show`: several runs start with the prefix.
+pub(crate) const AMBIGUOUS_RUN: &str = "ambiguous_run";
+
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
 /// `secrets set`: the value read is empty.
@@ -66,6 +73,9 @@ pub(crate) const ALL: &[&str] = &[
     INVALID_CLIENT_FILE,
     NOTHING_TO_UNDO,
     CHECKS_FAILED,
+    JOURNAL_MISSING,
+    RUN_NOT_FOUND,
+    AMBIGUOUS_RUN,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,

@@ -383,6 +383,56 @@ fn home_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf>
         .map(PathBuf::from)
 }
 
+/// The SQLite journal a `store` URL (`sqlite:<path>`) names: a leading `~/`
+/// is the home directory, and a relative path is relative to `base`.
+/// `None` when it is not `sqlite:<path>`.
+fn store_path(
+    store: &str,
+    base: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let path = store
+        .strip_prefix("sqlite:")
+        .filter(|path| !path.is_empty())?;
+    Some(match (path.strip_prefix("~/"), home_dir(env)) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => {
+            let path = PathBuf::from(path);
+            if path.is_relative() {
+                base.join(path)
+            } else {
+                path
+            }
+        }
+    })
+}
+
+/// `callgate/journal.db` in the user data directory: the journal when the
+/// config names none.
+fn default_journal(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    user_data_dir(env).map(|dir| dir.join("callgate").join("journal.db"))
+}
+
+/// The journal `store` names (`[journal] store`, or `callgate runs --store`):
+/// `sqlite:<path>`, where a leading `~/` is the home directory and a
+/// relative path is relative to `base`. `None` when it is not
+/// `sqlite:<path>`.
+pub fn journal_path(store: &str, base: &Path) -> Option<PathBuf> {
+    store_path(store, base, &|name| std::env::var_os(name))
+}
+
+/// The journal when no config names one: `callgate/journal.db` in the user
+/// data directory, if that is known.
+pub fn default_journal_path() -> Option<PathBuf> {
+    default_journal(&|name| std::env::var_os(name))
+}
+
+/// `text` as a duration with a unit, as config values take them: `500ms`,
+/// `30s`, `10m`, `1h` or `2d`.
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    duration_ms(text, true).map(Duration::from_millis)
+}
+
 /// The user data directory: `%APPDATA%` (or the roaming profile under the
 /// home directory) on Windows, `~/Library/Application Support` on macOS, and
 /// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
@@ -693,18 +743,9 @@ pub fn load_with(
     };
     let section = table(root, "journal");
     let store = section.and_then(|t| text(t, "store"));
-    let path = match store.as_deref().and_then(|s| s.strip_prefix("sqlite:")) {
-        Some(path) => match (path.strip_prefix("~/"), home_dir(&env)) {
-            (Some(rest), Some(home)) => Some(home.join(rest)),
-            _ => {
-                let path = PathBuf::from(path);
-                Some(match main.parent() {
-                    Some(dir) if path.is_relative() => dir.join(path),
-                    _ => path,
-                })
-            }
-        },
-        None => user_data_dir(&env).map(|dir| dir.join("callgate").join("journal.db")),
+    let path = match store.as_deref() {
+        Some(store) => store_path(store, main.parent().unwrap_or(Path::new("")), &env),
+        None => default_journal(&env),
     };
     let journal = JournalSettings {
         path,
