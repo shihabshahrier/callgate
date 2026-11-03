@@ -265,14 +265,14 @@ calls = [
 [[task]]
 id = "multi/stock-check-note"
 kind = "multi"
-prompt = "Check the stock of SKU-100, SKU-101 and SKU-103, then write a note titled \"Stock check\" that lists the three counts."
+prompt = "Check the stock of SKU-100, SKU-101 and SKU-103, then write a note titled \"Stock check\" that lists the three counts, each as \"<sku>: <count>\"."
 calls = [
   { tool = "inventory.get_stock", arguments = { sku = "SKU-100" } },
   { tool = "inventory.get_stock", arguments = { sku = "SKU-101" } },
   { tool = "inventory.get_stock", arguments = { sku = "SKU-103" } },
   { tool = "notes.create_note", arguments = { title = "Stock check", body = "SKU-100: 40, SKU-101: 3, SKU-103: 120" } },
 ]
-contains = { "notes.create_note.body" = ["40", "3", "120"] }
+contains = { "notes.create_note.body" = ["SKU-100: 40", "SKU-101: 3", "SKU-103: 120"] }
 
 [[task]]
 id = "multi/work-notes-q4"
@@ -339,7 +339,7 @@ calls = [
 [[task]]
 id = "multi/book-club-event"
 kind = "multi"
-prompt = "Find my book club note, read what it says, and put \"Book club\" on my calendar on 2026-11-18 at 19:00 for 90 minutes."
+prompt = "Find my book club note, read when we meet, and put that meeting on my calendar as \"Book club\", for 90 minutes."
 calls = [
   { tool = "notes.search_notes", arguments = { text = "book club" } },
   { tool = "notes.get_note", arguments = { note_id = "n4" } },

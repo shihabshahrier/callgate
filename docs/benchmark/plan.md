@@ -67,7 +67,7 @@ Approvals per task is new. It measures approval fatigue directly, which is the m
 ### Reporting rules
 
 - Report every model and condition we ran, including ones where callgate looks worse.
-- Give confidence intervals (bootstrap over tasks) and the number of tasks.
+- Give confidence intervals (bootstrap over tasks) and the number of tasks. For the routing suite, `bench report` gives Wilson intervals over attempts and over tasks (a task counts when most of its repetitions do); EXP-008's gate is both route shares of single-call tasks at least 80%, the intervals reported and not gated (decision on #142).
 - Separate vendor-reported numbers from numbers we measured.
 - Publish configs so anyone can rerun a round; state what it costs.
 

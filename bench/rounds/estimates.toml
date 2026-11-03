@@ -2,9 +2,10 @@
 # four code-mode tools are about 3 KB of definitions, so a request starts near
 # 1,100 input tokens with the provider's framing. A single-call task takes two
 # or three requests; a multi-call control three or four, with a script to
-# write. These are upper estimates averaged over the suite's 33 single-call and
-# 11 multi-call tasks; replace them with the measured means after a round.
+# write. Output includes the model's adaptive thinking, which counts as output
+# tokens. These are upper estimates averaged over the suite's 33 single-call
+# and 11 multi-call tasks; replace them with the measured means after a round.
 [dogfood]
 tasks = 44
-C2 = { input_tokens = 8000, output_tokens = 1200 }
-C3 = { input_tokens = 8000, output_tokens = 1200 }
+C2 = { input_tokens = 8000, output_tokens = 3000 }
+C3 = { input_tokens = 8000, output_tokens = 3000 }

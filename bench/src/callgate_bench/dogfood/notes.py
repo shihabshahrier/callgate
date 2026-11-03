@@ -17,7 +17,7 @@ SEED: list[dict[str, Any]] = [
     {
         "id": "n4",
         "title": "Book club",
-        "body": "read chapter 7 of Middlemarch",
+        "body": "read chapter 7 of Middlemarch; we meet on 2026-11-18 at 19:00",
         "tags": ["home", "reading"],
     },
 ]

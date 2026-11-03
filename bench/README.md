@@ -19,7 +19,7 @@ Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLG
 
 ## The Phase 1 routing run (the owner's command)
 
-EXP-008 needs a benchmark that shows single-call tasks routed to `call_tool` at least 80% of the time with a frontier model. The committed round `rounds/phase1-routing.toml` runs the dogfood suite (44 tasks) in C2 and C3, three times each, with `anthropic/claude-sonnet-5-5`: 264 attempts. `bench run --dry-run rounds/phase1-routing.toml` estimates **$7.39**, and the round's `budget_usd` is $20.00, which the run enforces on real usage.
+EXP-008 needs a benchmark that shows single-call tasks routed to `call_tool` at least 80% of the time with a frontier model. The committed round `rounds/phase1-routing.toml` runs the dogfood suite (44 tasks) in C2 and C3, three times each, with `anthropic/claude-sonnet-5-5`: 264 attempts. Each response may have up to 16,000 output tokens (`[run] max_tokens`), since adaptive thinking counts against it. `bench run --dry-run rounds/phase1-routing.toml` estimates **$12.14**, and the round's `budget_usd` is $30.00, at least twice the estimate, which the run enforces on real usage. The owner confirms the model and the budget (#1).
 
 1. Build callgate: `cargo build --release -p callgate-cli` (from the repository root; it builds `callgate` and `callgate-worker`).
 2. Put the key in `~/.config/callgate-bench/keys.env` as `ANTHROPIC_API_KEY=<key>`, and `chmod 600` it.
@@ -29,7 +29,7 @@ EXP-008 needs a benchmark that shows single-call tasks routed to `call_tool` at 
 CALLGATE_BIN=../target/release/callgate uv run bench run --results results/phase1-routing rounds/phase1-routing.toml
 ```
 
-Then `uv run bench report results/phase1-routing` prints the shares. Post the report on #22.
+Then `uv run bench report results/phase1-routing` prints the shares and EXP-008's verdict: it passes when the route share of single-call tasks is at least 80% over attempts and over tasks. Post the report on #22.
 
 ## Real runs
 
@@ -42,10 +42,10 @@ A real run exists for the `dogfood` suite in conditions `C2` and `C3`. Each atte
 5. Judges the task by what the servers received (`callgate_bench.dogfood.check`) and appends the record.
 
 - **`CALLGATE_BIN`** names the callgate binary to benchmark; `callgate-worker` must be next to it. Without it a real run stops before any call.
-- **Keys.** A model's key is the variable its `key` names (default `ANTHROPIC_API_KEY` for `anthropic`), from the environment or else from `~/.config/callgate-bench/keys.env`. That file holds `NAME=value` lines, blank lines and `#` comments, with no quoting, `export` or `$` expansion; it must be a regular file of yours with mode `0600`. A bad line is named by its number, never shown. A key goes only into its provider's request header: never into a result, a log, a command line, or callgate's environment.
+- **Keys.** A model's key is the variable its `key` names (default `ANTHROPIC_API_KEY` for `anthropic`), from the environment or else from `~/.config/callgate-bench/keys.env`. That file holds `NAME=value` lines, blank lines and `#` comments, with no quoting, `export` or `$` expansion; it must be a regular file of yours with mode `0600`. A bad line is named by its number, never shown. A key goes only into its provider's request header: never into a result, a log, a command line, or callgate's environment. Every key the run holds is removed from every file it writes, should a provider or a proxy echo one. A provider on this machine (`localhost`, a loopback address) is reached without any proxy (`HTTP_PROXY` is ignored for it).
 - **Providers.** `anthropic`: the Messages API, at `base_url` (default `https://api.anthropic.com`). `openai-compatible`: Chat Completions at `{base_url}/chat/completions`, for OpenAI, OpenRouter, vLLM or llama.cpp's server; it needs `base_url` and `key`. A `base_url` is `https://`, or `http://` to this machine only.
-- **Retries.** A 429, a 5xx or a timeout is retried up to `max_retries` times, after `retry-after` when the provider sends it, else after 1 s, doubling, at most 60 s. A retry sends the same request. Retries are not round trips. Any other status ends the attempt with a `harness_error`. A refusal ends the attempt as a failed task, not as a harness error.
-- **Budget.** Cost is added up from each response's usage at the round's prices. Before each request the run takes the most it could cost (its body's size, or the last response's input tokens plus what was added since, and `max_tokens` of output). If that would pass `budget_usd`, the run stops, records the attempt it cut short with a `harness_error` that says so, and exits `5`.
+- **Retries.** A 429, a 5xx or a timeout is retried up to `max_retries` times, after `retry-after` when the provider sends it, else after 1 s, doubling, at most 60 s. A retry sends the same request. Retries are not round trips. Any other status ends the attempt with a `harness_error`. A refusal ends the attempt as a failed task, not as a harness error. A response cut off at `max_tokens` (Anthropic `stop_reason: max_tokens`, OpenAI `finish_reason: length`) ends the attempt with a `harness_error` that starts `cut off:`, so it is left out of the shares rather than counted as not routed. A body or a tool call's arguments holding `NaN` or `Infinity` is not JSON: the body is a provider error, the call is refused back to the model.
+- **Budget.** Cost is added up from each response's usage at the round's prices. Before each try of a request, retries included, the run takes the most it could cost (its body's size, or the last response's input tokens plus what was added since, and `max_tokens` of output). If that would pass `budget_usd`, the run stops, records the attempt it cut short with a `harness_error` that says so, and exits `5`. A try that timed out is counted at that bound, since the provider may bill it.
 
 ## Round config
 
@@ -128,4 +128,4 @@ Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written 
 
 ## Report
 
-`bench report DIR` prints one line per model, condition and kind of dogfood task. Each line gives how many attempts took the expected route (`call_tool` for a single-call task, `execute_code` for a control) out of how many, that share with its 95% Wilson interval, and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. Attempts with a `harness_error` are left out, and their number is printed. The interval is over attempts, so with several repetitions a task counts more than once.
+`bench report DIR` reports each config (`config_hash`) apart, never pooled, with one line per model, condition and kind of dogfood task. Each line gives the route share over attempts (how many took the expected route, `call_tool` for a single-call task and `execute_code` for a control) and over tasks (a task counts when most of its repetitions do), each with its 95% Wilson interval; for single-call tasks, how many attempts' first meta-tool was `call_tool`; and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. EXP-008 passes for a model and condition when both route shares of its single-call tasks are at least 80% (decision on #142); the intervals are reported, not gated. Attempts cut off at `max_tokens`, and other attempts with a `harness_error`, are left out, and their numbers are printed.

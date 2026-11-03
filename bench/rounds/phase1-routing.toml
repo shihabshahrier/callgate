@@ -5,7 +5,8 @@
 name = "phase1-routing"
 seed = 7
 repetitions = 3
-budget_usd = 20.0
+# At least twice the dry-run estimate (decision on #142); the owner confirms.
+budget_usd = 30.0
 suites = ["dogfood"]
 conditions = ["C2", "C3"]
 prices = "prices.toml"
@@ -14,3 +15,8 @@ estimates = "estimates.toml"
 [[models]]
 provider = "anthropic"
 id = "claude-sonnet-5-5"
+
+[run]
+# Adaptive thinking counts against max_tokens, and 4096 can cut off a
+# multi-call script (review on #143).
+max_tokens = 16000
