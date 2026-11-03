@@ -917,3 +917,151 @@ async fn jrn_002_runs_finds_the_journal_from_the_config_or_store() {
     );
     assert!(!missing.exists(), "runs created a journal: {}", run.stderr);
 }
+
+/// Appends to the journal at `path` a run `id` that started `age` ago and
+/// never ended, as a run cut off by a crash leaves it. Its one entry is a
+/// real `run_started` record (written to a scratch journal through the API)
+/// with its start moved back, its run id changed and its hash recomputed, so
+/// the run's chain is intact.
+async fn unfinished_run(path: &Path, id: &str, age: Duration) {
+    use callgate_journal::{
+        Entry, Journal, JournalConfig, RunRecord, SqliteStore, Store, verify_chain,
+    };
+    let scratch = tempfile::tempdir().expect("scratch");
+    let template = {
+        let store = std::sync::Arc::new(
+            SqliteStore::open(scratch.path().join("j.db"))
+                .await
+                .expect("store"),
+        );
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(
+                RunRecord::without_script("run_TEMPLATE00")
+                    .mode("direct")
+                    .client("fixture"),
+            )
+            .await;
+        journal.flush().await.expect("flush");
+        store.entries("run_TEMPLATE00").await.expect("entries")
+    };
+    let [started] = template.as_slice() else {
+        panic!("one run_started entry: {template:?}");
+    };
+    let mut data = started.data.clone();
+    let at = data["at_ms"].as_u64().expect("the entry's `at_ms`");
+    let age_ms = u64::try_from(age.as_millis()).expect("fits");
+    data["at_ms"] = json!(at - age_ms);
+    if data.get("run_id").is_some() {
+        data["run_id"] = json!(id);
+    }
+    let covered = json!({
+        "run_id": id, "index": 0, "kind": started.kind.as_str(), "data": data, "prev_hash": null,
+    });
+    let entry = Entry {
+        run_id: id.to_owned(),
+        index: 0,
+        kind: started.kind,
+        data,
+        prev_hash: None,
+        hash: callgate_gate::args_hash(&covered).to_string(),
+    };
+    verify_chain(std::slice::from_ref(&entry)).expect("an intact chain");
+    let store = SqliteStore::open(path).await.expect("store");
+    store.append(&[entry]).await.expect("append");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_an_unfinished_run_is_running_then_abandoned() {
+    // Decision on #131: a run with no end record is `running` within its
+    // wall-time limit (30 s by default) plus 60 s, with `duration_ms: null`.
+    // Past that it is `abandoned`, derived when it is read and never
+    // written. A finished run around them keeps its status.
+    let setup = Setup::new();
+    let finished = api_journal(&setup.journal(), 0..1, Duration::from_millis(20)).await;
+    unfinished_run(
+        &setup.journal(),
+        "run_CRASHED0001",
+        Duration::from_secs(600),
+    )
+    .await;
+    unfinished_run(&setup.journal(), "run_INFLIGHT001", Duration::from_secs(1)).await;
+
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    let document = document("runs list --json", &listed);
+    let runs = document["runs"].as_array().expect("runs");
+    let find = |id: &str| {
+        runs.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("{id} is not listed: {document}"))
+    };
+    let inflight = find("run_INFLIGHT001");
+    assert_eq!(inflight["status"], "running", "{inflight}");
+    assert_eq!(inflight["duration_ms"], Value::Null, "{inflight}");
+    let crashed = find("run_CRASHED0001");
+    assert_eq!(crashed["status"], "abandoned", "{crashed}");
+    assert_eq!(find(&finished[0])["status"], "ok");
+
+    // The filters know both, and nothing was written: the journal still has
+    // no end record for either run.
+    for (status, id) in [
+        ("running", "run_INFLIGHT001"),
+        ("abandoned", "run_CRASHED0001"),
+    ] {
+        let filtered = setup.callgate(&["runs", "list", "--json", "--status", status]);
+        assert_eq!(listed_ids(&filtered), [id], "--status {status}");
+    }
+    let entries = crate::support::journal_entries(setup.project.path()).await;
+    for id in ["run_INFLIGHT001", "run_CRASHED0001"] {
+        let kinds: Vec<_> = entries
+            .iter()
+            .filter(|e| e.run_id == id)
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [callgate_journal::EntryKind::RunStarted],
+            "{id} gained records: {kinds:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_a_rejected_run_lists_as_error_and_shows_why() {
+    // Decision on #131: a run that ended `rejected` (a call to a tool no
+    // server offers, #74) lists as `error`. `runs show` gives
+    // `reason: "rejected"` and the rejection's code; `denied` is for gate
+    // decisions only.
+    let setup = Setup::new();
+    let (child, client) = setup.serve().await;
+    let before = run_ids(&setup).await;
+    let answer = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.nope", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    child_flush().await;
+    let rejected = new_run(&before, &run_ids(&setup).await);
+    stop(child, client).await;
+
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    let document = document("runs list --json", &listed);
+    let entry = &document["runs"][0];
+    assert_eq!(entry["id"], rejected.as_str(), "{document}");
+    assert_eq!(entry["status"], "error", "{entry}");
+    assert_eq!(entry["denials"], 0, "{entry}");
+
+    let shown = setup.callgate(&["runs", "show", &rejected, "--json"]);
+    let document = self::document("runs show --json", &shown);
+    let text = document.to_string();
+    assert!(
+        text.contains(r#""reason":"rejected""#),
+        "no reason `rejected`: {document}"
+    );
+    assert!(
+        text.contains("unknown_tool"),
+        "no rejection code: {document}"
+    );
+}
