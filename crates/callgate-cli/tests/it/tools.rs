@@ -851,15 +851,15 @@ fn dx_001_tools_list_and_search_fail_only_the_server_whose_secret_is_missing() {
     // The same review: `list` and `search` read each server's secrets when
     // it starts, and a missing one fails that server alone, as `listing_failed`.
     let setup = Setup::with_servers(&[needs_a_missing_secret()]);
-    for args in [
-        vec!["list", "--json"],
-        vec!["search", "document", "--json"],
-    ] {
+    for args in [vec!["list", "--json"], vec!["search", "document", "--json"]] {
         let run = setup.tools(&args);
         let what = args.join(" ");
         assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
         let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
-        assert_eq!(document["error"]["code"], "listing_failed", "{what}: {document}");
+        assert_eq!(
+            document["error"]["code"], "listing_failed",
+            "{what}: {document}"
+        );
         let servers = document["servers"].as_array().expect("servers");
         let other = servers
             .iter()
@@ -867,13 +867,17 @@ fn dx_001_tools_list_and_search_fail_only_the_server_whose_secret_is_missing() {
             .unwrap_or_else(|| panic!("{what}: `other` is not reported: {document}"));
         assert_eq!(other["status"], "fail", "{what}: {other}");
         assert!(
-            other["error"].as_str().is_some_and(|e| e.contains("secret_missing")),
+            other["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("secret_missing")),
             "{what}: {other}"
         );
         let svc = servers.iter().find(|s| s["name"] == "svc").expect("svc");
         assert_eq!(svc["status"], "ok", "{what}: {svc}");
         assert!(
-            document["tools"].as_array().is_some_and(|tools| !tools.is_empty()),
+            document["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty()),
             "{what}: the other servers' tools are not shown: {document}"
         );
         assert!(run.stderr.contains("other"), "{what}: {}", run.stderr);
