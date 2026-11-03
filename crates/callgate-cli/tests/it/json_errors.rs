@@ -277,6 +277,10 @@ fn cases() -> Vec<Case> {
 #[test]
 fn dx_001_every_json_failure_is_one_error_document() {
     let model = model_codes();
+    let cli_doc = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md"),
+    )
+    .expect("cli.md");
     assert!(
         model.contains("denied") && model.contains("internal_error"),
         "errors.md's codes were not found: {model:?}"
@@ -332,6 +336,11 @@ fn dx_001_every_json_failure_is_one_error_document() {
         }
         if model.contains(got) {
             problems.push(format!("code {got:?} is a model-facing code (errors.md)"));
+        }
+        if !got.is_empty() && !cli_doc.contains(&format!("`{got}`")) {
+            problems.push(format!(
+                "code {got:?} is not documented in docs/reference/cli.md"
+            ));
         }
         if error["message"].as_str().is_none_or(str::is_empty) {
             problems.push("no message".to_owned());
