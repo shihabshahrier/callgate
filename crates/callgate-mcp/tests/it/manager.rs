@@ -673,8 +673,8 @@ mod logged {
 
 const DRAIN_MARK: &str = "drain-140-line";
 
-/// A redactor that takes 20 ms a line, so the lines are still being logged
-/// well after the server has answered.
+/// A redactor that takes 20 ms a line, so the lines a server writes as it
+/// exits are still being logged well after its group has ended.
 struct SlowRedactor;
 
 impl callgate_mcp::LineRedactor for SlowRedactor {
@@ -687,44 +687,34 @@ impl callgate_mcp::LineRedactor for SlowRedactor {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_003_shutdown_returns_once_every_stderr_line_is_logged() {
     // #140's design review (optional item): `Dispatcher::shutdown` waits for
-    // each server's stderr to be read and logged. The server writes 50 lines
-    // before it answers; at 20 ms a line, logging them takes about a second
-    // after the answer. When `shutdown` returns, all 50 are logged.
+    // each server's stderr to be read and logged. The server writes 50
+    // stderr lines as it exits, so only after `shutdown` has closed its
+    // input; at 20 ms a line, logging them takes about a second after the
+    // server has gone. When `shutdown` returns, all 50 are logged.
     use std::sync::atomic::Ordering;
 
-    use callgate_testkit::StderrLine;
-    use callgate_testkit::stdio::ResponseSpec;
-
     logged::install();
-    let mock = github_scenario(|s| {
-        s.tools
-            .push(json!({"name": "noisy", "description": "Talks on stderr.",
-                            "inputSchema": {"type": "object"}}));
-        s.responses.insert(
-            "noisy".into(),
-            ResponseSpec::Stderr {
-                lines: vec![StderrLine::Numbered {
-                    text: DRAIN_MARK.into(),
-                    count: 50,
-                }],
-                then: Box::new(ResponseSpec::Text("ok".into())),
-            },
-        );
-    });
-    let dispatcher = Dispatcher::new(vec![stdio_config("github", &mock)])
-        .expect("a valid config")
-        .with_stderr_redactor(std::sync::Arc::new(SlowRedactor));
-    let noisy = call("github.noisy", json!({}));
-    let permit = permit(&noisy).await;
-    within(dispatcher.call(permit, noisy))
-        .await
-        .expect("noisy answers");
+    let mock = github_scenario(|_| {});
+    let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
+        .chain(mock.args().iter().cloned())
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let script = format!(
+        "{}\ni=1\nwhile [ \"$i\" -le 50 ]; do\n  echo \"{DRAIN_MARK} $i\" >&2\n  i=$((i + 1))\ndone\n",
+        quoted.join(" ")
+    );
+    let dispatcher = Dispatcher::new(vec![
+        ServerConfig::stdio("github", "/bin/sh").args(["-c".to_owned(), script]),
+    ])
+    .expect("a valid config")
+    .with_stderr_redactor(std::sync::Arc::new(SlowRedactor));
+    get_issue(&dispatcher, 1).await.expect("the server answers");
     let before = logged::LINES.load(Ordering::SeqCst);
     within(dispatcher.shutdown()).await;
     let after = logged::LINES.load(Ordering::SeqCst);
-    assert!(
-        before < 50,
-        "every line was logged before shutdown began: {before}"
+    assert_eq!(
+        before, 0,
+        "a line was logged before the server's input closed"
     );
     assert_eq!(after, 50, "lines logged when shutdown returned");
 }

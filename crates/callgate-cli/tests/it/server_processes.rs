@@ -635,3 +635,94 @@ async fn con_003_serve_exits_when_a_process_outside_the_group_holds_a_servers_st
         "serve took {took:?} to exit"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_003_sigterm_answers_a_call_in_flight() {
+    // #140's design review, G2: on SIGTERM, serve stops taking calls but
+    // lets the ones in flight finish (rmcp's 2 s drain) before it stops
+    // the servers. A 1 s call, SIGTERM 0.3 s into it: the client gets its
+    // answer, and serve exits 0. Dropping the session at once would leave
+    // the call unanswered.
+    let project = tempfile::tempdir().expect("project");
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc",
+            "tools": [{"name": "ping", "description": "Answers.",
+                       "inputSchema": {"type": "object"}}],
+            "responses": {"ping": {"sequence": [
+                {"text": "pong"},
+                {"delayed": {"delay_ms": 1000, "then": {"text": "rested"}}}
+            ]}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+    config(
+        project.path(),
+        "passthrough",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = [{}]\n",
+            mock.program().display().to_string(),
+            args.join(", ")
+        ),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    let warm = client
+        .call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
+        .await
+        .expect("warm call");
+    assert_ne!(warm.is_error, Some(true), "{warm:?}");
+    let peer = client.peer().clone();
+    let in_flight = tokio::spawn(async move {
+        peer.call_tool(rmcp::model::CallToolRequestParams::new("svc__ping"))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = Instant::now();
+    signal(child.id().expect("pid"), "-TERM");
+    let answer = tokio::time::timeout(Duration::from_secs(15), in_flight)
+        .await
+        .expect("the in-flight call settles")
+        .expect("join");
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .map(|waited| waited.expect("wait"));
+    let took = began.elapsed();
+    let shown = format!("{answer:?}");
+    assert!(
+        shown.contains("rested"),
+        "the in-flight call got no answer: {shown}"
+    );
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not exit 0 after SIGTERM: {status:?} ({took:?})"
+    );
+    drop(client);
+}

@@ -716,4 +716,86 @@ mod tests {
         assert!(sent.is_empty(), "{sent:?}");
         assert!(took < GRACE, "the stop waited {took:?}");
     }
+
+    /// `sleep 300` leading a session of its own: `setsid(1)` where there is
+    /// one (Linux), else perl's `POSIX::setsid` (macOS). Without `unsafe`,
+    /// a test cannot call `setsid` between fork and exec itself.
+    fn in_another_session() -> std::process::Child {
+        let setsid = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("setsid"))
+                .find(|candidate| candidate.is_file())
+        });
+        let mut command = match setsid {
+            Some(setsid) => {
+                let mut command = Command::new(setsid);
+                command.args(["sleep", "300"]);
+                command
+            }
+            None => {
+                let mut command = Command::new("perl");
+                command.args([
+                    "-MPOSIX",
+                    "-e",
+                    "POSIX::setsid(); exec @ARGV",
+                    "sleep",
+                    "300",
+                ]);
+                command
+            }
+        };
+        command.spawn().expect("a process in another session")
+    }
+
+    /// #140's design review, G1, on the real kernel (the fake-pid test
+    /// above checks the same in the fake table): a registered group whose
+    /// leader leads another session, as a reused pid would, is never
+    /// signalled by `stop`, and is unregistered. `ours()` without the
+    /// session and leader check would end it.
+    #[tokio::test]
+    async fn con_003_a_real_group_in_another_session_survives_a_stop() {
+        let _serial = SERIAL.lock().await;
+        let mut child = in_another_session();
+        let id = i32::try_from(child.id()).expect("pid");
+        std::thread::sleep(Duration::from_millis(200));
+        let pid = rustix::process::Pid::from_raw(id);
+        assert_eq!(rustix::process::getpgid(pid).ok(), pid, "it leads a group");
+        assert_ne!(
+            rustix::process::getsid(pid).ok(),
+            rustix::process::getsid(None).ok(),
+            "it is in another session"
+        );
+        let group = group(id, owner());
+        group.stop(std::future::ready(())).await;
+        let survived = child.try_wait().expect("try_wait").is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(survived, "another session's group was signalled");
+        assert!(!registered_id(id), "it is still registered");
+    }
+
+    /// #140's design review, G3: `stop_all` goes on until the registry is
+    /// empty, so a group registered while it runs (a server that started
+    /// just then) is ended too. A single pass would leave it running.
+    #[tokio::test]
+    async fn con_003_stop_all_ends_a_group_registered_while_it_runs() {
+        let _serial = SERIAL.lock().await;
+        // Ignores SIGTERM, so `stop_all` waits out the grace on it.
+        let slow = wrapper("trap '' TERM; while :; do sleep 1; done");
+        let slow_group = group(slow, owner());
+        let late = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let id = wrapper("sleep 300");
+            (id, group(id, owner()))
+        });
+        stop_all().await;
+        let (late_id, late_group) = late.await.expect("join");
+        let late_alive = alive(late_id);
+        assert!(!alive(slow), "the first group is left");
+        assert!(
+            !late_alive && !registered_id(late_id),
+            "a group registered while stop_all ran is left"
+        );
+        drop((slow_group, late_group));
+    }
 }
