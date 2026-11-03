@@ -72,8 +72,12 @@ harness = false
 
 [features]
 # The mock keychain for tests (#32) and the protocol log (CRD-002); see
-# callgate-secrets' and callgate-exec's `test-hooks`.
-test-hooks = ["callgate-secrets/test-hooks", "callgate-exec/test-hooks"]
+# callgate-secrets', callgate-exec's and callgate-journal's `test-hooks`.
+test-hooks = [
+  "callgate-secrets/test-hooks",
+  "callgate-exec/test-hooks",
+  "callgate-journal/test-hooks",
+]
 # Entry points for the G7 benchmarks (`benches/`, #119); not callgate's API.
 bench = []
 

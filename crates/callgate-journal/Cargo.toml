@@ -29,5 +29,10 @@ serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
+[features]
+# `CALLGATE_TEST_RUNS_SHOW_PAUSE` (#148): `JournalReader::run` waits between
+# its two reads, so a test can end the run there. Test builds only.
+test-hooks = []
+
 [lints]
 workspace = true
