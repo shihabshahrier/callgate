@@ -834,17 +834,27 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
 /// [`dispatch_error`], from the error's code, server and message.
 fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> ModelError {
     let server = server.unwrap_or("?");
+    // The model's name, quoted whole or not at all: the answer is redacted
+    // only after, and `ModelError::new` cuts each sentence (#147 review).
+    let call = if quotable(name) {
+        format!("The call to `{name}`")
+    } else {
+        format!(
+            "The call to the tool named in {} characters",
+            name.chars().count()
+        )
+    };
     let may_have_run = "The call may or may not have taken effect; check before you repeat it.";
     match code {
         "server_unavailable" => ModelError::new(
             ErrorCode::ServerUnavailable,
-            format!("The call to `{name}` failed: server `{server}` is unavailable."),
+            format!("{call} failed: server `{server}` is unavailable."),
             "callgate could not start or reach the server, or the connection closed.",
             may_have_run,
         ),
         "timeout" => ModelError::new(
             ErrorCode::Timeout,
-            format!("The call to `{name}` failed: server `{server}` did not answer in time."),
+            format!("{call} failed: server `{server}` did not answer in time."),
             "Each request to a server has a time limit (`timeout` in its config).",
             may_have_run,
         ),
@@ -852,14 +862,14 @@ fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> M
         // error (#133, #146): fitted here so the rendering cuts it no more.
         "protocol_error" => ModelError::with_outside_reason(
             ErrorCode::ProtocolError,
-            format!("The call to `{name}` failed with a protocol error."),
+            format!("{call} failed with a protocol error."),
             &sentence(message),
             "Check the arguments against the tool's input schema, then try again.",
             None,
         ),
         "unsupported_response" => ModelError::with_outside_reason(
             ErrorCode::UnsupportedResponse,
-            format!("The call to `{name}` got an answer callgate cannot pass on."),
+            format!("{call} got an answer callgate cannot pass on."),
             &sentence(message),
             "Use another tool, or ask the user to make this call without callgate.",
             None,
@@ -874,13 +884,13 @@ fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> M
         | "invalid_entry"
         | "backend_unavailable" => ModelError::new(
             ErrorCode::CredentialsUnavailable,
-            format!("The call to `{name}` failed: server `{server}` has no usable credentials."),
+            format!("{call} failed: server `{server}` has no usable credentials."),
             "callgate could not read the secret this server's settings refer to.",
             "Ask the user to set up the server's secret (`callgate secrets set`).",
         ),
         _ => ModelError::new(
             ErrorCode::InternalError,
-            format!("The call to `{name}` failed inside callgate."),
+            format!("{call} failed inside callgate."),
             "This is not caused by the call.",
             "Tell the user; callgate's log has the details.",
         ),
@@ -1060,6 +1070,36 @@ mod tests {
                     let partial =
                         (0..=SECRET.len() - 8).any(|at| redacted.contains(&SECRET[at..at + 8]));
                     assert!(!partial, "{fill} × {n}: part of the secret: {redacted}");
+                }
+            }
+        }
+    }
+
+    /// #147 review: every error for a call whose server failed quotes the
+    /// model's name whole or not at all, so no cut splits a secret in it.
+    #[test]
+    fn crd_003_dispatch_errors_quote_the_name_whole_or_not_at_all() {
+        const SECRET: &str = "tok-CANARY-dispatch-0123456789ab";
+        let codes = [
+            "server_unavailable",
+            "timeout",
+            "protocol_error",
+            "unsupported_response",
+            "secret_missing",
+            "backend_unavailable",
+            "something_else",
+        ];
+        for code in codes {
+            for fill in ["x", "é", "😀"] {
+                for n in 0..1100 {
+                    let name = format!("broken.{}{SECRET}", fill.repeat(n));
+                    let error = shown_error(&name, code, Some("broken"), "it broke");
+                    for text in [error.text(), error.structured().to_string()] {
+                        let redacted = text.replace(SECRET, "[REDACTED:tok]");
+                        let partial =
+                            (0..=SECRET.len() - 8).any(|at| redacted.contains(&SECRET[at..at + 8]));
+                        assert!(!partial, "{code}, {fill} × {n}: {redacted}");
+                    }
                 }
             }
         }

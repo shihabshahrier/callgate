@@ -27,7 +27,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, not_listed, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -300,9 +300,12 @@ impl<'a> Args<'a> {
         let args = Self { tool, map };
         if let Some(key) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
             // Quoted whole or not at all: the answer is redacted only after,
-            // and a cut before redaction could split a secret (#146).
-            let key = if key.chars().count() <= MAX_ECHO_CHARS {
-                format!("{key:?}")
+            // and a cut before redaction could split a secret (#146). The
+            // bound is on the escaped key, in bytes: escaping can make one
+            // character ten bytes (#147 review).
+            let escaped = format!("{key:?}");
+            let key = if quotable(&escaped) {
+                escaped
             } else {
                 format!("of {} characters", key.chars().count())
             };
@@ -560,5 +563,29 @@ mod tests {
         let servers = map(json!({"servers": ["a", 1]}));
         let args = Args::of(SEARCH_TOOLS, &servers, &["servers"]).expect("known keys");
         assert!(args.strings("servers").is_err());
+    }
+
+    /// #147 review: an unknown key is quoted whole, escaped, or not at all,
+    /// so no cut of the error splits a short secret in it, whatever its
+    /// escaping costs (`\u{10ffff}` is ten bytes).
+    #[test]
+    fn crd_003_an_unknown_key_is_quoted_whole_or_not_at_all() {
+        const SECRET: &str = "s3cr3tK8";
+        for fill in ["x", "\u{10ffff}", "\u{1}", "😀"] {
+            for n in 0..200 {
+                let key = format!("{}{SECRET}", fill.repeat(n));
+                let map = json!({ key: true }).as_object().cloned().expect("object");
+                let error = Args::of(EXECUTE_CODE, &map, &["code"])
+                    .err()
+                    .expect("an unknown key");
+                for text in [error.text(), error.structured().to_string()] {
+                    // What redaction, which matches whole values, leaves.
+                    let redacted = text.replace(SECRET, "[REDACTED:k]");
+                    let partial =
+                        (0..=SECRET.len() - 4).any(|at| redacted.contains(&SECRET[at..at + 4]));
+                    assert!(!partial, "{fill:?} × {n}: part of the secret: {redacted}");
+                }
+            }
+        }
     }
 }
