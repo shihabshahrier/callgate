@@ -670,13 +670,11 @@ async fn dx_005_every_server_is_checked_at_once() {
 }
 
 /// A stdio MCP server as a shell script: it refuses `server/discover`,
-/// answers `initialize`, then answers `tools/list` with an error that quotes
-/// its credential (`$TOK`) among hostile characters.
+/// answers `initialize`, then answers `tools/list` with an error whose
+/// message is `message`: the inside of a JSON string, in which the shell
+/// expands `$VARIABLES`.
 #[cfg(unix)]
-fn echo_server(path: &Path) {
-    let hostile = serde_json::to_string(&format!("bad token $TOK {HOSTILE}")).expect("json");
-    // `$TOK` is expanded by the shell inside the double-quoted JSON.
-    let message = hostile.replace('"', "");
+fn error_server(path: &Path, message: &str) {
     executable(
         path,
         &format!(
@@ -686,6 +684,15 @@ fn echo_server(path: &Path) {
              cat > /dev/null\n"
         ),
     );
+}
+
+/// [`error_server`] whose error quotes its credential (`$TOK`) among
+/// hostile characters.
+#[cfg(unix)]
+fn echo_server(path: &Path) {
+    let hostile = serde_json::to_string(&format!("bad token $TOK {HOSTILE}")).expect("json");
+    // `$TOK` is expanded by the shell inside the double-quoted JSON.
+    error_server(path, &hostile.replace('"', ""));
 }
 
 #[cfg(unix)]
@@ -842,4 +849,201 @@ fn toml_basic(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// The prefixes of `secret` of 8 characters or more that `text` holds.
+fn partial_secrets(text: &str, secret: &str) -> Vec<String> {
+    (8..=secret.len())
+        .map(|n| &secret[..n])
+        .filter(|prefix| text.contains(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A 36-character credential the 500-character cut of a server's message
+/// splits after 19 characters.
+const STRADDLE: &str = "tok-CANARY-straddle-0123456789abcdef";
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_secret_the_message_cut_splits_is_not_printed() {
+    // Re-verification on #133, item 1: callgate-mcp cuts a server's message
+    // to 500 characters before doctor redacts it, and the redactor matches
+    // whole values. 480 zeros and a space come before the credential, so
+    // the cut keeps 19 of its 36 characters. No part of it is printed.
+    assert_eq!(STRADDLE.len(), 36);
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("straddle-server.sh");
+    error_server(&server, &format!("{} $TOK", "0".repeat(480)));
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\nenv = {{ TOK = \"secret:echo-token\" }}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ECHO_TOKEN", STRADDLE)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("00000"),
+            "{what}: the error is not shown:\n{}",
+            run.stdout
+        );
+        let found = partial_secrets(&format!("{}{}", run.stdout, run.stderr), STRADDLE);
+        assert!(
+            found.is_empty(),
+            "{what} prints part of the secret: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_server_that_echoes_another_servers_secret_is_redacted() {
+    // Re-verification on #133: server `aaa` quotes the credential doctor
+    // gives server `zzz`. Every secret any server is started with is
+    // redacted from every server's answer (doctor reads them all first).
+    const OTHER: &str = "tok-CANARY-other-server-77c1";
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("aaa-server.sh");
+    error_server(&server, &format!("I was told {OTHER}"));
+    let args: Vec<String> = setup
+        .stdio
+        .args()
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect();
+    setup.config(
+        &format!(
+            "[server.aaa]\ncommand = {:?}\n\n[server.zzz]\ncommand = {:?}\nargs    = [{}]\nenv     = {{ ZZZ_TOKEN = \"secret:zzz-token\" }}\n",
+            server.display().to_string(),
+            setup.stdio.program().display().to_string(),
+            args.join(", ")
+        ),
+        "",
+    );
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ZZZ_TOKEN", OTHER)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("I was told"),
+            "{what}: aaa's error is not shown:\n{}",
+            run.stdout
+        );
+        let found = partial_secrets(&format!("{}{}", run.stdout, run.stderr), OTHER);
+        assert!(found.is_empty(), "{what} prints zzz's secret: {found:?}");
+        assert!(
+            run.stdout.contains("[REDACTED:zzz-token]"),
+            "{what}: no redaction marker for zzz's secret:\n{}",
+            run.stdout
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
+    // Re-verification on #133: a backend that never answers (a keychain
+    // waiting on a prompt) must not hang doctor past `--timeout`. The mock
+    // keychain reads its file on every read; a FIFO with no writer never
+    // opens.
+    let setup = Setup::new().await;
+    let journal = format!(
+        "sqlite:{}",
+        setup.project.path().join("journal.db").display()
+    );
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n{}",
+            setup.svc()
+        ),
+    )
+    .expect("config");
+    // The mock keychain's file in the user data directory: XDG's on Linux,
+    // Application Support on macOS.
+    for data in [".local/share", "Library/Application Support"] {
+        let dir = setup.home.path().join(data).join("callgate");
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("test-keychain"))
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo");
+    }
+    let started = Instant::now();
+    let run = crate::support::run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+            "doctor",
+            "--json",
+            "--timeout",
+            "1s",
+        ]),
+        setup.project.path(),
+        setup.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        Duration::from_secs(30),
+    );
+    let took = started.elapsed();
+    assert!(
+        run.code.is_some(),
+        "doctor hung on a secrets backend that never answers (killed after {took:?})"
+    );
+    assert!(
+        took < Duration::from_secs(10),
+        "doctor took {took:?} with --timeout 1s"
+    );
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    let checks = document["checks"].as_array().expect("checks").clone();
+    assert_eq!(check(&checks, "secrets")["status"], "fail", "{document}");
+    assert_eq!(check(&checks, "servers")["status"], "fail", "{document}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_newline_in_a_server_error_forges_no_check_line() {
+    // Re-verification on #133, item 3: a message shown on one line escapes
+    // `\n` too (`escape::line`). The error `bad\nok    FORGED …` would
+    // otherwise print a forged `ok` line, in text and with `--quiet`.
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("newline-server.sh");
+    error_server(&server, "bad\\nok    FORGED         all probes refused");
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    for args in [
+        vec!["--timeout", "3s", "--color", "never"],
+        vec!["--timeout", "3s", "--color", "never", "--quiet"],
+    ] {
+        let run = setup.doctor(&args, &[]);
+        let what = format!("doctor {}", args.join(" "));
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        let all = format!("{}{}", run.stdout, run.stderr);
+        assert!(
+            all.contains("FORGED"),
+            "{what}: the error is not shown:\n{all}"
+        );
+        for line in all.lines() {
+            assert!(
+                !(line.contains("FORGED") && !line.contains("bad")),
+                "{what}: a newline in the server's error forged the line {line:?}:\n{all}"
+            );
+        }
+    }
 }
