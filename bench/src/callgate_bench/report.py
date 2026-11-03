@@ -1,15 +1,26 @@
 """``bench report DIR``: the routing shares of a round (EXP-008, BEN-001; #142).
 
-For each model, condition and kind of dogfood task, one line: how many
-attempts took the expected route (``call_tool`` for a single-call task,
-``execute_code`` for a multi-call control), that share with its 95% Wilson
-interval, and how many attempts passed their task's check. The route is the
-record's ``routing.route``, the first ``call_tool`` or ``execute_code``; an
-attempt that called neither counts as not routed. The interval is over
-attempts, so with more than one repetition a task counts more than once.
+Records of different configs (`config_hash`) are reported apart, never
+pooled. For each model, condition and kind of dogfood task, one line:
+- the route share over attempts: how many took the expected route
+  (``call_tool`` for a single-call task, ``execute_code`` for a multi-call
+  control), with its 95% Wilson interval;
+- the route share over tasks, a task counting as routed when most of its
+  repetitions are, with its interval over tasks;
+- for single-call tasks, how many attempts' first meta-tool was
+  ``call_tool`` (#142's AC 5, literally; the route share is what EXP-008
+  uses);
+- how many attempts passed their task's check.
 
-Attempts the harness could not finish (``harness_error``) are left out of the
-counts, and their number is printed under the table.
+The route is the record's ``routing.route``, the first ``call_tool`` or
+``execute_code``; an attempt that called neither counts as not routed.
+EXP-008 passes for a model and condition when both route shares of its
+single-call tasks are at least 80% (decision on #142): the intervals are
+reported, not gated, since repetitions of one task are not independent.
+
+Attempts cut off at ``max_tokens`` and attempts the harness could not finish
+(``harness_error``) are left out of the counts, and their numbers are
+printed under the table.
 """
 
 from __future__ import annotations
@@ -28,6 +39,9 @@ Z = 1.959964
 
 EXPECTED_ROUTE = {"single": "call_tool", "multi": "execute_code"}
 
+# EXP-008's bar for both route shares (decision on #142).
+GATE = 0.8
+
 
 class ReportError(ValueError):
     """The results directory cannot be reported on."""
@@ -37,6 +51,8 @@ class ReportError(ValueError):
 class Tally:
     attempts: int = 0
     routed: int = 0
+    # Attempts whose first meta-tool was `call_tool` (#142's AC 5, literally).
+    first: int = 0
     passed: int = 0
 
 
@@ -90,7 +106,28 @@ def report(directory: Path) -> str:
 
     kinds = {task.id: task.kind for task in load_tasks()}
     records = read_records(directory)
+    # Records of different configs (another policy, another C3) are never
+    # pooled (decision on #142).
+    by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_config[record["config_hash"]].append(record)
+    out: list[str] = []
+    for config_hash, group in sorted(by_config.items()):
+        if out:
+            out.append("")
+        out += _config_report(config_hash, group, kinds)
+    return "\n".join(out) + "\n"
+
+
+def _config_report(
+    config_hash: str, records: list[dict[str, Any]], kinds: dict[str, str]
+) -> list[str]:
     tallies: dict[tuple[str, str, str], Tally] = defaultdict(Tally)
+    # Per task, its repetitions' routes: a task is routed when most are.
+    per_task: dict[tuple[str, str, str], dict[str, list[bool]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    cut_off = 0
     left_out = 0
     other = 0
     for record in records:
@@ -99,33 +136,76 @@ def report(directory: Path) -> str:
             other += 1
             continue
         if record["harness_error"] is not None:
-            left_out += 1
+            if record["harness_error"].startswith("cut off:"):
+                cut_off += 1
+            else:
+                left_out += 1
             continue
         model = f"{record['model']['provider']}/{record['model']['id']}"
-        tally = tallies[(model, record["condition"], kind)]
+        key = (model, record["condition"], kind)
+        routed = record["routing"]["route"] == EXPECTED_ROUTE[kind]
+        tally = tallies[key]
         tally.attempts += 1
-        tally.routed += record["routing"]["route"] == EXPECTED_ROUTE[kind]
+        tally.routed += routed
+        tally.first += record["routing"]["first_was_call_tool"] is True
         tally.passed += record["success"]["passed"] is True
-    rows = [("model", "condition", "tasks", "route", "routed", "share [95% Wilson]", "passed")]
-    for (model, condition, kind), tally in sorted(tallies.items()):
-        low, high = wilson(tally.routed, tally.attempts)
+        per_task[key][record["task_id"]].append(routed)
+    header = (
+        "model",
+        "condition",
+        "tasks",
+        "route",
+        "routed (attempts) [95% Wilson]",
+        "routed (tasks) [95% Wilson]",
+        "first was call_tool",
+        "passed",
+    )
+    rows = [header]
+    gates = []
+    for key, tally in sorted(tallies.items()):
+        model, condition, kind = key
+        tasks = per_task[key]
+        task_routed = sum(1 for routes in tasks.values() if sum(routes) * 2 > len(routes))
+        attempt_share = tally.routed / tally.attempts
+        task_share = task_routed / len(tasks)
+        first = (
+            f"{tally.first}/{tally.attempts} {percent(tally.first / tally.attempts)}"
+            if kind == "single"
+            else "-"
+        )
         rows.append(
             (
                 model,
                 condition,
                 kind,
                 EXPECTED_ROUTE[kind],
-                f"{tally.routed}/{tally.attempts}",
-                f"{percent(tally.routed / tally.attempts)} [{percent(low)}, {percent(high)}]",
+                _share(tally.routed, tally.attempts),
+                _share(task_routed, len(tasks)),
+                first,
                 f"{tally.passed}/{tally.attempts}",
             )
         )
+        if kind == "single":
+            verdict = "pass" if attempt_share >= GATE and task_share >= GATE else "fail"
+            gates.append(f"  {model} {condition}: {verdict}")
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = [
         "  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip() for row in rows
     ]
     rounds = sorted({record["round"] for record in records})
-    out = [f"round {', '.join(rounds)}: {len(records)} records", "", *lines]
+    out = [f"round {', '.join(rounds)} ({config_hash}): {len(records)} records", "", *lines]
+    if gates:
+        out += [
+            "",
+            "EXP-008, single-call tasks routed to call_tool: the route share over attempts and"
+            f" over tasks both at least {percent(GATE)} (the intervals are reported, not gated)",
+            *gates,
+        ]
+    if cut_off:
+        out += [
+            "",
+            f"{cut_off} attempts left out: a response was cut off at max_tokens",
+        ]
     if left_out:
         out += [
             "",
@@ -133,4 +213,10 @@ def report(directory: Path) -> str:
         ]
     if other:
         out += ["", f"{other} records are not of the dogfood routing suite and are not counted"]
-    return "\n".join(out) + "\n"
+    return out
+
+
+def _share(routed: int, n: int) -> str:
+    """``routed/n share [low, high]``."""
+    low, high = wilson(routed, n)
+    return f"{routed}/{n} {percent(routed / n)} [{percent(low)}, {percent(high)}]"
