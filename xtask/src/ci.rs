@@ -41,6 +41,8 @@ enum Run {
         program: String,
         args: Vec<String>,
         dir: Option<&'static str>,
+        /// Variables to set; `<target>` in a value is the cargo target
+        /// directory (`CARGO_TARGET_DIR`, else `target/` in the root).
         env: Vec<(&'static str, &'static str)>,
     },
     /// `ci.yml`'s shell check that no pending snapshot is committed.
@@ -159,16 +161,34 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
     ];
     if bench {
         steps.push(command(
-            "bench: harness tests",
-            minutes(10),
-            "uv",
-            &["run", "--locked", "pytest", "-q"],
-            Some("bench"),
+            "bench: build callgate for the real-run tests",
+            minutes(30),
+            "cargo",
+            &[
+                "build",
+                "--locked",
+                "-p",
+                "callgate-cli",
+                "--bin",
+                "callgate",
+                "--bin",
+                "callgate-worker",
+            ],
+            None,
             &[],
         ));
         steps.push(command(
+            "bench: harness tests",
+            minutes(30),
+            "uv",
+            &["run", "--locked", "pytest", "-q"],
+            Some("bench"),
+            // The callgate the real-run tests drive (#142).
+            &[("CALLGATE_BIN", "<target>/debug/callgate")],
+        ));
+        steps.push(command(
             "bench: lint the harness",
-            minutes(10),
+            minutes(30),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
@@ -433,7 +453,15 @@ fn execute(root: &Path, step: &Step, removed: &[String], log: &Path) -> (Outcome
     for name in removed {
         command.env_remove(name);
     }
-    command.envs(env.iter().copied());
+    // A relative CARGO_TARGET_DIR is cargo's, from the root.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |dir| root.join(dir));
+    command.envs(env.iter().map(|(name, value)| {
+        (
+            *name,
+            value.replace("<target>", &target.display().to_string()),
+        )
+    }));
     match run_bounded(&mut command, step.timeout, log) {
         Ok((outcome, output)) => (outcome, output),
         Err(error) => (Outcome::Failed, format!("cannot run `{program}`: {error}")),

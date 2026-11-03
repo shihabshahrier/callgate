@@ -1,0 +1,44 @@
+# Condition C3's policy for the dogfood suite (#142): each fixture tool is
+# allowed by its name, and nothing else is (callgate denies by default).
+# Until presets (GAT-006) and approvals (APP) arrive, C3 is code mode with
+# this named allow-list, where C2 allows every tool (`*`).
+
+[[rule]]
+id = "dogfood-notes"
+tools = [
+  "notes.list_notes",
+  "notes.get_note",
+  "notes.search_notes",
+  "notes.create_note",
+  "notes.append_to_note",
+  "notes.tag_note",
+  "notes.delete_note",
+]
+verdict = "allow"
+
+[[rule]]
+id = "dogfood-agenda"
+tools = [
+  "agenda.list_events",
+  "agenda.get_event",
+  "agenda.search_events",
+  "agenda.find_free_slot",
+  "agenda.create_event",
+  "agenda.move_event",
+  "agenda.cancel_event",
+  "agenda.invite",
+]
+verdict = "allow"
+
+[[rule]]
+id = "dogfood-inventory"
+tools = [
+  "inventory.find_product",
+  "inventory.get_stock",
+  "inventory.list_low_stock",
+  "inventory.get_supplier",
+  "inventory.set_price",
+  "inventory.reorder",
+  "inventory.adjust_stock",
+]
+verdict = "allow"

@@ -1,0 +1,12 @@
+{
+  "status": 400,
+  "headers": {"content-type": "application/json", "x-request-id": "req_6e5d4c3b2a1908f7e6d5c4b3a2918070"},
+  "body": {
+    "error": {
+      "message": "Invalid value for 'messages': expected an array of at least one message.",
+      "type": "invalid_request_error",
+      "param": "messages",
+      "code": null
+    }
+  }
+}

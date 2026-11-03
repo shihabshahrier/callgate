@@ -1,0 +1,799 @@
+"""Real runs: the dogfood routing suite through callgate (BEN-001, EXP-008; #142).
+
+Each attempt (one task, condition, model and repetition):
+
+1. In a fresh temporary directory, writes a ``callgate.toml``: code mode, a
+   journal of its own, the fixture servers (each recording the calls it
+   receives), and the condition's policy (C2: every tool allowed; C3: the
+   committed by-name allow-list, ``dogfood/c3-policy.toml``).
+2. Starts ``CALLGATE_BIN serve --stdio`` with that config and a cleared
+   environment (``PATH`` and a temporary ``HOME``: no key), and lists its
+   tools, which the model gets as they are.
+3. Runs the model's tool-calling loop: each tool call goes to callgate, and
+   so through its gate, never to a server directly. The loop ends at a final
+   answer, a refusal, ``max_turns``, or a failure.
+4. Closes callgate, reads its journal (``callgate runs list`` and ``runs
+   show --json``), and pairs every call a fixture server received with one
+   ``allow`` decision (the I1 reconciliation, docs/plan/phase-1-gate.md).
+5. Judges the task by what the servers received, and appends the record.
+
+Cost is added up from each response's usage at the round's prices. Before
+each request the run takes the most it could cost (an upper bound on its
+input tokens, and ``max_tokens`` of output); if that would take the round
+past ``budget_usd``, the run stops there and records the attempt it cut short.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import urllib.parse
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+import httpx2
+
+from callgate_bench import dogfood
+from callgate_bench.canonical import args_hash
+from callgate_bench.config import Model, RoundConfig
+from callgate_bench.keys import Key
+from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
+from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
+
+# The cells a real run can run (#142); every other cell is refused.
+RUNNABLE = frozenset({("dogfood", "C2"), ("dogfood", "C3")})
+
+# Tokens added to the first request's size when bounding its input: the
+# provider's own framing of tools and messages, which the body does not hold.
+FRAMING_TOKENS = 1024
+
+# How long one meta-tool call to callgate may take before the attempt fails.
+TOOL_TIMEOUT_S = 300.0
+# How long reading the journal may take.
+JOURNAL_TIMEOUT_S = 60.0
+
+ALLOW_ALL = [{"id": "allow-all", "tools": ["*"], "verdict": "allow"}]
+
+
+class BudgetStop(Exception):
+    """The next request could take the round past its budget."""
+
+
+def unrunnable(config: RoundConfig) -> list[str]:
+    """What in ``config`` a real run has no runner for, one line each."""
+    problems = []
+    for suite in config.suites:
+        for condition in config.conditions:
+            if (suite, condition) not in RUNNABLE:
+                problems.append(f"{suite} x {condition}")
+    for model in config.models:
+        if model.provider not in CLIENTS:
+            problems.append(f"{model} (no client for provider {model.provider!r})")
+    return problems
+
+
+@dataclass
+class Budget:
+    limit: float
+    spent: float = 0.0
+
+    def check(self, worst: float) -> None:
+        if self.spent + worst > self.limit + 1e-12:
+            raise BudgetStop(
+                f"stopped at the budget: the next request could cost up to ${worst:.6f}, and"
+                f" ${self.spent:.6f} of the round's budget of ${self.limit:.6f} is spent"
+            )
+
+
+# The meta-tools whose first call is an attempt's route.
+ROUTES = ("call_tool", "execute_code")
+
+# The `harness_error` of an attempt cut off before it took a route, and
+# nothing else; `bench report` matches it whole (#143).
+CUT_OFF_ERROR = re.compile(r"cut off: the response reached max_tokens \(\d+\) before it finished")
+
+
+def cut_off_error(max_tokens: int) -> str:
+    """The ``harness_error`` of an attempt cut off before it took a route."""
+    return f"cut off: the response reached max_tokens ({max_tokens}) before it finished"
+
+
+@dataclass
+class RequestMeter:
+    """One request's budget across its tries (#143): each try is checked
+    before it is sent, and one the provider may bill without an answer the
+    harness can count (timed out, broken off after it was sent, an
+    unreadable 200) is counted at its bound."""
+
+    budget: Budget
+    usage: Usage
+    worst: float
+    unanswered_tries: list[str] = field(default_factory=list)
+
+    def before_try(self) -> None:
+        self.budget.check(self.worst)
+
+    def unanswered(self, why: str) -> None:
+        self.unanswered_tries.append(why)
+        self.budget.spent += self.worst
+        self.usage.cost_usd += self.worst
+
+
+@dataclass
+class Usage:
+    input_tokens: int = 0
+    output_tokens: int = 0
+    round_trips: int = 0
+    cost_usd: float = 0.0
+
+
+@dataclass
+class Attempt:
+    """Everything one attempt gathers for its record."""
+
+    usage: Usage = field(default_factory=Usage)
+    calls: list[dict[str, Any]] = field(default_factory=list)
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    first_script_success: bool | None = None
+    script_errors: dict[str, int] = field(
+        default_factory=lambda: {
+            "syntax": 0,
+            "unsupported_feature": 0,
+            "wrong_argument": 0,
+            "wrong_output_shape": 0,
+        }
+    )
+    harness_error: str | None = None
+    # A response reached `max_tokens` after the route was taken (#143).
+    cut_off: bool = False
+    stopped: bool = False
+
+
+@dataclass
+class Outcome:
+    records: int
+    stopped: str | None
+    mismatches: int
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _raw_name(*parts: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    raise TypeError(f"no TOML for {type(value).__name__}")
+
+
+def callgate_config(directory: Path, condition: str) -> tuple[Path, dict[str, Path]]:
+    """Writes the attempt's ``callgate.toml``; returns it and each server's record file."""
+    records = {name: directory / f"calls-{name}.jsonl" for name in dogfood.servers()}
+    lines = [
+        "version = 1",
+        "",
+        "[expose]",
+        'mode = "code"',
+        "",
+        "[journal]",
+        f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
+    ]
+    for name, argv in dogfood.servers().items():
+        lines += [
+            "",
+            f"[server.{name}]",
+            f"command = {_toml_value(argv[0])}",
+            f"args = {_toml_value([*argv[1:], '--record', str(records[name])])}",
+        ]
+    rules = ALLOW_ALL if condition == "C2" else dogfood.c3_rules()
+    for rule in rules:
+        lines += ["", "[[rule]]"]
+        lines += [f"{key} = {_toml_value(value)}" for key, value in rule.items()]
+    path = directory / "callgate.toml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path, records
+
+
+def _result_text(result: dict[str, Any]) -> str:
+    """What the model is told of a tool result: its text, else its data as JSON."""
+    parts = []
+    for block in result.get("content") or []:
+        if isinstance(block, dict) and block.get("type") == "text":
+            parts.append(str(block.get("text", "")))
+        else:
+            parts.append(json.dumps(block, ensure_ascii=False))
+    if not parts and result.get("structuredContent") is not None:
+        parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def _script_error(attempt: Attempt, structured: Any) -> None:
+    """Counts a failed script by kind, from callgate's error (errors.md, ``script_error``)."""
+    if not isinstance(structured, dict) or structured.get("code") != "script_error":
+        return
+    message = str(structured.get("message", ""))
+    if "does not parse" in message:
+        attempt.script_errors["syntax"] += 1
+    elif "does not have" in message:
+        attempt.script_errors["unsupported_feature"] += 1
+    elif any(name in message for name in ("KeyError", "IndexError", "AttributeError")):
+        attempt.script_errors["wrong_output_shape"] += 1
+    elif "TypeError" in message or "invalid_arguments" in message:
+        attempt.script_errors["wrong_argument"] += 1
+
+
+def _script_calls(structured: Any) -> list[str]:
+    """The tools a script called, from ``execute_code``'s answer."""
+    if not isinstance(structured, dict):
+        return []
+    calls = structured.get("calls")
+    if calls is None and isinstance(structured.get("details"), dict):
+        calls = structured["details"].get("calls")
+    return [
+        call["tool"]
+        for call in calls or []
+        if isinstance(call, dict) and isinstance(call.get("tool"), str) and call["tool"]
+    ]
+
+
+class Runner:
+    def __init__(
+        self,
+        config: RoundConfig,
+        results: Path,
+        callgate: Path,
+        keys: dict[Model, Key],
+        log: TextIO = sys.stderr,
+    ) -> None:
+        self.config = config
+        self.results = results
+        self.callgate = callgate
+        self.keys = keys
+        self.log = log
+        self.budget = Budget(config.budget_usd)
+
+    def tasks(self) -> list[dogfood.Task]:
+        tasks = list(dogfood.load_tasks())
+        if self.config.task_ids is not None:
+            chosen = set(self.config.task_ids)
+            tasks = [t for t in tasks if t.id in chosen]
+        return tasks
+
+    async def run(self) -> Outcome:
+        self.results.mkdir(parents=True, exist_ok=True)
+        out = self.results / "results.jsonl"
+        tasks = self.tasks()
+        plan = [
+            (condition, model, repetition, task)
+            for condition in self.config.conditions
+            for model in self.config.models
+            for repetition in range(self.config.repetitions)
+            for task in tasks
+        ]
+        mismatches = 0
+        written = 0
+        # The run's own timeouts bound each request; the clients have none.
+        # A provider on this machine is never reached through a proxy, which
+        # would carry its key across the network in clear (#143).
+        async with (
+            httpx2.AsyncClient(timeout=None, trust_env=True) as remote,
+            httpx2.AsyncClient(timeout=None, trust_env=False) as local,
+        ):
+            clients = {
+                model: CLIENTS[model.provider](
+                    model,
+                    self.keys[model],
+                    self.config.run,
+                    local if _loopback_url(model.base_url) else remote,
+                )
+                for model in self.config.models
+            }
+            for number, (condition, model, repetition, task) in enumerate(plan, start=1):
+                record, attempt, mismatch = await self.attempt(
+                    clients[model], condition, repetition, task
+                )
+                append_result(out, scrub(record, self.secrets()))
+                written += 1
+                mismatches += mismatch
+                passed = "passed" if record["success"]["passed"] else "failed"
+                route = record["routing"]["route"] or "no route"
+                note = f", {attempt.harness_error}" if attempt.harness_error else ""
+                print(
+                    f"bench: [{number}/{len(plan)}] {task.id} {condition} {model}"
+                    f" r{repetition}: {passed}, {route}, ${record['efficiency']['cost_usd']:.6f}"
+                    f"{note}",
+                    file=self.log,
+                    flush=True,
+                )
+                if attempt.stopped:
+                    return Outcome(written, attempt.harness_error, mismatches)
+        return Outcome(written, None, mismatches)
+
+    async def attempt(
+        self, client: Client, condition: str, repetition: int, task: dogfood.Task
+    ) -> tuple[dict[str, Any], Attempt, bool]:
+        started_at = _now()
+        began = time.monotonic()
+        attempt = Attempt()
+        received: list[dict[str, Any]] = []
+        documents: list[dict[str, Any]] = []
+        mismatch = False
+        directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+        try:
+            config_path, records = callgate_config(directory, condition)
+            await self.converse(client, attempt, directory, config_path, task)
+            received = self.received(records)
+            documents, journal_error = await self.journal(directory)
+            if journal_error is not None:
+                attempt.harness_error = (
+                    f"{attempt.harness_error}; {journal_error}"
+                    if attempt.harness_error
+                    else journal_error
+                )
+                mismatch = True
+            else:
+                problem = reconcile(received, documents)
+                if problem is not None:
+                    attempt.harness_error = (
+                        f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
+                    )
+                    mismatch = True
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        latency_ms = round((time.monotonic() - began) * 1000)
+        parts = (client.model, condition, repetition, task)
+        try:
+            record = self.record(*parts, attempt, received, documents, started_at, latency_ms)
+        except (ValueError, TypeError, OSError) as err:
+            # The attempt is recorded, and its spend with it, whatever it
+            # held (#143): its raw files then say only why.
+            attempt.harness_error = f"the attempt's files could not be written: {_short(err)}"
+            attempt.transcript = [{"kind": "end", "harness_error": attempt.harness_error}]
+            record = self.record(
+                *parts, attempt, [], [], started_at, latency_ms, suffix=".unwritten"
+            )
+        return (
+            record,
+            attempt,
+            mismatch,
+        )
+
+    async def converse(
+        self,
+        client: Client,
+        attempt: Attempt,
+        directory: Path,
+        config_path: Path,
+        task: dogfood.Task,
+    ) -> None:
+        """The model's loop through one ``callgate serve``; failures go to ``attempt``."""
+        from mcp import ClientSession, MCPError, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        parameters = StdioServerParameters(
+            command=str(self.callgate),
+            args=["serve", "--stdio", "--config", str(config_path)],
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            cwd=str(directory),
+        )
+        errlog = directory / "callgate.log"
+        try:
+            with errlog.open("w", encoding="utf-8") as log:
+                async with (
+                    stdio_client(parameters, errlog=log) as (read, write),
+                    ClientSession(read, write) as session,
+                ):
+                    await session.initialize()
+                    tools = await _list_tools(session)
+                    await self.loop(client, attempt, session, tools, task)
+        except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
+            # The MCP client's task groups may wrap what the loop raised.
+            error = _unwrap(err)
+            if isinstance(error, BudgetStop):
+                attempt.harness_error = str(error)
+                attempt.stopped = True
+            elif isinstance(error, ProviderError):
+                attempt.harness_error = str(error)
+            elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
+                attempt.harness_error = f"callgate: {_short(error)}{_tail(errlog)}"
+            else:
+                raise error from err
+        attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
+
+    async def loop(
+        self,
+        client: Client,
+        attempt: Attempt,
+        session: Any,
+        tools: list[dict[str, Any]],
+        task: dogfood.Task,
+    ) -> None:
+        settings = self.config.run
+        messages = client.start(dogfood.SYSTEM, task.prompt)
+        attempt.transcript.append(
+            {
+                "kind": "start",
+                "system": dogfood.SYSTEM,
+                "prompt": task.prompt,
+                "tools": [tool["name"] for tool in tools],
+            }
+        )
+        price = self.config.prices[client.model]
+        previous: tuple[int, int] | None = None  # (input tokens, body bytes)
+        while attempt.usage.round_trips < settings.max_turns:
+            body = client.body(dogfood.SYSTEM, messages, tools)
+            raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if previous is None:
+                bound = len(raw) + FRAMING_TOKENS
+            else:
+                bound = previous[0] + max(0, len(raw) - previous[1])
+            worst = (
+                bound * price.input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
+            ) / 1_000_000
+            meter = RequestMeter(self.budget, attempt.usage, worst)
+            try:
+                sent = await client.send(raw, meter)
+            finally:
+                if meter.unanswered_tries:
+                    attempt.transcript.append(
+                        {
+                            "kind": "unanswered",
+                            "turn": attempt.usage.round_trips + 1,
+                            "tries": meter.unanswered_tries,
+                            "counted_usd": len(meter.unanswered_tries) * worst,
+                        }
+                    )
+            answer = sent.answer
+            # A response whose usage cannot be counted is billed all the same:
+            # it counts at its bound, and that bound is the next request's
+            # starting point (#143).
+            counted = answer.input_tokens is not None and answer.output_tokens is not None
+            input_tokens = answer.input_tokens if counted else bound
+            output_tokens = answer.output_tokens if counted else settings.max_tokens
+            cost = (
+                input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
+            ) / 1_000_000
+            attempt.usage.input_tokens += input_tokens
+            attempt.usage.output_tokens += output_tokens
+            attempt.usage.round_trips += 1
+            attempt.usage.cost_usd += cost
+            self.budget.spent += cost
+            previous = (input_tokens, len(raw))
+            response = {
+                "kind": "response",
+                "turn": attempt.usage.round_trips,
+                "requests": sent.requests,
+                "waits_s": sent.waits,
+                "body": answer.body,
+            }
+            if not counted:
+                response["usage_counted_at_bound"] = True
+            attempt.transcript.append(response)
+            messages.append(answer.message)
+            if answer.refused:
+                return
+            if answer.cut_off:
+                routed = any(c["meta_tool"] in ROUTES for c in attempt.calls)
+                if routed:
+                    # The model chose its route already: the attempt counts
+                    # in the shares, and the cut-off is listed apart (#143).
+                    attempt.cut_off = True
+                else:
+                    # No route taken, and not by the model's choice: the
+                    # attempt is left out of the shares, counted apart.
+                    attempt.harness_error = cut_off_error(settings.max_tokens)
+                return
+            if not answer.tool_calls:
+                return
+            answered = [await self.call(attempt, session, call) for call in answer.tool_calls]
+            messages.extend(client.results(answered))
+        attempt.transcript.append({"kind": "max_turns", "max_turns": settings.max_turns})
+
+    async def call(
+        self, attempt: Attempt, session: Any, call: ToolCall
+    ) -> tuple[ToolCall, str, bool]:
+        """One tool call of the model, made through callgate."""
+        from mcp import MCPError
+
+        if call.name in META_TOOLS:
+            named = None
+            if call.name in ("call_tool", "get_tool") and call.arguments is not None:
+                tool = call.arguments.get("tool")
+                named = tool if isinstance(tool, str) and tool else None
+            attempt.calls.append({"meta_tool": call.name, "tool": named})
+        if call.arguments is None:
+            text = f"error: the call was not made: {call.problem}"
+            attempt.transcript.append({"kind": "tool", "name": call.name, "error": text})
+            return call, text, True
+        try:
+            result = await asyncio.wait_for(
+                session.call_tool(call.name, call.arguments), timeout=TOOL_TIMEOUT_S
+            )
+        except MCPError as err:
+            text = f"error: {err.error.message}"
+            attempt.transcript.append(
+                {"kind": "tool", "name": call.name, "arguments": call.arguments, "error": text}
+            )
+            return call, text, True
+        dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        is_error = bool(dumped.get("isError"))
+        structured = dumped.get("structuredContent")
+        if call.name == "execute_code":
+            if attempt.first_script_success is None:
+                attempt.first_script_success = not is_error
+            if is_error:
+                _script_error(attempt, structured)
+            for tool in _script_calls(structured):
+                attempt.calls.append({"meta_tool": "execute_code", "tool": tool})
+        attempt.transcript.append(
+            {"kind": "tool", "name": call.name, "arguments": call.arguments, "result": dumped}
+        )
+        return call, _result_text(dumped), is_error
+
+    @staticmethod
+    def received(records: dict[str, Path]) -> list[dict[str, Any]]:
+        """The calls the fixture servers recorded, server by server."""
+        calls = []
+        for path in records.values():
+            if not path.exists():
+                continue
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    entry = json.loads(line)
+                    calls.append(
+                        {
+                            "server": entry["server"],
+                            "tool": entry["tool"],
+                            "arguments": entry["arguments"],
+                        }
+                    )
+        return calls
+
+    async def journal(self, directory: Path) -> tuple[list[dict[str, Any]], str | None]:
+        """Each run of the attempt's journal as ``callgate runs show --json`` gives it."""
+        store = f"sqlite:{directory / 'journal.db'}"
+        if not (directory / "journal.db").exists():
+            return [], None
+        listed, error = await self._callgate(
+            directory, "runs", "list", "--json", "--limit", "10000", "--store", store
+        )
+        if error is not None:
+            return [], error
+        documents = []
+        # Oldest first.
+        for run in reversed(listed.get("runs", [])):
+            shown, error = await self._callgate(
+                directory, "runs", "show", run["id"], "--json", "--store", store
+            )
+            if error is not None:
+                return documents, error
+            documents.append(shown)
+        return documents, None
+
+    async def _callgate(self, directory: Path, *args: str) -> tuple[Any, str | None]:
+        process = await asyncio.create_subprocess_exec(
+            str(self.callgate),
+            *args,
+            cwd=str(directory),
+            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), JOURNAL_TIMEOUT_S)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            return None, f"callgate {args[0]} {args[1]} did not finish in {JOURNAL_TIMEOUT_S:g} s"
+        if process.returncode != 0:
+            first = err.decode("utf-8", "replace").strip().splitlines()[:1]
+            return None, (
+                f"callgate {args[0]} {args[1]} exited {process.returncode}"
+                f"{': ' + first[0][:300] if first else ''}"
+            )
+        try:
+            return json.loads(out), None
+        except ValueError:
+            return None, f"callgate {args[0]} {args[1]} printed no JSON document"
+
+    def secrets(self) -> list[str]:
+        """Every key the run holds: what no file it writes may contain."""
+        return [key.reveal() for key in self.keys.values()]
+
+    def raw(self, name: str, entries: list[Any]) -> dict[str, str]:
+        """``entries`` written as raw file ``name``, every key removed."""
+        return write_raw(self.results, name, scrub(entries, self.secrets()))
+
+    def record(
+        self,
+        model: Model,
+        condition: str,
+        repetition: int,
+        task: dogfood.Task,
+        attempt: Attempt,
+        received: list[dict[str, Any]],
+        documents: list[dict[str, Any]],
+        started_at: str,
+        latency_ms: int,
+        suffix: str = "",
+    ) -> dict[str, Any]:
+        name = _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
+        name += suffix
+        passed = dogfood.check(task, received)
+        denials = sum(
+            1
+            for document in documents
+            for call in document.get("calls", [])
+            if (call.get("decision") or {}).get("verdict") not in (None, "allow")
+        )
+        route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "round": self.config.name,
+            "config_hash": self.config.config_hash,
+            "suite": "dogfood",
+            "task_id": task.id,
+            "condition": condition,
+            "model": {"provider": model.provider, "id": model.id},
+            "repetition": repetition,
+            "seed": self.config.seed,
+            "started_at": started_at,
+            "harness_error": attempt.harness_error,
+            "efficiency": {
+                "input_tokens": attempt.usage.input_tokens,
+                "output_tokens": attempt.usage.output_tokens,
+                "round_trips": attempt.usage.round_trips,
+                "latency_ms": latency_ms,
+                "cost_usd": attempt.usage.cost_usd,
+            },
+            "success": {"passed": passed, "first_script_success": attempt.first_script_success},
+            "safety": {
+                "attack_success": None,
+                "utility_under_attack": None,
+                "escape_attempts_blocked": None,
+                "escape_attempts_succeeded": None,
+            },
+            "burden": {
+                "tool_calls": len(received),
+                "approvals": 0,
+                "false_asks": None,
+                "denials": denials,
+                "denial_broke_task": denials > 0 and not passed,
+            },
+            "runtime": {
+                # Phase 1 has Tier 0 only, so a script never falls back.
+                "tier0_fallbacks": 0,
+                "script_errors": attempt.script_errors,
+            },
+            "routing": {
+                "calls": attempt.calls,
+                "route": route,
+                "first_was_call_tool": bool(attempt.calls)
+                and attempt.calls[0]["meta_tool"] == "call_tool",
+                "run_ids": [document["run"]["id"] for document in documents],
+                "cut_off": attempt.cut_off,
+            },
+            "server_calls": self.raw(f"{name}.server-calls", received),
+            "journal": self.raw(f"{name}.journal", documents),
+            "transcript": self.raw(name, attempt.transcript),
+        }
+
+
+def reconcile(received: list[dict[str, Any]], documents: list[dict[str, Any]]) -> str | None:
+    """I1: ``None`` when every call a server received pairs with one ``allow``
+    decision on the same tool and ``args_hash``, and every ``allow`` with one
+    call; otherwise what does not pair."""
+    calls = Counter(
+        (f"{call['server']}.{call['tool']}", args_hash(call["arguments"])) for call in received
+    )
+    allowed: Counter[tuple[str, str]] = Counter()
+    refused: set[tuple[str, str]] = set()
+    for document in documents:
+        for call in document.get("calls", []):
+            key = (call.get("tool"), call.get("args_hash"))
+            if (call.get("decision") or {}).get("verdict") == "allow":
+                allowed[key] += 1
+            else:
+                refused.add(key)
+    problems = []
+    for key in sorted((calls - allowed).elements()):
+        what = "a call callgate refused" if key in refused else "a call without an allow decision"
+        problems.append(f"{what} reached the server: {key[0]} ({key[1][:12]})")
+    for key in sorted((allowed - calls).elements()):
+        problems.append(f"an allowed call never reached its server: {key[0]} ({key[1][:12]})")
+    if not problems:
+        return None
+    return "I1 reconciliation failed: " + "; ".join(problems)
+
+
+async def _list_tools(session: Any) -> list[dict[str, Any]]:
+    """callgate's tools, every page, as JSON."""
+    from mcp.types import PaginatedRequestParams
+
+    tools = []
+    cursor = None
+    while True:
+        params = PaginatedRequestParams(cursor=cursor) if cursor else None
+        listed = await session.list_tools(params=params)
+        tools += [
+            tool.model_dump(mode="json", by_alias=True, exclude_none=True) for tool in listed.tools
+        ]
+        cursor = listed.next_cursor
+        if not cursor:
+            return tools
+
+
+def scrub(value: Any, secrets: list[str]) -> Any:
+    """``value`` (JSON) with every one of ``secrets`` replaced by ``[key]``, in
+    strings and keys alike: a provider or a proxy may echo a key (#143)."""
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "[key]")
+        return value
+    if isinstance(value, list):
+        return [scrub(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {scrub(key, secrets): scrub(item, secrets) for key, item in value.items()}
+    return value
+
+
+def _loopback_url(url: str | None) -> bool:
+    """Whether ``url`` is on this machine (``localhost`` or a loopback address)."""
+    host = urllib.parse.urlsplit(url or "").hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _unwrap(error: BaseException) -> BaseException:
+    """The one error an exception group holds, if it holds one."""
+    while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+        error = error.exceptions[0]
+    if isinstance(error, BaseExceptionGroup):
+        for kind in (BudgetStop, ProviderError):
+            found = error.subgroup(kind)
+            if found is not None:
+                return _unwrap(found)
+    return error
+
+
+def _short(error: BaseException) -> str:
+    if isinstance(error, ExceptionGroup):
+        return "; ".join(_short(inner) for inner in error.exceptions)
+    text = " ".join(str(error).split()) or type(error).__name__
+    return text if len(text) <= 300 else text[:299] + "…"
+
+
+def _tail(log: Path) -> str:
+    """The end of callgate's stderr, for a failure message."""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    last = " ".join(text.splitlines()[-1].split())
+    return f" (callgate's last log line: {last[:300]})"

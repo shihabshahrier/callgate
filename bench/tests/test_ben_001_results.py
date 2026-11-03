@@ -97,6 +97,14 @@ REQUIRED_PATHS = [
     "runtime.script_errors.unsupported_feature",
     "runtime.script_errors.wrong_argument",
     "runtime.script_errors.wrong_output_shape",
+    "routing",
+    "routing.calls",
+    "routing.route",
+    "routing.first_was_call_tool",
+    "routing.run_ids",
+    "server_calls",
+    "server_calls.path",
+    "server_calls.sha256",
     "journal",
     "journal.path",
     "journal.sha256",
@@ -106,7 +114,24 @@ REQUIRED_PATHS = [
 ]
 
 BAD_VALUES = [
-    ("schema_version", 2),
+    ("schema_version", 1),
+    ("schema_version", 3),
+    # The route is call_tool, execute_code or neither (null); the calls are
+    # callgate's meta-tools, each with the tool it named (#142).
+    ("routing.route", "search_tools"),
+    ("routing.route", ""),
+    ("routing.first_was_call_tool", None),
+    ("routing.first_was_call_tool", "no"),
+    ("routing.calls", None),
+    ("routing.calls", [{"meta_tool": "call_tool"}]),
+    ("routing.calls", [{"meta_tool": "rm_rf", "tool": None}]),
+    ("routing.calls", [{"meta_tool": "call_tool", "tool": ""}]),
+    ("routing.run_ids", "run_01JC5V2Q9W8E7R6T5Y4X3K2M1P"),
+    ("routing.run_ids", [""]),
+    ("routing", []),
+    ("server_calls.path", "/etc/passwd"),
+    ("server_calls.path", "raw/../../outside.jsonl"),
+    ("server_calls.sha256", "abc"),
     ("config_hash", "abc123"),
     ("config_hash", "sha256:" + "A" * 64),
     ("condition", "C5"),
@@ -182,6 +207,15 @@ def test_ben_001_validate_record_accepts_direct_condition_record() -> None:
     record["success"]["first_script_success"] = None
     record["runtime"]["tier0_fallbacks"] = None
     record["journal"] = None
+    record["routing"] = None
+    record["server_calls"] = None
+    validate_record(record)
+
+
+def test_ben_001_validate_record_accepts_an_attempt_that_used_no_meta_tool() -> None:
+    """A model that answered without calling anything: no route, no run (#142)."""
+    record = example()
+    record["routing"] = {"calls": [], "route": None, "first_was_call_tool": False, "run_ids": []}
     validate_record(record)
 
 

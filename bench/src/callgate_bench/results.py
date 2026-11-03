@@ -17,7 +17,10 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.config import CONDITIONS
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# callgate's code-mode meta-tools (interface.md, "MCP surface").
+META_TOOLS = ("search_tools", "get_tool", "call_tool", "execute_code", "resume_run")
 
 
 class ResultValidationError(ValueError):
@@ -53,6 +56,36 @@ _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
+
+# What a model called through callgate in one attempt (#142): each meta-tool
+# call in order, with the tool it named (`call_tool`, `get_tool`) or a
+# script made (`execute_code`); the route, which is the first `call_tool` or
+# `execute_code`; and callgate's run ids.
+_ROUTING: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "calls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "meta_tool": {"enum": list(META_TOOLS)},
+                    "tool": {"type": ["string", "null"], "minLength": 1},
+                },
+                "required": ["meta_tool", "tool"],
+                "additionalProperties": False,
+            },
+        },
+        "route": {"enum": ["call_tool", "execute_code", None]},
+        "first_was_call_tool": {"type": "boolean"},
+        "run_ids": {"type": "array", "items": _NAME},
+        # A response reached `max_tokens` after the route was taken: the
+        # attempt still counts (#143). Missing in records written before it.
+        "cut_off": {"type": "boolean"},
+    },
+    "required": ["calls", "route", "first_was_call_tool", "run_ids"],
+    "additionalProperties": False,
+}
 
 _SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -130,8 +163,22 @@ _SCHEMA: dict[str, Any] = {
                     ),
                 }
             ),
+            "routing": {
+                "description": "How the model used callgate; null without callgate in the path.",
+                "anyOf": [_ROUTING, {"type": "null"}],
+            },
+            "server_calls": {
+                "description": (
+                    "Every tools/call the suite's servers received, one"
+                    " {server, tool, arguments} line each; null where they record none."
+                ),
+                "anyOf": [_RAW_FILE, {"type": "null"}],
+            },
             "journal": {
-                "description": "The callgate journal export; null without callgate in the path.",
+                "description": (
+                    "The callgate journal export, one `callgate runs show --json`"
+                    " document per run; null without callgate in the path."
+                ),
                 "anyOf": [_RAW_FILE, {"type": "null"}],
             },
             "transcript": {

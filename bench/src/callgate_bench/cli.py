@@ -1,25 +1,33 @@
-"""Command line entry point: ``bench run [--dry-run] [--json] CONFIG``."""
+"""Command line entry point: ``bench run [--dry-run] [--json] [--results DIR] CONFIG``
+and ``bench report DIR``."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
+import os
 import sys
+from pathlib import Path
 
 from callgate_bench.config import ConfigError, load_config
 from callgate_bench.plan import build_plan, usd
 
 # Exit codes.
 OK = 0
-CONFIG_ERROR = 1  # the config, price table or estimates table is not valid
+CONFIG_ERROR = 1  # a config, table, key, CALLGATE_BIN or results directory problem
 USAGE_ERROR = 2  # argparse's code for bad arguments
 OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before any call
-NOT_AVAILABLE = 4  # real runs are not implemented yet
+NOT_AVAILABLE = 4  # a real run of cells no runner exists for; refused before any call
+BUDGET_STOP = 5  # a real run stopped before a request that could pass budget_usd
+MISMATCH = 6  # a real run in which a server's calls did not match callgate's journal (I1)
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the ``bench`` command and return its exit code."""
     args = _parser().parse_args(argv)
+    if args.command == "report":
+        return _report(Path(args.directory))
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -34,7 +42,8 @@ def main(argv: list[str] | None = None) -> int:
             print(plan.to_text())
         return OK
 
-    # Checked before anything that could reach the network or spend money.
+    # Everything below is checked before anything that could reach the
+    # network or spend money.
     if not plan.within_budget:
         print(
             f"bench: error: round {config.name!r} refused: estimated cost"
@@ -43,11 +52,82 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return OVER_BUDGET
+    from callgate_bench.runner import unrunnable
+
+    missing = unrunnable(config)
+    if missing:
+        print(
+            f"bench: error: round {config.name!r} refused: a real run exists only for the"
+            f" dogfood suite in C2 and C3, with the anthropic and openai-compatible providers;"
+            f" this round also has: {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    if args.results is None:
+        print(
+            "bench: error: a real run needs --results DIR, where it writes its records",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    return _run(config, Path(args.results))
+
+
+def _run(config, results: Path) -> int:
+    from callgate_bench.keys import Keys, KeysError
+    from callgate_bench.runner import Runner
+
+    if (results / "results.jsonl").exists():
+        print(
+            f"bench: error: {results} holds the results of another run; give a new directory",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    value = os.environ.get("CALLGATE_BIN")
+    if not value:
+        print(
+            "bench: error: CALLGATE_BIN is not set: point it at the callgate binary to"
+            " benchmark (for example target/release/callgate, built with"
+            " `cargo build --release -p callgate-cli`)",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    callgate = Path(value)
+    if not callgate.is_file() or not os.access(callgate, os.X_OK):
+        print(f"bench: error: CALLGATE_BIN={value} is not an executable file", file=sys.stderr)
+        return CONFIG_ERROR
+    try:
+        keys = Keys(os.environ)
+        resolved = {model: keys.for_model(model) for model in config.models}
+    except KeysError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    outcome = asyncio.run(Runner(config, results, callgate.resolve(), resolved).run())
     print(
-        "bench: error: real runs are not implemented yet; use `bench run --dry-run`",
+        f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,
     )
-    return NOT_AVAILABLE
+    if outcome.stopped is not None:
+        print(f"bench: {outcome.stopped}", file=sys.stderr)
+        return BUDGET_STOP
+    if outcome.mismatches:
+        print(
+            f"bench: error: in {outcome.mismatches} attempts what the servers received did not"
+            " match callgate's journal (I1); each record's harness_error says what",
+            file=sys.stderr,
+        )
+        return MISMATCH
+    return OK
+
+
+def _report(directory: Path) -> int:
+    from callgate_bench.report import ReportError, report
+
+    try:
+        print(report(directory), end="")
+    except ReportError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    return OK
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -61,4 +141,11 @@ def _parser() -> argparse.ArgumentParser:
         help="print the run matrix and estimated cost; no network calls",
     )
     run.add_argument("--json", action="store_true", help="print the dry-run plan as JSON")
+    run.add_argument(
+        "--results",
+        metavar="DIR",
+        help="where a real run writes results.jsonl and raw/ (a new directory)",
+    )
+    report = commands.add_parser("report", help="the routing shares of a round's results")
+    report.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
     return parser

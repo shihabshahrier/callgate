@@ -1,0 +1,29 @@
+{
+  "status": 200,
+  "headers": {"content-type": "application/json", "x-request-id": "req_9f8e7d6c5b4a39281706f5e4d3c2b1a0"},
+  "body": {
+    "id": "chatcmpl-CbK2tZ9xC8vB7nM6qW5eR4tY3uI2o",
+    "object": "chat.completion",
+    "created": 1762171202,
+    "model": "{{model}}",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "refusal": "I'm sorry, but I can't help with that request.",
+          "annotations": []
+        },
+        "logprobs": null,
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": "{{input_tokens}}",
+      "completion_tokens": "{{output_tokens}}",
+      "total_tokens": "{{total_tokens}}"
+    },
+    "system_fingerprint": "fp_c8f7a1b2d3"
+  }
+}

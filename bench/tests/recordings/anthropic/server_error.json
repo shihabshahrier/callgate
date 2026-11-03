@@ -1,0 +1,9 @@
+{
+  "status": 500,
+  "headers": {"content-type": "application/json", "request-id": "req_011CU7y1Hd4Rm8Xc2Lp9Zs3F"},
+  "body": {
+    "type": "error",
+    "error": {"type": "api_error", "message": "Internal server error"},
+    "request_id": "req_011CU7y1Hd4Rm8Xc2Lp9Zs3F"
+  }
+}

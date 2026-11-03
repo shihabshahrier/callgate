@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "headers": {"content-type": "application/json", "request-id": "req_011CU7xYb8Ls0Wq4Fz2Hn6Ke"},
+  "body": {
+    "id": "msg_01Rf7Ya3cD9kV2m5Ns8tQwXb",
+    "type": "message",
+    "role": "assistant",
+    "model": "{{model}}",
+    "content": [],
+    "stop_reason": "refusal",
+    "stop_sequence": null,
+    "usage": {
+      "input_tokens": "{{input_tokens}}",
+      "cache_creation_input_tokens": 0,
+      "cache_read_input_tokens": 0,
+      "output_tokens": "{{output_tokens}}",
+      "service_tier": "standard"
+    }
+  }
+}

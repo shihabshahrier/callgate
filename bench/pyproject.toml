@@ -6,6 +6,10 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "jsonschema>=4.25",
+    "mcp==2.3.0",
+    # The providers' HTTP client; it comes with mcp, and the harness uses it
+    # directly, so it is pinned here too.
+    "httpx2==2.16.0",
 ]
 
 [project.scripts]
