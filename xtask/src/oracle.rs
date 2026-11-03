@@ -51,6 +51,8 @@ fn run_harness(root: &Path, cases: &str, out: &str) -> Result<PathBuf, String> {
             "--",
             "--exact",
             "oracle_differential",
+            // The harness's refusal, its panic message, goes to stderr.
+            "--nocapture",
         ])
         .env("ORACLE_CASES", &cases)
         .env("ORACLE_OUT", &out)
@@ -59,7 +61,8 @@ fn run_harness(root: &Path, cases: &str, out: &str) -> Result<PathBuf, String> {
         .map_err(|e| format!("cargo test: {e}"))?;
     if !status.success() {
         return Err(format!(
-            "the harness failed ({status}); its message says which case and what is wrong"
+            "the harness failed ({status}); its message, on stderr above, says which case and \
+             what is wrong"
         ));
     }
     if !out.is_file() {

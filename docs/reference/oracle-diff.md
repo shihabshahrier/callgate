@@ -6,9 +6,19 @@ BikroyBuddy's scenario oracle (`internal/scenario/oracle`, in the BikroyBuddy re
 cargo xtask oracle-diff <cases.json> <out.json>
 ```
 
-The command builds and runs the harness (`crates/callgate/tests/oracle_diff.rs`, the test `oracle_differential`) with `ORACLE_CASES` and `ORACLE_OUT` set, and prints the path it wrote. Paths are relative to the current directory. It removes an earlier `out.json` first, so a failed run leaves no stale results. When the input is not in the format below, it exits `1`, and the harness's message names the case, the call and what is wrong. Without the two variables, `oracle_differential` does nothing, so `cargo test` skips it.
+The command builds and runs the harness (`crates/callgate/tests/oracle_diff.rs`, the test `oracle_differential`) with `ORACLE_CASES` and `ORACLE_OUT` set, and prints the path it wrote. Paths are relative to the current directory. It removes an earlier `out.json` first, so a failed run leaves no stale results. When the input is not in the format below, it exits `1`, and the harness's message, on stderr (the test runs with `--nocapture`), names the case, the call and what is wrong; the command's own last line, also on stderr, says the harness failed. Without the two variables, `oracle_differential` does nothing, so `cargo test` skips it.
 
-The harness makes no tool call, starts no server and resolves no secret: each case is decided by the policy alone, as `serve` would decide it before dispatching.
+The harness makes no tool call, starts no server and resolves no secret: each case is decided by the config loader and the gate alone.
+
+## What the harness does not model
+
+It compares the policy's decisions, not everything `serve` does around them. BikroyBuddy's oracle should leave these out of the comparison:
+
+- **`[limits]`.** `calls_per_run`, `denials_per_run` and `denials_per_conversation` are not applied: `serve` enforces them around the gate, not in it. A call's `run_calls` is only what conditions see as `run.calls`.
+- **The catalog.** No server lists any tool, so the gate decides any `server.tool` the case names. `serve` would refuse a tool no server lists (`unknown_tool`) before the gate. The harness requires only the `server.tool` form.
+- **Input schemas.** A call's arguments are not checked against a tool's input schema, which `serve` does before the gate (`invalid_arguments`).
+- **Taint and labels.** They are not tracked yet (Phase 2), so conditions that read them evaluate fail-closed, as in `serve`.
+- **Approvals.** An ask is recorded as `ask` with `approval_unavailable`, as in Phase 1.
 
 ## Input: the cases file
 
@@ -34,8 +44,8 @@ The file is a JSON array of cases:
 
 | Key | Type | Meaning |
 |---|---|---|
-| `name` | string, required | The case's name, copied to the output |
-| `files` | object, required | Each config file of the case: a relative path of plain names (no `..`, no leading `/`) and its text. Included files are given here too, at the paths the main file's `include` names |
+| `name` | string, required | The case's name, copied to the output; no two cases share one |
+| `files` | object, required | Each config file of the case: a relative path of plain names (no `..`, no leading `/`) and its text. Included files are given here too, at the paths the main file's `include` names; an `include` of anything else (another case's file, an absolute path) is a load error |
 | `main` | string, optional | The main config file, one of `files`; `main.toml` when left out |
 | `calls` | array, optional | The calls to decide, in order; none when left out |
 
@@ -43,8 +53,8 @@ Each call:
 
 | Key | Type | Meaning |
 |---|---|---|
-| `name` | string, required | The call's name, copied to the output |
-| `tool` | string, required | The tool, as `server.tool` |
+| `name` | string, required | The call's name, copied to the output; no two calls of a case share one |
+| `tool` | string, required | The tool, as `server.tool`: a server name of letters, digits, `_` and `-`, then `.` and a tool name of those and `.` |
 | `args_json` | string, optional | The call's arguments: a JSON object, as text; `{}` when left out |
 | `caller` | string, optional | `direct` (the default), `code` or `adapter` |
 | `run_calls` | integer, optional | The calls the run has made before this one (`run.calls` in conditions); 0 when left out |
@@ -79,4 +89,4 @@ gate.md's "How a decision is made" says how each value is chosen.
 
 ## The committed example
 
-`crates/callgate/tests/fixtures/oracle-diff/cases.json` has one case per kind of decision (allow, deny by rule with a reason, ask, no matching rule, a run-calls limit, a code caller) and a config that does not load. `expected.json` is its output. The harness's own tests check that the example still gives that output, that input outside the format is refused, and that a config that does not load reports its diagnostics.
+`crates/callgate/tests/fixtures/oracle-diff/cases.json` has one case per kind of decision (allow, deny by rule with a reason, ask, no matching rule, a run-calls limit, a code caller) and a config that does not load. `expected.json` is its output. The harness's own tests check that the example still gives that output, that input outside the format is refused, that an `include` cannot leave its case, that a config that does not load reports its diagnostics, and that the scratch directory is removed after a run, refused or not.
