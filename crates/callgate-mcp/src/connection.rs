@@ -506,7 +506,16 @@ async fn connect(
     if negotiated.as_ref().and_then(Revision::of).is_none() {
         let redactor = stderr.map(|r| r.as_ref());
         let shown = negotiated.map_or_else(|| "none".to_owned(), |v| quoted(v.as_str(), redactor));
-        tokio::spawn(running.cancel());
+        // Ended as any stopped server is: input closed, then its process
+        // group after the grace (#138).
+        match group {
+            Some(group) => {
+                tokio::spawn(group.stop(running.cancel()));
+            }
+            None => {
+                tokio::spawn(running.cancel());
+            }
+        }
         return Err(DispatchError::new(
             "protocol_error",
             Some(name),
