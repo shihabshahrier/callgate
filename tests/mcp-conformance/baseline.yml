@@ -1,0 +1,79 @@
+# Expected failures of the official MCP conformance suite against
+# `callgate serve --http` in passthrough mode, in front of the reference
+# "everything" server 2.1.0 (#19; docs/plan/phase-1-gate.md, S6). Used for
+# both revisions (`--requirements 2025-11-25` and `2026-07-28`).
+#
+# Only fixture scenarios are listed: ones that need a tool, prompt or
+# resource that callgate does not forward, or that the conformance suite's
+# own test server has and the everything server lacks. Protocol scenarios
+# are scored without exceptions and are never listed here. Where a scenario
+# mixes both, only its fixture checks are listed (`<scenario>:<check-id>`).
+# The runner fails on a new failure and on an entry that now passes.
+
+server:
+  # Prompts and resources are not forwarded in Phase 1 (#16). Removed by the
+  # phase that forwards them. callgate declares neither capability, so their
+  # methods answer -32601, as for any capability a server does not declare.
+  - prompts-list
+  - prompts-get-simple
+  - prompts-get-with-args
+  - prompts-get-embedded-resource
+  - prompts-get-with-image
+  - resources-list
+  - resources-read-text
+  - resources-read-binary
+  - resources-templates-read
+  - resources-subscribe
+  - resources-unsubscribe
+  - input-required-result-non-tool-request
+  # Caching hints on the lists of prompts and resources (SEP-2549, 2026-07-28).
+  - caching:sep-2549-prompts-list-caching-hints
+  - caching:sep-2549-resources-list-caching-hints
+  - caching:sep-2549-resources-templates-list-caching-hints
+  # SHOULD checks (warnings) on reading a resource that does not exist: with
+  # resources not forwarded, callgate answers -32601 (no such method).
+  - sep-2164-resource-not-found:sep-2164-error-code
+  - sep-2164-resource-not-found:sep-2164-data-uri
+
+  # Fixture tools of the conformance suite's own test server
+  # (`test_image_content`, `test_audio_content`, `test_tool_with_progress`,
+  # `test_tool_with_logging`, `test_sampling`, `test_elicitation`,
+  # `json_schema_2020_12_tool`, ...).
+  # callgate fronts the reference everything server, whose tools have other
+  # names and are namespaced `everything__<tool>` in passthrough.
+  - tools-call-image
+  - tools-call-audio
+  - tools-call-embedded-resource
+  - tools-call-mixed-content
+  # Two of them would fail for a second reason too (decision on #19).
+  # Passthrough forwards a server's progress, bounded and redacted, so
+  # `tools-call-with-progress` needs only the fixture tool. callgate
+  # forwards no log message in Phase 1 (it declares no `logging`), so
+  # `tools-call-with-logging` stays here after the fixture tool is fixed.
+  - tools-call-with-logging
+  - tools-call-with-progress
+  - tools-call-sampling
+  - tools-call-elicitation
+  - elicitation-sep1034-defaults
+  - elicitation-sep1330-enums
+  - server-sse-polling:incoming-sse-event
+  - json-schema-2020-12:json-schema-2020-12-tool-found
+  - server-stateless:sep-2575-server-rejects-undeclared-capability
+  - server-stateless:sep-2575-missing-capability-http-400
+
+  # 2026-07-28 multi-round results (SEP-2322) driven by the test server's
+  # fixture tools; callgate passes `input_required` results through
+  # unchanged (EXP-003), so these need a downstream tool that asks.
+  - input-required-result-basic-elicitation
+  - input-required-result-basic-sampling
+  - input-required-result-basic-list-roots
+  - input-required-result-request-state
+  - input-required-result-multiple-input-requests
+  - input-required-result-multi-round
+  - input-required-result-result-type
+  - input-required-result-tampered-state
+  - input-required-result-capability-check
+  # SHOULD checks (warnings) that need the same fixture tools.
+  - input-required-result-missing-input-response:sep-2322-missing-response-rerequests
+  - input-required-result-validate-input:sep-2322-validate-input-responses
+  - input-required-result-validate-input:sep-2322-error-on-protocol-error

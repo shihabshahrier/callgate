@@ -1,0 +1,175 @@
+//! `cargo xtask mcp-conformance`: the official MCP conformance suite against
+//! callgate as a server, on both protocol revisions (EXP-001, #19;
+//! docs/plan/phase-1-gate.md, S6).
+//!
+//! It installs the pinned suite and the reference "everything" server from
+//! `tests/mcp-conformance/package-lock.json` (`npm ci`, no install scripts),
+//! builds `callgate`, runs `callgate serve --http` in passthrough mode in
+//! front of the everything server, and runs the suite once per revision
+//! with `tests/mcp-conformance/baseline.yml` as the expected failures. It
+//! fails on any failure the baseline does not list, and on a baseline entry
+//! that now passes. Results go to `target/mcp-conformance/<revision>/`.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+
+/// The protocol revisions callgate serves (EXP-001).
+const REVISIONS: [&str; 2] = ["2025-11-25", "2026-07-28"];
+
+/// A scenario's time limit, in milliseconds.
+const SCENARIO_TIMEOUT_MS: &str = "30000";
+
+pub(crate) fn run(root: &Path) -> ExitCode {
+    match run_suite(root) {
+        Ok(true) => {
+            println!("mcp-conformance: ok on {}", REVISIONS.join(" and "));
+            ExitCode::SUCCESS
+        }
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("mcp-conformance: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_suite(root: &Path) -> Result<bool, String> {
+    let suite = root.join("tests/mcp-conformance");
+    step(
+        Command::new("npm")
+            .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])
+            .current_dir(&suite),
+        "npm ci in tests/mcp-conformance",
+    )?;
+    step(
+        Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--quiet",
+                "--locked",
+                "-p",
+                "callgate-cli",
+                "--bin",
+                "callgate",
+            ])
+            .current_dir(root),
+        "cargo build -p callgate-cli",
+    )?;
+
+    let work = root.join("target/mcp-conformance");
+    let config_dir = work.join("serve");
+    std::fs::create_dir_all(&config_dir).map_err(|e| format!("{}: {e}", config_dir.display()))?;
+    let everything =
+        suite.join("node_modules/@modelcontextprotocol/server-everything/dist/index.js");
+    let node = which("node")?;
+    std::fs::write(
+        config_dir.join("callgate.toml"),
+        config(&node, &everything, &config_dir.join("journal.db")),
+    )
+    .map_err(|e| format!("write callgate.toml: {e}"))?;
+
+    let mut serve = Serve::start(&root.join("target/debug/callgate"), &config_dir)?;
+    let url = serve.url.clone();
+    println!("mcp-conformance: callgate serves {url} (passthrough, everything server 2.1.0)");
+
+    let mut passed = true;
+    for revision in REVISIONS {
+        let out = work.join(revision);
+        let _ = std::fs::remove_dir_all(&out);
+        let status = Command::new(&node)
+            .arg(suite.join("node_modules/@modelcontextprotocol/conformance/dist/index.js"))
+            .args(["server", "--url", &url, "--requirements", revision])
+            .arg("--expected-failures")
+            .arg(suite.join("baseline.yml"))
+            .args(["--timeout", SCENARIO_TIMEOUT_MS, "-o"])
+            .arg(&out)
+            .current_dir(&suite)
+            .status()
+            .map_err(|e| format!("run the conformance suite: {e}"))?;
+        println!(
+            "mcp-conformance: {revision}: {}",
+            if status.success() { "ok" } else { "FAIL" }
+        );
+        passed &= status.success();
+    }
+    serve.stop();
+    Ok(passed)
+}
+
+/// A passthrough config with the everything server and every tool allowed.
+fn config(node: &Path, everything: &Path, journal: &Path) -> String {
+    format!(
+        "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [server.everything]\ncommand = {node:?}\nargs    = [{everything:?}, \"stdio\"]\n\n\
+         [[rule]]\nid      = \"all\"\ntools   = [\"*\"]\nverdict = \"allow\"\n",
+        journal = format!("sqlite:{}", journal.display()),
+        node = node.display().to_string(),
+        everything = everything.display().to_string(),
+    )
+}
+
+/// `callgate serve --http 127.0.0.1:0` and the URL it announced.
+struct Serve {
+    child: Child,
+    url: String,
+}
+
+impl Serve {
+    fn start(callgate: &Path, dir: &Path) -> Result<Serve, String> {
+        let mut child = Command::new(callgate)
+            .args(["serve", "--http", "127.0.0.1:0"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("start {}: {e}", callgate.display()))?;
+        let stdout = child.stdout.take().ok_or("no stdout from callgate serve")?;
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .map_err(|e| format!("read callgate serve's first line: {e}"))?;
+        let Some(url) = line.trim_end().strip_prefix("listening ") else {
+            let _ = child.kill();
+            return Err(format!("callgate serve did not announce a URL: {line:?}"));
+        };
+        Ok(Serve {
+            url: url.to_owned(),
+            child,
+        })
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn step(command: &mut Command, what: &str) -> Result<(), String> {
+    let status = command.status().map_err(|e| format!("{what}: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{what} failed ({status})"))
+    }
+}
+
+/// `program`'s path on `PATH`.
+fn which(program: &str) -> Result<PathBuf, String> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("{program} is not on PATH (Node.js 20 or later is needed)"))
+}
