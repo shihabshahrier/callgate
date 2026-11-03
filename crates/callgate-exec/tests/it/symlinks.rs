@@ -116,6 +116,8 @@ async fn exe_002_a_worker_reached_through_symlinks_runs_a_script() {
 
 #[tokio::test]
 async fn exe_002_a_worker_reached_through_symlinks_refuses_every_probe() {
+    // Every probe the sandbox red-team tests refuse, with the same one
+    // exception: `ParentEnv` on macOS (see `expected`).
     // A listener and a UDP socket on one loopback port, for the connect
     // probe, as in the sandbox red-team tests.
     let tcp = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
@@ -136,17 +138,32 @@ async fn exe_002_a_worker_reached_through_symlinks_refuses_every_probe() {
         let paths = paths(linked);
         let sandbox = Sandbox::new(&paths.worker).scratch_root(&paths.scratch);
         for probe in probes {
+            let expected = expected(probe);
             match tokio::time::timeout(LIMIT, sandbox.probe(probe)).await {
-                Ok(Ok(report)) if report.result == ProbeResult::Blocked => {}
-                Ok(Ok(report)) => {
-                    failed.push(format!("{linked:?} {probe:?} got through: {report:?}"))
-                }
+                Ok(Ok(report)) if report.result == expected => {}
+                Ok(Ok(report)) => failed.push(format!(
+                    "{linked:?} {probe:?}: expected {expected:?}, got {report:?}"
+                )),
                 Ok(Err(error)) => failed.push(format!("{linked:?} {probe:?} did not run: {error}")),
                 Err(_) => failed.push(format!("{linked:?} {probe:?} hung")),
             }
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// What the sandbox does with `probe`: refuses it, except `ParentEnv` on
+/// macOS. Seatbelt does not mediate `sysctl` `KERN_PROCARGS2`, so a worker
+/// can read the environment of any process of the same user: the residual
+/// risk in docs/security/threat-model.md, which `redteam/sandbox.rs` expects
+/// as `Allowed` too. If Apple ever mediates the read, this fails and gets
+/// reviewed with that test.
+fn expected(probe: Probe) -> ProbeResult {
+    if cfg!(target_os = "macos") && probe == Probe::ParentEnv {
+        ProbeResult::Allowed
+    } else {
+        ProbeResult::Blocked
+    }
 }
 
 /// A link in `dir` named `name` to a path that does not exist.
