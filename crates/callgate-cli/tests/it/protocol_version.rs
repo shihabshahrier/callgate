@@ -214,3 +214,123 @@ fn con_001_doctor_refuses_a_server_with_an_unsupported_protocol_version() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A credential callgate holds (secret `svc-token`), which a server quotes
+/// in its `protocolVersion`.
+const VERSION_SECRET: &str = "tok-CANARY-version-0123456789abc";
+
+/// The prefixes of `secret` of 8 characters or more that `text` holds.
+fn partial_secrets(text: &str, secret: &str) -> Vec<String> {
+    (8..=secret.len())
+        .map(|n| &secret[..n])
+        .filter(|prefix| text.contains(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_a_secret_in_a_refused_protocol_version_is_never_shown() {
+    // #139, #146: a refused `protocolVersion` is quoted, at most 64
+    // characters of it, and redacted before it is cut. One server for each
+    // n in 30..=64 answers `initialize` with n `2`s, a space and a credential
+    // callgate holds, so the 64-character cut falls across it somewhere.
+    // doctor (text and --json) and the model, through serve, get no prefix
+    // of it of 8 characters or more.
+    let dir = tempfile::tempdir().expect("dir");
+    let home = tempfile::tempdir().expect("home");
+    let offsets: Vec<usize> = (30..=64).collect();
+    let mut servers = String::new();
+    let mut rules = Vec::new();
+    for n in &offsets {
+        let path = dir.path().join(format!("server-{n}.sh"));
+        server(&path, &format!("{} {VERSION_SECRET}", "2".repeat(*n)));
+        servers.push_str(&format!(
+            "[server.v{n}]\ncommand = {:?}\ntimeout = \"5s\"\nenv = {{ TOK = \"secret:svc-token\" }}\n\n",
+            path.display().to_string()
+        ));
+        rules.push(format!("\"v{n}.ping\""));
+    }
+    std::fs::write(
+        dir.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n{servers}[[rule]]\nid = \"all\"\ntools = [{}]\nverdict = \"allow\"\n",
+            format!("sqlite:{}", dir.path().join("journal.db").display()),
+            rules.join(", ")
+        ),
+    )
+    .expect("config");
+    let secrets = [
+        ("CALLGATE_SECRET_SVC_TOKEN", VERSION_SECRET),
+        (
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+        ),
+    ];
+    let mut wrong = Vec::new();
+
+    for json in [false, true] {
+        let mut args = vec!["doctor", "--timeout", "5s"];
+        if json {
+            args.push("--json");
+        }
+        let run = callgate_with_env(dir.path(), home.path(), &secrets, &args);
+        let what = args.join(" ");
+        let said = format!("{}{}", run.stdout, run.stderr);
+        assert!(
+            said.contains("2222"),
+            "{what}: no version is quoted:\n{said}"
+        );
+        if let Some(found) = partial_secrets(&said, VERSION_SECRET).last() {
+            wrong.push(format!("{what}: shows {found:?}"));
+        }
+    }
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .envs(secrets)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("serve");
+    let transport = rmcp::transport::IntoTransport::<
+        rmcp::RoleClient,
+        std::io::Error,
+        rmcp::transport::async_rw::TransportAdapterAsyncRW,
+    >::into_transport((
+        child.stdout.take().expect("stdout"),
+        child.stdin.take().expect("stdin"),
+    ));
+    let client = rmcp::serve_client_with_lifecycle(
+        (),
+        transport,
+        callgate_testkit::Revision::V2026_07_28.lifecycle(),
+    )
+    .await
+    .expect("handshake");
+    for n in &offsets {
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.call_tool(rmcp::model::CallToolRequestParams::new(format!(
+                "v{n}__ping"
+            ))),
+        )
+        .await
+        .expect("an answer in time");
+        let answer = match answer {
+            Ok(result) => serde_json::to_string(&result).expect("json"),
+            Err(error) => error.to_string(),
+        };
+        if let Some(found) = partial_secrets(&answer, VERSION_SECRET).last() {
+            wrong.push(format!("serve, {n} 2s: the model got {found:?}"));
+        }
+    }
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
