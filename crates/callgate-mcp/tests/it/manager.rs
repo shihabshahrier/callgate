@@ -517,14 +517,33 @@ async fn con_003_concurrency_limits_are_per_server() {
     ])
     .expect("a valid config");
 
-    let started = Instant::now();
     let (first, second) = tokio::join!(burst(&dispatcher, "a", 1), burst(&dispatcher, "b", 1));
-    let took = started.elapsed();
-
     assert!(first[0].is_ok() && second[0].is_ok());
+
+    // The calls overlap at the servers: the one that arrived second arrived
+    // before the first was answered. Measured where the calls run, so the
+    // time to start two sessions does not count (#151); run one after the
+    // other, the second would arrive only after the first's 400 ms.
+    let window = |server: &MockServer| {
+        let call = server
+            .recorder()
+            .requests()
+            .into_iter()
+            .find(|r| r.is_call_to("get_issue"))
+            .expect("the call reached the server");
+        (
+            call.arrived.expect("arrived"),
+            call.answered.expect("answered"),
+        )
+    };
+    let ((a_in, a_out), (b_in, b_out)) = (window(&a), window(&b));
+    let last_in = a_in.max(b_in);
+    let first_out = a_out.min(b_out);
     assert!(
-        took < delay * 2,
-        "the two servers' calls ran one after the other: {took:?}"
+        last_in < first_out,
+        "the two servers' calls ran one after the other: the second arrived {:?} after the \
+         first was answered",
+        last_in.saturating_duration_since(first_out)
     );
 }
 
