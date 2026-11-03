@@ -1047,3 +1047,127 @@ async fn dx_005_a_newline_in_a_server_error_forges_no_check_line() {
         }
     }
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_each_keychain_secret_is_read_once() {
+    // Re-verification on #133, item 4: on macOS each read of a keychain item
+    // by a binary the item does not trust can prompt, so doctor reads each
+    // secret once, however many servers name it and whichever checks need
+    // it. Two servers share `svc-token`, one also has `other-token`: two
+    // reads. The mock keychain reads its file on every read; here the file
+    // is a FIFO, and a writer counts how often it is opened.
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const OTHER: &str = "tok-CANARY-other-read-once-3d9";
+    let setup = Setup::new().await;
+    let journal = format!(
+        "sqlite:{}",
+        setup.project.path().join("journal.db").display()
+    );
+    let args: Vec<String> = setup
+        .stdio
+        .args()
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect();
+    let program = setup.stdio.program().display().to_string();
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!(
+            "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [server.svc]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\", OTHER = \"secret:other-token\" }}\n\n\
+             [server.svc2]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\" }}\n",
+            args = args.join(", ")
+        ),
+    )
+    .expect("config");
+    let hex = |value: &str| {
+        value
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let content = format!(
+        "callgate/svc-token\t{}\ncallgate/other-token\t{}\n",
+        hex(TOKEN),
+        hex(OTHER)
+    );
+    // The user data directory: Application Support on macOS, XDG's
+    // elsewhere.
+    let data = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    };
+    let dir = setup.home.path().join(data).join("callgate");
+    std::fs::create_dir_all(&dir).expect("data dir");
+    let fifo = dir.join("test-keychain");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (fifo, reads, stop) = (fifo.clone(), reads.clone(), stop.clone());
+        std::thread::spawn(move || {
+            loop {
+                // Blocks until a reader opens the FIFO: one read.
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&fifo)
+                    .expect("open the FIFO to write");
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let _ = file.write_all(content.as_bytes());
+                drop(file);
+                reads.fetch_add(1, Ordering::SeqCst);
+                // The reader closes the FIFO once it has read to the end,
+                // in microseconds. Opening again before that would pair with
+                // the same reader and count it twice; a next reader just
+                // waits. (Any probe of whether a reader is still there, such
+                // as a non-blocking open, would wake the next reader with
+                // nothing to read.)
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+    let run = crate::support::run_with_env(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args([
+            "doctor",
+            "--json",
+            "--timeout",
+            "5s",
+        ]),
+        setup.project.path(),
+        setup.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        Duration::from_secs(60),
+    );
+    // Release the writer: it is waiting for the next reader.
+    stop.store(true, Ordering::SeqCst);
+    drop(std::fs::File::open(&fifo).expect("open the FIFO to read"));
+    writer.join().expect("the writer");
+
+    let document: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON document ({e}):\n{}\n{}",
+            run.stdout, run.stderr
+        )
+    });
+    let checks = document["checks"].as_array().expect("checks").clone();
+    assert_eq!(check(&checks, "servers")["status"], "ok", "{document}");
+    assert_eq!(check(&checks, "secrets")["status"], "ok", "{document}");
+    assert!(!run.stdout.contains(TOKEN) && !run.stdout.contains(OTHER));
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "doctor read the keychain {} times for 2 secrets",
+        reads.load(Ordering::SeqCst)
+    );
+}
