@@ -127,7 +127,7 @@ A call still waiting for its answer when its run reaches the wall-time deadline 
 A script's `callgate.read_output` (EXE-004) is no call, so it has no decision or result: it is one `read_output` record in the reading run, with the run's `sequence` for it, `function: "callgate.read_output"`, the handle (control characters dropped, at most 128 characters) and `status`. For `ok` it names the run that printed the output (`source_run_id`) and the range returned (`offset`, `bytes`), the link the source run's taint will follow (GAT-004); for `unknown_handle` it has neither. The kept output itself is never journaled; the source run's `run_finished` has what the client was shown of it, and the size of the answer.
 
 What `callgate runs show` (JRN-002) reads, per record (all stored redacted, CRD-003):
-- `run_started` of a script holds the `script` and `script_hash`, the SHA-256 of the script as stored, so no hash of a secret in it is kept, and `tier`.
+- `run_started` of a script holds the `script` and `script_hash`, the SHA-256 of the script as stored, so no hash of a secret in it is kept, and `tier`. Every `run_started` holds `wall_ms` when the run's limit is known: a script's `wall_ms`, or a call's server timeout. A reader counts a run with no end as abandoned once that limit and 60 s have passed (decision on #131); nothing is written for it.
 - A call record holds its `caller` (`direct` or `code`).
 - A decision holds the `sequence` of the call record it decided: of the call records with its tool and arguments still waiting for a decision, the earliest.
 - A result of a call that did not succeed holds `error_code`, the model-facing code (DX-002): `tool_error`, or the dispatch error's code, such as `timeout`.

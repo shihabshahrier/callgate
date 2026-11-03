@@ -90,11 +90,14 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 - `error`: it failed, or its only call was refused before the gate (`rejected`);
 - `denied`: the gate denied it;
 - `waiting`: it waits for an approval (Phase 2);
-- `running`: it has not ended. It is in flight, or callgate stopped before it ended; `duration_ms` is `null`.
+- `running`: it has not ended, and its wall-time limit and 60 s have not yet passed since it started; `duration_ms` is `null`;
+- `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
+
+A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
 
 ### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--json]`
 
-Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. `--limit` is 1 to 10,000, 20 by default.
+Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default.
 
 Without `--json`, a header and one line per run: the id's shortest prefix of at least 16 characters (its time, and the start of its random part) that no other run in the journal has, as long for every run listed, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
 
@@ -124,6 +127,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 - `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the script as journaled, redacted) and `output_size` (bytes of the answer the client got).
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
+- A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
 - `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
 - `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
 - `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
