@@ -99,3 +99,132 @@ fn gat_002_valid_conditions_load() {
 
     assert!(ok.is_ok(), "{:?}", ok.err().map(|e| e.to_string()));
 }
+
+/// The eight escapes whose meaning in Rust's `regex` is Unicode-aware (#149):
+/// `\d` matches Bengali digits, `\b` is a boundary before `এ`, so an
+/// ASCII-minded pattern is bypassed by non-ASCII input, and the other default
+/// would be just as wrong the other way.
+const AMBIGUOUS: [&str; 8] = [r"\b", r"\B", r"\d", r"\D", r"\w", r"\W", r"\s", r"\S"];
+
+/// A `when` whose `matches()` pattern is `pattern` (a CEL string literal, so
+/// each backslash is written twice).
+fn matching(pattern: &str) -> String {
+    format!(r#"args.url.matches("{}")"#, pattern.replace('\\', r"\\"))
+}
+
+#[test]
+fn gat_002_unicode_ambiguous_regex_escapes_are_refused() {
+    // #149, item 3: each of the eight escapes is refused in a `matches()`
+    // pattern, alone, in a character class, and in BikroyBuddy's deny rule.
+    // The error names the escape and an explicit form to use instead.
+    let mut wrong = Vec::new();
+    for escape in AMBIGUOUS {
+        for pattern in [
+            format!("x{escape}y"),
+            format!("[{escape}.-]+"),
+            format!(r"bkash-bonus\.com{escape}"),
+        ] {
+            let when = matching(&pattern);
+            match Policy::new(vec![rule("deny-links", Verdict::Deny, &["*"], Some(&when))]) {
+                Ok(_) => wrong.push(format!("{pattern}: loaded")),
+                Err(error) => {
+                    let message = error.to_string();
+                    if !message.contains(escape) {
+                        wrong.push(format!(
+                            "{pattern}: the error does not name {escape}: {message}"
+                        ));
+                    }
+                    if !(message.contains('[') || message.contains(r"\p{")) {
+                        wrong.push(format!(
+                            "{pattern}: the error names no explicit form to use: {message}"
+                        ));
+                    }
+                    if !message.contains("deny-links") {
+                        wrong.push(format!(
+                            "{pattern}: the error does not name the rule: {message}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn gat_002_explicit_classes_and_escaped_backslashes_still_load() {
+    // The explicit forms the error points to load, and so does an escaped
+    // backslash before one of those letters (`\\d` is a backslash, then `d`).
+    let mut refused = Vec::new();
+    for pattern in [
+        "[0-9]+",
+        r"\p{Nd}+",
+        "[A-Za-z0-9_]+",
+        "[^A-Za-z0-9_]",
+        r"bkash-bonus\.com(?:[^a-z0-9_]|$)",
+        r"[ \t\r\n]+",
+        r"\\d",
+        r"\\b\\w",
+        r"a\.b",
+    ] {
+        let when = matching(pattern);
+        if let Err(error) = Policy::new(vec![rule("r", Verdict::Deny, &["*"], Some(&when))]) {
+            refused.push(format!("{pattern}: {error}"));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "refused explicit patterns:\n{}",
+        refused.join("\n")
+    );
+}
+
+#[test]
+fn gat_002_user_variables_are_refused_until_team_mode() {
+    // #149, item 1: `user.id` and `user.groups` are team-mode variables
+    // (Phase 4). Until then a condition on them is refused, and the error
+    // says so.
+    for when in [r#"user.id == "u1""#, r#""admins" in user.groups"#] {
+        let Err(error) = Policy::new(vec![rule("team", Verdict::Allow, &["*"], Some(when))]) else {
+            panic!("{when}: loaded");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("team mode") && message.contains("Phase 4"),
+            "{when}: the error does not say `user` arrives with team mode in Phase 4: {message}"
+        );
+    }
+}
+
+#[test]
+fn gat_002_gate_md_documents_what_the_loader_does() {
+    // #149: gate.md and the policy crate agree.
+    let gate = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/gate.md"),
+    )
+    .expect("gate.md");
+    assert!(
+        !gate.contains("`unless`"),
+        "gate.md still suggests `unless`, which rules do not accept"
+    );
+    let user = gate
+        .lines()
+        .find(|line| line.contains("`user.id`"))
+        .expect("gate.md lists `user.id`");
+    assert!(
+        user.contains("Phase 4"),
+        "gate.md does not mark `user.*` as team mode (Phase 4), refused until then: {user}"
+    );
+    for escape in AMBIGUOUS {
+        assert!(
+            gate.contains(escape),
+            "gate.md does not say {escape} is refused in `matches()`"
+        );
+    }
+    for code in ["no_matching_rule", "denied_by_rule", "approval_unavailable"] {
+        assert!(
+            gate.contains(code),
+            "gate.md does not list the decision code {code}"
+        );
+    }
+}

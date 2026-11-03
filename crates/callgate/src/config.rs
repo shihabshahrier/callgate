@@ -1102,7 +1102,7 @@ impl Checker {
         {
             self.unknown_keys(table, "in [policy]", POLICY_KEYS);
             if let Some(presets) = table.get("presets") {
-                self.strings(presets, "`presets` in [policy]");
+                self.presets(presets);
             }
         }
         if let Some(value) = root.get("rule") {
@@ -1903,6 +1903,8 @@ impl Checker {
                 self.tool_patterns(tools, &what);
             }
             let when = self.optional_string(table, "when", &ctx);
+            // `matches()` patterns that set the `i` flag (#150).
+            let mut case_insensitive = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -1925,6 +1927,7 @@ impl Checker {
                             if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
                                 self.fail_closed_warning(span.clone(), &ctx, needs);
                             }
+                            case_insensitive = policy.case_insensitive_patterns("check").to_vec();
                         }
                     }
                 }
@@ -1951,6 +1954,11 @@ impl Checker {
                     }
                 }
             }
+            // Any verdict: under a negation, a deny rule bounds an allowed
+            // set too (#150 review).
+            if let (false, Some((_, span))) = (case_insensitive.is_empty(), &when) {
+                self.case_insensitive_warning(span.clone(), &ctx, &case_insensitive);
+            }
             // A rule with no problem so far goes to the gate's compiler
             // with the others, once every file is read.
             if self.diagnostics.len() == errors_before
@@ -1970,6 +1978,71 @@ impl Checker {
             }
         }
         rules.len()
+    }
+
+    /// `[policy] presets`: each entry names a preset callgate has (#149).
+    /// None is in effect before Phase 2, so naming one warns, rather than
+    /// letting `check` print "ok, 0 rules" for a file of presets.
+    fn presets(&mut self, value: &Value<'_>) {
+        let what = "`presets` in [policy]";
+        let Some(items) = self.array_of(value, what, "an array of strings") else {
+            return;
+        };
+        let mut named = Vec::new();
+        for item in items {
+            match item.get_ref() {
+                DeValue::String(name) if PRESETS.contains(&name.as_ref()) => {
+                    let name = format!("`{name}`");
+                    if !named.contains(&name) {
+                        named.push(name);
+                    }
+                }
+                DeValue::String(name) => self.error(
+                    Some(item.span()),
+                    format!("unknown preset `{name}` in [policy]"),
+                    Some(format!("callgate's presets are {}", list(PRESETS))),
+                ),
+                _ => self.wrong_type(item, &format!("each entry of {what}"), "a string"),
+            }
+        }
+        if named.is_empty() {
+            return;
+        }
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), value.span().start)),
+            message: format!(
+                "{} {} no effect yet: presets arrive with GAT-006 (Phase 2), and until then \
+                 the gate loads only the config's own rules",
+                named.join(", "),
+                if named.len() == 1 { "has" } else { "have" }
+            ),
+            hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Warns that rule `ctx`, whose condition is at `span`, has `matches()`
+    /// patterns that fold case by Unicode's rules (#150).
+    fn case_insensitive_warning(&mut self, span: Range<usize>, ctx: &str, patterns: &[String]) {
+        let quoted: Vec<String> = patterns.iter().map(|p| format!("`{p}`")).collect();
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} has a `matches()` pattern that sets the `i` flag ({}): `(?i)` folds case \
+                 by Unicode's rules, so `k` also matches `K` (U+212A) and `s` matches `ſ`. That \
+                 widens what the pattern matches: in an allow rule, or under a negation \
+                 (`!….matches(…)`) in any rule, it widens what is allowed",
+                quoted.join(", ")
+            ),
+            hint: Some(
+                "to bound an allowed set exactly, write the cases out with classes, such as \
+                 `[Ss][Hh][Oo][Pp]` (gate.md, \"Expression context\")"
+                    .into(),
+            ),
+        };
+        self.warnings.push((self.order, diagnostic));
     }
 
     /// Warns that the condition at `span` reads what callgate does not track
@@ -2224,6 +2297,11 @@ impl Checker {
                 _ if name == "version" => {
                     "the file has one `version`, at the top level; sections have none".to_owned()
                 }
+                // #149: one way to write an exception.
+                _ if name == "unless" && known == RULE_KEYS => "a rule has no `unless`: write \
+                     the negation in `when`, such as `when = '!(args.owner == \"acme\")'` \
+                     (gate.md, \"Policy file\")"
+                    .to_owned(),
                 (Some(hint), _) => hint.to_owned(),
                 (None, Some(close)) => {
                     format!("did you mean `{close}`? Known keys: {}", list(known))
@@ -2556,6 +2634,49 @@ mod tests {
             }
         }
         assert!(seen >= 20, "only {seen} fixtures found");
+    }
+
+    /// #150: a rule whose `matches()` pattern sets the `i` flag is valid,
+    /// with a warning that names the rule and the pattern, whatever its
+    /// verdict (under a negation, a deny rule bounds an allowed set too); a
+    /// pattern without the flag gets none.
+    #[test]
+    fn gat_002_a_case_insensitive_pattern_warns_in_any_rule() {
+        let config = |verdict: &str, pattern: &str| {
+            format!(
+                "version = 1\n\n[[rule]]\nid = \"shop\"\ntools = [\"shop.*\"]\nwhen = 'args.host.matches(\"{pattern}\")'\nverdict = \"{verdict}\"\n"
+            )
+        };
+        for pattern in ["(?i)^shop\\\\.test$", "^(?i:shop)\\\\.test$", "(?i)a(?-i)b"] {
+            let text = config("allow", pattern);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert_eq!(
+                summary.warnings.len(),
+                1,
+                "{pattern}: {:?}",
+                summary.warnings
+            );
+            let warning = &summary.warnings[0].message;
+            assert!(
+                warning.contains("[[rule]] `shop`") && warning.contains("`i` flag"),
+                "{warning}"
+            );
+            assert_eq!(summary.warnings[0].position.map(|p| p.line), Some(6));
+            for verdict in ["deny", "ask"] {
+                let text = config(verdict, pattern);
+                let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+                assert_eq!(summary.warnings.len(), 1, "{verdict} {pattern}");
+            }
+        }
+        for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
+            let text = config("allow", pattern);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert!(
+                summary.warnings.is_empty(),
+                "{pattern}: {:?}",
+                summary.warnings
+            );
+        }
     }
 
     /// #31: a config that differs only in one rule is accepted by `check`

@@ -1,5 +1,7 @@
 //! Untrusted text (#131, #133): the characters a view of it must not let
-//! through raw, beyond control characters.
+//! through raw, beyond control characters; and how text from outside
+//! callgate is cut (#146): redacted first, then cut, and never cut so that
+//! the start of a secret is left at the end.
 
 /// Characters that are invisible or reorder text: bidi controls, zero-width
 /// characters, other format characters and line or paragraph separators.
@@ -32,9 +34,144 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Redacts text from outside callgate (a server's message, a tool's
+/// error) before it is cut, shown, logged or journaled (CRD-003, #146).
+pub trait Redact: Send + Sync {
+    /// `text` with every known secret replaced.
+    fn redact(&self, text: &str) -> String;
+
+    /// How many bytes at the end of `text` are the start of a secret cut
+    /// short, on a character boundary: what a cut must drop so that it
+    /// leaves no part of one. None by default.
+    fn partial_suffix(&self, text: &str) -> usize {
+        let _ = text;
+        0
+    }
+
+    /// How many bytes at the start of `text` are the end of a secret cut
+    /// short, on a character boundary: what to drop from text whose front
+    /// was cut away. None by default.
+    fn partial_prefix(&self, text: &str) -> usize {
+        let _ = text;
+        0
+    }
+}
+
+/// `text` redacted with `redact`, then cut to at most `max_chars`
+/// characters, `marker` included, when it is longer; the start of a secret
+/// before the marker is dropped (#146).
+pub fn redact_and_cut_chars(
+    text: &str,
+    max_chars: usize,
+    marker: &str,
+    redact: Option<&dyn Redact>,
+) -> String {
+    let text = redacted(text, redact);
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let keep = max_chars.saturating_sub(marker.chars().count());
+    let end = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(at, _)| at);
+    finish(&text[..end], marker, redact)
+}
+
+/// `text` redacted with `redact`, then cut to at most `max_bytes` bytes,
+/// `marker` included, at a character boundary, when it is longer; the start
+/// of a secret before the marker is dropped (#146).
+pub fn redact_and_cut_bytes(
+    text: &str,
+    max_bytes: usize,
+    marker: &str,
+    redact: Option<&dyn Redact>,
+) -> String {
+    let text = redacted(text, redact);
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes.saturating_sub(marker.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    finish(&text[..end], marker, redact)
+}
+
+fn redacted(text: &str, redact: Option<&dyn Redact>) -> String {
+    match redact {
+        Some(redact) => redact.redact(text),
+        None => text.to_owned(),
+    }
+}
+
+/// `kept`, less the start of a secret at its end, then `marker`.
+fn finish(kept: &str, marker: &str, redact: Option<&dyn Redact>) -> String {
+    let partial = redact.map_or(0, |redact| redact.partial_suffix(kept));
+    let mut end = kept.len().saturating_sub(partial);
+    while !kept.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{marker}", &kept[..end])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_invisible;
+    use super::*;
+
+    /// Replaces one secret, and reports a cut-short start of it.
+    struct One(&'static str);
+
+    impl Redact for One {
+        fn redact(&self, text: &str) -> String {
+            text.replace(self.0, "[REDACTED:tok]")
+        }
+
+        fn partial_suffix(&self, text: &str) -> usize {
+            (1..self.0.len())
+                .rev()
+                .find(|n| text.ends_with(&self.0[..*n]))
+                .unwrap_or(0)
+        }
+    }
+
+    const SECRET: &str = "tok-CANARY-straddle-0123456789";
+
+    #[test]
+    fn crd_003_outside_text_is_redacted_before_it_is_cut() {
+        let one = One(SECRET);
+        for n in 0..60 {
+            let text = format!("{} {SECRET} and more after it", "0".repeat(n));
+            for shown in [
+                redact_and_cut_chars(&text, 40, "…", Some(&one)),
+                redact_and_cut_bytes(&text, 40, "…", Some(&one)),
+            ] {
+                assert!(!shown.contains("tok-CANA"), "{n}: {shown}");
+                assert!(
+                    shown.chars().count() <= 40 && shown.len() <= 40 + 2,
+                    "{shown}"
+                );
+            }
+        }
+        // Short text is only redacted.
+        assert_eq!(
+            redact_and_cut_chars(&format!("x {SECRET}"), 100, "…", Some(&one)),
+            "x [REDACTED:tok]"
+        );
+    }
+
+    #[test]
+    fn crd_003_a_cut_drops_the_start_of_a_secret_the_text_holds() {
+        // A server that sent only the secret's first characters, at the cut.
+        let one = One(SECRET);
+        let text = format!("{} {}{}", "0".repeat(20), &SECRET[..12], "x".repeat(40));
+        let shown = redact_and_cut_chars(&text, 34, "…", Some(&one));
+        assert_eq!(shown, format!("{} …", "0".repeat(20)));
+        let shown = redact_and_cut_bytes(&text, 34, "…", Some(&one));
+        assert_eq!(shown, format!("{} …", "0".repeat(20)));
+        // Without a redactor, only the cut.
+        assert!(redact_and_cut_chars(&text, 34, "…", None).contains("tok-CANAR"));
+    }
 
     #[test]
     fn exe_001_bidi_zero_width_and_separators_are_invisible() {

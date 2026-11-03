@@ -55,7 +55,9 @@ impl Bench {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
                 calls.clone(),
-                Arc::new(Scripts::new(worker, 1, limits, outputs)),
+                Arc::new(
+                    Scripts::new(worker, 1, limits, outputs).redacting(calls.shared_secrets()),
+                ),
             ),
             calls,
             parts,

@@ -46,7 +46,9 @@ fn tru_002_exhaustion_matches_decides_in_linear_time_on_hostile_arguments() {
         (r"^(a+)+$", ""),
         (r"^(a|aa)+$", ""),
         (r"^(a|a?)+$", ""),
-        (r"^(\\w+\\s?)*$", ""),
+        (r"^([A-Za-z0-9_]+[ \\t]?)*$", ""),
+        // The same with a Unicode class: a far larger automaton.
+        (r"^([\\p{L}\\p{Nd}_]+[ \\t]?)*$", ""),
         (r"^(.*a){20}$", ""),
         (r"^([a-z0-9]+[.-]?)+$", ""),
         (r"^(([a-z])+.)+[A-Z]([a-z])+$", "Aa"),

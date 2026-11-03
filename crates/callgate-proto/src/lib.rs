@@ -37,6 +37,12 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// itself included.
 pub const MAX_NESTING_DEPTH: usize = 64;
 
+/// Longest failure message a worker sends, in characters (a message can
+/// quote values); a longer one is cut there and ends with `…`. The worker
+/// holds no secret, so it cannot redact before this cut: the host drops
+/// the start of a secret the cut leaves (#146).
+pub const MAX_FAILURE_MESSAGE_CHARS: usize = 4000;
+
 const HEADER_BYTES: usize = 4;
 
 /// Longest piece of a parser error kept in [`ProtocolError::Malformed`]: the
