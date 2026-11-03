@@ -1,8 +1,19 @@
 //! Red-team tests through the `callgate` binary (TRU-002): resource
-//! exhaustion by scripts (EXE-003). Every test in a module named `redteam` is
+//! exhaustion by scripts (EXE-003), credential leaks, injection, and a
+//! worker that talks after `done`. Every test in a module named `redteam` is
 //! selected by `cargo nextest run --profile redteam`; each case is listed in
 //! docs/security/redteam.md.
 
 // Tier 0 runs on Linux and macOS until Windows support (Phase 5).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod limits;
+
+// These run scripts too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod common;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod injection;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod leaks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod protocol;

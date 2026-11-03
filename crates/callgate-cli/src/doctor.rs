@@ -11,7 +11,7 @@ use callgate::doctor::{self, Check, Status};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
-use crate::{Output, init};
+use crate::{Output, codes, escape, init};
 
 const DOCTOR_HELP: &str = "\
 Checks, in order: config (found as for every command: --config FILE,
@@ -115,10 +115,23 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     };
     let mut checks = runtime.block_on(doctor::checks(flag, &cwd, timeout));
     checks.push(wiring_check(&cwd));
-    let failed = checks.iter().any(|check| check.status == Status::Fail);
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|check| check.status == Status::Fail)
+        .map(|check| check.name)
+        .collect();
     if output.json {
-        let checks: Vec<Value> = checks.iter().map(Check::json).collect();
-        println!("{}", json!({ "checks": checks }));
+        let all: Vec<Value> = checks.iter().map(Check::json).collect();
+        let mut document = json!({ "checks": all });
+        // DX-001 (#108): a failing `--json` command has the error document.
+        if !failed.is_empty() {
+            let noun = if failed.len() == 1 { "check" } else { "checks" };
+            document["error"] = json!({
+                "code": codes::CHECKS_FAILED,
+                "message": format!("{} {noun} failed: {}", failed.len(), failed.join(", ")),
+            });
+        }
+        println!("{}", escape::json(&document.to_string()));
     } else if output.quiet {
         // Only what needs attention, on stderr.
         for check in checks
@@ -132,14 +145,16 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             print!("{}", line(check, output));
         }
     }
-    if failed {
-        ExitCode::FAILURE
-    } else {
+    if failed.is_empty() {
         ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-/// One check as text: its status, name and message, then its fix.
+/// One check as text: its status, name and message, then its fix. The
+/// message and the fix quote what servers, configs and clients' files
+/// hold, so both are escaped (#133).
 fn line(check: &Check, output: Output) -> String {
     let status = check.status.as_str();
     let shown = match check.status {
@@ -148,9 +163,13 @@ fn line(check: &Check, output: Output) -> String {
         Status::Ok | Status::Skip => status.to_owned(),
     };
     let pad = " ".repeat(5usize.saturating_sub(status.len()));
-    let mut out = format!("{shown}{pad} {:<14} {}\n", check.name, check.message);
+    let mut out = format!(
+        "{shown}{pad} {:<14} {}\n",
+        check.name,
+        escape::text(&check.message)
+    );
     if let Some(fix) = &check.fix {
-        let _ = writeln!(out, "      fix: {fix}");
+        let _ = writeln!(out, "      fix: {}", escape::text(fix));
     }
     out
 }
