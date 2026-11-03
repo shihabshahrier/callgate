@@ -1,0 +1,30 @@
+---
+source: crates/callgate-cli/tests/it/runs.rs
+expression: normalize(&text.stdout)
+---
+run      [RUN]
+started  [TIME] UTC
+client   rmcp
+mode     code (python, tier 0)
+took     [DURATION]
+
+script (sha256 [HASH]):
+  r = svc.echo(text="[REDACTED:svc-token]")
+  print(svc.whoami())
+  print('script done')
+
+calls: 2, 0 not allowed
+  #1 svc.echo (code)
+     arguments  {"text":"[REDACTED:svc-token]"} (redacted)
+     decision   allow, rules svc-read
+     result     ok, 166 bytes, [DURATION]
+  #2 svc.whoami (code)
+     arguments  {}
+     decision   allow, rules svc-read
+     result     ok, 108 bytes, [DURATION]
+
+output, the answer was 441 bytes:
+  account: [REDACTED:svc-token]
+  script done
+
+status: ok
