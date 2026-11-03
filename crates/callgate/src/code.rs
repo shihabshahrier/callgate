@@ -32,11 +32,11 @@ use crate::script::Scripts;
 /// The run mode of a `call_tool` call (#36).
 const MODE: &str = "direct";
 
-/// `search_tools`'s `limit` when none is given.
-const DEFAULT_LIMIT: u64 = 10;
+/// `search_tools`'s `limit` when none is given (as `callgate tools search`'s).
+const DEFAULT_LIMIT: u64 = crate::tools::DEFAULT_SEARCH_LIMIT as u64;
 
-/// Longest `search_tools` query, in characters.
-const MAX_QUERY_CHARS: usize = 500;
+/// Longest `search_tools` query, in characters (as `callgate tools search`'s).
+const MAX_QUERY_CHARS: usize = crate::tools::MAX_QUERY_CHARS;
 
 /// Longest query repeated back in a message, in characters.
 const MAX_ECHO_CHARS: usize = 100;

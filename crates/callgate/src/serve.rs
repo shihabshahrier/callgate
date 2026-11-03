@@ -143,29 +143,10 @@ pub(crate) async fn open(
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
     let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
-    // Every secret value the store hands out joins `secrets_loaded`, so it is
-    // redacted from what the model gets and from the journal (CRD-003).
     let secrets_loaded = seen.0;
-    let secrets: Option<Arc<dyn SecretStore>> = if redaction {
-        let backend = crate::secrets::open(&loaded.secrets).map_err(|error| {
-            ServeError(format!(
-                "cannot open the `{}` secrets backend: {error}",
-                loaded.secrets.backend
-            ))
-        })?;
-        Some(Arc::new(Recording::new(
-            backend.into_shared(),
-            secrets_loaded.clone(),
-        )))
-    } else {
-        None
-    };
-    // CRD-003: every secret the config refers to is loaded, so redacted,
-    // before any request is answered, including those of servers that start
-    // later. One that cannot be resolved stops `serve` (fail closed).
-    if let Some(store) = &secrets {
-        load_secrets(&loaded.servers, store.as_ref()).await?;
-    }
+    let secrets = open_secrets(&loaded, &secrets_loaded, redaction)
+        .await
+        .map_err(|failure| ServeError(failure.message))?;
 
     let mut config = JournalConfig::default().redact(loaded.journal.redact.iter().cloned());
     if let Some(capacity) = loaded.journal.queue_capacity {
@@ -194,13 +175,7 @@ pub(crate) async fn open(
         .iter()
         .map(|server| server.name().to_owned())
         .collect();
-    let mut dispatcher =
-        Dispatcher::new(loaded.servers).map_err(|error| ServeError(error.to_string()))?;
-    if let Some(store) = secrets {
-        dispatcher = dispatcher.with_secrets(store);
-    }
-    // A stdio server's stderr is logged, redacted (#103).
-    let dispatcher = Arc::new(dispatcher.with_stderr_redactor(secrets_loaded.clone()));
+    let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded)?;
     let gate = Gate::new(loaded.policy, journal.clone());
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
@@ -222,6 +197,62 @@ pub(crate) async fn open(
             journal,
         },
     ))
+}
+
+/// Why the servers' secrets could not be opened or loaded: the store's code
+/// (`secret_missing`, `backend_unavailable`, …), and a message for the
+/// operator that names the backend, the server and the secret, never a
+/// value.
+#[derive(Debug, Clone)]
+pub(crate) struct SecretsFailure {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+impl fmt::Display for SecretsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// The secrets backend `loaded` names, when `needed`, with every value it
+/// hands out joining `seen`, so it is redacted from what the model gets and
+/// from the journal (CRD-003). Every secret the servers refer to is loaded
+/// first, so redacted before any request is answered, including those of
+/// servers that start later; one that cannot be resolved is an error (fail
+/// closed).
+pub(crate) async fn open_secrets(
+    loaded: &Loaded,
+    seen: &Arc<LoadedSecrets>,
+    needed: bool,
+) -> Result<Option<Arc<dyn SecretStore>>, SecretsFailure> {
+    if !needed {
+        return Ok(None);
+    }
+    let backend = crate::secrets::open(&loaded.secrets).map_err(|error| SecretsFailure {
+        code: error.code(),
+        message: format!(
+            "cannot open the `{}` secrets backend: {error}",
+            loaded.secrets.backend
+        ),
+    })?;
+    let store: Arc<dyn SecretStore> = Arc::new(Recording::new(backend.into_shared(), seen.clone()));
+    load_secrets(&loaded.servers, store.as_ref()).await?;
+    Ok(Some(store))
+}
+
+/// The dispatcher for `servers`, resolving their `secret:` references in
+/// `secrets`. A stdio server's stderr is logged, redacted with `seen` (#103).
+pub(crate) fn dispatcher(
+    servers: Vec<callgate_mcp::ServerConfig>,
+    secrets: Option<Arc<dyn SecretStore>>,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Arc<Dispatcher>, ServeError> {
+    let mut dispatcher = Dispatcher::new(servers).map_err(|error| ServeError(error.to_string()))?;
+    if let Some(store) = secrets {
+        dispatcher = dispatcher.with_secrets(store);
+    }
+    Ok(Arc::new(dispatcher.with_stderr_redactor(seen.clone())))
 }
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
@@ -272,25 +303,31 @@ async fn open_store(
 async fn load_secrets(
     servers: &[callgate_mcp::ServerConfig],
     store: &dyn SecretStore,
-) -> Result<(), ServeError> {
+) -> Result<(), SecretsFailure> {
     let mut seen = std::collections::BTreeSet::new();
     for server in servers {
         for reference in server.secret_references() {
             if !seen.insert(reference) {
                 continue;
             }
-            let name = SecretName::parse(reference).map_err(|error| {
-                ServeError(format!(
+            let name = SecretName::parse(reference).map_err(|error| SecretsFailure {
+                code: error.code(),
+                message: format!(
                     "server `{}`: `secret:{reference}` is not a secret name: {error}",
                     server.name()
-                ))
+                ),
             })?;
-            store.get(&name, None).await.map_err(|error| {
-                ServeError(format!(
-                    "server `{}` needs secret `{reference}`, which cannot be resolved: {error}",
-                    server.name()
-                ))
-            })?;
+            store
+                .get(&name, None)
+                .await
+                .map_err(|error| SecretsFailure {
+                    code: error.code(),
+                    message: format!(
+                        "server `{}` needs secret `{reference}`, which cannot be resolved: \
+                         {error}",
+                        server.name()
+                    ),
+                })?;
         }
     }
     Ok(())

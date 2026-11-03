@@ -27,12 +27,15 @@ pub mod runs;
 
 pub mod serve;
 
+pub mod tools;
+
 #[cfg(feature = "bench")]
 #[doc(hidden)]
 pub mod bench;
 
 mod calls;
 mod code;
+mod listing;
 mod outputs;
 mod passthrough;
 mod redaction;

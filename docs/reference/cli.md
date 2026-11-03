@@ -203,6 +203,71 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
 
+## `callgate tools`
+
+Lists, searches and shows the tools of the discovered config's servers (DX-001). Each server is started as `serve` starts it: every secret a server refers to is loaded first, so it is redacted from everything shown (CRD-003), and a secret that cannot be resolved fails the command with the secret store's code, naming the server and the secret. Then each server is asked for its tools. No tool is called, no journal is opened, and the servers are stopped before the command exits. A tool's name is `server.tool`; tools are listed as `serve` lists them, so a tool whose name is not 1 to 128 letters, digits, `_`, `-` and `.`, or that repeats another's name, is left out.
+
+Descriptions and schemas are the servers' own text, so they are untrusted. Text views escape every control and invisible character and show each field on one line, a description's line breaks included (`\n`). With `--json`, those characters are `\u` escapes inside the document's strings.
+
+Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool calling modes arrive with EXP-004 (Phase 2).
+
+### `callgate tools list [--config <FILE>] [--json]`
+
+Lists every tool, sorted by name. All servers are asked at once. A server that cannot list its tools (it does not start, does not answer within its timeout, or breaks the protocol) does not stop the others: their tools are listed, the failing server is named on stderr with its error, and the command exits 1 with `listing_failed`.
+
+Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). A last line says that labels have no effect on decisions until GAT-003 (Phase 2).
+
+```json
+{"tools": [{"name": "github.get_issue", "server": "github", "description": "Get an issue by its number.", "labels": ["untrusted"],
+            "conditional_labels": [{"labels": ["private"], "when": "args.owner == \"acme\""}], "labels_in_effect": false, "calling_mode": "both"}],
+ "servers": [{"name": "github", "status": "ok", "tools": 41}, {"name": "linear", "status": "fail", "error": "server_unavailable: server `linear`: could not connect: …"}]}
+```
+
+- `labels` is what every call of the tool has, sorted, as gate.md's "Where labels come from" resolves them: the most specific operator entry without `when`, else a trusted server's annotations (with the MCP specification's defaults for missing hints), else the pessimistic default.
+- `conditional_labels` lists the entries with `when` that match the tool, in config order: the labels each adds to a call whose arguments make `when` true.
+- `labels_in_effect` is `false` until the gate uses labels in its decisions (GAT-003, Phase 2).
+- `servers` has one entry per configured server, in config order: `status` `ok` with `tools`, the number listed, or `fail` with `error`, what went wrong (redacted).
+- When a server failed, the document also has `"error": {"code": "listing_failed", "message"}`.
+
+### `callgate tools search <QUERY> [--limit <N>] [--config <FILE>] [--json]`
+
+The tools that match `QUERY`, best first, ranked exactly as the `search_tools` meta-tool ranks them (DIS-001): BM25 over each tool's name, parameter names, server name and description, with a query that is a tool's name putting that tool first. `QUERY` is at most 500 characters. `--limit` is 1 to 50, 10 by default. A server that cannot list its tools is left out, as in `search_tools`.
+
+Without `--json`, a header and one line per tool: its name and the start of its description; `no tool matches "<query>"` when none does.
+
+```json
+{"query": "read a document", "tools": [{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both"}]}
+```
+
+- `query` is the query as given; `tools` has the fields of `tools list`'s entries.
+
+### `callgate tools show <TOOL> [--config <FILE>] [--json]`
+
+Shows one tool in full: its Python stub, exactly as `get_tool` gives it (TYP-001), its input and output schemas as the server gave them (redacted), and its labels.
+
+Without `--json`: the tool's name, server, labels (with the line that they have no effect on decisions yet), calling mode and description, one per line, then the stub, then each schema as indented JSON (`output schema: none` when the server gave none).
+
+```json
+{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both",
+ "stub": "# server: docs · 1 tool\n…", "input_schema": {"type": "object", "properties": {"doc_id": {"type": "string"}}, "required": ["doc_id"]}, "output_schema": null}
+```
+
+- `stub` is the stub as one string, line breaks included.
+- `output_schema` is `null` when the server gave none.
+- A tool that no configured server lists is exit 1 with `no_such_tool`. A server that cannot list its tools is exit 1 with `listing_failed`.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `io_error` | 1 | No config is found, or it cannot be read |
+| `config_invalid` | 1 | The discovered config is not valid |
+| `listing_failed` | 1 | `list`: a server could not list its tools, and the others' are listed; `show`: the tool's server could not list its tools |
+| `no_such_tool` | 1 | `show`: no configured server lists the tool, or the name is not `server.tool` with a configured server |
+| `secret_missing`, `backend_unavailable` and the store's other codes | 1 | A secret a server refers to cannot be resolved, or the backend cannot be opened |
+
+A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 characters is a usage error, exit 2.
+
 ## `callgate secrets`
 
 Manages secrets in the store that `[secrets] backend` names (CRD-001): `keychain` (the default), `env` or `file`. The config is found in the discovery order above. Without a config, the store is the keychain. `env` and `file` are read-only, so `set` and `rm` fail on them with `read_only`.

@@ -1,0 +1,443 @@
+//! `callgate tools list`, `tools search <query>` and `tools show <tool>`
+//! (DX-001, #40): the tools `serve` offers, from the discovered config's
+//! servers, started as `serve` starts them (their secrets loaded, so
+//! redacted from everything shown). Descriptions and schemas come from the
+//! servers and are untrusted: text views escape them, one line per field.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use callgate::config;
+use callgate::tools::{
+    self, DEFAULT_SEARCH_LIMIT, Listed, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, OpenError, ShowError,
+    Shown, Tools,
+};
+use clap::{Arg, ArgMatches, Command, value_parser};
+use serde_json::{Value, json};
+
+use crate::{Output, codes as code, escape};
+
+/// Longest description a text view shows on a tool's line, in characters.
+const MAX_LINE_DESCRIPTION_CHARS: usize = 100;
+
+const TOOLS_HELP: &str = "\
+The servers are the config's (found as for every command: --config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Each is
+started as callgate serve starts it, with the secrets it refers to, and asked
+for its tools; no tool is called and no journal is opened. Tool names are
+server.tool. Descriptions and schemas are the servers' own text, redacted and
+shown escaped.
+
+Exit status:
+  0  done
+  1  the config is not valid, a secret cannot be resolved, a server could not
+     list its tools (list), or there is no such tool (show)
+  2  usage error";
+
+/// `callgate tools`'s command line.
+pub(crate) fn command() -> Command {
+    Command::new("tools")
+        .about("List, search and show the tools of the configured servers")
+        .subcommand_required(true)
+        .arg(
+            Arg::new("config")
+                .long("config")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .global(true)
+                .help("The config file whose servers to list [default: see below]"),
+        )
+        .after_help(TOOLS_HELP)
+        .subcommand(
+            Command::new("list")
+                .about("List every tool, with its labels and calling mode")
+                .after_help(TOOLS_HELP),
+        )
+        .subcommand(
+            Command::new("search")
+                .about("Search the tools, ranked as the search_tools meta-tool ranks them")
+                .after_help(TOOLS_HELP)
+                .arg(
+                    Arg::new("query")
+                        .value_name("QUERY")
+                        .required(true)
+                        .value_parser(parse_query)
+                        .help("What the tool does, in a few words, or its name"),
+                )
+                .arg(
+                    Arg::new("limit")
+                        .long("limit")
+                        .value_name("N")
+                        .value_parser(value_parser!(u64).range(1..=MAX_SEARCH_LIMIT as u64))
+                        // DEFAULT_SEARCH_LIMIT, checked by a unit test.
+                        .default_value("10")
+                        .help("At most N tools, the best"),
+                ),
+        )
+        .subcommand(
+            Command::new("show")
+                .about("Show one tool: its stub, its schemas and its labels")
+                .after_help(TOOLS_HELP)
+                .arg(
+                    Arg::new("tool")
+                        .value_name("TOOL")
+                        .required(true)
+                        .help("The tool, as server.tool"),
+                ),
+        )
+}
+
+/// A query of at most [`MAX_QUERY_CHARS`] characters, as `search_tools`
+/// takes.
+fn parse_query(text: &str) -> Result<String, String> {
+    if text.chars().count() > MAX_QUERY_CHARS {
+        return Err(format!(
+            "must be at most {MAX_QUERY_CHARS} characters; say what the tool does in a few words"
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+/// Why `tools` failed.
+struct Failure {
+    code: &'static str,
+    message: String,
+    /// What `--json` prints besides the error, when the command got that far.
+    document: Option<Value>,
+}
+
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            document: None,
+        }
+    }
+}
+
+/// `callgate tools list|search|show`.
+pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
+    let (name, sub) = args.subcommand().expect("clap requires a subcommand");
+    let what = format!("callgate tools {name}");
+    let loaded = match load(args, output) {
+        Ok(loaded) => loaded,
+        Err(failure) => return fail(&what, &failure, output),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            return fail(
+                &what,
+                &Failure::new(code::IO_ERROR, format!("cannot start a runtime: {error}")),
+                output,
+            );
+        }
+    };
+    let result = runtime.block_on(async {
+        let tools = Tools::open(loaded).await.map_err(|error| match error {
+            OpenError::Secrets { code, message } => Failure::new(code, message),
+            OpenError::Servers(message) => Failure::new(code::CONFIG_INVALID, message),
+        })?;
+        let done = match name {
+            "list" => list(&tools, &what, output).await,
+            "search" => search(&tools, sub, output).await,
+            _ => show(&tools, sub, output).await,
+        };
+        tools.stop().await;
+        done
+    });
+    runtime.shutdown_background();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => fail(&what, &failure, output),
+    }
+}
+
+/// Prints `failure` on stderr, and with `--json` as the one document's
+/// `error`.
+fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
+    eprintln!(
+        "{what}: {}: {}",
+        output.label("error"),
+        escape::line(&failure.message)
+    );
+    if output.json {
+        let mut document = failure.document.clone().unwrap_or_else(|| json!({}));
+        document["error"] = json!({"code": failure.code, "message": failure.message});
+        println!("{}", escape::json(&document.to_string()));
+    }
+    ExitCode::FAILURE
+}
+
+/// The discovered config, loaded.
+fn load(args: &ArgMatches, output: Output) -> Result<config::Loaded, Failure> {
+    let flag = args.get_one::<PathBuf>("config").map(PathBuf::as_path);
+    let path = match config::discover(flag) {
+        Ok((path, _)) => path,
+        Err(looked) => {
+            let looked: Vec<String> = looked.iter().map(|p| p.display().to_string()).collect();
+            return Err(Failure::new(
+                code::IO_ERROR,
+                format!(
+                    "no config found (looked for {}); pass --config <FILE>, or set \
+                     CALLGATE_CONFIG",
+                    looked.join(" and ")
+                ),
+            ));
+        }
+    };
+    let name = path.display().to_string();
+    let bytes = config::read_config(&path)
+        .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot read {name}: {error}")))?;
+    config::load(&path, &bytes).map_err(|diagnostics| {
+        eprint!("{}", crate::render_all(&name, &diagnostics, output));
+        Failure::new(
+            code::CONFIG_INVALID,
+            format!("{name} is not a valid config; `callgate check {name}` says why"),
+        )
+    })
+}
+
+/// What text views say about labels, until the gate uses them.
+const LABELS_NOTE: &str = "labels have no effect on decisions until GAT-003 (Phase 2)";
+
+/// `tool`'s fields every view shares, for `--json`.
+fn tool_json(tool: &Listed) -> Value {
+    let conditional: Vec<Value> = tool
+        .conditional_labels
+        .iter()
+        .map(|entry| json!({"labels": entry.labels, "when": entry.when}))
+        .collect();
+    json!({
+        "name": tool.name,
+        "server": tool.server,
+        "description": tool.description,
+        "labels": tool.labels,
+        "conditional_labels": conditional,
+        "labels_in_effect": tools::LABELS_IN_EFFECT,
+        "calling_mode": tools::CALLING_MODE,
+    })
+}
+
+async fn list(tools: &Tools, what: &str, output: Output) -> Result<(), Failure> {
+    let (servers, listed) = tools.list().await;
+    let failed: Vec<(&str, &str)> = servers
+        .iter()
+        .filter_map(|server| match &server.tools {
+            Ok(_) => None,
+            Err(error) => Some((server.name.as_str(), error.as_str())),
+        })
+        .collect();
+    let document = output.json.then(|| {
+        let servers: Vec<Value> = servers
+            .iter()
+            .map(|server| match &server.tools {
+                Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
+                Err(error) => json!({"name": server.name, "status": "fail", "error": error}),
+            })
+            .collect();
+        let all: Vec<Value> = listed.iter().map(tool_json).collect();
+        json!({"tools": all, "servers": servers})
+    });
+    if !output.json && !output.quiet {
+        print!("{}", list_text(&listed));
+        if !listed.is_empty() {
+            println!("\nnote: {LABELS_NOTE}");
+        }
+    }
+    if failed.is_empty() {
+        if let Some(document) = document {
+            println!("{}", escape::json(&document.to_string()));
+        }
+        return Ok(());
+    }
+    // The other servers' tools are listed; each failing one is named.
+    for (name, error) in &failed {
+        eprintln!(
+            "{what}: {}: server `{name}` could not list its tools: {}",
+            output.label("error"),
+            escape::line(error)
+        );
+    }
+    let names: Vec<String> = failed.iter().map(|(name, _)| format!("`{name}`")).collect();
+    let message = match failed.len() {
+        1 => format!("1 server could not list its tools: {}", names[0]),
+        n => format!(
+            "{n} servers could not list their tools: {}",
+            names.join(", ")
+        ),
+    };
+    Err(Failure {
+        document,
+        ..Failure::new(code::LISTING_FAILED, message)
+    })
+}
+
+/// One aligned line per tool: its name, labels, calling mode and the start
+/// of its description, each escaped onto the line.
+fn list_text(listed: &[Listed]) -> String {
+    if listed.is_empty() {
+        return "no tools\n".to_owned();
+    }
+    let rows: Vec<[String; 4]> = listed
+        .iter()
+        .map(|tool| {
+            [
+                escape::line(&tool.name),
+                labels_text(tool),
+                tools::CALLING_MODE.to_owned(),
+                one_line(&tool.description),
+            ]
+        })
+        .collect();
+    table(&["TOOL", "LABELS", "MODE", "DESCRIPTION"], &rows)
+}
+
+/// `rows` under `header`, each column as wide as its widest cell but the
+/// last.
+fn table<const N: usize>(header: &[&str; N], rows: &[[String; N]]) -> String {
+    let mut widths = header.map(|cell| cell.chars().count());
+    for row in rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    let mut push = |cells: Vec<&str>| {
+        let mut line = String::new();
+        for (n, cell) in cells.iter().enumerate() {
+            if n + 1 == N {
+                line.push_str(cell);
+            } else {
+                let _ = write!(line, "{cell:<width$}  ", width = widths[n]);
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    };
+    push(header.to_vec());
+    for row in rows {
+        push(row.iter().map(String::as_str).collect());
+    }
+    out
+}
+
+/// `tool`'s labels for a text view, on one line: those of every call
+/// (`-` for none), then each conditional entry's as `label (when …)`.
+fn labels_text(tool: &Listed) -> String {
+    let mut parts = Vec::new();
+    if tool.labels.is_empty() {
+        parts.push("-".to_owned());
+    } else {
+        parts.push(tool.labels.join(","));
+    }
+    for entry in &tool.conditional_labels {
+        parts.push(format!("{} (when {})", entry.labels.join(","), entry.when));
+    }
+    escape::line(&parts.join("; "))
+}
+
+/// The start of `description` on one line: at most
+/// [`MAX_LINE_DESCRIPTION_CHARS`] characters of it, escaped.
+fn one_line(description: &str) -> String {
+    let mut kept: String = description
+        .chars()
+        .take(MAX_LINE_DESCRIPTION_CHARS)
+        .collect();
+    if description.chars().count() > MAX_LINE_DESCRIPTION_CHARS {
+        kept.push('…');
+    }
+    escape::line(&kept)
+}
+
+async fn search(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let query = args.get_one::<String>("query").map_or("", String::as_str);
+    let limit = args
+        .get_one::<u64>("limit")
+        .and_then(|n| usize::try_from(*n).ok())
+        .unwrap_or(DEFAULT_SEARCH_LIMIT);
+    let found = tools.search(query, limit).await;
+    if output.json {
+        let all: Vec<Value> = found.iter().map(tool_json).collect();
+        let document = json!({"query": query, "tools": all});
+        println!("{}", escape::json(&document.to_string()));
+    } else if !output.quiet {
+        if found.is_empty() {
+            println!("no tool matches {}", escape::line(&format!("{query:?}")));
+        } else {
+            let rows: Vec<[String; 2]> = found
+                .iter()
+                .map(|tool| [escape::line(&tool.name), one_line(&tool.description)])
+                .collect();
+            print!("{}", table(&["TOOL", "DESCRIPTION"], &rows));
+        }
+    }
+    Ok(())
+}
+
+async fn show(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let name = args.get_one::<String>("tool").map_or("", String::as_str);
+    let shown = tools.show(name).await.map_err(|error| match error {
+        ShowError::NoSuchTool(message) => Failure::new(code::NO_SUCH_TOOL, message),
+        ShowError::Unavailable(message) => Failure::new(code::LISTING_FAILED, message),
+    })?;
+    if output.json {
+        let mut document = tool_json(&shown.listed);
+        document["stub"] = json!(shown.stub);
+        document["input_schema"] = shown.input_schema.clone();
+        document["output_schema"] = shown.output_schema.clone().unwrap_or(Value::Null);
+        println!("{}", escape::json(&document.to_string()));
+    } else if !output.quiet {
+        print!("{}", show_text(&shown));
+    }
+    Ok(())
+}
+
+/// A tool in full: its fields one per line, then its stub and its schemas.
+fn show_text(shown: &Shown) -> String {
+    let tool = &shown.listed;
+    let mut out = String::new();
+    let _ = writeln!(out, "tool:         {}", escape::line(&tool.name));
+    let _ = writeln!(out, "server:       {}", escape::line(&tool.server));
+    let _ = writeln!(out, "labels:       {}", labels_text(tool));
+    let _ = writeln!(out, "              ({LABELS_NOTE})");
+    let _ = writeln!(out, "calling mode: {}", tools::CALLING_MODE);
+    let _ = writeln!(out, "description:  {}", escape::line(&tool.description));
+    let _ = writeln!(out, "\nstub:\n{}", escape::text(shown.stub.trim_end()));
+    let _ = writeln!(out, "\ninput schema:\n{}", schema_text(&shown.input_schema));
+    match &shown.output_schema {
+        Some(schema) => {
+            let _ = writeln!(out, "\noutput schema:\n{}", schema_text(schema));
+        }
+        None => out.push_str("\noutput schema: none\n"),
+    }
+    out
+}
+
+/// A schema as indented JSON, escaped as a JSON document is.
+fn schema_text(schema: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
+    escape::json(&pretty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dx_001_search_limit_defaults_as_search_tools() {
+        let matches = command()
+            .try_get_matches_from(["tools", "search", "x"])
+            .expect("parses");
+        let (_, search) = matches.subcommand().expect("search");
+        assert_eq!(
+            search.get_one::<u64>("limit").copied(),
+            Some(DEFAULT_SEARCH_LIMIT as u64)
+        );
+    }
+}
