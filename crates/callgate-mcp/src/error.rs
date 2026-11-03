@@ -105,12 +105,13 @@ pub(crate) fn service_error(
         ),
         // An HTTP error's whole body can be in it (rmcp's
         // `UnexpectedServerResponse`): the server's text, so redacted and
-        // cut like any other (#146).
+        // cut like any other (#146). The transport's own error only: the
+        // wrapper's text is the transport's Rust type name (#147 review).
         ServiceError::TransportSend(error) => unavailable(
             server,
             format!(
                 "could not send the request: {}",
-                bounded(&error.to_string(), redactor)
+                bounded(&error.error.to_string(), redactor)
             ),
         ),
         ServiceError::TransportClosed => unavailable(server, "the connection closed"),
@@ -250,6 +251,31 @@ mod tests {
         let shown = bounded(&message, Some(&One(SECRET)));
         assert!(!shown.contains("tok-CANARY"), "{shown}");
         assert_eq!(shown, format!("{} …", "0".repeat(480)));
+    }
+
+    /// #147 review: a failed send shows the transport's error, not the
+    /// transport's Rust type name.
+    #[test]
+    fn con_001_a_failed_send_shows_the_error_not_the_transport_type() {
+        // Its name is the transport's type, as for the HTTP transport.
+        type Pipe = rmcp::transport::async_rw::AsyncRwTransport<
+            rmcp::RoleClient,
+            tokio::io::Empty,
+            tokio::io::Sink,
+        >;
+        let error = ServiceError::TransportSend(rmcp::transport::DynamicTransportError::new::<
+            Pipe,
+            rmcp::RoleClient,
+        >(std::io::Error::other(
+            "Unexpected server response: 502 bad gateway",
+        )));
+        assert!(error.to_string().contains("AsyncRwTransport"), "{error}");
+        let shown = service_error("api", error, None);
+        assert_eq!(shown.code(), "server_unavailable");
+        assert_eq!(
+            shown.message(),
+            "could not send the request: Unexpected server response: 502 bad gateway"
+        );
     }
 
     #[test]

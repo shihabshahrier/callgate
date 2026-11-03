@@ -1838,9 +1838,6 @@ mod tests {
         );
     }
 
-    /// CRD-003: a loaded secret in a call's arguments is stored redacted,
-    /// with MACs instead of plain hashes, as a redacted path is; a result
-    /// that holds one gets `result_mac`, not `result_hash`.
     /// Redacts one secret and reports a cut-short start of it (#146).
     struct Straddle;
 
@@ -1899,6 +1896,9 @@ mod tests {
         }
     }
 
+    /// CRD-003: a loaded secret in a call's arguments is stored redacted,
+    /// with MACs instead of plain hashes, as a redacted path is; a result
+    /// that holds one gets `result_mac`, not `result_hash`.
     #[tokio::test]
     async fn jrn_001_loaded_secret_values_are_redacted_in_calls_and_results() {
         let journal = Arc::new(Journal::new(
