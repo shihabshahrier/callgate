@@ -26,6 +26,7 @@ import itertools
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -119,7 +120,16 @@ class Delay:
     then: Step
 
 
-Step = Call | Answer | Refusal | Status | Raw | Delay
+@dataclass(frozen=True)
+class Reset:
+    """Answer with ``then``'s status and headers and half its body, then
+    close the connection: the provider served the request, and bills it, but
+    the harness cannot read the answer (a reset mid-response)."""
+
+    then: Step
+
+
+Step = Call | Answer | Refusal | Status | Raw | Delay | Reset
 
 
 @dataclass(frozen=True)
@@ -368,18 +378,24 @@ class FakeProvider:
             self._send(handler, 404, {"content-type": "application/json"}, {"error": "not here"})
             return
         step = self.model(talk)
-        while isinstance(step, Delay):
-            time.sleep(step.seconds)
+        cut = False
+        while isinstance(step, Delay | Reset):
+            if isinstance(step, Delay):
+                time.sleep(step.seconds)
+            else:
+                cut = True
             step = step.then
         # As many input tokens as the request has bytes: the most a sound
         # bound on a request's cost may assume (#143's review).
         status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
         request.status = status
         request.response = response
-        self._send(handler, status, headers, response)
+        self._send(handler, status, headers, response, cut=cut)
 
     @staticmethod
-    def _send(handler: BaseHTTPRequestHandler, status: int, headers: dict, body: Any) -> None:
+    def _send(
+        handler: BaseHTTPRequestHandler, status: int, headers: dict, body: Any, cut: bool = False
+    ) -> None:
         data = json.dumps(body).encode()
         try:
             handler.send_response(status)
@@ -388,7 +404,13 @@ class FakeProvider:
                     handler.send_header(name, value)
             handler.send_header("content-length", str(len(data)))
             handler.end_headers()
-            handler.wfile.write(data)
+            if cut:
+                handler.wfile.write(data[: len(data) // 2])
+                handler.wfile.flush()
+                handler.close_connection = True
+                handler.connection.shutdown(socket.SHUT_RDWR)
+            else:
+                handler.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the harness gave up on this request (a timeout test)
 

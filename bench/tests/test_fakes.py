@@ -19,6 +19,7 @@ from fakes import (
     Call,
     FakeProvider,
     Refusal,
+    Reset,
     Status,
     callgate_wrapper,
     conversation,
@@ -92,6 +93,22 @@ def test_fakes_the_fake_answers_as_both_providers() -> None:
     requests = fake.model_requests()
     assert [r.provider for r in requests] == [ANTHROPIC, OPENAI, ANTHROPIC, ANTHROPIC, OPENAI]
     assert [r.status for r in requests] == [200, 200, 200, 200, 429]
+
+
+def test_fakes_a_reset_serves_half_the_answer_then_closes() -> None:
+    # The request counts as served (status 200, billed by ``usage``), and the
+    # client gets an incomplete body.
+    import http.client
+
+    from fakes import usage
+
+    with FakeProvider(replay(Reset(Answer("all done")))) as fake:
+        body = {"model": "m-1", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+        with pytest.raises(http.client.IncompleteRead):
+            post(f"{fake.anthropic_url}/v1/messages", body)
+    (request,) = fake.model_requests()
+    assert request.status == 200
+    assert usage(request) != (0, 0)
 
 
 def test_fakes_conversation_reads_both_forms() -> None:

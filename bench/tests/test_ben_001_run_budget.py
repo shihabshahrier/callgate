@@ -21,7 +21,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from fakes import ANTHROPIC, MODEL_IDS, Delay, real_run, reference_model, usage
+from fakes import ANTHROPIC, MODEL_IDS, Call, Delay, Raw, Reset, real_run, reference_model, usage
 
 # Expensive input, so a few attempts reach a small budget; cheap output, so
 # the worst case of an answer (max_tokens) is close to what it costs.
@@ -218,3 +218,77 @@ def test_ben_001_run_checks_the_budget_before_each_retry(tmp_path: Path) -> None
     requests = run.fake.model_requests()
     assert len(requests) == 1, f"{len(requests)} tries of a request with room for one"
     assert run.done.code == 5, f"exit {run.done.code}\n{run.done.err}"
+
+
+def nan_call(talk):
+    """Anthropic's body then holds NaN: a 200 that is not JSON."""
+    return Call("call_tool", {"tool": "notes.list_notes", "arguments": {"tag": float("nan")}})
+
+
+def not_an_object(talk):
+    return Raw(200, ["a", "list", "not", "an", "object"])
+
+
+@pytest.mark.parametrize("answer", [nan_call, not_an_object], ids=["nan", "not-an-object"])
+def test_ben_001_run_a_200_it_cannot_read_counts_against_the_budget(tmp_path: Path, answer) -> None:
+    # Re-verification of 1ddc14c (required): the provider bills a 200 the
+    # harness cannot read, so the attempt's cost counts that try, at its
+    # bound at least.
+    from callgate_bench.dogfood import load_tasks
+
+    task = next(t for t in load_tasks() if t.kind == "single")
+    run = real_run(
+        tmp_path,
+        answer,
+        budget_usd=1000.0,
+        task_ids=[task.id],
+        prices=PRICES,
+        run={"max_tokens": 100},
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    (record,) = run.records()
+    assert record["harness_error"], record
+    requests = run.fake.model_requests()
+    assert requests and all(r.status == 200 for r in requests), [r.status for r in requests]
+    served = sum(spent(r) for r in requests)
+    recorded = record["efficiency"]["cost_usd"]
+    assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
+
+
+def test_ben_001_run_a_response_cut_mid_body_counts_against_the_budget(tmp_path: Path) -> None:
+    # Re-verification of 1ddc14c (required): a connection reset after the
+    # request was sent (half the answer, then the connection closes) is
+    # retried, and the provider bills the try the harness could not read, so
+    # the attempt's cost counts it.
+    from callgate_bench.dogfood import load_tasks
+
+    task = next(t for t in load_tasks() if t.kind == "single")
+    base = reference_model([task])
+    seen: set = set()
+    lock = threading.Lock()
+
+    def model(talk):
+        key = (talk.prompt, talk.turns)
+        with lock:
+            fresh = key not in seen
+            seen.add(key)
+        step = base(talk)
+        return Reset(step) if fresh else step
+
+    run = real_run(
+        tmp_path,
+        model,
+        budget_usd=1000.0,
+        task_ids=[task.id],
+        prices=PRICES,
+        run={"max_tokens": 100, "max_retries": 2},
+    )
+    assert "Traceback" not in run.done.err, run.done.err
+    assert run.done.code == 0, f"exit {run.done.code}\n{run.done.err}"
+    (record,) = run.records()
+    assert record["success"]["passed"] is True, record
+    requests = run.fake.model_requests()
+    assert len(requests) == 2 * len(seen), f"{len(requests)} requests for {len(seen)} turns"
+    served = sum(spent(r) for r in requests)
+    recorded = record["efficiency"]["cost_usd"]
+    assert recorded >= served - 1e-9, f"recorded ${recorded:.6f}, billed ${served:.6f}"
