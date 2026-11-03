@@ -1158,7 +1158,10 @@ fn raw_chars(text: &str) -> Vec<String> {
 }
 
 /// A journal at `path` with one finished code run `id`, written through the
-/// journal API as `serve` writes it.
+/// journal API as `serve` writes it, then closed: its store is closed too, so
+/// SQLite has checkpointed and removed `-wal` and `-shm` when this returns
+/// (`Journal::close`, re-verification on #131: dropping the journal does not
+/// close its pool reliably on macOS).
 async fn journal_with(path: &Path, id: &str, client: &str, script: &str, output: &str) {
     use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
     let store = SqliteStore::open(path).await.expect("store");
@@ -1180,7 +1183,7 @@ async fn journal_with(path: &Path, id: &str, client: &str, script: &str, output:
                 .output_size(size),
         )
         .await;
-    journal.flush().await.expect("flush");
+    journal.close().await.expect("close");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1428,18 +1431,13 @@ async fn jrn_002_a_journal_in_a_directory_runs_cannot_write_says_what_is_needed(
     let journal = jdir.join("journal.db");
     journal_with(&journal, "run_01READONLYDIR0000000000", "c", "s", "o").await;
     // The writer has closed the journal: SQLite removed its `-wal` and
-    // `-shm`, so a reader would have to create `-shm`.
+    // `-shm`, so a reader would have to create `-shm`. No waiting: the
+    // close is deterministic.
     let wal = jdir.join("journal.db-wal");
     let shm = jdir.join("journal.db-shm");
-    for _ in 0..100 {
-        if !wal.exists() && !shm.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
     assert!(
         !wal.exists() && !shm.exists(),
-        "the writer left its WAL files"
+        "Journal::close left the WAL files"
     );
     // A user that ignores file modes (root) cannot see the problem.
     std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o555)).expect("chmod");
@@ -1519,4 +1517,135 @@ async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
     assert_eq!(json.code, Some(0), "{}", json.stderr);
     let listed = setup.callgate(&["runs", "list", "--json"]);
     assert_eq!(listed_ids(&listed), [id], "the run is not listed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_script_of_exactly_1_mib_is_kept_whole() {
+    // Re-verification on #131: the cap is "longer than 1 MiB". A script of
+    // exactly 1 MiB is kept whole and not marked; one byte more is cut and
+    // marked, with the whole size.
+    const MIB: usize = 1024 * 1024;
+    let setup = Setup::new();
+    let exact = format!("#{}\n", "x".repeat(MIB - 2));
+    let over = format!("#{}\n", "y".repeat(MIB - 1));
+    assert_eq!((exact.len(), over.len()), (MIB, MIB + 1));
+    journal_with(
+        &setup.journal(),
+        "run_01SCRIPTEXACT000000000000",
+        "c",
+        &exact,
+        "o",
+    )
+    .await;
+    journal_with(
+        &setup.journal(),
+        "run_01SCRIPTOVER0000000000000",
+        "c",
+        &over,
+        "o",
+    )
+    .await;
+
+    let shown = setup.callgate(&["runs", "show", "run_01SCRIPTEXACT000000000000", "--json"]);
+    let run = &document("runs show (exactly 1 MiB)", &shown)["run"];
+    assert!(
+        run["script"].as_str() == Some(exact.as_str()),
+        "a script of exactly 1 MiB was not kept whole ({} bytes kept)",
+        run["script"].as_str().map_or(0, str::len)
+    );
+    let fields = run.as_object().expect("run");
+    assert!(
+        !fields.contains_key("script_truncated") && !fields.contains_key("script_bytes"),
+        "a script of exactly 1 MiB is marked cut: {:?} {:?}",
+        run["script_truncated"],
+        run["script_bytes"]
+    );
+
+    let shown = setup.callgate(&["runs", "show", "run_01SCRIPTOVER0000000000000", "--json"]);
+    let run = &document("runs show (1 MiB + 1)", &shown)["run"];
+    assert_eq!(
+        run["script_truncated"],
+        json!(true),
+        "1 MiB + 1 is not marked cut"
+    );
+    assert_eq!(run["script_bytes"], json!(MIB + 1));
+    let kept = run["script"].as_str().unwrap_or_default();
+    assert!(
+        kept.len() < over.len() && kept.starts_with(&over[..1000]),
+        "1 MiB + 1: {} bytes kept, or not the script's start",
+        kept.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_short_id_is_long_enough_for_the_run_after_it() {
+    // Re-verification on #131: a listed run's short id must not be a prefix
+    // of the run that sorts after it, even when that run is left out of the
+    // listing. Here the later-sorting run is older, so `--limit 1` leaves it
+    // out, and no run sorts before the listed one.
+    let setup = Setup::new();
+    let listed = "run_01JNEIGHBOURAFTER00000A1";
+    let after = "run_01JNEIGHBOURAFTER00000B1";
+    assert!(listed < after && listed[..26] == after[..26] && listed[..27] != after[..27]);
+    journal_with(&setup.journal(), after, "c", "s", "o").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    journal_with(&setup.journal(), listed, "c", "s", "o").await;
+
+    let shown = setup.callgate(&["runs", "list", "--limit", "1"]);
+    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    let short: Vec<&str> = shown
+        .stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|first| listed.starts_with(first) && first.len() >= 16)
+        .collect();
+    assert_eq!(short.len(), 1, "the listed run's row:\n{}", shown.stdout);
+    assert!(
+        !after.starts_with(short[0]),
+        "the short id {} also names {after}, which sorts after it",
+        short[0]
+    );
+    assert!(
+        !shown.stdout.contains(after),
+        "--limit 1 listed the older run too:\n{}",
+        shown.stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_newline_in_a_single_line_field_forges_no_line() {
+    // Re-verification on #131, item 2: a table cell or a one-line field
+    // escapes `\n` too (`escape::line`). A client name with a newline would
+    // otherwise add a row to `runs list` and a field to `runs show` (the
+    // architect's `status: ok`; a marker here, since `runs show` ends with
+    // its own `status:` line).
+    let setup = Setup::new();
+    let id = "run_01NEWLINECLIENT0000000000";
+    journal_with(
+        &setup.journal(),
+        id,
+        "cli\nrun_01FORGEDROW00000000000 2026-01-01 forged\nstatus: FORGED",
+        "print(1)\n",
+        "1\n",
+    )
+    .await;
+    for args in [vec!["runs", "list"], vec!["runs", "show", id]] {
+        let shown = setup.callgate(&args);
+        assert_eq!(shown.code, Some(0), "{}: {}", args.join(" "), shown.stderr);
+        for line in shown.stdout.lines() {
+            assert!(
+                !line.starts_with("run_01FORGEDROW")
+                    && !line.trim_start().starts_with("status: FORGED"),
+                "{}: a newline in the client name forged the line {line:?}:\n{}",
+                args.join(" "),
+                shown.stdout
+            );
+        }
+        assert!(
+            shown.stdout.contains("\\n"),
+            "{}: the newline is not shown escaped:\n{}",
+            args.join(" "),
+            shown.stdout
+        );
+    }
 }
