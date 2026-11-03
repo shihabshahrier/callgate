@@ -15,10 +15,13 @@
   (`sh`, `npx`, `uvx`) are not left running (#138). A server's input is closed first; one
   that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that.
   `callgate::stop_all_servers` ends every group at once. Shutdown returns once each server's
-  stderr has been read to its end, so its last lines are logged. On Windows only the server's own
-  process is ended, until the Phase 3 platform work.
+  stderr has been read to its end, so its last lines are logged. Before each signal callgate
+  checks the group is still the server's (still registered, still with members, and while its
+  leader exists, a leader in callgate's session), so a reused process id is not signalled
+  (#140; #152 tracks the rest). On Windows only the server's own process is ended, until the
+  Phase 3 platform work.
 - `callgate doctor` stops on Ctrl-C (exit 130) and SIGTERM (exit 143) with the new
-  `interrupted` error, and `callgate serve --stdio` stops on SIGINT and SIGTERM as when its
-  client leaves, so both end their servers first (#138).
+  `interrupted` error, and `callgate serve --stdio` stops on SIGINT and SIGTERM: calls in
+  flight get their answers if they finish within 2 s, then both end their servers (#138, #140).
 - The connection manager's health-check tests wait for the hung server to exit instead of
   betting on timings, so they no longer fail on a loaded machine (#96).
