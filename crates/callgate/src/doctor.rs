@@ -597,7 +597,7 @@ async fn servers_check(
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
-                let revision = answer.revision.as_deref().map(said);
+                let revision = answer.revision.map(|r| r.as_str().to_owned());
                 lines.push(format!(
                     "{name} ({}, {}, {})",
                     revision.as_deref().unwrap_or("?"),

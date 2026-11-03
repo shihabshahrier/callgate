@@ -135,10 +135,54 @@ pub(crate) fn init_error(server: &str, error: ClientInitializeError) -> Dispatch
     }
 }
 
+/// Longest server-supplied value a message quotes, in characters (#139).
+const MAX_QUOTED_CHARS: usize = 64;
+
+/// Server-supplied `text` for a message that quotes it: each control or
+/// invisible character escaped as `\u{…}`, then cut at 64 characters with
+/// `…`, so a value can neither drive a terminal nor flood a message.
+pub(crate) fn quoted(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = 0;
+    for c in text.chars() {
+        let piece = if c.is_control() || callgate_proto::text::is_invisible(c) {
+            format!("\\u{{{:x}}}", u32::from(c))
+        } else {
+            c.to_string()
+        };
+        let width = piece.chars().count();
+        // An escape is never split.
+        if chars + width > MAX_QUOTED_CHARS {
+            out.push('…');
+            return out;
+        }
+        chars += width;
+        out.push_str(&piece);
+    }
+    out
+}
+
 /// `text`, cut at [`MAX_SERVER_MESSAGE_CHARS`].
 pub(crate) fn bounded(text: &str) -> String {
     match text.char_indices().nth(MAX_SERVER_MESSAGE_CHARS) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn con_001_a_quoted_value_is_escaped_and_cut_at_64_characters() {
+        assert_eq!(quoted("2025-11-25"), "2025-11-25");
+        assert_eq!(
+            quoted("2025-11-25\u{1b}]0;owned\u{7}\u{202e}"),
+            "2025-11-25\\u{1b}]0;owned\\u{7}\\u{202e}"
+        );
+        let long = quoted(&"x".repeat(10_000));
+        assert_eq!(long.chars().count(), MAX_QUOTED_CHARS + 1, "{long}");
+        assert!(long.ends_with('…'));
     }
 }
