@@ -883,3 +883,66 @@ fn dx_001_tools_list_and_search_fail_only_the_server_whose_secret_is_missing() {
         assert!(run.stderr.contains("other"), "{what}: {}", run.stderr);
     }
 }
+
+#[test]
+fn dx_001_tools_redacts_the_secrets_of_the_servers_it_starts() {
+    // CRD-003 through `tools`, now that each server reads its own secrets
+    // when it starts (#153 design review): what a command shows has every
+    // secret of the servers it started redacted, a server's own and another
+    // started server's (a server that echoes a secret it should not know,
+    // as #133's serve tests have it). `list` and `search` start every
+    // server, so both values are redacted everywhere; `show` starts one, so
+    // its own server's value is.
+    const A: &str = "tools-a-secret-value-7f3e91c2d4";
+    const B: &str = "tools-b-secret-value-5a8c0e6b19";
+    let a = mock(json!({"name": "a", "tools": [
+        {"name": "x", "description": format!("Uses {A} and {B}."),
+         "inputSchema": {"type": "object", "properties": {"k": {
+             "type": "string", "description": format!("{A} or {B}")}}}}
+    ]}));
+    let b = mock(json!({"name": "b", "tools": [
+        {"name": "y", "description": format!("Uses {B} and {A}."),
+         "inputSchema": {"type": "object"}}
+    ]}));
+    let setup = Setup::with_servers(&[
+        "[secrets]\nbackend = \"env\"\n".to_owned(),
+        server_entry("a", &a, "env = { TOKEN = \"secret:tools-a\" }"),
+        server_entry("b", &b, "env = { TOKEN = \"secret:tools-b\" }"),
+    ]);
+    let env = [
+        ("CALLGATE_SECRET_TOOLS_A", A),
+        ("CALLGATE_SECRET_TOOLS_B", B),
+    ];
+    let mut wrong = Vec::new();
+    for (args, hidden) in [
+        (vec!["list"], &[A, B][..]),
+        (vec!["list", "--json"], &[A, B][..]),
+        (vec!["search", "uses"], &[A, B][..]),
+        (vec!["search", "uses", "--json"], &[A, B][..]),
+        (vec!["show", "a.x"], &[A][..]),
+        (vec!["show", "a.x", "--json"], &[A][..]),
+        (vec!["show", "b.y", "--json"], &[B][..]),
+    ] {
+        let mut all = vec!["tools"];
+        all.extend_from_slice(&args);
+        let run = callgate_with_env(setup.dir.path(), setup.home.path(), &env, &all);
+        let what = all.join(" ");
+        if run.code != Some(0) {
+            wrong.push(format!("{what}: exit {:?}: {}", run.code, run.stderr));
+            continue;
+        }
+        if !run.stdout.contains("Uses ") {
+            wrong.push(format!("{what}: the descriptions are not shown"));
+        }
+        for secret in hidden {
+            // The whole value, and its start and end, in case a cut left part.
+            for part in [*secret, &secret[..16], &secret[secret.len() - 16..]] {
+                if run.stdout.contains(part) || run.stderr.contains(part) {
+                    wrong.push(format!("{what}: shows `{part}`"));
+                }
+            }
+        }
+    }
+    drop((a, b));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
