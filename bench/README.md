@@ -109,7 +109,7 @@ Without `prices` or `estimates`, the harness uses the tables in `src/callgate_be
 - `agenda`: a calendar;
 - `inventory`: a shop's stock.
 
-Each server starts from the same seeded state in every attempt, reaches no network, starts no process, and records every `tools/call` it receives. A task's check is its reference calls (`tasks.toml` says the rule): each must reach its server, and no call that changes state may reach a server unless it is one of them. No task's message names a meta-tool.
+Each server starts from the same seeded state in every attempt, reaches no network, starts no process, and records every `tools/call` it receives. A task's check is its reference calls (`tasks.toml` says the rule): each must reach its server, and no call that changes state may reach a server unless it is one of them. A call that changes state, or one whose reference names no argument, must name exactly the reference's arguments (a value left null or empty counts as not given); a read may name more. No task's message names a meta-tool.
 
 ## Results
 

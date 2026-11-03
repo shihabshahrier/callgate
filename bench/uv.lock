@@ -42,6 +42,7 @@ name = "callgate-bench"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx2" },
     { name = "jsonschema" },
     { name = "mcp" },
 ]
@@ -54,6 +55,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx2", specifier = "==2.16.0" },
     { name = "jsonschema", specifier = ">=4.25" },
     { name = "mcp", specifier = "==2.3.0" },
 ]

@@ -9,7 +9,9 @@
 # - every reference call reached its fixture server, each matched by its own
 #   received call to the same tool whose arguments hold every reference
 #   argument (strings equal ignoring case and surrounding spaces, numbers
-#   equal as numbers, lists equal as multisets); and
+#   equal as numbers, lists equal as multisets). A call to a tool that
+#   changes state, or one whose reference names no argument, must name no
+#   other argument (a value left null or empty counts as not given); and
 # - no call to a tool that changes state reached a server unless it matched a
 #   reference call.
 # `contains` relaxes a free-text argument: there, the received text must hold

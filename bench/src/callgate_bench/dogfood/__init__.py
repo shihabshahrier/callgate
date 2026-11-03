@@ -167,6 +167,14 @@ def _matches(task: Task, reference: dict[str, Any], received: dict[str, Any]) ->
     arguments = received.get("arguments")
     if tool != reference["tool"] or not isinstance(arguments, dict):
         return False
+    # A call that changes state, or one the task names no argument for, must
+    # name exactly the reference's arguments: an extra one would change
+    # what the task did not ask for, or ask for something else. A value
+    # left at its default (null, empty) counts as not given.
+    if reference["tool"] in write_tools() or not reference["arguments"]:
+        given = {name for name, value in arguments.items() if value not in (None, [], "", {})}
+        if given != set(reference["arguments"]):
+            return False
     for name, value in reference["arguments"].items():
         if name not in arguments:
             return False
