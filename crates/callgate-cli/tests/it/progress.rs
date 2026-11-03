@@ -287,24 +287,40 @@ async fn exp_001_passthrough_forwards_progress_under_the_clients_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exp_001_passthrough_forwards_at_most_10_progress_a_second() {
     // 50 notifications at once, then the call runs on for 1.1 s: at most 10
-    // reach the client, the excess dropped, in order.
+    // reach the client, the excess dropped, in order. Read over raw stdio,
+    // where line order is wire order: rmcp's client hands each notification
+    // to its handler in a task of its own, so a burst can be recorded out of
+    // order however callgate sent it.
     let setup = Setup::new("passthrough");
-    let (child, client, listener) = setup.stdio().await;
-    let (token, heard) = call(&client, &listener, "svc__burst", json!({})).await;
-    let progress = progress_of(&heard);
+    let mut raw = Raw::start(&setup).await;
+    raw.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "svc__burst", "arguments": {},
+                                "_meta": {"progressToken": "burst-1"}}}))
+        .await;
+    let messages = raw.until(2).await;
+    raw.stop().await;
+    let progress: Vec<&Value> = messages
+        .iter()
+        .filter(|m| m["method"] == "notifications/progress")
+        .map(|m| &m["params"])
+        .collect();
     assert!(
         (1..=10).contains(&progress.len()),
-        "{} of 50 progress notifications were forwarded: {heard:?}",
+        "{} of 50 progress notifications were forwarded: {messages:?}",
         progress.len()
     );
+    let values: Vec<f64> = progress
+        .iter()
+        .map(|p| p["progress"].as_f64().expect("a number"))
+        .collect();
     assert!(
-        progress
-            .windows(2)
-            .all(|pair| pair[0].progress < pair[1].progress),
-        "out of order: {progress:?}"
+        values.windows(2).all(|pair| pair[0] < pair[1]),
+        "out of order on the wire: {values:?}"
     );
-    assert!(progress.iter().all(|p| p.progress_token == token));
-    stop(child, client).await;
+    assert!(
+        progress.iter().all(|p| p["progressToken"] == "burst-1"),
+        "{progress:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

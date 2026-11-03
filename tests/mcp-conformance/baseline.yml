@@ -45,6 +45,11 @@ server:
   - tools-call-audio
   - tools-call-embedded-resource
   - tools-call-mixed-content
+  # Two of them would fail for a second reason too (decision on #19).
+  # Passthrough forwards a server's progress, bounded and redacted, so
+  # `tools-call-with-progress` needs only the fixture tool. callgate
+  # forwards no log message in Phase 1 (it declares no `logging`), so
+  # `tools-call-with-logging` stays here after the fixture tool is fixed.
   - tools-call-with-logging
   - tools-call-with-progress
   - tools-call-sampling
