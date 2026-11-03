@@ -224,15 +224,39 @@ impl FrontEnd {
     /// client closes stdin. Nothing else may write to stdout meanwhile. A
     /// client that closes stdin without starting a session is not an error.
     pub async fn serve_stdio(self) -> Result<(), FrontEndError> {
-        let running = match self.serve(rmcp::transport::stdio()).await {
-            Ok(running) => running,
-            Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
-            Err(error) => return Err(FrontEndError(format!("stdio session: {error}"))),
+        self.serve_stdio_until(std::future::pending::<()>()).await
+    }
+
+    /// [`serve_stdio`](Self::serve_stdio), or until `stop` resolves (a
+    /// signal, #140). Then the session is cancelled rather than dropped:
+    /// calls already in flight get their answers if they finish within
+    /// rmcp's drain (2 s), and the session closes after them.
+    pub async fn serve_stdio_until(
+        self,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), FrontEndError> {
+        let session = self.serve(rmcp::transport::stdio());
+        tokio::pin!(session, stop);
+        let running = tokio::select! {
+            started = &mut session => match started {
+                Ok(running) => running,
+                Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+                Err(error) => return Err(FrontEndError(format!("stdio session: {error}"))),
+            },
+            // Stopped before the client finished its handshake.
+            () = &mut stop => return Ok(()),
         };
-        running
-            .waiting()
-            .await
-            .map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+        let cancel = running.cancellation_token();
+        let waiting = running.waiting();
+        tokio::pin!(waiting);
+        let ended = tokio::select! {
+            ended = &mut waiting => ended,
+            () = &mut stop => {
+                cancel.cancel();
+                waiting.await
+            }
+        };
+        ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
         Ok(())
     }
 

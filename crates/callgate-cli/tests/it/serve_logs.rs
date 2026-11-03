@@ -872,3 +872,34 @@ async fn dx_001_serve_logs_escape_control_characters_from_servers() {
         wrong.join("\n")
     );
 }
+
+#[tokio::test]
+async fn con_003_serve_logs_every_stderr_line_before_its_servers_end() {
+    // A server writes 90 long lines on its stderr (4,000 characters each,
+    // under the 4 KiB cut and the 100-a-second log limit) and then answers.
+    // The client leaves right after: every line is logged before serve
+    // exits. Found on #140: shutdown dropped the last lines a server wrote
+    // before its answer.
+    let chatter = format!("chatter {}", "x".repeat(4000));
+    let setup = setup(vec![StderrLine::Numbered {
+        text: chatter.clone(),
+        count: 90,
+    }]);
+    let session = setup.serve(&["--json", "--log-level", "debug"], &[]).await;
+    session
+        .call("echo__noisy", json!({}))
+        .await
+        .expect("noisy answers");
+    let (_, stderr) = session.stop().await;
+    let records = records(&stderr);
+    let missing: Vec<u32> = (1..=90)
+        .filter(|n| {
+            let line = format!("{chatter} {n}");
+            !records.iter().any(|r| message(r) == line)
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lines the server wrote were not logged: {missing:?}"
+    );
+}

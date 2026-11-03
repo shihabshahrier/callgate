@@ -19,6 +19,7 @@ use rmcp::{Peer, RoleClient};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio_util::task::TaskTracker;
 
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Revision, Server, Start};
@@ -71,6 +72,10 @@ struct Inner {
     health_checks_started: AtomicBool,
     /// Progress notifications dropped over the rate or a full queue (#19).
     progress_dropped: AtomicU64,
+    /// This dispatcher, as the owner of its stdio servers' process groups.
+    owner: u64,
+    /// The stdio servers' stderr drains (#140).
+    drains: TaskTracker,
 }
 
 impl Inner {
@@ -117,6 +122,8 @@ impl Dispatcher {
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
                 progress_dropped: AtomicU64::new(0),
+                owner: crate::group::owner(),
+                drains: TaskTracker::new(),
                 secrets: std::sync::RwLock::new(None),
                 stderr: std::sync::RwLock::new(None),
             }),
@@ -359,15 +366,26 @@ impl Dispatcher {
     }
 
     /// Stops every started server: closes connections and ends stdio
-    /// processes (killed if they do not exit after their stdin closes).
+    /// servers' process groups (#138). A stdio server whose input closes
+    /// has [`SERVER_STOP_GRACE`](crate::SERVER_STOP_GRACE) to exit; then its
+    /// group gets SIGTERM, and SIGKILL after another grace. The groups of
+    /// servers that failed to start are ended too. Returns once they are
+    /// gone and what they wrote on stderr is logged.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
-            if let Some(client) = server.take_for_shutdown().await {
-                stopping.spawn(client.cancel());
+            if let Some(connection) = server.take_for_shutdown().await {
+                stopping.spawn(connection.stop());
             }
         }
         while stopping.join_next().await.is_some() {}
+        crate::group::stop_owned(self.inner.owner).await;
+        // Each stderr drain reaches end of file once its group is gone, and
+        // logs the lines still in the pipe (#140). The grace bounds the wait
+        // for a process that left its group and still holds the pipe.
+        self.inner.drains.close();
+        let _ = tokio::time::timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;
+        self.inner.drains.reopen();
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
@@ -395,6 +413,8 @@ impl Dispatcher {
         let start = Start {
             secrets: secrets.as_deref(),
             stderr: stderr.as_ref(),
+            owner: self.inner.owner,
+            drains: &self.inner.drains,
         };
         let lease = server.lease(start).await?;
         self.start_health_checks();

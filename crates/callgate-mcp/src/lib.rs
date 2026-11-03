@@ -13,6 +13,7 @@ mod connection;
 mod dispatcher;
 mod error;
 mod front;
+mod group;
 mod progress;
 mod server;
 mod stderr;
@@ -24,6 +25,7 @@ pub use front::{
     CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, MAX_CLIENT_NAME_CHARS, Session,
     Surface, error_result,
 };
+pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};
