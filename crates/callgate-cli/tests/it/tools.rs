@@ -27,7 +27,8 @@
 //!   [{"name"}]}`, best first.
 //! - `tools show <tool> --json`: `{"name", "description", "stub",
 //!   "input_schema", "output_schema", "labels", "calling_mode"}`. An unknown
-//!   tool exits 1 with the error code `unknown_tool`.
+//!   tool exits 1 with the error code `no_such_tool` (`unknown_tool` is a model-facing
+//!   code, errors.md, which the CLI's codes never reuse).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -464,7 +465,7 @@ fn dx_001_tools_show_an_unknown_tool_is_an_error() {
     let run = setup.tools(&["show", "svc.no_such_tool", "--json"]);
     assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
     let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
-    assert_eq!(document["error"]["code"], "unknown_tool", "{document}");
+    assert_eq!(document["error"]["code"], "no_such_tool", "{document}");
     let text = setup.tools(&["show", "svc.no_such_tool"]);
     assert_eq!(text.code, Some(1));
     assert!(text.stderr.contains("svc.no_such_tool"), "{}", text.stderr);
