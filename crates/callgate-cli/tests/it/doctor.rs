@@ -308,6 +308,7 @@ async fn dx_005_a_missing_or_invalid_config_fails() {
         "{}",
         check(&checks, "config")
     );
+    assert_skipped_without_a_config(&checks);
 
     // A config `callgate check` refuses: the check names the problem.
     std::fs::write(
@@ -323,6 +324,28 @@ async fn dx_005_a_missing_or_invalid_config_fails() {
         config.to_string().contains("arg"),
         "the problem is not named: {config}"
     );
+    assert_skipped_without_a_config(&checks);
+}
+
+/// Decision on #133: without a valid config, the checks that need one are
+/// `skip`; the sandbox and the clients' wiring are still checked.
+fn assert_skipped_without_a_config(checks: &[Value]) {
+    for name in ["servers", "secrets", "policy"] {
+        assert_eq!(
+            check(checks, name)["status"],
+            "skip",
+            "{}",
+            check(checks, name)
+        );
+    }
+    for name in ["sandbox", "client_wiring"] {
+        assert_ne!(
+            check(checks, name)["status"],
+            "skip",
+            "{}",
+            check(checks, name)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
