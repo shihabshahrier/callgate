@@ -16,6 +16,7 @@
 
 pub mod errors;
 pub mod python;
+pub mod text;
 
 use std::fmt;
 
