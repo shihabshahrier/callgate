@@ -113,7 +113,38 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut checks = runtime.block_on(doctor::checks(flag, &cwd, timeout));
+    // Ctrl-C or SIGTERM stops the checks (#138). The servers they started
+    // are in process groups of their own, so the signal does not reach
+    // them: dropping the checks closes their input, and every group is
+    // ended before doctor exits 130 (143 on SIGTERM).
+    let checks = runtime.block_on(async {
+        tokio::select! {
+            checks = doctor::checks(flag, &cwd, timeout) => Ok(checks),
+            stop = crate::stop_signal() => Err(stop),
+        }
+    });
+    let mut checks = match checks {
+        Ok(checks) => checks,
+        Err(stop) => {
+            runtime.block_on(callgate::stop_all_servers());
+            // A check's blocking task (a keychain read) must not hold the
+            // exit.
+            runtime.shutdown_background();
+            let message = format!(
+                "stopped by {}; the servers it started were stopped",
+                stop.name()
+            );
+            if output.json {
+                let document = json!({
+                    "error": { "code": codes::INTERRUPTED, "message": message },
+                });
+                println!("{document}");
+            } else {
+                eprintln!("callgate doctor: {error}: {message}");
+            }
+            return ExitCode::from(stop.status());
+        }
+    };
     checks.push(wiring_check(&cwd));
     let failed: Vec<&str> = checks
         .iter()

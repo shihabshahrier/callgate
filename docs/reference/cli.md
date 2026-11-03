@@ -78,7 +78,7 @@ Exit status: `0` imported (or nothing changed with `--dry-run`, or restored with
 
 Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp-surface)). The config is found in the discovery order above, and `serve` refuses to start if `callgate check` would refuse it.
 
-- `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin.
+- `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin, or until SIGINT or SIGTERM.
 - `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address (`127.0.0.1` or `::1`; port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
 - **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`). Everything else goes to stderr.
 - **Logs** (#103) go to stderr and are redacted with every secret value `serve` has loaded, the same set as the answers and the journal.
@@ -97,6 +97,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 
   Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.
 - **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the two together), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
+- **Stopping.** At shutdown each stdio server's input is closed. A server that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that. Each one runs in a process group of its own (#138), and the signals go to the whole group, so its children (a wrapper's `npx` or `uvx`) end with it. A terminal's Ctrl-C reaches `serve` only, which then stops the servers this way. On Windows only the server's own process is ended; ending its children (a job object) is left to the Phase 3 platform work. A `serve` that is killed (SIGKILL) cannot stop its servers: each sees its input close.
 - **Exit status:** `0` when the client closed stdin or the server was stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
 ## `callgate doctor [--config <FILE>] [--timeout <DURATION>] [--json]`
@@ -133,9 +134,12 @@ Without `--json`, one line per check, `<status> <name> <message>`, then `fix: <f
 - Every message, fix and detail is escaped as "Shared conventions" says: what a server says, what a client's config names and what a config quotes are untrusted text. What a server says is also redacted of every secret doctor resolved, as `serve` redacts it.
 - When a check fails, the document also has `"error": {"code": "checks_failed", "message": "2 checks failed: sandbox, servers"}` (DX-001, #108). A run with only warnings has none.
 
+**Ctrl-C and SIGTERM** (#138). Every server doctor starts runs in a process group of its own, so a terminal's Ctrl-C reaches doctor only. Doctor then stops its checks, ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the `interrupted` error: on stderr, or as the `--json` document. When doctor finishes or a server's start times out, the server is stopped the same way, so nothing it started (a wrapper's `npx` or `uvx` children) is left running.
+
 | Code | Exit | Meaning |
 |---|---|---|
 | `checks_failed` | 1 | At least one check is `fail`; the message names them, and `checks` has each one |
+| `interrupted` | 130, or 143 | Ctrl-C (130) or SIGTERM (143) stopped doctor before its checks finished; the document has no `checks` |
 
 ## `callgate secrets`
 

@@ -30,6 +30,8 @@ pub(crate) const NOTHING_TO_UNDO: &str = "nothing_to_undo";
 
 /// `doctor`: a check failed.
 pub(crate) const CHECKS_FAILED: &str = "checks_failed";
+/// `doctor`: Ctrl-C or SIGTERM stopped it.
+pub(crate) const INTERRUPTED: &str = "interrupted";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
@@ -66,6 +68,7 @@ pub(crate) const ALL: &[&str] = &[
     INVALID_CLIENT_FILE,
     NOTHING_TO_UNDO,
     CHECKS_FAILED,
+    INTERRUPTED,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
