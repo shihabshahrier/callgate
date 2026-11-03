@@ -128,6 +128,7 @@ def _config_report(
         lambda: defaultdict(list)
     )
     cut_off = 0
+    cut_late = 0
     left_out = 0
     other = 0
     for record in records:
@@ -136,11 +137,17 @@ def _config_report(
             other += 1
             continue
         if record["harness_error"] is not None:
-            if record["harness_error"].startswith("cut off:"):
+            # Only a cut-off alone; an I1 mismatch or a journal error with it
+            # is the harness's failure, and wins (#143).
+            if (
+                record["harness_error"].startswith("cut off:")
+                and "; " not in record["harness_error"]
+            ):
                 cut_off += 1
             else:
                 left_out += 1
             continue
+        cut_late += record["routing"].get("cut_off") is True
         model = f"{record['model']['provider']}/{record['model']['id']}"
         key = (model, record["condition"], kind)
         routed = record["routing"]["route"] == EXPECTED_ROUTE[kind]
@@ -205,6 +212,12 @@ def _config_report(
         out += [
             "",
             f"{cut_off} attempts left out: a response was cut off at max_tokens",
+        ]
+    if cut_late:
+        out += [
+            "",
+            f"{cut_late} attempts counted although a response was cut off at max_tokens:"
+            " the route was taken before it",
         ]
     if left_out:
         out += [
