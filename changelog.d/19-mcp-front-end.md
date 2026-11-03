@@ -20,6 +20,8 @@
 
 ### Fixed
 
+- Two progress-forwarding tests no longer depend on the order in which rmcp's client hands
+  notifications to a test's handler; the order on the wire is still checked over raw stdio.
 - `callgate serve` answers `prompts/list`, `resources/list` and `resources/templates/list`
   with -32601 (method not found), as it declares neither capability, and accepts
   `logging/setLevel` from 2025-11-25 clients (MCP conformance).

@@ -392,8 +392,17 @@ impl Calls {
     /// the sandbox protocol (threat model A3): journaled as rejected, with
     /// code `protocol_violation`, the name it asked for (already escaped and
     /// cut) and the kind of violation.
-    pub(crate) async fn violation(&self, run_id: &str, seq: u64, name: &str, kind: &str) {
-        let call = RejectedCall::new(
+    /// `outside` says when it came outside the run's exchange
+    /// (`after_end`, `before_start`; #135).
+    pub(crate) async fn violation(
+        &self,
+        run_id: &str,
+        seq: u64,
+        name: &str,
+        kind: &str,
+        outside: Option<&str>,
+    ) {
+        let mut call = RejectedCall::new(
             run_id,
             seq,
             name,
@@ -402,6 +411,9 @@ impl Calls {
         )
         .caller(Caller::Code)
         .violation(kind);
+        if let Some(outside) = outside {
+            call = call.reason(outside);
+        }
         self.journal.rejected(call).await;
     }
 

@@ -61,6 +61,18 @@ pub trait ToolHost: Send + Sync {
             "Run the script again.",
         )))
     }
+
+    /// The worker checked out for this run sent something outside a run's
+    /// exchange (#135; [`Violation::outside`]): after it ended this run, or
+    /// before the host started it. The worker is killed; the run's outcome
+    /// stands (a run whose worker was found bad before its start runs on
+    /// another). `seq` is where the run's record of it goes: after the
+    /// run's last request, or 0 before its first. The default records
+    /// nothing.
+    fn stray(&self, seq: u64, violation: Violation) -> impl Future<Output = ()> + Send {
+        let _ = (seq, violation);
+        std::future::ready(())
+    }
 }
 
 /// A `callgate.read_output(handle, offset, limit)` request, as the worker
@@ -282,6 +294,32 @@ pub struct Violation {
     /// The name the worker asked for, for a `call` that broke it. It comes
     /// from the worker: unchecked, unbounded and possibly hostile.
     pub name: Option<String>,
+    /// When it came outside the run's exchange: after the worker's `done`
+    /// or `failed`, or before the host's `start` (#135). `None` for one
+    /// during the run, which ends it.
+    pub outside: Option<Outside>,
+}
+
+/// When a worker sent something outside a run (#135). Either way the worker
+/// is killed and never serves another run, and the run keeps its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outside {
+    /// After its `done` or `failed` for the run.
+    AfterEnd,
+    /// While idle, before the host's `start` of the run it was checked out
+    /// for.
+    BeforeStart,
+}
+
+impl Outside {
+    /// `after_end` or `before_start`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterEnd => "after_end",
+            Self::BeforeStart => "before_start",
+        }
+    }
 }
 
 /// What kind of protocol violation.
