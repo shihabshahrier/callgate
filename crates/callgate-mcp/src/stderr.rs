@@ -28,6 +28,15 @@ const MAX_READ_BYTES: usize = 64 * 1024;
 pub trait LineRedactor: Send + Sync {
     /// `line` with every secret replaced.
     fn redact_line(&self, line: &str) -> String;
+
+    /// How many bytes at the end of `text` are the start of a secret cut
+    /// short, on a character boundary: what is dropped where a redacted
+    /// message is cut, so the cut leaves no partial secret (#133). None by
+    /// default.
+    fn partial_suffix(&self, text: &str) -> usize {
+        let _ = text;
+        0
+    }
 }
 
 /// Reads `stderr` to its end, logging it as the module says.

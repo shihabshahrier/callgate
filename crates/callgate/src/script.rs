@@ -673,7 +673,7 @@ impl ScriptLimits {
     }
 
     /// `request` with these limits.
-    fn apply(&self, request: RunRequest) -> RunRequest {
+    pub(crate) fn apply(&self, request: RunRequest) -> RunRequest {
         request
             .limits(Limits {
                 memory_bytes: self.memory_mb.saturating_mul(1024 * 1024),

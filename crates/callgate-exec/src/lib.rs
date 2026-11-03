@@ -13,6 +13,7 @@ mod executor;
 mod pool;
 #[cfg(unix)]
 mod sandbox;
+mod support;
 
 pub use callgate_proto::LimitKind;
 pub use channel::{ExecError, WorkerChannel};
@@ -24,3 +25,4 @@ pub use executor::{
 pub use pool::{MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
 #[cfg(unix)]
 pub use sandbox::{Probe, ProbeReport, ProbeResult, Sandbox};
+pub use support::{LANDLOCK_ABI, Support, support};
