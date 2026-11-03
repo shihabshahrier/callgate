@@ -579,3 +579,267 @@ async fn dx_005_macos_warns_that_other_processes_environments_can_be_read() {
         "{sandbox}"
     );
 }
+
+// --- design review on #133 -----------------------------------------------------------
+
+/// A character a terminal must not get raw from untrusted text: a control
+/// character other than newline (C0, DEL, C1), or a bidi, zero-width or other
+/// invisible format character (callgate-catalog's `is_invisible` set).
+fn unsafe_char(c: char) -> bool {
+    (c.is_control() && c != '\n')
+        || matches!(
+            u32::from(c),
+            0x00AD | 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064
+                | 0x2066..=0x206F | 0xFEFF
+        )
+}
+
+/// The unsafe characters in `text`, as `U+XXXX`.
+fn raw_chars(text: &str) -> Vec<String> {
+    text.chars()
+        .filter(|c| unsafe_char(*c))
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect()
+}
+
+/// Untrusted text: an OSC title, SGR, a carriage return, a bidi override,
+/// a zero-width space, a line separator, C1's CSI and DEL.
+const HOSTILE: &str =
+    "\u{1b}]0;owned\u{7}\u{1b}[31mRED\r\u{202e}FORGED\u{200b}\u{2028}\u{9b}2J\u{7f}";
+
+#[cfg(unix)]
+fn executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_probe_that_gets_through_fails_the_sandbox_check() {
+    // A worker whose sandbox lets every probe through (the testkit's fake
+    // worker, mode `allowed-probes`): the sandbox check fails, naming the
+    // probe, whatever else is fine.
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let worker = callgate_testkit::fake_worker::install("allowed-probes", setup.project.path());
+    let (run, checks) = setup.report(&[("CALLGATE_WORKER", &worker.display().to_string())]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "fail", "{sandbox}");
+    assert!(
+        sandbox["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("allowed")),
+        "the probe that got through is not named: {sandbox}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_every_server_is_checked_at_once() {
+    // Five servers that never answer, `--timeout 1s`: checked together,
+    // doctor is done in well under five seconds; one at a time it would take
+    // at least five.
+    let setup = Setup::new().await;
+    let servers: String = (1..=5)
+        .map(|n| format!("[server.mute{n}]\ncommand = \"sleep\"\nargs = [\"30\"]\n\n"))
+        .collect();
+    setup.config(&servers, "");
+    setup.wired();
+    let started = Instant::now();
+    let run = setup.doctor(&["--json", "--timeout", "1s"], &[]);
+    let took = started.elapsed();
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        took < Duration::from_secs(5),
+        "doctor took {took:?} for 5 servers at --timeout 1s"
+    );
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    let servers = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "servers"))
+        .expect("the servers check")
+        .to_string();
+    for n in 1..=5 {
+        assert!(
+            servers.contains(&format!("mute{n}")),
+            "mute{n} is not reported: {servers}"
+        );
+    }
+}
+
+/// A stdio MCP server as a shell script: it refuses `server/discover`,
+/// answers `initialize`, then answers `tools/list` with an error that quotes
+/// its credential (`$TOK`) among hostile characters.
+#[cfg(unix)]
+fn echo_server(path: &Path) {
+    let hostile = serde_json::to_string(&format!("bad token $TOK {HOSTILE}")).expect("json");
+    // `$TOK` is expanded by the shell inside the double-quoted JSON.
+    let message = hostile.replace('"', "");
+    executable(
+        path,
+        &format!(
+            "#!/bin/sh\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}'\n\
+             read -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"echo\",\"version\":\"1\"}}}}}}'\n\
+             read -r line\nread -r line\nprintf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"error\\\":{{\\\"code\\\":-32001,\\\"message\\\":\\\"{message}\\\"}}}}\"\n\
+             cat > /dev/null\n"
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_server_error_is_redacted_and_escaped() {
+    // Design review on #133, item 1 and 2: the server quotes the credential
+    // doctor gave it, among hostile characters. Text and `--json` show the
+    // error, redacted and escaped.
+    let setup = Setup::new().await;
+    let server = setup.project.path().join("echo-server.sh");
+    echo_server(&server);
+    setup.config(
+        &format!(
+            "[server.echo]\ncommand = {:?}\nenv = {{ TOK = \"secret:echo-token\" }}\n",
+            server.display().to_string()
+        ),
+        "",
+    );
+    setup.wired();
+    let mut problems = Vec::new();
+    for json in [false, true] {
+        let mut args = vec!["--timeout", "3s", "--color", "never"];
+        if json {
+            args.push("--json");
+        }
+        let run = setup.doctor(&args, &[("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)]);
+        let what = if json { "doctor --json" } else { "doctor" };
+        assert_eq!(run.code, Some(1), "{what}: {}\n{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains("bad token"),
+            "{what}: the error is not shown:\n{}",
+            run.stdout
+        );
+        if run.stdout.contains(TOKEN) || run.stderr.contains(TOKEN) {
+            problems.push(format!("{what}: the secret's value is printed"));
+        }
+        if !run.stdout.contains("[REDACTED:echo-token]") {
+            problems.push(format!("{what}: no redaction marker"));
+        }
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("{what} ({stream}): raw {raw:?}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_client_server_names_and_config_diagnostics_are_escaped() {
+    // Design review on #133, item 2: a project-local `.mcp.json` (a cloned
+    // repository controls it) names a server with hostile characters, and a
+    // config quotes a hostile key. Neither reaches the terminal raw.
+    let setup = Setup::new().await;
+    write_json(
+        &setup.project.path().join(".mcp.json"),
+        &json!({"mcpServers": {format!("evil{HOSTILE}"): {"command": "x"}}}),
+    );
+    let key = toml_basic(&format!("k{HOSTILE}"));
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        format!("version = 1\n\n[server.a]\ncommand = \"a\"\n{key} = 1\n"),
+    )
+    .expect("write");
+    let mut problems = Vec::new();
+    for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
+        let run = setup.doctor(&args, &[]);
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("doctor {} ({stream}): raw {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_failing_doctor_json_has_an_error_document() {
+    // Decision on #108 (DX-001), design review on #133 item 4: a failing
+    // `doctor --json` adds `{"error": {"code": "checks_failed", "message"}}`
+    // next to `checks`, the message naming the failed checks. A run with
+    // only warnings has no error document.
+    let setup = Setup::new().await;
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(1));
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    assert_eq!(document["error"]["code"], "checks_failed", "{document}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    for check in &checks {
+        if check["status"] == "fail" {
+            let name = check["name"].as_str().expect("a name");
+            assert!(
+                message.contains(name),
+                "{name} failed but is not named: {message}"
+            );
+        }
+    }
+    assert!(
+        document["checks"].is_array(),
+        "`checks` is gone: {document}"
+    );
+
+    // Only a warning: an `allow` rule on `*` without `when`.
+    setup.config(
+        &setup.svc(),
+        "[[rule]]\nid      = \"everything\"\ntools   = [\"*\"]\nverdict = \"allow\"\n",
+    );
+    let (run, _) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("JSON");
+    assert!(
+        document.get("error").is_none(),
+        "an error document with only warnings: {document}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_macos_does_not_recommend_the_keychain_when_it_is_in_use() {
+    // Design review on #133: the macOS warning recommends moving secrets to
+    // the keychain; a config already on the keychain gets no such fix.
+    let setup = Setup::new().await;
+    std::fs::write(
+        setup.project.path().join("callgate.toml"),
+        "version = 1\n\n[secrets]\nbackend = \"keychain\"\n",
+    )
+    .expect("write");
+    setup.wired();
+    let (_, checks) = setup.report(&[("CALLGATE_TEST_KEYCHAIN", "mock")]);
+    let sandbox = check(&checks, "sandbox");
+    assert!(
+        !sandbox["fix"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keychain"),
+        "the keychain is recommended to a config that uses it: {sandbox}"
+    );
+}
+
+/// `text` as a TOML basic string, every control or non-ASCII character as
+/// `\uXXXX`, so the TOML parses and the value holds the characters.
+fn toml_basic(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            c => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+        }
+    }
+    out.push('"');
+    out
+}
