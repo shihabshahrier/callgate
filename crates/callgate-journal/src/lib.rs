@@ -42,7 +42,10 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use store::{Durability, JournalReader, MemoryStore, RunRow, SqliteStore, Store, StoreError};
+pub use store::{
+    DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
+    RunRow, SqliteStore, Store, StoreError,
+};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -57,6 +60,11 @@ const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
+
+/// Most bytes of a script `run_started` stores (#131): the same cap as a
+/// script's shown output (`output_kb` at most). A longer one is cut on a
+/// character boundary and marked; its `script_hash` is of the whole.
+pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
@@ -102,9 +110,11 @@ impl RunRecord {
         }
     }
 
-    /// The script the run executes. It is stored redacted (CRD-003), with
-    /// `script_hash`, the SHA-256 of the stored text, so no hash of a
-    /// secret in it is ever stored.
+    /// The script the run executes. It is stored redacted (CRD-003), at most
+    /// [`MAX_SCRIPT_BYTES`] of it, with `script_hash`, the SHA-256 of the
+    /// whole redacted text, so no hash of a secret in it is ever stored. A
+    /// longer script is cut and marked `script_truncated`, with its
+    /// redacted length in `script_bytes`.
     pub fn script(mut self, script: impl Into<String>) -> Self {
         self.script = Some(script.into());
         self
@@ -1125,6 +1135,18 @@ impl Writer {
                 // Set only: runs recorded before these fields keep their shape.
                 let script = run.script.map(|script| self.redact_text(&script));
                 let script_hash = script.as_ref().map(|s| hex_sha256(s.as_bytes()));
+                let whole = script.as_ref().map(String::len);
+                let script = script.map(|mut text| {
+                    if text.len() > MAX_SCRIPT_BYTES {
+                        let mut cut = MAX_SCRIPT_BYTES;
+                        while !text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        text.truncate(cut);
+                    }
+                    text
+                });
+                let truncated = whole.filter(|bytes| *bytes > MAX_SCRIPT_BYTES);
                 for (key, value) in [
                     ("mode", run.mode.map(Value::from)),
                     ("client", run.client.map(Value::from)),
@@ -1133,6 +1155,8 @@ impl Writer {
                     ("wall_ms", run.wall_ms.map(Value::from)),
                     ("script", script.map(Value::from)),
                     ("script_hash", script_hash.map(Value::from)),
+                    ("script_truncated", truncated.map(|_| Value::Bool(true))),
+                    ("script_bytes", truncated.map(Value::from)),
                 ] {
                     if let (Some(value), Value::Object(data)) = (value, &mut data) {
                         data.insert(key.to_owned(), value);
@@ -1601,19 +1625,36 @@ mod tests {
 
         // Read back read-only.
         let reader = JournalReader::open(&path).await.expect("reader");
-        let mut runs = reader.runs().await.expect("runs");
-        runs.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        let all = |now_ms: u64| RunQuery {
+            now_ms,
+            since_ms: None,
+            status: None,
+            run_id: None,
+            limit: 100,
+        };
+        let now = now_ms();
+        let runs = reader.runs(&all(now)).await.expect("runs");
         assert_eq!(runs.len(), 2);
         let show = runs.iter().find(|r| r.run_id == "run_SHOW01").expect("run");
         assert_eq!((show.calls, show.denials), (2, 0));
-        assert_eq!(show.started.as_ref().map(|s| &s["tier"]), Some(&json!(0)));
-        assert!(show.finished.is_some());
+        assert_eq!(show.status, "ok");
+        assert_eq!(show.mode.as_deref(), Some("code"));
+        assert!(show.ended_ms.is_some());
         let second = runs.iter().find(|r| r.run_id == "run_SECOND").expect("run");
-        assert_eq!(second.finished, None, "not ended");
-        assert_eq!(
-            reader.entries("run_SHOW01").await.expect("entries"),
-            entries
-        );
+        assert_eq!((second.status.as_str(), second.ended_ms), ("running", None));
+        // Past the default wall time and the grace, it was abandoned; read
+        // so, never written.
+        let later = reader
+            .runs(&all(now + DEFAULT_WALL_MS + GRACE_MS + 10_000))
+            .await
+            .expect("runs");
+        let second = later
+            .iter()
+            .find(|r| r.run_id == "run_SECOND")
+            .expect("run");
+        assert_eq!(second.status, "abandoned");
+        let found = reader.entries("run_SHOW01").await.expect("entries");
+        assert_eq!((found.entries, found.unknown), (entries, 0));
         // `_` matches only itself.
         assert_eq!(
             reader.ids_with_prefix("run_S", 10).await.expect("ids"),
@@ -1635,6 +1676,115 @@ mod tests {
         let missing = dir.path().join("none.db");
         assert!(JournalReader::open(&missing).await.is_err());
         assert!(!missing.exists());
+    }
+
+    /// #131: a script past [`MAX_SCRIPT_BYTES`] is stored cut, on a
+    /// character boundary, and marked; its hash is of the whole of it.
+    #[tokio::test]
+    async fn jrn_002_a_stored_script_is_at_most_1_mib() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let script = format!("{}é{}", "x".repeat(MAX_SCRIPT_BYTES - 1), "y".repeat(10));
+        journal
+            .run_started(RunRecord::new("run_BIG", "python").script(&script))
+            .await;
+        journal
+            .run_started(RunRecord::new("run_SMALL", "python").script("print(1)"))
+            .await;
+        journal.flush().await.expect("flush");
+        let big = &journal.entries("run_BIG").await.expect("entries")[0].data;
+        let stored = big["script"].as_str().expect("script");
+        assert_eq!(
+            stored.len(),
+            MAX_SCRIPT_BYTES - 1,
+            "cut before the `é` it would split"
+        );
+        assert_eq!(big["script_truncated"], true);
+        assert_eq!(big["script_bytes"], script.len());
+        assert_eq!(big["script_hash"], hex_sha256(script.as_bytes()));
+        let small = &journal.entries("run_SMALL").await.expect("entries")[0].data;
+        assert!(small.get("script_truncated").is_none() && small.get("script_bytes").is_none());
+    }
+
+    /// #131: the listing's statuses, judged in SQL: an end's state, or a
+    /// run's recorded `wall_ms` (else the default) and the grace; filtered
+    /// and limited there too.
+    #[tokio::test]
+    async fn jrn_002_the_listing_judges_and_filters_statuses_in_sql() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let journal = Journal::new(
+            Arc::new(SqliteStore::open(&path).await.expect("store")),
+            JournalConfig::default(),
+        );
+        for (id, end) in [
+            ("run_A_DONE", Some(RunEnd::Done)),
+            ("run_B_FAILED", Some(RunEnd::Failed)),
+            ("run_C_DENIED", Some(RunEnd::Denied)),
+            ("run_D_REJECTED", Some(RunEnd::Rejected)),
+            ("run_E_OPEN", None),
+        ] {
+            journal
+                .run_started(RunRecord::without_script(id).mode("direct"))
+                .await;
+            if let Some(end) = end {
+                journal.run_finished(RunFinished::new(id, end)).await;
+            }
+        }
+        journal
+            .run_started(RunRecord::new("run_F_LONG", "python").wall_ms(600_000))
+            .await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let query = |now_ms: u64, status: Option<&str>, limit: u32| RunQuery {
+            now_ms,
+            since_ms: None,
+            status: status.map(str::to_owned),
+            run_id: None,
+            limit,
+        };
+        let status_of = |rows: &[RunRow], id: &str| {
+            rows.iter()
+                .find(|r| r.run_id == id)
+                .map(|r| r.status.clone())
+                .expect("listed")
+        };
+        let now = now_ms();
+        let rows = reader.runs(&query(now, None, 100)).await.expect("runs");
+        for (id, status) in [
+            ("run_A_DONE", "ok"),
+            ("run_B_FAILED", "error"),
+            ("run_C_DENIED", "denied"),
+            ("run_D_REJECTED", "error"),
+            ("run_E_OPEN", "running"),
+            ("run_F_LONG", "running"),
+        ] {
+            assert_eq!(status_of(&rows, id), status, "{id}");
+        }
+        let later = now + DEFAULT_WALL_MS + GRACE_MS + 10_000;
+        let rows = reader.runs(&query(later, None, 100)).await.expect("runs");
+        assert_eq!(status_of(&rows, "run_E_OPEN"), "abandoned");
+        assert_eq!(status_of(&rows, "run_F_LONG"), "running", "its own wall_ms");
+        let abandoned = reader
+            .runs(&query(later, Some("abandoned"), 100))
+            .await
+            .expect("runs");
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].run_id, "run_E_OPEN");
+        assert_eq!(
+            reader.runs(&query(now, None, 2)).await.expect("runs").len(),
+            2
+        );
+        let one = RunQuery {
+            run_id: Some("run_C_DENIED".into()),
+            ..query(now, None, 1)
+        };
+        let rows = reader.runs(&one).await.expect("runs");
+        assert_eq!((rows.len(), rows[0].status.as_str()), (1, "denied"));
+        let (before, after) = reader.neighbours("run_C_DENIED").await.expect("ids");
+        assert_eq!(
+            (before.as_deref(), after.as_deref()),
+            (Some("run_B_FAILED"), Some("run_D_REJECTED"))
+        );
     }
 
     /// CRD-003: a loaded secret in a call's arguments is stored redacted,

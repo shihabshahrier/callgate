@@ -101,7 +101,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 
 ## `callgate runs`
 
-Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/journal.db` in the user data directory, the journal a config without `[journal] store` uses. It is opened read-only: `runs` never creates, changes or checkpoints it, and works while `serve` writes it. Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
+Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlite:<path>` (a relative path is relative to the current directory, and a leading `~/` is the home directory), else the discovered config's `[journal] store`, else `callgate/journal.db` in the user data directory, the journal a config without `[journal] store` uses. It is opened read-only: `runs` never creates a journal, never writes to one and never checkpoints it, and works while `serve` writes it. A journal is in WAL mode, which SQLite reads through two files next to it, `<journal>-wal` and `<journal>-shm`: if they are not there, the read creates them, and leaves them, empty of entries; the journal's own content is unchanged. So reading a journal needs write access to its directory: without it, `runs` fails with `io_error` and says so. (SQLite's `immutable` mode would need none, but could read a journal half-written while `serve` writes it.) Everything in it is redacted already (CRD-003), so `runs` resolves no secret and starts no server.
 
 Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
 - `ok`: it finished;
@@ -136,21 +136,22 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 ```json
 {"run": {"id": "run_01M6F82WVH4357MM8TFSW2CWXV", "started_at": "2026-11-02T23:40:01.123Z", "client": "claude-code", "conversation_id": null, "mode": "code", "status": "ok", "calls": 1, "denials": 0, "duration_ms": 41,
-         "language": "python", "tier": 0, "script_hash": "9f2c…", "output_size": 441},
+         "language": "python", "tier": 0, "script_hash": "9f2c…", "script": "issue = github.get_issue(owner=\"acme\", issue_number=7)\nprint(issue[\"title\"])\n", "output_size": 441},
  "calls": [{"seq": 1, "tool": "github.get_issue", "caller": "code", "arguments": {"owner": "acme", "issue_number": 7}, "redacted": false, "args_hash": "5b1e…",
             "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "labels": [], "policy_hash": "c0de…"},
             "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null}}],
  "output": "Crash on start\n"}
 ```
 
-- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the script as journaled, redacted) and `output_size` (bytes of the answer the client got).
+- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the whole script's size.
+- `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
 - A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
 - `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
 - `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
 - `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
 - `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
-- The `--json` document has no `script` field: the script appears only in the text view.
+- `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
 
 ### Failures
 

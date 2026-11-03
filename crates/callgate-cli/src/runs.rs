@@ -15,7 +15,7 @@ use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
-use crate::{Output, codes as code};
+use crate::{Output, codes as code, escape};
 
 /// Most runs one listing shows.
 const MAX_LIMIT: u32 = 10_000;
@@ -174,11 +174,23 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
     };
     let result = runtime.block_on(async {
-        let reader = open(args, output).await?;
-        match name {
+        let (reader, path) = open(args, output).await?;
+        let done = match name {
             "list" => list(&reader, sub, output).await,
             _ => show(&reader, sub, output).await,
-        }
+        };
+        // A store error names no file: say which journal it is.
+        done.map_err(|failure| match failure.code {
+            code::IO_ERROR => Failure::new(
+                code::IO_ERROR,
+                format!(
+                    "cannot read the journal {}: {}",
+                    path.display(),
+                    failure.message
+                ),
+            ),
+            _ => failure,
+        })
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -188,18 +200,20 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 
 /// Prints `failure` on stderr, and with `--json` as the one document.
 fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
-    eprintln!("{what}: {}: {}", output.label("error"), failure.message);
+    eprintln!(
+        "{what}: {}: {}",
+        output.label("error"),
+        escape::text(&failure.message)
+    );
     if output.json {
-        println!(
-            "{}",
-            json!({"error": {"code": failure.code, "message": failure.message}})
-        );
+        let document = json!({"error": {"code": failure.code, "message": failure.message}});
+        println!("{}", escape::json(&document.to_string()));
     }
     ExitCode::FAILURE
 }
 
-/// The journal `--store` or the config names, opened read-only.
-async fn open(args: &ArgMatches, output: Output) -> Result<Reader, Failure> {
+/// The journal `--store` or the config names, opened read-only, and its path.
+async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
     let path = journal_path(args, output)?;
     if !path.exists() {
         return Err(Failure::new(
@@ -211,9 +225,10 @@ async fn open(args: &ArgMatches, output: Output) -> Result<Reader, Failure> {
             ),
         ));
     }
-    runs::open(&path)
+    let reader = runs::open(&path)
         .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))
+        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+    Ok((reader, path))
 }
 
 fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
@@ -270,16 +285,14 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         status: args
             .get_one::<String>("status")
             .and_then(|status| Status::parse(status)),
-        limit: args
-            .get_one::<u32>("limit")
-            .map_or(20, |limit| usize::try_from(*limit).unwrap_or(usize::MAX)),
+        limit: args.get_one::<u32>("limit").copied().unwrap_or(20),
     };
     let listed = runs::list(reader, &filter, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
     if output.json {
         let runs: Vec<Value> = listed.iter().map(|run| run.summary.json()).collect();
-        println!("{}", json!({ "runs": runs }));
+        println!("{}", escape::json(&json!({ "runs": runs }).to_string()));
     } else if !output.quiet {
         print!("{}", list_text(&listed));
     }
@@ -311,10 +324,10 @@ fn list_text(listed: &[Listed]) -> String {
         .map(|run| {
             let summary = &run.summary;
             [
-                run.short_id.clone(),
+                escape::text(&run.short_id),
                 summary.started_ms.map_or_else(|| "-".to_owned(), when),
-                escaped(summary.client.as_deref().unwrap_or("-")),
-                escaped(summary.mode.as_deref().unwrap_or("-")),
+                escape::text(summary.client.as_deref().unwrap_or("-")),
+                escape::text(summary.mode.as_deref().unwrap_or("-")),
                 summary.status.as_str().to_owned(),
                 summary.calls.to_string(),
                 summary.duration_ms.map_or_else(|| "-".to_owned(), took),
@@ -362,27 +375,10 @@ fn took(ms: u64) -> String {
     }
 }
 
-/// `text` with every control character but newline and tab escaped
-/// (`\r`, `\u{1b}`), so untrusted text cannot drive the terminal.
-fn escaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Each line of `text`, escaped and indented by two spaces.
 fn indented(text: &str) -> String {
     let mut out = String::new();
-    for line in escaped(text).lines() {
+    for line in escape::text(text).lines() {
         let _ = writeln!(out, "  {line}");
     }
     out
@@ -404,7 +400,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         Lookup::Ambiguous(ids, more) => {
             let mut message = format!("`{prefix}` starts more than one run; give more of it:");
             for id in &ids {
-                let _ = write!(message, "\n  {id}");
+                let _ = write!(message, "\n  {}", escape::text(id));
             }
             if more {
                 message.push_str("\n  …");
@@ -415,9 +411,14 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
     let detail = runs::show(reader, &id, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
-        .ok_or_else(|| Failure::new(code::RUN_NOT_FOUND, format!("run `{id}` has no entries")))?;
+        .ok_or_else(|| {
+            Failure::new(
+                code::RUN_NOT_FOUND,
+                format!("run `{}` has no entries", escape::text(&id)),
+            )
+        })?;
     if output.json {
-        println!("{}", detail.json());
+        println!("{}", escape::json(&detail.json().to_string()));
     } else if !output.quiet {
         print!("{}", show_text(&detail));
     }
@@ -429,7 +430,7 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
     let mut out = String::new();
-    let _ = writeln!(out, "run      {}", summary.id);
+    let _ = writeln!(out, "run      {}", escape::text(&summary.id));
     let _ = writeln!(
         out,
         "started  {}",
@@ -440,11 +441,11 @@ fn show_text(detail: &Detail) -> String {
     let _ = writeln!(
         out,
         "client   {}",
-        escaped(summary.client.as_deref().unwrap_or("-"))
+        escape::text(summary.client.as_deref().unwrap_or("-"))
     );
-    let mut mode = escaped(summary.mode.as_deref().unwrap_or("-"));
+    let mut mode = escape::text(summary.mode.as_deref().unwrap_or("-"));
     if let Some(language) = &detail.language {
-        let _ = write!(mode, " ({}", escaped(language));
+        let _ = write!(mode, " ({}", escape::text(language));
         if let Some(tier) = detail.tier {
             let _ = write!(mode, ", tier {tier}");
         }
@@ -457,8 +458,11 @@ fn show_text(detail: &Detail) -> String {
         summary.duration_ms.map_or_else(|| "-".to_owned(), took)
     );
     if let Some(script) = &detail.script {
-        let hash = detail.script_hash.as_deref().unwrap_or("-");
-        let _ = writeln!(out, "\nscript (sha256 {hash}):");
+        let hash = escape::text(detail.script_hash.as_deref().unwrap_or("-"));
+        let cut = detail.script_cut.map_or_else(String::new, |bytes| {
+            format!(", its first 1 MiB of {bytes} bytes")
+        });
+        let _ = writeln!(out, "\nscript (sha256 {hash}{cut}):");
         out.push_str(&indented(script));
     }
     let _ = writeln!(
@@ -467,27 +471,36 @@ fn show_text(detail: &Detail) -> String {
         summary.calls, summary.denials
     );
     for call in &detail.calls {
-        let caller = call.caller.as_deref().unwrap_or("-");
-        let _ = writeln!(out, "  #{} {} ({caller})", call.seq, escaped(&call.tool));
+        let caller = escape::text(call.caller.as_deref().unwrap_or("-"));
+        let _ = writeln!(
+            out,
+            "  #{} {} ({caller})",
+            call.seq,
+            escape::text(&call.tool)
+        );
         if !call.arguments.is_null() {
             let redacted = if call.redacted { " (redacted)" } else { "" };
             let _ = writeln!(
                 out,
                 "     arguments  {}{redacted}",
-                escaped(&call.arguments.to_string())
+                escape::text(&call.arguments.to_string())
             );
         }
         match &call.decision {
             Some(decision) => {
-                let mut line = escaped(&decision.verdict);
+                let mut line = escape::text(&decision.verdict);
                 if !decision.rules.is_empty() {
-                    let _ = write!(line, ", rules {}", escaped(&decision.rules.join(", ")));
+                    let _ = write!(line, ", rules {}", escape::text(&decision.rules.join(", ")));
                 }
                 if let Some(code) = &decision.code {
-                    let _ = write!(line, " ({})", escaped(code));
+                    let _ = write!(line, " ({})", escape::text(code));
                 }
                 if !decision.labels.is_empty() {
-                    let _ = write!(line, ", labels {}", escaped(&decision.labels.join(", ")));
+                    let _ = write!(
+                        line,
+                        ", labels {}",
+                        escape::text(&decision.labels.join(", "))
+                    );
                 }
                 let _ = writeln!(out, "     decision   {line}");
             }
@@ -497,9 +510,9 @@ fn show_text(detail: &Detail) -> String {
         }
         match &call.result {
             Some(result) => {
-                let mut line = escaped(&result.status);
+                let mut line = escape::text(&result.status);
                 if let Some(code) = &result.error_code {
-                    let _ = write!(line, " ({})", escaped(code));
+                    let _ = write!(line, " ({})", escape::text(code));
                 }
                 if let Some(size) = result.size {
                     let _ = write!(line, ", {size} bytes");
@@ -528,10 +541,21 @@ fn show_text(detail: &Detail) -> String {
     }
     let mut status = summary.status.as_str().to_owned();
     if let Some(limit) = &detail.limit {
-        let _ = write!(status, " (limit: {})", escaped(limit));
+        let _ = write!(status, " (limit: {})", escape::text(limit));
     }
     if let Some(code) = &detail.rejected {
-        let _ = write!(status, " (rejected: {})", escaped(code));
+        let _ = write!(status, " (rejected: {})", escape::text(code));
+    }
+    if detail.unknown_entries > 0 {
+        let (count, verb) = if detail.unknown_entries == 1 {
+            ("1 entry".to_owned(), "was")
+        } else {
+            (format!("{} entries", detail.unknown_entries), "were")
+        };
+        let _ = writeln!(
+            out,
+            "\n{count} {verb} skipped: of a kind unknown to this build (a later phase's)"
+        );
     }
     let _ = writeln!(out, "\nstatus: {status}");
     out
@@ -542,13 +566,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn jrn_002_text_escapes_control_characters() {
-        assert_eq!(escaped("a\tb\nc"), "a\tb\nc");
-        assert_eq!(
-            escaped("x\r\u{1b}[2J\u{7f}\u{9b}"),
-            "x\\r\\u{1b}[2J\\u{7f}\\u{9b}"
-        );
+    fn jrn_002_text_is_indented_and_escaped() {
         assert_eq!(indented("one\n\u{1b}two"), "  one\n  \\u{1b}two\n");
+        assert_eq!(indented("a\u{202e}b"), "  a\\u{202e}b\n");
     }
 
     #[test]

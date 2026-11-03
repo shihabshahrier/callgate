@@ -5,11 +5,12 @@
 //! JSON documents are the ones docs/reference/cli.md specifies, with no
 //! other field.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use callgate_journal::{Entry, EntryKind, JournalReader, RunRow, StoreError};
+pub use callgate_journal::{DEFAULT_WALL_MS, GRACE_MS};
+use callgate_journal::{Entry, EntryKind, JournalReader, RunQuery, RunRow, StoreError};
 use serde_json::{Map, Value, json};
 
 pub use callgate_journal::JournalReader as Reader;
@@ -22,13 +23,6 @@ pub const MIN_PREFIX_CHARS: usize = 6;
 
 /// Most matches an ambiguous prefix names.
 pub const MAX_MATCHES: usize = 20;
-
-/// The wall-time limit of a run that recorded none: the default `wall_ms`.
-pub const DEFAULT_WALL_MS: u64 = 30_000;
-
-/// How long past its wall-time limit a run that has not ended still counts
-/// as `running` (decision on #131).
-pub const GRACE_MS: u64 = 60_000;
 
 /// The journal could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,31 +106,6 @@ impl Status {
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|s| s.as_str() == name)
     }
-
-    /// The status of a run that `started` and ended as `finished` says, or
-    /// has not ended by `now_ms`.
-    fn of(started: Option<&Value>, finished: Option<&Value>, now_ms: u64) -> Self {
-        let Some(finished) = finished else {
-            let Some(at) = started.and_then(|s| s["at_ms"].as_u64()) else {
-                return Self::Running;
-            };
-            let wall = started
-                .and_then(|s| s["wall_ms"].as_u64())
-                .unwrap_or(DEFAULT_WALL_MS);
-            let deadline = at.saturating_add(wall).saturating_add(GRACE_MS);
-            return if now_ms > deadline {
-                Self::Abandoned
-            } else {
-                Self::Running
-            };
-        };
-        match finished["state"].as_str() {
-            Some("done") => Self::Ok,
-            Some("denied") => Self::Denied,
-            // `failed`, `rejected`, and any state a later journal adds.
-            _ => Self::Error,
-        }
-    }
 }
 
 /// One run, as `runs list` shows it.
@@ -163,23 +132,22 @@ pub struct Summary {
 }
 
 impl Summary {
-    fn new(row: &RunRow, now_ms: u64) -> Self {
-        let started = row.started.as_ref();
-        let text = |key: &str| started.and_then(|s| s[key].as_str()).map(str::to_owned);
-        let started_ms = started.and_then(|s| s["at_ms"].as_u64());
-        let ended_ms = row.finished.as_ref().and_then(|f| f["at_ms"].as_u64());
+    /// The run `row` lists. Its status is the journal reader's
+    /// ([`RunQuery`]), so `runs list` and `runs show` judge it alike.
+    fn new(row: RunRow) -> Self {
         Self {
-            id: row.run_id.clone(),
-            started_ms,
-            client: text("client"),
-            conversation_id: text("conversation_id"),
-            mode: text("mode"),
-            status: Status::of(started, row.finished.as_ref(), now_ms),
+            status: Status::parse(&row.status).unwrap_or(Status::Error),
+            duration_ms: row
+                .ended_ms
+                .zip(row.started_ms)
+                .map(|(end, start)| end.saturating_sub(start)),
+            id: row.run_id,
+            started_ms: row.started_ms,
+            client: row.client,
+            conversation_id: row.conversation_id,
+            mode: row.mode,
             calls: row.calls,
             denials: row.denials,
-            duration_ms: ended_ms
-                .zip(started_ms)
-                .map(|(end, start)| end.saturating_sub(start)),
         }
     }
 
@@ -226,7 +194,7 @@ pub struct Filter {
     /// Only runs with this status.
     pub status: Option<Status>,
     /// At most this many, the newest.
-    pub limit: usize,
+    pub limit: u32,
 }
 
 impl Default for Filter {
@@ -251,34 +219,31 @@ pub struct Listed {
 }
 
 /// The runs `filter` selects, newest first, with their status as of
-/// `now_ms`.
+/// `now_ms`: filtered, sorted and limited by the journal's query, which
+/// reads only the fields a listing shows (#131).
 pub async fn list(
     reader: &JournalReader,
     filter: &Filter,
     now_ms: u64,
 ) -> Result<Vec<Listed>, RunsError> {
-    let rows = reader.runs().await?;
-    let ids: Vec<&str> = rows.iter().map(|row| row.run_id.as_str()).collect();
-    let short = short_ids(&ids);
-    let mut runs: Vec<Summary> = rows
-        .iter()
-        .map(|row| Summary::new(row, now_ms))
-        .filter(|run| {
-            filter
-                .since_ms
-                .is_none_or(|since| run.started_ms.is_some_and(|at| at >= since))
-                && filter.status.is_none_or(|status| run.status == status)
-        })
+    let query = RunQuery {
+        now_ms,
+        since_ms: filter.since_ms,
+        status: filter.status.map(|status| status.as_str().to_owned()),
+        run_id: None,
+        limit: filter.limit,
+    };
+    let runs: Vec<Summary> = reader
+        .runs(&query)
+        .await?
+        .into_iter()
+        .map(Summary::new)
         .collect();
-    // Newest first; ids start with their time, so they break ties in order.
-    runs.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(b.id.cmp(&a.id)));
-    runs.truncate(filter.limit);
-    let chars = runs
-        .iter()
-        .filter_map(|run| short.get(run.id.as_str()))
-        .copied()
-        .max()
-        .unwrap_or(SHORT_ID_CHARS);
+    let mut chars = SHORT_ID_CHARS;
+    for run in &runs {
+        let (before, after) = reader.neighbours(&run.id).await?;
+        chars = chars.max(short_chars(&run.id, before.as_deref(), after.as_deref()));
+    }
     Ok(runs
         .into_iter()
         .map(|summary| Listed {
@@ -288,24 +253,18 @@ pub async fn list(
         .collect())
 }
 
-/// For each id, the length in characters of its shortest prefix of at
-/// least [`SHORT_ID_CHARS`] that no other id starts with (the whole id if
-/// none is).
-fn short_ids<'a>(ids: &[&'a str]) -> HashMap<&'a str, usize> {
-    let mut sorted: Vec<&str> = ids.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let common = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
-    let mut short = HashMap::with_capacity(sorted.len());
-    for (i, id) in sorted.iter().enumerate() {
-        let before = i.checked_sub(1).map_or(0, |j| common(sorted[j], id));
-        let after = sorted.get(i + 1).map_or(0, |next| common(next, id));
-        let chars = (before.max(after) + 1)
-            .max(SHORT_ID_CHARS)
-            .min(id.chars().count());
-        short.insert(*id, chars);
-    }
-    short
+/// The length in characters of `id`'s shortest prefix of at least
+/// [`SHORT_ID_CHARS`] that neither the id `before` it nor the one `after`
+/// it in sorted order starts with (the whole id if none is).
+fn short_chars(id: &str, before: Option<&str>, after: Option<&str>) -> usize {
+    let common = |other: &str| {
+        id.chars()
+            .zip(other.chars())
+            .take_while(|(x, y)| x == y)
+            .count()
+    };
+    let shared = before.map_or(0, common).max(after.map_or(0, common));
+    (shared + 1).max(SHORT_ID_CHARS).min(id.chars().count())
 }
 
 /// What a prefix names.
@@ -344,10 +303,16 @@ pub struct Detail {
     pub language: Option<String>,
     /// The isolation tier its script ran in.
     pub tier: Option<u64>,
-    /// The SHA-256 of its script as journaled.
+    /// The SHA-256 of its whole script, redacted.
     pub script_hash: Option<String>,
-    /// Its script, redacted.
+    /// Its script, redacted, at most 1 MiB of it.
     pub script: Option<String>,
+    /// The bytes of the whole script, when the journal keeps only its
+    /// first 1 MiB.
+    pub script_cut: Option<u64>,
+    /// Entries of kinds this build does not know (a later phase's), left
+    /// out.
+    pub unknown_entries: usize,
     /// Bytes of the answer the client got.
     pub output_size: Option<u64>,
     /// What its script printed, as the client was shown it, redacted.
@@ -420,18 +385,27 @@ impl Detail {
             fields.insert("language".into(), json!(self.language));
             fields.insert("tier".into(), json!(self.tier));
             fields.insert("script_hash".into(), json!(self.script_hash));
+            fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
                 fields.insert("code".into(), json!(code));
             }
+            if let Some(bytes) = self.script_cut {
+                fields.insert("script_truncated".into(), json!(true));
+                fields.insert("script_bytes".into(), json!(bytes));
+            }
         }
-        json!({
+        let mut document = json!({
             "run": run,
             "calls": self.calls.iter().map(CallView::json).collect::<Vec<_>>(),
             "output": self.output,
-        })
+        });
+        if self.unknown_entries > 0 {
+            document["skipped_entries"] = json!(self.unknown_entries);
+        }
+        document
     }
 }
 
@@ -479,11 +453,22 @@ pub async fn show(
     id: &str,
     now_ms: u64,
 ) -> Result<Option<Detail>, RunsError> {
-    let entries = reader.entries(id).await?;
-    if entries.is_empty() {
+    let query = RunQuery {
+        now_ms,
+        since_ms: None,
+        status: None,
+        run_id: Some(id.to_owned()),
+        limit: 1,
+    };
+    let Some(row) = reader.runs(&query).await?.into_iter().next() else {
         return Ok(None);
-    }
-    Ok(Some(detail(id, &entries, now_ms)))
+    };
+    let found = reader.entries(id).await?;
+    Ok(Some(detail(
+        Summary::new(row),
+        &found.entries,
+        found.unknown,
+    )))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -502,13 +487,13 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
 }
 
-/// Run `id` from its `entries`, in index order, as of `now_ms`.
-fn detail(id: &str, entries: &[Entry], now_ms: u64) -> Detail {
+/// The run `summary` lists, in full from its `entries` (in index order), of
+/// which `unknown` of other kinds were left out.
+fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let of = |kind: EntryKind| entries.iter().find(|e| e.kind == kind).map(|e| &e.data);
     let started = of(EntryKind::RunStarted);
     let finished = of(EntryKind::RunFinished);
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
-    let mut denials = 0;
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -526,9 +511,6 @@ fn detail(id: &str, entries: &[Entry], now_ms: u64) -> Detail {
                     labels: strings(&data["labels"]),
                     policy_hash: text(&data["policy_hash"]),
                 };
-                if decision.verdict != "allow" {
-                    denials += 1;
-                }
                 // By the call's sequence; an entry without one decides the
                 // earliest undecided call of its tool.
                 let seq = data["sequence"].as_u64().or_else(|| {
@@ -555,13 +537,6 @@ fn detail(id: &str, entries: &[Entry], now_ms: u64) -> Detail {
             EntryKind::RunStarted | EntryKind::RunFinished | EntryKind::ReadOutput => {}
         }
     }
-    let row = RunRow {
-        run_id: id.to_owned(),
-        started: started.cloned(),
-        finished: finished.cloned(),
-        calls: u64::try_from(calls.len()).unwrap_or(u64::MAX),
-        denials,
-    };
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
         calls
             .values()
@@ -571,12 +546,16 @@ fn detail(id: &str, entries: &[Entry], now_ms: u64) -> Detail {
             .unwrap_or_else(|| "rejected".to_owned())
     });
     Detail {
-        summary: Summary::new(&row, now_ms),
+        summary,
         rejected,
         language: started.and_then(|s| text(&s["language"])),
         tier: started.and_then(|s| s["tier"].as_u64()),
         script_hash: started.and_then(|s| text(&s["script_hash"])),
         script: started.and_then(|s| text(&s["script"])),
+        script_cut: started
+            .filter(|s| s["script_truncated"] == true)
+            .and_then(|s| s["script_bytes"].as_u64()),
+        unknown_entries: unknown,
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
@@ -635,16 +614,21 @@ mod tests {
 
     #[test]
     fn jrn_002_short_ids_tell_every_run_apart() {
-        let ids = [
-            "run_01AAAAAAAAAAAAAAAAAAAAAAAA",
-            "run_01AAAAAAAAAAAAAAAAAAAAAAAB",
-            "run_01ZZZZZZZZZZZZZZZZZZZZZZZZ",
-        ];
-        let short = short_ids(&ids);
-        assert_eq!(short[ids[0]], ids[0].len(), "differs only at the end");
-        assert_eq!(short[ids[1]], ids[1].len());
-        assert_eq!(short[ids[2]], SHORT_ID_CHARS, "at least 16 characters");
-        assert_eq!(short_ids(&["run_short"])["run_short"], "run_short".len());
+        let a = "run_01AAAAAAAAAAAAAAAAAAAAAAAA";
+        let b = "run_01AAAAAAAAAAAAAAAAAAAAAAAB";
+        let z = "run_01ZZZZZZZZZZZZZZZZZZZZZZZZ";
+        assert_eq!(
+            short_chars(a, None, Some(b)),
+            a.len(),
+            "differs only at the end"
+        );
+        assert_eq!(short_chars(b, Some(a), Some(z)), b.len());
+        assert_eq!(
+            short_chars(z, Some(b), None),
+            SHORT_ID_CHARS,
+            "at least 16 characters"
+        );
+        assert_eq!(short_chars("run_short", None, None), "run_short".len());
     }
 
     #[test]
@@ -674,33 +658,25 @@ mod tests {
     }
 
     #[test]
-    fn jrn_002_statuses_follow_how_a_run_ended() {
-        let started = json!({"at_ms": 1000});
-        let ended = |state: &str| json!({"state": state, "at_ms": 2000});
-        let of = |finished: &Value| Status::of(Some(&started), Some(finished), 2000);
-        assert_eq!(of(&ended("done")), Status::Ok);
-        assert_eq!(of(&ended("failed")), Status::Error);
-        assert_eq!(of(&ended("rejected")), Status::Error);
-        assert_eq!(of(&ended("denied")), Status::Denied);
-        // Not ended: running until its wall time and a minute have passed.
-        let limit = 1000 + DEFAULT_WALL_MS + GRACE_MS;
-        assert_eq!(Status::of(Some(&started), None, limit), Status::Running);
-        assert_eq!(
-            Status::of(Some(&started), None, limit + 1),
-            Status::Abandoned
-        );
-        // Its own wall time when it recorded one.
-        let long = json!({"at_ms": 1000, "wall_ms": 600_000});
-        assert_eq!(Status::of(Some(&long), None, limit + 1), Status::Running);
-        assert_eq!(
-            Status::of(Some(&long), None, 1000 + 600_000 + GRACE_MS + 1),
-            Status::Abandoned
-        );
-        assert_eq!(Status::of(None, None, u64::MAX), Status::Running);
+    fn jrn_002_every_status_the_journal_reports_parses() {
         for status in Status::ALL {
             assert_eq!(Status::parse(status.as_str()), Some(*status));
         }
         assert_eq!(Status::parse("done"), None);
+    }
+
+    fn summary(status: Status) -> Summary {
+        Summary {
+            id: "run_X".into(),
+            started_ms: Some(1000),
+            client: None,
+            conversation_id: None,
+            mode: Some("code".into()),
+            status,
+            calls: 3,
+            denials: 1,
+            duration_ms: Some(500),
+        }
     }
 
     fn entry(index: u64, kind: EntryKind, data: Value) -> Entry {
@@ -768,12 +744,12 @@ mod tests {
                 "output": "printed\n", "at_ms": 1500}),
             ),
         ];
-        let detail = detail("run_X", &entries, 2000);
-        assert_eq!(detail.summary.status, Status::Ok);
-        assert_eq!((detail.summary.calls, detail.summary.denials), (3, 1));
-        assert_eq!(detail.summary.duration_ms, Some(500));
+        let detail = detail(summary(Status::Ok), &entries, 0);
         assert_eq!(detail.tier, Some(0));
         let json = detail.json();
+        assert_eq!(json["run"]["script"], "s", "the script, redacted (#131)");
+        assert!(json.get("skipped_entries").is_none());
+        assert!(json["run"].get("script_truncated").is_none());
         let calls = json["calls"].as_array().expect("calls");
         assert_eq!(calls[0]["decision"]["rules"], json!(["r"]));
         assert_eq!(calls[0]["result"]["error_code"], "timeout");
@@ -810,9 +786,21 @@ mod tests {
                 json!({"state": "rejected", "at_ms": 1002}),
             ),
         ];
-        let json = super::detail("run_R", &rejected, 2000).json();
+        let json = super::detail(summary(Status::Error), &rejected, 0).json();
         assert_eq!(json["run"]["status"], "error");
         assert_eq!(json["run"]["reason"], "rejected");
         assert_eq!(json["run"]["code"], "unknown_tool");
+
+        // A script cut at 1 MiB, and entries of kinds this build lacks.
+        let cut = [entry(
+            0,
+            EntryKind::RunStarted,
+            json!({"mode": "code", "script": "x", "script_truncated": true,
+                   "script_bytes": 2_000_000, "at_ms": 1000}),
+        )];
+        let json = super::detail(summary(Status::Ok), &cut, 2).json();
+        assert_eq!(json["run"]["script_truncated"], true);
+        assert_eq!(json["run"]["script_bytes"], 2_000_000);
+        assert_eq!(json["skipped_entries"], 2);
     }
 }
