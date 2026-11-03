@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+tool_schema_invalid: `svc.bad_schema` cannot be called: its input schema does not compile. callgate checks every call against its tool's schema and never skips a broken one: "objekt" is not valid under any of the schemas listed in the 'anyOf' keyword. Use another tool, or tell the user that the server `svc` must fix the tool's schema.
+
+{
+  "code": "tool_schema_invalid",
+  "message": "`svc.bad_schema` cannot be called: its input schema does not compile.",
+  "next": "Use another tool, or tell the user that the server `svc` must fix the tool's schema.",
+  "reason": "callgate checks every call against its tool's schema and never skips a broken one: \"objekt\" is not valid under any of the schemas listed in the 'anyOf' keyword."
+}

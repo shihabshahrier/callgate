@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+invalid_arguments: `svc.echo` was not called: its arguments do not match its input schema at `/n`. The value is not of type "integer" (the value: "three"). Fix the arguments to match the tool's schema (`get_tool` shows it) and call it again.
+
+{
+  "code": "invalid_arguments",
+  "message": "`svc.echo` was not called: its arguments do not match its input schema at `/n`.",
+  "next": "Fix the arguments to match the tool's schema (`get_tool` shows it) and call it again.",
+  "reason": "The value is not of type \"integer\" (the value: \"three\")."
+}

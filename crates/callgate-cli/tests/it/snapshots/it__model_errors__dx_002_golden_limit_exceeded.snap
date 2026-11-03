@@ -1,0 +1,35 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+limit_exceeded: The script was stopped: it tried to make more than 2 tool calls (`calls_per_run`); the call past the limit was not made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+---
+It printed nothing before it failed.
+
+run [RUN]: 2 tool calls
+#1 svc.echo ok
+#2 svc.echo ok
+
+{
+  "code": "limit_exceeded",
+  "details": {
+    "calls": [
+      {
+        "seq": 1,
+        "status": "ok",
+        "tool": "svc.echo"
+      },
+      {
+        "seq": 2,
+        "status": "ok",
+        "tool": "svc.echo"
+      }
+    ],
+    "line": null,
+    "run_id": "[RUN]",
+    "truncated": false
+  },
+  "message": "The script was stopped: it tried to make more than 2 tool calls (`calls_per_run`); the call past the limit was not made.",
+  "next": "Do less in one script: fewer calls, smaller values, or print only what you need.",
+  "reason": "It hit one of its run's limits, so callgate stopped it; catching the error does not save a run."
+}

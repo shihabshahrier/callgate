@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+invalid_arguments: `search_tools` got arguments it cannot use. `detail` must be `name`, `signature` or `full`. Call it again with arguments that match its input schema.
+
+{
+  "code": "invalid_arguments",
+  "message": "`search_tools` got arguments it cannot use.",
+  "next": "Call it again with arguments that match its input schema.",
+  "reason": "`detail` must be `name`, `signature` or `full`."
+}
