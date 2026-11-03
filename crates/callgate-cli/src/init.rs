@@ -28,7 +28,7 @@ use callgate::secrets::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{Output, block_on};
+use crate::{Output, block_on, codes};
 
 /// The largest client config read (`~/.claude.json` keeps history too).
 const MAX_CLIENT_FILE: u64 = 64 * 1024 * 1024;
@@ -109,13 +109,52 @@ impl Store {
     }
 }
 
-/// Why `init` stopped; printed as `callgate init: error: …`, exit 1.
+/// Why `init` stopped: its code ([`codes`]) and message, printed as
+/// `callgate init: error: …`, exit 1, and with `--json` as the document's
+/// `error`.
 #[derive(Debug)]
-struct Failure(String);
+struct Failure {
+    code: &'static str,
+    message: String,
+}
 
-impl<T: Into<String>> From<T> for Failure {
-    fn from(message: T) -> Self {
-        Failure(message.into())
+impl Failure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// A file or directory cannot be read, or one of callgate's own files
+    /// written (`io_error`).
+    fn io(message: impl Into<String>) -> Self {
+        Self::new(codes::IO_ERROR, message)
+    }
+
+    /// A server entry cannot be imported as it is (`invalid_server`).
+    fn server(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_SERVER, message)
+    }
+
+    /// A client file, or its backup, is not JSON callgate can use
+    /// (`invalid_client_file`).
+    fn client_file(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_CLIENT_FILE, message)
+    }
+
+    /// A client file could not be backed up, changed or restored
+    /// (`file_changed`).
+    fn file(message: impl Into<String>) -> Self {
+        Self::new(codes::FILE_CHANGED, message)
+    }
+
+    /// The same failure, with `more` after its message.
+    fn and(self, more: &str) -> Self {
+        Self {
+            message: format!("{}{more}", self.message),
+            ..self
+        }
     }
 }
 
@@ -132,9 +171,13 @@ pub fn run(options: &Options, output: Output) -> ExitCode {
             report.finish(None);
             ExitCode::SUCCESS
         }
-        Err(Failure(message)) => {
-            eprintln!("callgate init: {}: {message}", output.label("error"));
-            report.finish(Some(&message));
+        Err(failure) => {
+            eprintln!(
+                "callgate init: {}: {}",
+                output.label("error"),
+                failure.message
+            );
+            report.finish(Some(&failure));
             ExitCode::FAILURE
         }
     }
@@ -183,12 +226,15 @@ impl Report {
         }
     }
 
-    fn finish(mut self, error: Option<&str>) {
+    fn finish(mut self, error: Option<&Failure>) {
         if !self.output.json {
             return;
         }
-        if let Some(message) = error {
-            self.set("error", json!({ "message": message }));
+        if let Some(failure) = error {
+            self.set(
+                "error",
+                json!({ "code": failure.code, "message": failure.message }),
+            );
         }
         println!("{}", Value::Object(self.document));
     }
@@ -303,20 +349,20 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {shown}: {error}").into()),
+        Err(error) => return Err(Failure::io(format!("cannot read {shown}: {error}"))),
     };
     let metadata = file
         .metadata()
-        .map_err(|error| format!("cannot read {shown}: {error}"))?;
+        .map_err(|error| Failure::io(format!("cannot read {shown}: {error}")))?;
     if !metadata.is_file() {
-        return Err(format!("{shown} is not a regular file").into());
+        return Err(Failure::io(format!("{shown} is not a regular file")));
     }
     let mut bytes = Vec::new();
     file.take(MAX_CLIENT_FILE + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {shown}: {error}"))?;
+        .map_err(|error| Failure::io(format!("cannot read {shown}: {error}")))?;
     if bytes.len() as u64 > MAX_CLIENT_FILE {
-        return Err(format!("{shown} is larger than 64 MiB").into());
+        return Err(Failure::io(format!("{shown} is larger than 64 MiB")));
     }
     Ok(Some(bytes))
 }
@@ -325,7 +371,7 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 /// and column, never a value.
 fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value, Failure> {
     serde_json::from_slice(bytes).map_err(|error| {
-        Failure(format!(
+        Failure::client_file(format!(
             "{} is not valid JSON (line {}, column {})",
             path.display(),
             error.line(),
@@ -373,8 +419,8 @@ pub(crate) fn wiring(home: &Path, project: &Path) -> Vec<Wiring> {
                 let json = match read_client_file(&path) {
                     Ok(Some((_, json))) => json,
                     Ok(None) => continue,
-                    Err(Failure(message)) => {
-                        found.unreadable.push((path, message));
+                    Err(failure) => {
+                        found.unreadable.push((path, failure.message));
                         continue;
                     }
                 };
@@ -451,11 +497,10 @@ fn expand_with(
                 None => match default {
                     Some(default) => out.push_str(default),
                     None => {
-                        return Err(format!(
+                        return Err(Failure::server(format!(
                             "server `{server}` refers to the variable `{variable}` in its {what}, \
                              which is not set; set it and run `callgate init` again"
-                        )
-                        .into());
+                        )));
                     }
                 },
             }
@@ -482,10 +527,12 @@ fn string<'a>(
     match entry.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if text.len() <= MAX_TEXT => Ok(Some(text)),
-        Some(Value::String(_)) => {
-            Err(format!("`{key}` of server `{server}` is longer than 64 KiB").into())
-        }
-        Some(_) => Err(format!("`{key}` of server `{server}` is not a string").into()),
+        Some(Value::String(_)) => Err(Failure::server(format!(
+            "`{key}` of server `{server}` is longer than 64 KiB"
+        ))),
+        Some(_) => Err(Failure::server(format!(
+            "`{key}` of server `{server}` is not a string"
+        ))),
     }
 }
 
@@ -501,16 +548,14 @@ fn string_map<'a>(
             .iter()
             .map(|(name, value)| match value {
                 Value::String(text) if text.len() <= MAX_TEXT => Ok((name.as_str(), text.as_str())),
-                _ => Err(format!(
+                _ => Err(Failure::server(format!(
                     "`{key}.{name}` of server `{server}` is not a string of at most 64 KiB"
-                )
-                .into()),
+                ))),
             })
             .collect(),
-        Some(_) => Err(format!(
+        Some(_) => Err(Failure::server(format!(
             "`{key}` of server `{server}` is not an object of at most 256 strings"
-        )
-        .into()),
+        ))),
     }
 }
 
@@ -546,9 +591,10 @@ fn read_clients(options: &Options, home: &Path, project: &Path) -> Result<Client
                     continue;
                 };
                 if map.len() > MAX_SERVERS {
-                    return Err(
-                        format!("{} has more than {MAX_SERVERS} servers", path.display()).into(),
-                    );
+                    return Err(Failure::client_file(format!(
+                        "{} has more than {MAX_SERVERS} servers",
+                        path.display()
+                    )));
                 }
                 let mut any = false;
                 for (original, entry) in map {
@@ -597,7 +643,9 @@ fn transport(
 ) -> Result<Transport, Failure> {
     let shown = original;
     let Some(entry) = entry.as_object() else {
-        return Err(format!("server `{shown}` is not an object").into());
+        return Err(Failure::server(format!(
+            "server `{shown}` is not an object"
+        )));
     };
     let kind = string(entry, "type", shown)?;
     let url = string(entry, "url", shown)?;
@@ -606,10 +654,9 @@ fn transport(
         Some("stdio") => false,
         Some("http" | "streamable-http" | "streamableHttp" | "sse") => true,
         Some(other) => {
-            return Err(format!(
+            return Err(Failure::server(format!(
                 "server `{shown}` has the type `{other}`, which callgate cannot import"
-            )
-            .into());
+            )));
         }
     };
     let secret = |key: &str, value: String, secrets: &mut Names| -> Result<Setting, Failure> {
@@ -617,8 +664,8 @@ fn transport(
             return Ok(Setting::Literal(value));
         }
         let text = secrets.claim(&secret_base(name, key));
-        let name =
-            SecretName::parse(&text).map_err(|error| format!("server `{shown}`: {error}"))?;
+        let name = SecretName::parse(&text)
+            .map_err(|error| Failure::server(format!("server `{shown}`: {error}")))?;
         Ok(Setting::Secret {
             name,
             value: SecretString::from(value),
@@ -626,14 +673,15 @@ fn transport(
     };
     if http {
         let Some(url) = url else {
-            return Err(format!("server `{shown}` is an HTTP server without a `url`").into());
+            return Err(Failure::server(format!(
+                "server `{shown}` is an HTTP server without a `url`"
+            )));
         };
         if url.contains("${") {
-            return Err(format!(
+            return Err(Failure::server(format!(
                 "the `url` of server `{shown}` refers to a variable; callgate.toml keeps no \
                  environment values outside secrets, so pass it in a header instead"
-            )
-            .into());
+            )));
         }
         let mut auth = None;
         let mut headers = Vec::new();
@@ -641,21 +689,23 @@ fn transport(
         for (header, value) in string_map(entry, "headers", shown)? {
             let lower = header.to_ascii_lowercase();
             if !is_http_token(header) || RESERVED_HEADERS.contains(&lower.as_str()) {
-                return Err(format!(
+                return Err(Failure::server(format!(
                     "server `{shown}` sends the header {header:?}, which callgate.toml cannot \
                      hold: it is not an HTTP header name, or callgate or the MCP transport \
                      sets it itself"
-                )
-                .into());
+                )));
             }
             if !seen.insert(lower) {
-                return Err(format!("server `{shown}` sends the header `{header}` twice").into());
+                return Err(Failure::server(format!(
+                    "server `{shown}` sends the header `{header}` twice"
+                )));
             }
             let value = expand(value, shown, &format!("header `{header}`"))?;
             // Every header value is a secret (#17); the store keeps none this short.
             let short = |what: &str| -> Failure {
-                format!("{what} of server `{shown}` is shorter than {MIN_SECRET_CHARS} characters")
-                    .into()
+                Failure::server(format!(
+                    "{what} of server `{shown}` is shorter than {MIN_SECRET_CHARS} characters"
+                ))
             };
             let bearer = header
                 .eq_ignore_ascii_case("authorization")
@@ -682,11 +732,15 @@ fn transport(
         });
     }
     let Some(command) = string(entry, "command", shown)? else {
-        return Err(format!("server `{shown}` has neither `command` nor `url`").into());
+        return Err(Failure::server(format!(
+            "server `{shown}` has neither `command` nor `url`"
+        )));
     };
     let command = expand(command, shown, "command")?;
     if command.is_empty() {
-        return Err(format!("server `{shown}` has an empty `command`").into());
+        return Err(Failure::server(format!(
+            "server `{shown}` has an empty `command`"
+        )));
     }
     let args = match entry.get("args") {
         None | Some(Value::Null) => Vec::new(),
@@ -694,25 +748,23 @@ fn transport(
             .iter()
             .map(|item| match item {
                 Value::String(text) if text.len() <= MAX_TEXT => expand(text, shown, "args"),
-                _ => Err(format!(
+                _ => Err(Failure::server(format!(
                     "an argument of server `{shown}` is not a string of at most 64 KiB"
-                )
-                .into()),
+                ))),
             })
             .collect::<Result<_, _>>()?,
         Some(_) => {
-            return Err(
-                format!("`args` of server `{shown}` is not a list of at most 256 strings").into(),
-            );
+            return Err(Failure::server(format!(
+                "`args` of server `{shown}` is not a list of at most 256 strings"
+            )));
         }
     };
     let mut env = Vec::new();
     for (key, value) in string_map(entry, "env", shown)? {
         if !is_env_name(key) {
-            return Err(format!(
+            return Err(Failure::server(format!(
                 "server `{shown}` sets the environment variable `{key}`, which is not a valid name"
-            )
-            .into());
+            )));
         }
         let value = expand(value, shown, &format!("environment variable `{key}`"))?;
         env.push((key.to_owned(), secret(key, value, secrets)?));
@@ -815,9 +867,10 @@ fn secret_base(server: &str, key: &str) -> String {
 
 fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     report.set("dry_run", json!(options.dry_run));
-    let home = home_dir().ok_or("the home directory is not known (HOME is not set)")?;
+    let home = home_dir()
+        .ok_or_else(|| Failure::io("the home directory is not known (HOME is not set)"))?;
     let project = std::env::current_dir()
-        .map_err(|error| format!("cannot read the current directory: {error}"))?;
+        .map_err(|error| Failure::io(format!("cannot read the current directory: {error}")))?;
     let Clients {
         files,
         servers,
@@ -833,7 +886,7 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 .collect::<Vec<_>>()
                 .join(", "),
         );
-        return Err(message.into());
+        return Err(Failure::new(codes::NOTHING_TO_IMPORT, message));
     }
     let config_path = options
         .config
@@ -895,17 +948,22 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     }
 
     if config_path.exists() {
-        return Err(format!(
-            "{} exists; callgate init writes a new config and never merges into one; move it \
-             away or pass --config <another file>",
-            config_path.display()
-        )
-        .into());
+        return Err(Failure::new(
+            codes::CONFIG_EXISTS,
+            format!(
+                "{} exists; callgate init writes a new config and never merges into one; move \
+                 it away or pass --config <another file>",
+                config_path.display()
+            ),
+        ));
     }
     let stored = store_secrets(options.store, &config_text, &secrets)?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
-        return Err(format!("cannot write {}: {error}", config_path.display()).into());
+        return Err(Failure::io(format!(
+            "cannot write {}: {error}",
+            config_path.display()
+        )));
     }
     report.line(format_args!("wrote: {}", config_path.display()));
     if !secrets.is_empty() {
@@ -1070,12 +1128,15 @@ fn store_secrets(
             for variable in missing {
                 let _ = write!(message, "\n  export {variable}=…");
             }
-            Err(message.into())
+            Err(Failure::new(codes::SECRET_MISSING, message))
         }
         Store::File => {
-            let path = settings
-                .file
-                .ok_or("the `file` store's default file is in the user config directory, and none was found")?;
+            let path = settings.file.ok_or_else(|| {
+                Failure::io(
+                    "the `file` store's default file is in the user config directory, and none \
+                     was found",
+                )
+            })?;
             let present: Vec<bool> = match FileStore::open(&path) {
                 Ok(file) => wanted
                     .iter()
@@ -1084,7 +1145,7 @@ fn store_secrets(
                 Err(error) if error.code() == "unreadable_file" && !path.exists() => {
                     vec![false; wanted.len()]
                 }
-                Err(error) => return Err(error.to_string().into()),
+                Err(error) => return Err(Failure::new(error.code(), error.to_string())),
             };
             let missing: Vec<&SecretName> = wanted
                 .iter()
@@ -1104,10 +1165,11 @@ fn store_secrets(
             for name in missing {
                 let _ = write!(message, "\n  {name} = \"…\"");
             }
-            Err(message.into())
+            Err(Failure::new(codes::SECRET_MISSING, message))
         }
         Store::Keychain => {
-            let backend = callgate::secrets::open(&settings).map_err(|error| error.to_string())?;
+            let backend = callgate::secrets::open(&settings)
+                .map_err(|error| Failure::new(error.code(), error.to_string()))?;
             let keychain = backend.store();
             let mut stored = Vec::new();
             for (name, value) in wanted {
@@ -1116,7 +1178,7 @@ fn store_secrets(
                     for name in &stored {
                         let _ = block_on(keychain.delete(name, None));
                     }
-                    return Err(error.to_string().into());
+                    return Err(Failure::new(error.code(), error.to_string()));
                 }
                 stored.push(name.clone());
             }
@@ -1261,7 +1323,7 @@ fn rewire_with(
     report: &mut Report,
 ) -> Result<(), Failure> {
     let exe = std::env::current_exe()
-        .map_err(|error| format!("cannot find this callgate binary: {error}"))?;
+        .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
     let entry = json!({
         "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
     });
@@ -1270,8 +1332,12 @@ fn rewire_with(
     let mut changed = Vec::new();
     for file in files {
         let backup = backup_path(&file.path, &stamp);
-        write_new(&backup, &file.bytes, Some(0o600))
-            .map_err(|error| format!("cannot write the backup {}: {error}", backup.display()))?;
+        write_new(&backup, &file.bytes, Some(0o600)).map_err(|error| {
+            Failure::file(format!(
+                "cannot write the backup {}: {error}",
+                backup.display()
+            ))
+        })?;
         changed.push(Changed {
             file: file.path.clone(),
             backup,
@@ -1295,10 +1361,7 @@ fn rewire_with(
             .filter_map(|(keys, _)| Some((keys.clone(), section_hash(value_at(&file.json, keys)?))))
             .collect();
         rewire_file(&file.path, &imported, &entry, between).map_err(|failure| {
-            Failure(format!(
-                "{}; `callgate init --undo` restores every file changed so far",
-                failure.0
-            ))
+            failure.and("; `callgate init --undo` restores every file changed so far")
         })?;
     }
     for change in &changed {
@@ -1339,10 +1402,13 @@ fn rewire_file(
                 Ok(render_section(text, span, entry))
             })
             .map_err(|error| match error {
-                Edit::Changed => Failure(format!(
-                    "the servers in {shown} changed while callgate init ran, so it was not \
-                     rewired; run `callgate init --undo`, then `callgate init` again"
-                )),
+                Edit::Changed => Failure::new(
+                    codes::SERVERS_CHANGED,
+                    format!(
+                        "the servers in {shown} changed while callgate init ran, so it was not \
+                         rewired; run `callgate init --undo`, then `callgate init` again"
+                    ),
+                ),
                 Edit::Failed(failure) => failure,
             })
         },
@@ -1362,21 +1428,21 @@ fn swap(
     let shown = path.display();
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     for _ in 0..ATTEMPTS {
-        let read = read_bytes(&target)?.ok_or_else(|| format!("{shown} no longer exists"))?;
+        let gone = || Failure::file(format!("{shown} no longer exists"));
+        let read = read_bytes(&target)?.ok_or_else(gone)?;
         let edited = edit(&read)?;
         between();
-        let now = read_bytes(&target)?.ok_or_else(|| format!("{shown} no longer exists"))?;
+        let now = read_bytes(&target)?.ok_or_else(gone)?;
         if now != read {
             continue;
         }
         return replace(&target, &edited, mode_of(&target))
-            .map_err(|error| format!("cannot rewrite {shown}: {error}").into());
+            .map_err(|error| Failure::file(format!("cannot rewrite {shown}: {error}")));
     }
-    Err(format!(
+    Err(Failure::file(format!(
         "{shown} kept changing while callgate wrote it ({ATTEMPTS} tries), so it was left as it \
          is; try again"
-    )
-    .into())
+    )))
 }
 
 /// Why [`edit_sections`] did not edit.
@@ -1403,14 +1469,15 @@ fn edit_sections(
 ) -> Result<Vec<u8>, Edit> {
     let shown = path.display();
     let json = parse_json(path, bytes)?;
-    let text = std::str::from_utf8(bytes).map_err(|_| Failure(format!("{shown} is not UTF-8")))?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Failure::client_file(format!("{shown} is not UTF-8")))?;
     let mut edits = Vec::new();
     for (index, (keys, hash)) in expected.iter().enumerate() {
         if value_at(&json, keys).map(section_hash).as_ref() != Some(hash) {
             return Err(Edit::Changed);
         }
         let span = value_span(text, keys)
-            .ok_or_else(|| Failure(format!("cannot find `{}` in {shown}", keys.join("."))))?;
+            .ok_or_else(|| Failure::file(format!("cannot find `{}` in {shown}", keys.join("."))))?;
         let new = with(index, text, &span)?;
         edits.push((span, new));
     }
@@ -1739,7 +1806,8 @@ fn undo_record() -> Option<PathBuf> {
 }
 
 fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
-    let record = undo_record().ok_or("no user data directory is known to record the backups in")?;
+    let record = undo_record()
+        .ok_or_else(|| Failure::io("no user data directory is known to record the backups in"))?;
     let files: Vec<Value> = changed
         .iter()
         .map(|change| {
@@ -1755,12 +1823,13 @@ fn save_undo(changed: &[Changed]) -> Result<(), Failure> {
         })
         .collect();
     let mut bytes = serde_json::to_vec_pretty(&json!({"version": 2, "files": files}))
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| Failure::io(error.to_string()))?;
     bytes.push(b'\n');
     let dir = record.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    fs::create_dir_all(dir)
+        .map_err(|error| Failure::io(format!("cannot create {}: {error}", dir.display())))?;
     replace(&record, &bytes, 0o600)
-        .map_err(|error| format!("cannot write {}: {error}", record.display()).into())
+        .map_err(|error| Failure::io(format!("cannot write {}: {error}", record.display())))
 }
 
 /// `callgate init --undo`: puts the original servers back into each file
@@ -1776,19 +1845,34 @@ fn undo(report: &mut Report) -> Result<(), Failure> {
 
 /// [`undo`], with [`swap`]'s test hook.
 fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failure> {
-    let record = undo_record().ok_or("no user data directory is known")?;
+    let record = undo_record().ok_or_else(|| Failure::io("no user data directory is known"))?;
     let text = match fs::read(&record) {
         Ok(bytes) if bytes.len() <= 1024 * 1024 => bytes,
-        Ok(_) => return Err(format!("{} is larger than 1 MiB", record.display()).into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(
-                "nothing to undo: no `callgate init` has changed a client config here".into(),
-            );
+        Ok(_) => {
+            return Err(Failure::io(format!(
+                "{} is larger than 1 MiB",
+                record.display()
+            )));
         }
-        Err(error) => return Err(format!("cannot read {}: {error}", record.display()).into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(Failure::new(
+                codes::NOTHING_TO_UNDO,
+                "nothing to undo: no `callgate init` has changed a client config here",
+            ));
+        }
+        Err(error) => {
+            return Err(Failure::io(format!(
+                "cannot read {}: {error}",
+                record.display()
+            )));
+        }
     };
-    let changed = parse_undo(&text)
-        .ok_or_else(|| format!("{} is not a record `callgate init` wrote", record.display()))?;
+    let changed = parse_undo(&text).ok_or_else(|| {
+        Failure::io(format!(
+            "{} is not a record `callgate init` wrote",
+            record.display()
+        ))
+    })?;
 
     // Check every file before changing any.
     let mut plans = Vec::new();
@@ -1804,12 +1888,14 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
         }
     }
     if !refused.is_empty() {
-        return Err(format!(
-            "the servers in {} changed since callgate init (by you or another tool), so \
-             nothing was restored; copy the servers you want from the backup by hand",
-            refused.join(", ")
-        )
-        .into());
+        return Err(Failure::new(
+            codes::SERVERS_CHANGED,
+            format!(
+                "the servers in {} changed since callgate init (by you or another tool), so \
+                 nothing was restored; copy the servers you want from the backup by hand",
+                refused.join(", ")
+            ),
+        ));
     }
 
     let mut failed = Vec::new();
@@ -1834,11 +1920,22 @@ fn undo_with(between: &mut dyn FnMut(), report: &mut Report) -> Result<(), Failu
                     }),
                 );
             }
-            Err(failure) => failed.push(failure.0),
+            Err(failure) => failed.push(failure),
         }
     }
-    if !failed.is_empty() {
-        return Err(format!("could not restore everything: {}", failed.join("; ")).into());
+    if let Some(first) = failed.first() {
+        // One code for them all when they share it; else the file was not
+        // restored.
+        let code = if failed.iter().all(|failure| failure.code == first.code) {
+            first.code
+        } else {
+            codes::FILE_CHANGED
+        };
+        let messages: Vec<&str> = failed.iter().map(|f| f.message.as_str()).collect();
+        return Err(Failure::new(
+            code,
+            format!("could not restore everything: {}", messages.join("; ")),
+        ));
     }
     let _ = fs::remove_file(&record);
     report.line("Everything else in those files is left as it is now, and so is callgate.toml.");
@@ -1864,12 +1961,15 @@ fn restore(
                 Ok(originals[index].clone())
             })
             .map_err(|error| match error {
-                Edit::Changed => Failure(format!(
-                    "the servers in {} changed while callgate init --undo ran, so it was not \
-                     restored; its original is in {}",
-                    change.file.display(),
-                    change.backup.display()
-                )),
+                Edit::Changed => Failure::new(
+                    codes::SERVERS_CHANGED,
+                    format!(
+                        "the servers in {} changed while callgate init --undo ran, so it was not \
+                         restored; its original is in {}",
+                        change.file.display(),
+                        change.backup.display()
+                    ),
+                ),
                 Edit::Failed(failure) => failure,
             })
         },
@@ -1890,11 +1990,12 @@ enum Undo {
 /// What `--undo` would do to `change`'s file, or `None` when its servers
 /// changed since `init` and it must not be touched.
 fn plan_undo(change: &Changed) -> Result<Option<Undo>, Failure> {
-    let backup = read_bytes(&change.backup)?
-        .ok_or_else(|| format!("the backup {} is missing", change.backup.display()))?;
+    let backup = read_bytes(&change.backup)?.ok_or_else(|| {
+        Failure::file(format!("the backup {} is missing", change.backup.display()))
+    })?;
     let backup_json = parse_json(&change.backup, &backup)?;
     let backup_text = std::str::from_utf8(&backup)
-        .map_err(|_| format!("{} is not UTF-8", change.backup.display()))?;
+        .map_err(|_| Failure::client_file(format!("{} is not UTF-8", change.backup.display())))?;
     let target = fs::canonicalize(&change.file).unwrap_or_else(|_| change.file.clone());
     let Some(current) = read_bytes(&target)? else {
         return Ok(None);
@@ -1908,11 +2009,11 @@ fn plan_undo(change: &Changed) -> Result<Option<Undo>, Failure> {
         written &= now.as_ref() == Some(&section.written);
         original &= now.is_some() && now == before;
         let span = value_span(backup_text, &section.keys).ok_or_else(|| {
-            format!(
+            Failure::file(format!(
                 "cannot find `{}` in the backup {}",
                 section.keys.join("."),
                 change.backup.display()
-            )
+            ))
         })?;
         originals.push(backup_text[span].to_owned());
     }
@@ -1998,13 +2099,14 @@ mod tests {
             expanded("$HOME ${not-a-name} ${open").as_deref(),
             Some("$HOME ${not-a-name} ${open")
         );
-        let Err(Failure(message)) = expand_with("${UNSET}", "shop", "env", &lookup) else {
+        let Err(Failure { code, message }) = expand_with("${UNSET}", "shop", "env", &lookup) else {
             panic!("an unset variable expanded");
         };
         assert!(
             message.contains("UNSET") && message.contains("shop"),
             "{message}"
         );
+        assert_eq!(code, codes::INVALID_SERVER);
     }
 
     #[test]
@@ -2058,7 +2160,10 @@ mod tests {
         let refused = |entry: Value| {
             let mut secrets = Names::default();
             match transport("s", "s", &entry, &mut secrets) {
-                Err(Failure(message)) => message,
+                Err(Failure { code, message }) => {
+                    assert_eq!(code, codes::INVALID_SERVER, "{message}");
+                    message
+                }
                 Ok(_) => panic!("accepted {entry}"),
             }
         };
@@ -2230,10 +2335,11 @@ mod tests {
             .expect_err("the servers changed");
 
         assert!(
-            failure.0.contains("changed while callgate init ran"),
+            failure.message.contains("changed while callgate init ran"),
             "{}",
-            failure.0
+            failure.message
         );
+        assert_eq!(failure.code, codes::SERVERS_CHANGED);
         assert_eq!(fs::read_to_string(&path).expect("read"), changed);
     }
 
@@ -2252,7 +2358,12 @@ mod tests {
             rewire_file(&path, &imported, &entry(), &mut client_writes).expect_err("never settles");
 
         assert_eq!(n, ATTEMPTS);
-        assert!(failure.0.contains("kept changing"), "{}", failure.0);
+        assert!(
+            failure.message.contains("kept changing"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.code, codes::FILE_CHANGED);
         let json: Value = serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
         assert_ne!(json["mcpServers"], entry(), "it was rewired anyway");
     }

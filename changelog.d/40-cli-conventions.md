@@ -5,6 +5,14 @@
   DX-001 sets out. `callgate check --json` reports every problem with its file, line,
   column, message and hint. `docs/reference/cli.md` documents the commands, their exit
   codes and their JSON.
+- With `--json`, every command fails with one error document, `{"error": {"code", "message"}}`,
+  next to its own fields. The codes are the CLI's own, apart from the model-facing catalog,
+  and `docs/reference/cli.md` lists them per command (#108).
+
+### Changed
+
+- `callgate secrets --json` reports an invalid config as `config_invalid`, the code every
+  command shares, instead of `invalid_config` (#108).
 
 ### Fixed
 
