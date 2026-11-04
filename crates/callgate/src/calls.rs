@@ -649,22 +649,68 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// server's protocol error, which the server wrote for its client, is passed
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
+    if error.code() == "listing_too_large" {
+        return listing_too_large(
+            name,
+            error.server().unwrap_or("?"),
+            error.limit().unwrap_or("message"),
+        );
+    }
     shown_error(name, error.code(), error.server(), error.message())
 }
 
-/// [`dispatch_error`], from the error's code, server and message.
-fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> ModelError {
-    let server = server.unwrap_or("?");
-    // The model's name, quoted whole or not at all: the answer is redacted
-    // only after, and `ModelError::new` cuts each sentence (#147 review).
-    let call = if quotable(name) {
+/// The call `name`, as an error's first sentence starts: the model's name,
+/// quoted whole or not at all, since the answer is redacted only after and
+/// `ModelError::new` cuts each sentence (#147 review).
+fn the_call(name: &str) -> String {
+    if quotable(name) {
         format!("The call to `{name}`")
     } else {
         format!(
             "The call to the tool named in {} characters",
             name.chars().count()
         )
+    }
+}
+
+/// A call to a tool of `server`, whose tool listing went over `limit`
+/// (#162): to the model, the server is unavailable, with no code of its own
+/// (the architect's ruling on #168). The call was never sent, so it cannot
+/// have taken effect.
+fn listing_too_large(name: &str, server: &str, limit: &str) -> ModelError {
+    let call = the_call(name);
+    let (reason, next) = if limit == "message" {
+        (
+            format!(
+                "A message of its tool listing is over the MCP transport's {} MiB bound on one \
+                 message (listing_too_large), so callgate does not offer its tools.",
+                callgate_mcp::MAX_MESSAGE_BYTES / 1_048_576
+            ),
+            "The call was not sent. Ask the user to check the server.",
+        )
+    } else {
+        (
+            format!(
+                "Its tool listing is over callgate's `{limit}` limit (listing_too_large), so \
+                 callgate does not offer its tools."
+            ),
+            "The call was not sent. Ask the user to raise the limit under [limits] or to check \
+             the server.",
+        )
     };
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!("{call} failed: server `{server}` is unavailable."),
+        reason,
+        next,
+    )
+    .details(json!({"server": server, "cause": "listing_too_large", "limit": limit}))
+}
+
+/// [`dispatch_error`], from the error's code, server and message.
+fn shown_error(name: &str, code: &str, server: Option<&str>, message: &str) -> ModelError {
+    let server = server.unwrap_or("?");
+    let call = the_call(name);
     let may_have_run = "The call may or may not have taken effect; check before you repeat it.";
     match code {
         "server_unavailable" => ModelError::new(

@@ -43,6 +43,9 @@ pub(crate) const AMBIGUOUS_RUN: &str = "ambiguous_run";
 
 /// `tools list`, `tools show`: a server could not list its tools.
 pub(crate) const LISTING_FAILED: &str = "listing_failed";
+/// `tools list`, `tools search`, `tools show`: a server's tool listing went
+/// over a limit in `[limits]` or the bound on one message (#162).
+pub(crate) const LISTING_TOO_LARGE: &str = "listing_too_large";
 /// `tools show`: no server the config names lists the tool.
 pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
 
@@ -86,6 +89,7 @@ pub(crate) const ALL: &[&str] = &[
     AMBIGUOUS_RUN,
     INTERRUPTED,
     LISTING_FAILED,
+    LISTING_TOO_LARGE,
     NO_SUCH_TOOL,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,

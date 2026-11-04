@@ -176,7 +176,7 @@ pub(crate) async fn open(
         .iter()
         .map(|server| server.name().to_owned())
         .collect();
-    let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded)?;
+    let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
     let gate = Gate::new(loaded.policy, journal.clone());
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
@@ -238,17 +238,23 @@ pub(crate) fn secrets_store(
 }
 
 /// The dispatcher for `servers`, resolving their `secret:` references in
-/// `secrets`. A stdio server's stderr is logged, redacted with `seen` (#103).
+/// `secrets`, with each tool listing held to `listing` (#162). A stdio
+/// server's stderr is logged, redacted with `seen` (#103).
 pub(crate) fn dispatcher(
     servers: Vec<callgate_mcp::ServerConfig>,
     secrets: Option<Arc<dyn SecretStore>>,
     seen: &Arc<LoadedSecrets>,
+    listing: callgate_mcp::ListingLimits,
 ) -> Result<Arc<Dispatcher>, ServeError> {
     let mut dispatcher = Dispatcher::new(servers).map_err(|error| ServeError(error.to_string()))?;
     if let Some(store) = secrets {
         dispatcher = dispatcher.with_secrets(store);
     }
-    Ok(Arc::new(dispatcher.with_stderr_redactor(seen.clone())))
+    Ok(Arc::new(
+        dispatcher
+            .with_stderr_redactor(seen.clone())
+            .with_listing_limits(listing),
+    ))
 }
 
 /// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it

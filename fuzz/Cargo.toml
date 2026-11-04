@@ -11,8 +11,11 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+# The stdio line scan (#162).
+callgate-mcp = { path = "../crates/callgate-mcp" }
 callgate-proto = { path = "../crates/callgate-proto" }
 libfuzzer-sys = "0.4.13"
+serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
 [workspace]
@@ -28,6 +31,13 @@ bench = false
 [[bin]]
 name = "sandbox_round_trip"
 path = "fuzz_targets/sandbox_round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stdio_line_scan"
+path = "fuzz_targets/stdio_line_scan.rs"
 test = false
 doc = false
 bench = false

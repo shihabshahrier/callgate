@@ -353,15 +353,16 @@ fn servers_json(servers: &[ServerListing]) -> Vec<Value> {
         .iter()
         .map(|server| match &server.tools {
             Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
-            Err(error) => json!({"name": server.name, "status": "fail", "error": error}),
+            Err(error) => json!({"name": server.name, "status": "fail", "error": error.message}),
         })
         .collect()
 }
 
 /// Prints `document`, when there is one, if every server listed its
 /// tools. Otherwise each failing server is named on stderr, and the command
-/// fails with `listing_failed`, `document` carrying the error: the other
-/// servers' tools were shown all the same.
+/// fails with `listing_failed` (`listing_too_large` when every failing
+/// server went over a listing limit, #162), `document` carrying the error:
+/// the other servers' tools were shown all the same.
 fn finish(
     document: Option<Value>,
     servers: &[ServerListing],
@@ -373,9 +374,13 @@ fn finish(
         .iter()
         .filter_map(|server| match &server.tools {
             Ok(_) => None,
-            Err(error) => Some((server.name.as_str(), error.as_str())),
+            Err(error) => Some((server.name.as_str(), error.message.as_str())),
         })
         .collect();
+    let too_large = servers.iter().all(|server| match &server.tools {
+        Ok(_) => true,
+        Err(error) => error.code == code::LISTING_TOO_LARGE,
+    });
     if failed.is_empty() {
         if let Some(document) = document {
             let _ = writeln!(printed.stdout, "{}", escape::json(&document.to_string()));
@@ -398,9 +403,14 @@ fn finish(
             names.join(", ")
         ),
     };
+    let failure = if too_large {
+        code::LISTING_TOO_LARGE
+    } else {
+        code::LISTING_FAILED
+    };
     Err(Failure {
         document,
-        ..Failure::new(code::LISTING_FAILED, message)
+        ..Failure::new(failure, message)
     })
 }
 
@@ -528,6 +538,7 @@ async fn show(
     let shown = tools.show(name).await.map_err(|error| match error {
         ShowError::NoSuchTool(message) => Failure::new(code::NO_SUCH_TOOL, message),
         ShowError::Unavailable(message) => Failure::new(code::LISTING_FAILED, message),
+        ShowError::TooLarge(message) => Failure::new(code::LISTING_TOO_LARGE, message),
     })?;
     if output.json {
         let mut document = tool_json(&shown.listed);

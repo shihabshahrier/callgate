@@ -9,11 +9,14 @@
 //! Streamable HTTP on a loopback address, for 2026-07-28 and 2025-11-25
 //! clients.
 
+mod child;
 mod connection;
 mod dispatcher;
 mod error;
 mod front;
 mod group;
+mod line;
+mod listing;
 mod progress;
 mod server;
 mod stderr;
@@ -26,6 +29,9 @@ pub use front::{
     Surface, error_result,
 };
 pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
+pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
+#[doc(hidden)]
+pub use line::scan_lines as scan_stdio_lines;
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

@@ -11,8 +11,8 @@ use callgate_gate::{Call, Permit, args_hash};
 use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
-    CancelledNotificationParam, ClientRequest, PaginatedRequestParams, RequestId, ServerResult,
-    Tool,
+    CancelledNotificationParam, ClientRequest, ListToolsRequest, ListToolsResult,
+    PaginatedRequestParams, RequestId, ServerResult, Tool,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -24,6 +24,8 @@ use tokio_util::task::TaskTracker;
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Revision, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
+use crate::line::Oversized;
+use crate::listing::{ListingLimits, Over, Tally};
 use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
 use crate::stderr::LineRedactor;
@@ -67,6 +69,8 @@ struct Inner {
     secrets: std::sync::RwLock<Option<Arc<dyn SecretStore>>>,
     /// What redacts a stdio server's stderr before it is logged.
     stderr: std::sync::RwLock<Option<Arc<dyn LineRedactor>>>,
+    /// What one server's tool listing may hold (#162).
+    listing: std::sync::RwLock<ListingLimits>,
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
@@ -126,6 +130,7 @@ impl Dispatcher {
                 drains: TaskTracker::new(),
                 secrets: std::sync::RwLock::new(None),
                 stderr: std::sync::RwLock::new(None),
+                listing: std::sync::RwLock::new(ListingLimits::DEFAULT),
             }),
         })
     }
@@ -156,6 +161,17 @@ impl Dispatcher {
         self
     }
 
+    /// What one server's tool listing may hold (#162); without this, each
+    /// limit's default ([`ListingLimits::DEFAULT`]).
+    pub fn with_listing_limits(self, limits: ListingLimits) -> Self {
+        *self
+            .inner
+            .listing
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = limits;
+        self
+    }
+
     /// How often started stdio servers are health-checked (default 30 s, at
     /// least 10 ms). A server that does not answer is stopped, and the next
     /// request starts it again.
@@ -169,18 +185,37 @@ impl Dispatcher {
 
     /// Every tool `server` offers, following pagination. Listing is not a
     /// tool call, so it needs no permit. Each page is one request, bounded by
-    /// the server's timeout.
+    /// the server's timeout. Each page is checked against the listing limits
+    /// as it arrives (#162): one that passes a limit, or an answer over the
+    /// bound on one message, fails the listing (`listing_too_large`) and no
+    /// further page is requested.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
         let server = self.server(server)?;
         let lease = self.lease(server).await?;
         let redactor = self.inner.redactor();
+        let limits = *self
+            .inner
+            .listing
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let too_large = |over: Over| {
+            DispatchError::too_large(server.name(), &over, &limits, redactor.as_deref())
+        };
+        let mut tally = Tally::new(limits);
         let mut tools = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor
                 .take()
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
-            let page = request(server, redactor.as_deref(), lease.peer.list_tools(params)).await?;
+            let page = request(
+                server,
+                redactor.as_deref(),
+                list_page(&lease.peer, &lease.oversized, params),
+            )
+            .await?
+            .map_err(too_large)?;
+            tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -512,6 +547,44 @@ async fn call_followed(
         _ => return Err(ServiceError::UnexpectedResponse),
     };
     Ok((response, dropped))
+}
+
+/// One `tools/list` page, or [`Over::Message`] when its answer was over the
+/// bound on one message, which rmcp drops (#162).
+async fn list_page(
+    peer: &Peer<RoleClient>,
+    oversized: &Oversized,
+    params: Option<PaginatedRequestParams>,
+) -> Result<Result<ListToolsResult, Over>, ServiceError> {
+    let request = ListToolsRequest {
+        method: Default::default(),
+        params,
+        extensions: Default::default(),
+    };
+    let handle = peer
+        .send_request_with_option(
+            ClientRequest::ListToolsRequest(request),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let mut abandoned = Abandoned {
+        peer: peer.clone(),
+        id: Some(handle.id.clone()),
+    };
+    let id = handle.id.clone();
+    let answer = tokio::select! {
+        biased;
+        answer = handle.await_response() => answer,
+        // The server answered, and rmcp dropped the answer. rmcp still
+        // holds the request: `abandoned`'s cancellation lets it go (the
+        // server, which answered, ignores it).
+        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+    };
+    abandoned.id = None;
+    match answer? {
+        ServerResult::ListToolsResult(page) => Ok(Ok(page)),
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
 }
 
 /// A request given up before its answer: dropped with its `id` still set,
