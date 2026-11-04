@@ -888,6 +888,11 @@ fn con_002_with_the_env_store_init_succeeds_once_the_variables_exist() {
             "ghp_CANARYset0123456789",
         ),
         ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+        // The config refers to secrets, so `serve` needs the journal MAC key.
+        (
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=",
+        ),
     ];
 
     let result = machine.init_with_env(&env, &["--secrets", "env"]);

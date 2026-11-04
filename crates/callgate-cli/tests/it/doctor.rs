@@ -28,6 +28,9 @@ use serde_json::{Value, json};
 use crate::support::{Run, callgate_with_env};
 
 const TOKEN: &str = "tok-CANARY-doctor-58a2";
+/// The journal MAC key, 32 bytes as base64, which `serve` needs with the
+/// `env` backend once a server refers to a secret (data.md, "Journal").
+const MAC_KEY: &str = "ZG9jdG9yLWpvdXJuYWwtbWFjLWtleS1keDAwNS0xNzk=";
 const CHECKS: [&str; 6] = [
     "config",
     "sandbox",
@@ -115,11 +118,15 @@ impl Setup {
         write_json(&self.home.path().join(".cursor/mcp.json"), &entry);
     }
 
-    /// `callgate doctor <args>` with the credential set, plus `env`.
+    /// `callgate doctor <args>` with the credential and the journal MAC key
+    /// set, plus `env`.
     fn doctor(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut all = vec!["doctor"];
         all.extend_from_slice(args);
-        let mut vars = vec![("CALLGATE_SECRET_SVC_TOKEN", TOKEN)];
+        let mut vars = vec![
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ];
         vars.extend_from_slice(env);
         callgate_with_env(self.project.path(), self.home.path(), &vars, &all)
     }
