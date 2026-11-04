@@ -288,3 +288,71 @@ fn tool_changes_must_name_a_known_tool() {
     assert!(error.contains("get_forecast"), "{error}");
     let _ = Map::<String, Value>::new();
 }
+
+/// #162: a scenario can page `tools/list` and add made-up tools of a given
+/// size, so a test can serve a large listing without writing it out.
+#[tokio::test]
+async fn a_scenario_pages_its_listing_and_generates_tools() {
+    let scenario = Scenario::from_json(
+        &json!({"name": "big", "tools": [
+            {"name": "own", "description": "Mine.", "inputSchema": {"type": "object"}}
+        ], "tools_page_size": 2,
+           "generated_tools": {"count": 4, "description_bytes": 1000}})
+        .to_string(),
+    )
+    .expect("scenario");
+    let server = scenario.server().expect("server");
+    let client = server
+        .connect(Revision::V2026_07_28)
+        .await
+        .expect("connect");
+    let mut names = Vec::new();
+    let mut pages = 0;
+    let mut cursor = None;
+    loop {
+        let params = cursor
+            .take()
+            .map(|c| rmcp::model::PaginatedRequestParams::default().with_cursor(Some(c)));
+        let page = client.list_tools(params).await.expect("a page");
+        pages += 1;
+        assert!(
+            page.tools.len() <= 2,
+            "{} tools on a page",
+            page.tools.len()
+        );
+        for tool in &page.tools {
+            if tool.name.starts_with("gen_") {
+                assert_eq!(
+                    tool.description.as_deref().map(str::len),
+                    Some(1000),
+                    "{}",
+                    tool.name
+                );
+            }
+            names.push(tool.name.to_string());
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        names,
+        ["own", "gen_00001", "gen_00002", "gen_00003", "gen_00004"]
+    );
+    // Without `tools_page_size`, the generated tools come in one page.
+    let one = Scenario::from_json(
+        &json!({"name": "big", "generated_tools": {"count": 3, "description_bytes": 10}})
+            .to_string(),
+    )
+    .expect("scenario")
+    .server()
+    .expect("server");
+    let client = one.connect(Revision::V2026_07_28).await.expect("connect");
+    let page = client.list_tools(None).await.expect("the page");
+    assert_eq!(page.tools.len(), 3);
+    assert!(page.next_cursor.is_none());
+    // A page size of 0 is refused.
+    assert!(Scenario::from_json(&json!({"name": "z", "tools_page_size": 0}).to_string()).is_err());
+}
