@@ -143,6 +143,7 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
 - **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
   - Taint is `run.seen()` and `conv.seen()`, and any other read of `conv`, or of `run` other than `run.calls` (`"pii" in run.seen`, `has(run.seen)`).
   - Labels are `tool.sources` and `tool.sinks`, or `tool` used other than as `tool.name` or `tool.server`.
+  - An index by a string literal reads as its field: `run["calls"]` is `run.calls`, and `tool["name"]` is `tool.name`. An index by anything else (`run[key]`) counts as another read.
   - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each such rule.
   - A label condition evaluates normally once the call gives its labels.
 

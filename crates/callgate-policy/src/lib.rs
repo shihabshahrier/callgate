@@ -604,31 +604,55 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
 /// What the condition reads that may not be known yet: taint (any `seen()`
 /// call, `conv`, or `run` used other than as `run.calls`) and labels
 /// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
-/// and `tool.server`). `callgate check` warns from this same analysis, so
-/// it warns for exactly the conditions the gate evaluates fail-closed.
+/// and `tool.server`). An index by a string literal is its field
+/// (`run["calls"]` is `run.calls`); an index by anything else counts as
+/// another use. `callgate check` warns from this same analysis, so it warns
+/// for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
-    use cel::common::ast::Expr;
+    use cel::common::ast::{Expr, LiteralValue, operators};
     let mut needs = Needs::default();
     let (mut tool_uses, mut name_uses) = (0, 0);
     let (mut run_uses, mut calls_uses) = (0, 0);
     for node in nodes(root) {
-        match &node.expr {
-            Expr::Call(call) if call.func_name == "seen" => needs.taint = true,
-            Expr::Ident(name) if name == "conv" => needs.taint = true,
-            Expr::Ident(name) if name == "tool" => tool_uses += 1,
-            Expr::Ident(name) if name == "run" => run_uses += 1,
-            Expr::Select(select) => {
-                let Expr::Ident(operand) = &select.operand.expr else {
+        // The variable and the field a select, or an index by a string
+        // literal, reads.
+        let (operand, field) = match &node.expr {
+            Expr::Call(call) if call.func_name == "seen" => {
+                needs.taint = true;
+                continue;
+            }
+            Expr::Ident(name) if name == "conv" => {
+                needs.taint = true;
+                continue;
+            }
+            Expr::Ident(name) if name == "tool" => {
+                tool_uses += 1;
+                continue;
+            }
+            Expr::Ident(name) if name == "run" => {
+                run_uses += 1;
+                continue;
+            }
+            Expr::Select(select) => (&select.operand.expr, select.field.as_str()),
+            Expr::Call(call) if call.func_name == operators::INDEX && call.target.is_none() => {
+                let [operand, key] = call.args.as_slice() else {
                     continue;
                 };
-                if operand == "tool" && matches!(select.field.as_str(), "name" | "server") {
-                    name_uses += 1;
-                }
-                if operand == "run" && select.field == "calls" {
-                    calls_uses += 1;
-                }
+                let Expr::Literal(LiteralValue::String(key)) = &key.expr else {
+                    continue;
+                };
+                (&operand.expr, key.inner())
             }
-            _ => {}
+            _ => continue,
+        };
+        let Expr::Ident(operand) = operand else {
+            continue;
+        };
+        if operand == "tool" && matches!(field, "name" | "server") {
+            name_uses += 1;
+        }
+        if operand == "run" && field == "calls" {
+            calls_uses += 1;
         }
     }
     needs.labels = tool_uses > name_uses;
@@ -1376,6 +1400,48 @@ mod tests {
         ])
         .expect("valid");
         assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
+    }
+
+    /// #165 review: an index by a string literal reads what the field form
+    /// reads. `run["calls"]` is `run.calls`, so it needs nothing and an allow
+    /// rule on it matches, as on main; `tool["name"]` and `tool["server"]`
+    /// are `tool.name` and `tool.server`, so they need no labels. An index by
+    /// anything else (`run[key]`, `run["cal" + "ls"]`) still needs taint.
+    #[test]
+    fn gat_002_an_index_by_a_literal_reads_as_its_field() {
+        let needs = |condition: &str| {
+            Policy::new(vec![Rule::new("r", Verdict::Deny).when(condition)])
+                .unwrap_or_else(|error| panic!("{condition}: {error}"))
+                .needs("r")
+                .expect("the rule")
+        };
+        for condition in [
+            r#"run["calls"] < 5"#,
+            r#"run["calls"] < 5 && run.calls >= 0"#,
+            r#"tool["name"] == "b""#,
+            r#"tool["server"] == "a""#,
+            r#"tool["name"] == "b" && run["calls"] == 0"#,
+        ] {
+            let needs = needs(condition);
+            assert!(!needs.taint && !needs.labels, "{condition}: {needs:?}");
+        }
+        for condition in [r#"run["cal" + "ls"] < 5"#, r#"run[["calls"][0]] < 5"#] {
+            let needs = needs(condition);
+            assert!(needs.taint, "{condition}: {needs:?}");
+        }
+        for condition in [r#"tool["sinks"] == []"#, r#"tool["na" + "me"] == "b""#] {
+            let needs = needs(condition);
+            assert!(needs.labels, "{condition}: {needs:?}");
+        }
+        let call = CallFacts::new("a.b", serde_json::json!({}));
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"run["calls"] < 5"#, &call),
+            Verdict::Allow
+        );
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"tool["name"] == "b""#, &call),
+            Verdict::Allow
+        );
     }
 
     /// #149: of two bad patterns, the error is about the one written first.
