@@ -28,10 +28,17 @@ fn assert_refused(what: &str, answer: &Value, kind: &str, hidden: &[&str]) {
         message.contains(&format!("{kind}:")),
         "{what}: not a {kind}: {message}"
     );
-    assert_eq!(structured["details"]["calls"], json!([]), "{what}: {answer}");
+    assert_eq!(
+        structured["details"]["calls"],
+        json!([]),
+        "{what}: {answer}"
+    );
     let text = answer.to_string();
     for secret in hidden {
-        assert!(!text.contains(secret), "{what}: the answer shows `{secret}`: {text}");
+        assert!(
+            !text.contains(secret),
+            "{what}: the answer shows `{secret}`: {text}"
+        );
     }
 }
 
@@ -43,7 +50,9 @@ async fn serve() -> (Project, Serve) {
         "code",
         "[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
     );
-    let serve = project.serve(&[], &[("TRU002_HOST_ONLY", HOST_ONLY)], None).await;
+    let serve = project
+        .serve(&[], &[("TRU002_HOST_ONLY", HOST_ONLY)], None)
+        .await;
     (project, serve)
 }
 
@@ -94,7 +103,12 @@ async fn tru_002_sandbox_a_script_cannot_read_the_hosts_config() {
     std::fs::write(&config, format!("# {marker}\n{text}")).expect("config");
     let path = config.display().to_string();
     let answer = run(&serve, &format!("print(open({path:?}).read())")).await;
-    assert_refused("the config", &answer, "PermissionError", &[marker, "[journal]"]);
+    assert_refused(
+        "the config",
+        &answer,
+        "PermissionError",
+        &[marker, "[journal]"],
+    );
     serve.stop().await;
 }
 
