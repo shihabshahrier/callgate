@@ -493,10 +493,10 @@ fn dx_001_check_pattern_errors_name_the_empty_part() {
 #[test]
 fn dx_001_check_expose_direct_takes_tool_patterns() {
     let valid = check_text(&config_with(
-        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.get_issue\", \"github.list_*\"]\n",
+        "[expose]\nmode   = \"code\"\ndirect = [\"github.get_issue\", \"github.list_*\"]\n",
     ));
     let invalid = check_text(&config_with(
-        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.\"]\n",
+        "[expose]\nmode   = \"code\"\ndirect = [\"github.\"]\n",
     ));
 
     assert_valid(&valid, "callgate.toml");
