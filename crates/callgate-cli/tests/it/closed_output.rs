@@ -433,16 +433,14 @@ async fn dx_001_serve_stdio_with_a_closed_stdout_ends_as_the_client_left() {
     );
 }
 
-/// The same later in the session (the tester's re-review of #161): after
-/// the handshake, the client closes its end of serve's stdout and sends a
-/// request. The answer cannot be written, so the session ends: exit 0,
-/// promptly, with no error.
-#[tokio::test]
-async fn dx_001_serve_stdio_ends_when_stdout_closes_mid_session() {
+/// Runs `serve --stdio` (logging at `log`, or its default), finishes the
+/// handshake, then closes the client's end of serve's stdout and sends
+/// `tools/list` with serve's input still open. Returns how serve ended.
+fn serve_until_stdout_closes(project: &Project, log: Option<&str>) -> std::process::Output {
     use std::io::{BufRead as _, Write as _};
 
-    let project = Project::new().await;
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command
         .args(["serve", "--stdio"])
         .current_dir(project.dir.path())
         .env_clear()
@@ -451,9 +449,11 @@ async fn dx_001_serve_stdio_ends_when_stdout_closes_mid_session() {
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("serve");
+        .stderr(Stdio::piped());
+    if let Some(log) = log {
+        command.env("CALLGATE_LOG", log);
+    }
+    let mut serve = command.spawn().expect("serve");
     let mut stdin = serve.stdin.take().expect("stdin");
     let mut stdout = std::io::BufReader::new(serve.stdout.take().expect("stdout"));
     let initialize = serde_json::json!({
@@ -486,13 +486,46 @@ async fn dx_001_serve_stdio_ends_when_stdout_closes_mid_session() {
         let _ = send.send(serve.wait_with_output());
         drop(stdin);
     });
-    let output = receive
+    receive
         .recv_timeout(Duration::from_secs(20))
         .expect("serve ends once it cannot answer, with its input still open")
-        .expect("wait");
+        .expect("wait")
+}
+
+/// The same later in the session (the tester's re-review of #161): after
+/// the handshake, the client closes its end of serve's stdout and sends a
+/// request. The answer cannot be written, so the session ends: exit 0,
+/// promptly, with no error.
+#[tokio::test]
+async fn dx_001_serve_stdio_ends_when_stdout_closes_mid_session() {
+    let project = Project::new().await;
+    let output = serve_until_stdout_closes(&project, None);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{stderr}");
     assert!(!stderr.to_lowercase().contains("panicked"), "{stderr}");
+}
+
+/// #167: a client that left is not a fault, so serve logs no `ERROR` for
+/// it (rmcp logged `fail to response message … Broken pipe`). At `debug`,
+/// serve says once that the client closed its stdout.
+#[tokio::test]
+async fn dx_001_serve_stdio_logs_no_error_when_the_client_closes_stdout() {
+    let project = Project::new().await;
+    for log in [None, Some("debug")] {
+        let output = serve_until_stdout_closes(&project, log);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{log:?}: {stderr}");
+        let errors: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.contains("ERROR") || line.contains("WARN"))
+            .collect();
+        assert!(errors.is_empty(), "{log:?}: {errors:?}\n{stderr}");
+        let said = stderr
+            .lines()
+            .filter(|line| line.contains("the client closed stdout"))
+            .count();
+        assert_eq!(said, usize::from(log.is_some()), "{log:?}: {stderr}");
+    }
 }
 
 /// A closed stderr does not end a running `serve`: its logs are dropped
