@@ -97,7 +97,7 @@ failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limite
 
 ### Naming
 
-Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); collisions get a numeric suffix; the mapping appears in stubs and `get_tool` output. Scripts keep `callgate` (callgate's own functions, such as `callgate.read_output`) and `tools` (every server, `tools.<server>`) for themselves, so `callgate check` refuses a server with either name.
+Tools are addressed as `server.tool`. In scripts, server and tool names are turned into valid identifiers (`my-server` → `my_server`); two servers whose names give the same identifier are a configuration error, which `callgate check` reports; the mapping appears in stubs and `get_tool` output. Scripts keep `callgate` (callgate's own functions, such as `callgate.read_output`) and `tools` (every server, `tools.<server>`) for themselves, so `callgate check` refuses a server with either name.
 
 ### Script stubs (Python)
 
@@ -195,7 +195,7 @@ env_inherit = ["HTTPS_PROXY"]                            # names of more of serv
 
 [server.linear]
 url      = "https://mcp.linear.app/mcp"
-auth     = "oauth"                                       # per-user tokens (CRD-004)
+auth     = "secret:linear-token"                         # a bearer token; per-user OAuth arrives with CRD-004
 
 [server.shop]                                            # BikroyBuddy's tools
 url               = "https://bikroybuddy.example/mcp"
@@ -260,7 +260,7 @@ Each `[server.<name>]` also takes two connection-manager limits (CON-003):
 
 An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
 
-- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"` is per-user OAuth (CRD-004).
+- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"`, per-user OAuth, arrives with CRD-004; until then `check` accepts it but every start refuses it (#181).
 - **`headers = { "<Name>" = "secret:<name>" }`** sends each header with its secret's value, for servers that take an API key in a header of their own (#17). The rules:
   - every value is a `secret:` reference: a literal is a config error, because headers are where credentials live;
   - names are HTTP tokens, compared without case, and each appears once;
@@ -295,21 +295,23 @@ Secrets are referenced as `secret:<name>` and resolved from the configured store
 
 ## CLI
 
+The commands that exist today, with every flag, are in [cli.md](../reference/cli.md); the keys of `callgate.toml` are in [config.md](../reference/config.md). Planned commands are marked with their phase.
+
 | Command | Does |
 |---|---|
 | `callgate check [FILE]` | Validate a `callgate.toml` (default `./callgate.toml`) without starting servers or resolving secrets; exit 0 valid, 1 invalid, 2 usage error |
-| `callgate init [--client <name>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
-| `callgate serve [--stdio \| --http <addr>] [--store <url>]` | Run the MCP front end ([above](#transports-and-protocol-versions)): stdio by default, or Streamable HTTP on a loopback address |
-| `callgate doctor` | Check sandbox support, server health, policy validity, client wiring |
-| `callgate tools list \| search <q> \| show <tool> \| diff \| accept <tool>` | Inspect and manage the catalog |
-| `callgate policy check \| test <fixtures> \| explain <call.json>` | Validate, test and explain policy |
-| `callgate approvals watch \| list \| approve <id> \| deny <id>` | Handle approvals from a terminal |
-| `callgate runs list \| show <id> \| stats` | Inspect the journal |
-| `callgate replay <run-id>` | Re-run a recorded script against recorded results |
-| `callgate secrets set \| list \| rm` | Manage secrets in the local store |
-| `callgate bench run \| report` | Benchmark harness wrapper |
+| `callgate init [--client <name>] [--secrets <store>] [--config <file>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
+| `callgate serve [--stdio \| --http <addr>]` | Run the MCP front end ([above](#transports-and-protocol-versions)): stdio by default, or Streamable HTTP on a loopback address |
+| `callgate doctor [--timeout <duration>]` | Check the config, sandbox support, server health, secrets, policy validity and client wiring |
+| `callgate tools list \| search <q> \| show <tool>` | Inspect the catalog. `tools diff` and `tools accept <tool>` (pinning, CON-004) are planned |
+| `callgate runs list \| show <id>` | Inspect the journal. `runs stats` (APP-009) is planned for Phase 2 |
+| `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
+| `callgate policy check \| test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |
+| `callgate approvals watch \| list \| approve <id> \| deny <id>` | Planned for Phase 2: handle approvals from a terminal |
+| `callgate replay <run-id>` | Planned: re-run a recorded script against recorded results (JRN-005) |
+| `callgate bench run \| report` | Planned: the benchmark harness wrapper |
 
-Every command supports `--json` for scripting.
+Every command supports `--json` for scripting (for `serve`, JSON log lines).
 
 ## Library API (sketch)
 
