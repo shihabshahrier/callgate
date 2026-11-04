@@ -2832,6 +2832,46 @@ mod tests {
         assert_eq!(loaded.trusted_servers.iter().collect::<Vec<_>>(), ["a"]);
     }
 
+    /// #163: `check` warns for every condition the gate evaluates
+    /// fail-closed in Phase 1, `run.seen` read as a field included, from
+    /// the gate's own analysis; tracked reads get no warning.
+    #[test]
+    fn gat_002_check_warns_for_every_fail_closed_condition() {
+        let config = |when: &str| {
+            format!(
+                "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
+            )
+        };
+        for when in [
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            r#""write" in tool.sinks"#,
+            "has(tool.sources)",
+        ] {
+            let text = config(when);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert_eq!(summary.warnings.len(), 1, "{when}: {:?}", summary.warnings);
+            assert!(
+                summary.warnings[0].message.contains("fail-closed"),
+                "{when}: {:?}",
+                summary.warnings
+            );
+        }
+        for when in ["run.calls > 3", r#"tool.name == "x""#] {
+            let text = config(when);
+            let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
+            assert!(
+                summary.warnings.is_empty(),
+                "{when}: {:?}",
+                summary.warnings
+            );
+        }
+    }
+
     /// #31: a config that differs only in one rule is accepted by `check`
     /// exactly when the gate loads that rule.
     #[test]
