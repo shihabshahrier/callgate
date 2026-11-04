@@ -199,8 +199,7 @@ impl WorkerPool {
             starting.spawn(async move { inner.start_worker().await });
         }
         while let Some(started) = starting.join_next().await {
-            let worker =
-                started.map_err(|e| ExecError::WorkerStart(format!("start task: {e}")))??;
+            let worker = started_worker(started)?;
             inner.state().idle.push_back(worker);
         }
         Ok(Self { inner })
@@ -751,8 +750,38 @@ impl Run<'_> {
     }
 }
 
+/// The worker a start task gave, or why there is none.
+fn started_worker(
+    started: Result<Result<Worker, ExecError>, tokio::task::JoinError>,
+) -> Result<Worker, ExecError> {
+    started.map_err(|e| ExecError::WorkerStart(format!("start task: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
+    /// #43 (the tester's point on #174): a `JoinError`'s `Display` carries a
+    /// panic's payload, which the panic hook never sees, so the error a
+    /// start task's panic becomes shows only fixed text, never the payload.
+    #[tokio::test]
+    async fn crd_003_a_start_task_panic_shows_only_fixed_text() {
+        let task = tokio::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("tok-JOIN-canary-secret");
+            }
+            Err::<Worker, ExecError>(ExecError::WorkerStart(String::new()))
+        });
+        let joined = task.await;
+        let Err(error) = started_worker(joined) else {
+            panic!("a start task that panicked gave a worker");
+        };
+        let shown = error.to_string();
+        assert!(!shown.contains("canary"), "{shown}");
+        assert_eq!(
+            shown,
+            "the worker did not start: start task: the task panicked"
+        );
+    }
+
     use std::path::PathBuf;
 
     use callgate_proto::errors::{ErrorCode, ModelError};

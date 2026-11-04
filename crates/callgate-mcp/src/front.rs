@@ -494,11 +494,16 @@ impl HttpFrontEnd {
     /// server to finish.
     pub async fn shutdown(self) -> Result<(), FrontEndError> {
         self.cancel.cancel();
-        match self.task.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(FrontEndError(format!("HTTP server: {error}"))),
-            Err(error) => Err(FrontEndError(format!("HTTP server task: {error}"))),
-        }
+        http_ended(self.task.await)
+    }
+}
+
+/// How the HTTP server's task ended.
+fn http_ended(ended: Result<io::Result<()>, tokio::task::JoinError>) -> Result<(), FrontEndError> {
+    match ended {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(FrontEndError(format!("HTTP server: {error}"))),
+        Err(error) => Err(FrontEndError(format!("HTTP server task: {error}"))),
     }
 }
 
@@ -533,6 +538,24 @@ mod tests {
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    /// #43 (the tester's point on #174): the HTTP server's task panicking
+    /// shows only fixed text, never the panic's payload.
+    #[tokio::test]
+    async fn crd_003_an_http_server_task_panic_shows_only_fixed_text() {
+        let task = tokio::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("tok-JOIN-canary-secret");
+            }
+            Ok::<(), io::Error>(())
+        });
+        let Err(error) = http_ended(task.await) else {
+            panic!("a task that panicked ended well");
+        };
+        let shown = error.to_string();
+        assert!(!shown.contains("canary"), "{shown}");
+        assert_eq!(shown, "HTTP server task: the task panicked");
+    }
 
     /// The status code of one raw POST of `INITIALIZE` to `server`, with
     /// `extra` header lines.

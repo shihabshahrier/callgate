@@ -388,3 +388,70 @@ fn tru_002_credential_a_secrets_set_panic_message_holds_no_secret() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The architect's ruling on #174's follow-up: under `serve --json`, a
+/// panic is one JSON log line like the others (`level` `error`, the
+/// redacted payload as `message`, `location`, `thread`), not the default
+/// hook's text. Every line of stderr parses as JSON, exactly one is the
+/// panic, and none holds a form of the secret.
+#[test]
+fn tru_002_credential_a_json_log_panic_is_one_json_line() {
+    let mock = StdioMock::new(&scenario());
+    let project = Project::new();
+    project.config(
+        "code",
+        &format!(
+            "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+        ),
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--log-level", "debug", "--json", "--stdio"])
+        .current_dir(project.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.path())
+        .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+        .env(
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+        )
+        .env("CALLGATE_TEST_PANIC", "after_secrets")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("serve");
+    drop(mock);
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "serve did not panic:\n{text}");
+    let mut panics = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("a line that is not JSON ({error}): {line}\n{text}"));
+        if record.get("location").is_some() {
+            panics.push(record);
+        }
+    }
+    assert_eq!(panics.len(), 1, "not one panic line:\n{text}");
+    let panic = &panics[0];
+    assert_eq!(panic["level"], "error", "{panic}");
+    assert!(
+        panic["message"].as_str().is_some_and(
+            |m| m.contains("CALLGATE_TEST_PANIC") && m.contains("[REDACTED:svc-token]")
+        ),
+        "{panic}"
+    );
+    assert!(
+        panic["thread"].is_string() && panic["ts"].is_string(),
+        "{panic}"
+    );
+    for form in [
+        TOKEN.to_owned(),
+        base64(TOKEN.as_bytes()),
+        base64(TOKEN.as_bytes()).trim_end_matches('=').to_owned(),
+        url_encoded(TOKEN),
+    ] {
+        assert!(!contains(&output.stderr, &form), "holds `{form}`:\n{text}");
+    }
+}
