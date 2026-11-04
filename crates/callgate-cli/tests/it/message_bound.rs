@@ -103,10 +103,13 @@ fn listing_of(id: &Value, total: usize) -> String {
             .collect();
         result(id, json!({"tools": tools}))
     };
-    let mut descriptions = Vec::new();
+    // Each description adds its own length to the JSON, so the sizes are
+    // counted with empty descriptions, and the whole body is written once.
+    let mut descriptions: Vec<usize> = Vec::new();
     loop {
         descriptions.push(0);
-        let base = body(&descriptions).len();
+        let empty = body(&vec![0; descriptions.len()]).len();
+        let base = empty + descriptions.iter().sum::<usize>();
         let room = total.checked_sub(base).expect("room for the tool");
         if room <= 1_000_000 {
             *descriptions.last_mut().expect("a tool") = room;
