@@ -8,3 +8,7 @@
   whenever the config it writes refers to a secret (#179, CON-002). Its "run `callgate init`
   again" hint repeats the `--client`, `--secrets` and `--config` given, where it dropped
   `--config` and so wrote `./callgate.toml` instead.
+- The `file` store's hint for a missing secret, `init --secrets file`'s lines to add, and
+  `doctor`'s fix quote the secret's name (#180, CRD-001). Unquoted, a name with a `.`, such
+  as `callgate.journal-mac`, is a TOML dotted key, and following the hint made the whole
+  file invalid.

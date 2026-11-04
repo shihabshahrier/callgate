@@ -1158,7 +1158,7 @@ fn store_secrets(
                     file.as_ref()
                         .is_none_or(|file| block_on(file.get(name, None)).is_err())
                 })
-                .map(|(name, _)| format!("{name} = \"…\""))
+                .map(|(name, _)| FileStore::line(name))
                 .collect();
             let reader = file.as_ref().map(|file| file as &dyn SecretStore);
             lines.extend(journal_mac_line(Store::File, reader, &journal_mac));

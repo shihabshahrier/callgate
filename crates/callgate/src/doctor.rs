@@ -851,7 +851,9 @@ fn secrets_check(
         fixes.push(match backend.as_str() {
             "env" => "set each missing secret as `CALLGATE_SECRET_<NAME>` in serve's environment"
                 .to_owned(),
-            "file" => "add each missing secret to the secrets file as `<name> = \"…\"`".to_owned(),
+            "file" => "add each missing secret to the secrets file as a line \
+                       `\"<name>\" = \"…\"`, the name in quotes"
+                .to_owned(),
             _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
         });
     }
