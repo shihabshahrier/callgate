@@ -84,6 +84,10 @@ const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `hybrid` is refused until EXP-004 (#181).
 const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+/// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
+const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
+/// `[execute] language`: Python is the only one (#182).
+const EXECUTE_LANGUAGES: &[&str] = &["python"];
 /// `output_store_mb` in [execute] (interface.md, "Kept outputs"; decision
 /// on #109): most MiB of outputs kept for all sessions together.
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
@@ -1624,8 +1628,7 @@ impl Checker {
             return;
         };
         self.unknown_keys(table, "in [execute]", EXECUTE_KEYS);
-        self.optional_string(table, "language", "[execute]");
-        // Values are checked in Phase 1 (GAT-002); for now only the type.
+        self.one_of(table, "language", "[execute]", EXECUTE_LANGUAGES);
         match table.get("tier") {
             Some(tier) if !tier.get_ref().is_str() => {
                 let found = tier.get_ref().type_str();
@@ -1639,7 +1642,7 @@ impl Checker {
                 );
             }
             _ => {
-                self.optional_string(table, "tier", "[execute]");
+                self.one_of(table, "tier", "[execute]", EXECUTE_TIERS);
             }
         }
         if let Some(value) = table.get("output_store_mb") {
@@ -2366,6 +2369,22 @@ impl Checker {
             );
         }
         Some((text.to_owned(), value.span()))
+    }
+
+    /// `key` in `ctx`, if set: a string that is one of `values` (#182).
+    fn one_of(&mut self, table: &DeTable<'_>, key: &str, ctx: &str, values: &[&str]) {
+        let Some(value) = table.get(key) else {
+            return;
+        };
+        if let Some(text) = self.string(value, &format!("`{key}` in {ctx}"))
+            && !values.contains(&text)
+        {
+            self.error(
+                Some(value.span()),
+                format!("unknown `{key}` {text:?} in {ctx}"),
+                Some(format!("`{key}` is one of {}", list(values))),
+            );
+        }
     }
 
     fn string<'v>(&mut self, value: &'v Value<'_>, what: &str) -> Option<&'v str> {

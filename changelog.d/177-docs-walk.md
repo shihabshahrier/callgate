@@ -15,3 +15,6 @@
 - `callgate check` refuses `auth = "oauth"` until CRD-004 and `[expose] mode = "hybrid"` until
   EXP-004 (#181, DX-001). It accepted both, and every start then failed: the dispatcher
   refuses `oauth`, and `serve` refuses `hybrid`.
+- `callgate check` refuses a `[execute] tier` other than `auto`, `0`, `1` or `2`, and a
+  `language` other than `python`, naming the values there are (#182, DX-001). It checked only
+  that each was a string.

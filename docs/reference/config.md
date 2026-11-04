@@ -61,8 +61,8 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `language` | string | `"python"` | | **No effect yet**: Python is the only language. Its value is not checked yet (#182). |
-| `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | **No effect yet**: Tier 0 is the only tier in Phase 1. Its value is not checked yet (#182). |
+| `language` | string | `"python"` | `"python"` | Python is the only language; any other value is refused (#182). |
+| `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | Tier 0 is the only tier in Phase 1, and `auto` and `"0"` choose it. Any other value is refused (#182). |
 | `limits` | table | | | `[execute.limits]`, below. |
 | `output_store_mb` | integer | `256` | 1 to 4096 | MiB of script outputs kept for `callgate.read_output`, for all sessions together ([interface.md](../architecture/interface.md#meta-tools)). |
 
