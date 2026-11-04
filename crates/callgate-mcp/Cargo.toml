@@ -41,10 +41,20 @@ tracing.workspace = true
 # `rt`: TaskTracker, so shutdown waits for the servers' stderr drains (#140).
 tokio-util = { workspace = true, features = ["rt"] }
 
+[features]
+# `CALLGATE_TEST_GROUP_MEMBERS=0`: a process group's live members counted as
+# none (#152). Only test builds turn it on.
+test-hooks = []
+
 [target.'cfg(unix)'.dependencies]
 # A stdio server's whole process group ends with it (#138): SIGTERM, then
 # SIGKILL, to the group, safely.
 rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# A process group's live members, from libproc (#152): `proc_listpgrppids`
+# and `proc_pidinfo`, which rustix does not offer.
+libc.workspace = true
 
 [dev-dependencies]
 # Path only, no version: cargo strips such dev-dependencies when publishing,

@@ -464,13 +464,17 @@ async fn connect(
                 }
             }
             // Its stderr is read and logged, redacted and bounded (#103).
-            let (transport, pipe) = ChildTransport::spawn(process, oversized).map_err(|error| {
-                unavailable(
-                    name,
-                    format!("could not start `{}`: {error}", command.display()),
-                )
-            })?;
-            group = ProcessGroup::of(transport.id(), owner);
+            let (transport, pipe) =
+                ChildTransport::spawn(name, process, oversized).map_err(|error| {
+                    unavailable(
+                        name,
+                        format!("could not start `{}`: {error}", command.display()),
+                    )
+                })?;
+            // The group holds the server's process, and reaps it only after
+            // the group's last signal (#152).
+            let leader = transport.leader();
+            group = ProcessGroup::of(leader.pid(), owner).map(|group| group.holding(leader));
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }

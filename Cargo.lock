@@ -748,6 +748,7 @@ dependencies = [
  "callgate-testkit",
  "futures-util",
  "http",
+ "libc",
  "proptest",
  "rmcp",
  "rstest",
