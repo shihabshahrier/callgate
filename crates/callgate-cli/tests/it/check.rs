@@ -518,6 +518,59 @@ fn dx_001_check_enum_fields_must_be_strings() {
     }
 }
 
+/// #182: `tier` is `auto`, `0`, `1` or `2` and `language` is `python`
+/// (interface.md); any other value is refused at its line, naming the
+/// values there are. `auto` and `0`, and `python`, load as they are.
+#[test]
+fn dx_001_check_execute_tier_and_language_take_known_values() {
+    for body in [
+        "[execute]\ntier = \"auto\"\n",
+        "[execute]\ntier = \"0\"\n",
+        "[execute]\nlanguage = \"python\"\n",
+    ] {
+        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+    }
+    for (body, key, values) in [
+        (
+            "[execute]\ntier = \"banana\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\ntier = \"3\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\ntier = \"\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\nlanguage = \"javascript\"\n",
+            "language",
+            &["python"][..],
+        ),
+        (
+            "[execute]\nlanguage = \"Python\"\n",
+            "language",
+            &["python"][..],
+        ),
+    ] {
+        let result = check_text(&config_with(body));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &[key]);
+        for value in values {
+            assert!(
+                result.stderr.contains(&format!("`{value}`")),
+                "{body:?}: `{value}` is not named:\n{}",
+                result.stderr
+            );
+        }
+    }
+}
+
 #[test]
 fn dx_001_check_prints_at_most_50_errors() {
     let unknown = |count: usize| {
