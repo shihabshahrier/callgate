@@ -11,6 +11,7 @@ mod headers;
 mod init;
 mod isolation;
 mod json_errors;
+mod listing_caps;
 mod meta_tools;
 mod model_errors;
 mod output;
