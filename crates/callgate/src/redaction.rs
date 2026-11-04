@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -74,6 +74,49 @@ impl Default for LoadedSecrets {
 /// Every set of loaded secrets alive in this process (#43).
 static LIVE: Mutex<Vec<Weak<LoadedSecrets>>> = Mutex::new(Vec::new());
 
+/// The secret values a command holds that no store handed it (#43):
+/// `init`'s, moved out of a client's config or resolved from `${VAR}`, and
+/// `secrets set`'s, read from stdin. Kept, and redacted from a panic's
+/// message, until the process exits: for a command-line tool's command,
+/// while it runs.
+static HELD: OnceLock<Arc<LoadedSecrets>> = OnceLock::new();
+
+/// Holds `value`, `name`'s, so a panic's message is redacted of it (#43);
+/// for a command that holds a secret value no store handed it. The value
+/// is kept until the process exits.
+pub fn hold_secret(name: &SecretName, value: &SecretString) {
+    HELD.get_or_init(LoadedSecrets::shared).add(name, value);
+}
+
+/// The test hook `CALLGATE_TEST_PANIC=<point>` (#43): in builds with test
+/// hooks, a panic at `point` whose message holds `value` plain, base64 with
+/// and without padding, and URL-encoded, which the panic hook must redact.
+/// Elsewhere it does nothing.
+pub fn test_panic(point: &str, value: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_PANIC").is_some_and(|hook| hook == point) {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+        let url: String = value
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        panic!(
+            "CALLGATE_TEST_PANIC {point}: {value} {} {} {url}",
+            STANDARD.encode(value),
+            STANDARD_NO_PAD.encode(value)
+        );
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (point, value);
+}
+
 /// `mutex`, locked, unless it stays held for about 20 ms: a panic can come
 /// while this thread holds it, and the panic hook must not wait for itself.
 fn lock_soon<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
@@ -118,13 +161,23 @@ impl LoadedSecrets {
         secrets
     }
 
-    /// The first value loaded, for the test hook that makes `serve` panic
-    /// with it (#43).
-    #[cfg(feature = "test-hooks")]
-    pub(crate) fn first_value(&self) -> Option<String> {
-        let inner = self.lock();
-        let (_, value) = inner.secrets.values().next()?;
-        Some(value.expose_secret().to_owned())
+    /// The test hook `CALLGATE_TEST_PANIC=after_secrets` (#43), once the
+    /// command's secrets are loaded: a panic with the first of them.
+    pub(crate) fn test_panic_after_loading(&self) {
+        #[cfg(feature = "test-hooks")]
+        {
+            let first = {
+                let inner = self.lock();
+                inner
+                    .secrets
+                    .values()
+                    .next()
+                    .map(|(_, value)| value.expose_secret().to_owned())
+            };
+            if let Some(value) = first {
+                test_panic("after_secrets", &value);
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

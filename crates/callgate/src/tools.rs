@@ -262,7 +262,10 @@ impl Tools {
     pub async fn list(&self) -> (Vec<ServerListing>, Vec<Listed>) {
         let mut servers = Vec::new();
         let mut tools = Vec::new();
-        for (server, listed) in self.listings.list_all().await {
+        let listed = self.listings.list_all().await;
+        // Every server started has read its secrets by now.
+        self.secrets.test_panic_after_loading();
+        for (server, listed) in listed {
             match listed {
                 Ok(listed) => {
                     let shown = self.secrets.tools(listed);

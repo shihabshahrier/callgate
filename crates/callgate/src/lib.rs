@@ -52,6 +52,8 @@ pub mod secrets {
         hand_over_env_secrets,
     };
 
+    pub use crate::redaction::{hold_secret, test_panic};
+
     use crate::config::SecretsSettings;
 
     /// An opened secrets backend.
