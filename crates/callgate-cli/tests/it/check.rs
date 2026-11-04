@@ -1864,7 +1864,11 @@ fn dx_001_check_refuses_oauth_until_crd_004() {
     );
 
     assert_invalid(&result, "callgate.toml", Some(5));
-    assert_mentions(&result.stderr, &["CRD-004"]);
+    assert!(
+        result.stderr.contains("CRD-004 (Phase 4)"),
+        "the requirement and its phase are not named: {}",
+        result.stderr
+    );
     assert!(
         result.stderr.contains("secret:<name>"),
         "the message does not say what to use: {}",
@@ -1879,7 +1883,12 @@ fn dx_001_check_refuses_hybrid_until_exp_004() {
     let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
 
     assert_invalid(&result, "callgate.toml", Some(7));
-    assert_mentions(&result.stderr, &["EXP-004", "code", "passthrough"]);
+    assert_mentions(&result.stderr, &["code", "passthrough"]);
+    assert!(
+        result.stderr.contains("EXP-004 (Phase 2)"),
+        "the requirement and its phase are not named: {}",
+        result.stderr
+    );
 }
 
 #[test]
