@@ -432,3 +432,122 @@ async fn dx_001_serve_stdio_with_a_closed_stdout_ends_as_the_client_left() {
         "{stderr}"
     );
 }
+
+/// The same later in the session (the tester's re-review of #161): after
+/// the handshake, the client closes its end of serve's stdout and sends a
+/// request. The answer cannot be written, so the session ends: exit 0,
+/// promptly, with no error.
+#[tokio::test]
+async fn dx_001_serve_stdio_ends_when_stdout_closes_mid_session() {
+    use std::io::{BufRead as _, Write as _};
+
+    let project = Project::new().await;
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let mut stdin = serve.stdin.take().expect("stdin");
+    let mut stdout = std::io::BufReader::new(serve.stdout.take().expect("stdout"));
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                   "clientInfo": {"name": "closed-stdout", "version": "1"}},
+    });
+    writeln!(stdin, "{initialize}").expect("write initialize");
+    let mut answer = String::new();
+    stdout
+        .read_line(&mut answer)
+        .expect("the initialize answer");
+    assert!(answer.contains("\"id\":1"), "{answer}");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .expect("write initialized");
+    // The client closes its end of serve's stdout, then asks for something.
+    drop(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    )
+    .expect("write tools/list");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(serve.wait_with_output());
+        drop(stdin);
+    });
+    let output = receive
+        .recv_timeout(Duration::from_secs(20))
+        .expect("serve ends once it cannot answer, with its input still open")
+        .expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.to_lowercase().contains("panicked"), "{stderr}");
+}
+
+/// A closed stderr does not end a running `serve`: its logs are dropped
+/// and it keeps answering (the tester's re-review of #161). Logging is at
+/// `debug`, so serve writes to the closed stderr while it serves.
+#[tokio::test]
+async fn dx_001_serve_stdio_with_a_closed_stderr_keeps_serving() {
+    use std::io::{BufRead as _, Write as _};
+
+    let project = Project::new().await;
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.home.path())
+        .env("NO_COLOR", "1")
+        .env("CALLGATE_LOG", "debug")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(writer))
+        .spawn()
+        .expect("serve");
+    let mut stdin = serve.stdin.take().expect("stdin");
+    let mut stdout = std::io::BufReader::new(serve.stdout.take().expect("stdout"));
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                          "clientInfo": {"name": "closed-stderr", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    ];
+    let mut answers = Vec::new();
+    for request in &requests {
+        writeln!(stdin, "{request}").expect("write a request");
+        if request.get("id").is_some() {
+            let mut line = String::new();
+            stdout.read_line(&mut line).expect("an answer");
+            answers.push(serde_json::from_str::<Value>(&line).expect("JSON-RPC"));
+        }
+    }
+    assert_eq!(answers[0]["id"], 1, "{answers:?}");
+    assert_eq!(answers[1]["id"], 2, "{answers:?}");
+    assert!(answers[1]["result"]["tools"].is_array(), "{answers:?}");
+    // The client leaves: serve ends as usual.
+    drop(stdin);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(serve.wait());
+    });
+    let status = receive
+        .recv_timeout(Duration::from_secs(20))
+        .expect("serve ends when its input closes")
+        .expect("wait");
+    assert_eq!(status.code(), Some(0));
+}
