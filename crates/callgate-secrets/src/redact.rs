@@ -45,7 +45,7 @@ impl fmt::Debug for Redactor {
 
 impl Redactor {
     /// A redactor for `secrets`. Each value is matched as written,
-    /// JSON-escaped, base64-encoded (standard and URL-safe, padded and not,
+    /// JSON-escaped, Debug-escaped (as `{:?}` shows it), base64-encoded (standard and URL-safe, padded and not,
     /// and inside a longer base64 string at each of the three byte
     /// alignments), and percent-encoded (upper- and lower-case hex, with `%20`
     /// or `+` for a space). Where matches overlap, the longest wins.
@@ -211,6 +211,11 @@ fn forms(value: &str) -> Vec<String> {
     if let Ok(quoted) = serde_json::to_string(value) {
         encoded.push(quoted[1..quoted.len() - 1].to_owned());
     }
+    // Debug-escaped, as `{:?}` shows it (a panic's message, a quoted key):
+    // unlike JSON for a control character other than `\n`, `\t` and `\r`,
+    // and for a character Debug writes as `\u{…}` (#43 follow-up).
+    let debug = format!("{value:?}");
+    encoded.push(debug[1..debug.len() - 1].to_owned());
     // base64, whole.
     for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
         encoded.push(engine.encode(value));
