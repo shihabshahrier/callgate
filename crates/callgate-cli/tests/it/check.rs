@@ -47,10 +47,28 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
+    // So do `direct` and [approvals] (the ruling on #177).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
-        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
+        &[
+            (
+                "full.toml",
+                20,
+                "`direct` in [expose] has no effect until EXP-004",
+            ),
+            ("full.toml", 50, "`no-trifecta` has no effect yet"),
+            (
+                "full.toml",
+                54,
+                "`channels` in [approvals] has no effect until APP-005",
+            ),
+            (
+                "full.toml",
+                55,
+                "`timeout` in [approvals] has no effect until APP-005",
+            ),
+        ],
     );
 }
 
@@ -73,6 +91,17 @@ fn dx_001_check_accepts_policy_example() {
             ("policy.toml", 17, "fail-closed"),
             ("policy.toml", 28, "fail-closed"),
             ("policy.toml", 35, "fail-closed"),
+            // Denial limits have no effect yet either (the ruling on #177).
+            (
+                "policy.toml",
+                40,
+                "`denials_per_run` in [limits] has no effect until APP-008",
+            ),
+            (
+                "policy.toml",
+                41,
+                "`denials_per_conversation` in [limits] has no effect until APP-008",
+            ),
         ],
     );
 }
@@ -499,7 +528,16 @@ fn dx_001_check_expose_direct_takes_tool_patterns() {
         "[expose]\nmode   = \"code\"\ndirect = [\"github.\"]\n",
     ));
 
-    assert_valid(&valid, "callgate.toml");
+    // Valid, with the warning that it has no effect yet (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &valid,
+        "callgate.toml",
+        &[(
+            "callgate.toml",
+            8,
+            "`direct` in [expose] has no effect until EXP-004",
+        )],
+    );
     assert_invalid(&invalid, "callgate.toml", Some(8));
     assert_mentions(&invalid.stderr, &["direct"]);
 }
@@ -1231,7 +1269,12 @@ fn config_with_limit(key: &str, value: &str) -> String {
 fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
     for value in ["1", "5", "1000"] {
         let result = check_text(&config_with_limit("denials_per_conversation", value));
-        assert_valid(&result, "callgate.toml");
+        // Valid, with the warning that it has no effect yet (the ruling on #177).
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[("callgate.toml", 7, "has no effect until APP-008")],
+        );
     }
 }
 
@@ -1274,7 +1317,12 @@ fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
 fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     for value in ["1", "3", "1000"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
-        assert_valid(&result, "callgate.toml");
+        // Valid, with the warning that it has no effect yet (the ruling on #177).
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[("callgate.toml", 7, "has no effect until APP-008")],
+        );
     }
     for value in ["0", "-3", "1001"] {
         let result = check_text(&config_with_limit("denials_per_run", value));

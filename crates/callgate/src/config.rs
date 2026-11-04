@@ -3157,10 +3157,10 @@ mod tests {
     #[test]
     fn dx_001_durations() {
         for ok in ["10m", "30s", "1h", "250ms", "2d"] {
-            assert!(is_duration(ok), "{ok}");
+            assert!(duration_ms(ok, true).is_some(), "{ok}");
         }
         for bad in ["", "m", "10", "10 m", "1.5h", "-1s", "10min"] {
-            assert!(!is_duration(bad), "{bad}");
+            assert!(duration_ms(bad, true).is_none(), "{bad}");
         }
     }
 
