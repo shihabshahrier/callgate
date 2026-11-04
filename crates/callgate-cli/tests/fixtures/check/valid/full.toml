@@ -8,7 +8,7 @@ env_inherit = ["HTTPS_PROXY"]                            # names of more of serv
 
 [server.linear]
 url      = "https://mcp.linear.app/mcp"
-auth     = "oauth"                                       # per-user tokens (CRD-004)
+auth     = "secret:linear-token"                         # a bearer token; per-user OAuth arrives with CRD-004
 
 [server.shop]                                            # BikroyBuddy's tools
 url               = "https://bikroybuddy.example/mcp"
