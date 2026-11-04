@@ -1331,6 +1331,37 @@ mod tests {
         }
     }
 
+    /// Tester's review of #165: the index and function forms read taint or
+    /// labels too, and are seen as needing them.
+    #[test]
+    fn gat_002_index_and_function_forms_of_taint_and_labels_are_needed() {
+        let needs = |condition: &str| {
+            Policy::new(vec![Rule::new("r", Verdict::Deny).when(condition)])
+                .unwrap_or_else(|error| panic!("{condition}: {error}"))
+                .needs("r")
+                .expect("the rule")
+        };
+        for condition in [
+            r#""pii" in run["seen"]"#,
+            "size(run.seen) > 0",
+            r#"size(run["seen"]) > 0"#,
+            r#""pii" in conv["seen"]"#,
+            "size(conv.seen) > 0",
+            "run != null",
+        ] {
+            let needs = needs(condition);
+            assert!(needs.taint, "{condition}: {needs:?}");
+        }
+        for condition in [
+            r#""write" in tool["sinks"]"#,
+            "size(tool.sources) > 0",
+            r#"size(tool["sinks"]) > 0"#,
+        ] {
+            let needs = needs(condition);
+            assert!(needs.labels && !needs.taint, "{condition}: {needs:?}");
+        }
+    }
+
     /// #163: a deny rule on `run.seen` read as a field applies (fail-closed),
     /// as the gate always did; an allow rule on it does not.
     #[test]
