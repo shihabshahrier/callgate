@@ -53,8 +53,9 @@ Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, 
 
 - **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed.
 - **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired. The entry runs this `callgate` binary as `serve --stdio --config <file>`, where `<file>` is the new config's absolute path with symlinks resolved, so the client finds that config from whatever directory it starts callgate in. An entry an earlier `init` wrote without `--config` still counts as callgate's: `init` does not import it again, `--undo` restores it, and `doctor` counts the client as wired.
+- **The config file**, `./callgate.toml` or `--config <FILE>`, must not exist yet: `init` never merges into a config. Directories above it that do not exist are created, readable only by the user (mode 700 on Unix), so `--config ~/.config/callgate/callgate.toml` works on a new machine. If `init` stops before the config is written, it removes the directories it created.
 - **`--undo`** puts the original servers back from the backups and leaves the rest of each file as it is now, then deletes the backups. If the servers in a file changed since `init`, it changes nothing and names the backup. `callgate.toml` stays.
-- **`--dry-run`** prints the servers, secrets and files, and changes nothing.
+- **`--dry-run`** prints the servers, secrets and files, and the directory it would create, and changes nothing.
 
 With `--json`:
 

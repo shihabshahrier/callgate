@@ -946,6 +946,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 secret_names(&secrets)
             ));
         }
+        if let Some(dir) = missing_directories(&config_path).last() {
+            report.line(format_args!("would create: {}", dir.display()));
+        }
         report.line(format_args!("would write: {}", config_path.display()));
         for file in &files {
             report.line(format_args!(
@@ -970,6 +973,8 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ),
         ));
     }
+    // Removed again if the config is not written (#183).
+    let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
     let stored = store_secrets(options.store, &config_text, &secrets)?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
@@ -978,6 +983,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             "cannot write {}: {error}",
             config_path.display()
         )));
+    }
+    if let Some(dir) = directories.keep() {
+        report.line(format_args!("created: {}", dir.display()));
     }
     report.line(format_args!("wrote: {}", config_path.display()));
     if !secrets.is_empty() {
@@ -1011,15 +1019,79 @@ fn entry_config(path: &Path) -> Result<String, Failure> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let canonical = fs::canonicalize(directory)
-        .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?
-        .join(name);
+    let directory = fs::canonicalize(directory)
+        .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?;
+    if !directory.is_dir() {
+        return Err(Failure::io(format!(
+            "cannot write {shown}: {} is not a directory",
+            directory.display()
+        )));
+    }
+    let canonical = directory.join(name);
     canonical.to_str().map(str::to_owned).ok_or_else(|| {
         Failure::io(format!(
             "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
             canonical.display()
         ))
     })
+}
+
+/// The directories above `file` that do not exist yet, outermost first.
+fn missing_directories(file: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut dir = file.parent();
+    while let Some(next) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        if fs::symlink_metadata(next).is_ok() {
+            break;
+        }
+        missing.push(next.to_owned());
+        dir = next.parent();
+    }
+    missing.reverse();
+    missing
+}
+
+/// The directories `init` created for the config (#183): readable only by
+/// the user on Unix, as the user config directory is. They are removed again
+/// when dropped, unless [`keep`](Self::keep) was called, so an `init` that
+/// stops leaves none behind; only an empty directory is removed.
+struct NewDirectories(Vec<PathBuf>);
+
+impl NewDirectories {
+    /// Creates each directory above `file` that does not exist yet.
+    fn create(file: &Path) -> Result<Self, Failure> {
+        let mut created = NewDirectories(Vec::new());
+        for dir in missing_directories(file) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&dir) {
+                Ok(()) => created.0.push(dir),
+                // Another program made it meanwhile.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(error) => {
+                    return Err(Failure::io(format!(
+                        "cannot create the directory {}: {error}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Keeps the directories; the innermost one, if any were created.
+    fn keep(mut self) -> Option<PathBuf> {
+        std::mem::take(&mut self.0).pop()
+    }
+}
+
+impl Drop for NewDirectories {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 impl Server {

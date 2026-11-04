@@ -6,5 +6,7 @@
   found no config, and `init --config <file>` worked only for the user config directory.
   An entry an earlier `init` wrote still counts as callgate's for `init`, `--undo` and
   `doctor`.
-- `init` checks that the config's directory exists before it stores any secret, so a
-  failed write no longer stores secrets and then removes them.
+- `init --config <file>` creates the directories above the file that do not exist yet, with
+  mode 700 on Unix, so it can write into the user config directory on a new machine
+  (#183). An `init` that stops before the config is written removes them again. A path whose
+  directory cannot be used now stops `init` before it stores any secret.
