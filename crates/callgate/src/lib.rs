@@ -34,6 +34,7 @@ pub mod tools;
 pub mod bench;
 
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
+pub use redaction::redact_panic_message;
 
 mod calls;
 mod code;
@@ -50,6 +51,8 @@ pub mod secrets {
         MIN_SECRET_CHARS, SecretError, SecretName, SecretStore, SecretString, UserId, env_var_name,
         hand_over_env_secrets,
     };
+
+    pub use crate::redaction::{hold_secret, test_panic};
 
     use crate::config::SecretsSettings;
 

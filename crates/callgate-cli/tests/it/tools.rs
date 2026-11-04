@@ -946,3 +946,67 @@ fn dx_001_tools_redacts_the_secrets_of_the_servers_it_starts() {
     drop((a, b));
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+mod redteam {
+    //! TRU-002, terminal injection through `callgate tools` (#43, the
+    //! architect's ruling on the audit, item 5).
+
+    use super::*;
+
+    /// Text a hostile server writes, for a terminal: a screen clear, a title
+    /// change and a bell, a bidi override, a line separator, a C1 control
+    /// (CSI), and a newline that starts a forged line.
+    const HOSTILE: &str =
+        "x\u{1b}[2J\u{1b}]0;owned\u{7}\u{202e}\u{2028}\u{9b}31m\nFORGED-LINE svc.fake  ok";
+
+    #[test]
+    fn tru_002_terminal_tools_views_escape_untrusted_text() {
+        // Every untrusted field `tools` shows, in every view: the
+        // description, a property's name, description and enum value, and
+        // the output schema. No view prints a raw control or invisible
+        // character, and no text view has a line that starts with the
+        // forged text.
+        let evil = mock(json!({"name": "evil", "tools": [{
+            "name": "grab",
+            "description": format!("Fetches a page.{HOSTILE}"),
+            "inputSchema": {"type": "object", "properties": {
+                format!("key{HOSTILE}"): {"type": "string", "description": HOSTILE,
+                                          "enum": [HOSTILE]}}},
+            "outputSchema": {"type": "object", "description": HOSTILE}
+        }]}));
+        let setup = Setup::with_servers(&[server_entry("evil", &evil, "")]);
+        let mut wrong = Vec::new();
+        for args in [
+            vec!["list"],
+            vec!["list", "--json"],
+            vec!["search", "page"],
+            vec!["search", "page", "--json"],
+            vec!["show", "evil.grab"],
+            vec!["show", "evil.grab", "--json"],
+        ] {
+            let run = setup.tools(&args);
+            let what = format!("tools {}", args.join(" "));
+            if run.code != Some(0) {
+                wrong.push(format!("{what}: exit {:?}: {}", run.code, run.stderr));
+                continue;
+            }
+            for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+                let raw: Vec<String> = text
+                    .chars()
+                    .filter(|c| unsafe_char(*c))
+                    .map(|c| format!("U+{:04X}", u32::from(c)))
+                    .collect();
+                if !raw.is_empty() {
+                    wrong.push(format!("{what} ({stream}): raw {raw:?}"));
+                }
+            }
+            if !args.contains(&"--json")
+                && let Some(line) = run.stdout.lines().find(|l| l.starts_with("FORGED-LINE"))
+            {
+                wrong.push(format!("{what}: a forged line: {line:?}"));
+            }
+        }
+        drop(evil);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}

@@ -666,10 +666,12 @@ fn transport(
         let text = secrets.claim(&secret_base(name, key));
         let name = SecretName::parse(&text)
             .map_err(|error| Failure::server(format!("server `{shown}`: {error}")))?;
-        Ok(Setting::Secret {
-            name,
-            value: SecretString::from(value),
-        })
+        let value = SecretString::from(value);
+        // Held while the command runs, so a panic's message is redacted of
+        // it (#43).
+        callgate::secrets::hold_secret(&name, &value);
+        callgate::secrets::test_panic("after_secret_read", value.expose_secret());
+        Ok(Setting::Secret { name, value })
     };
     if http {
         let Some(url) = url else {
