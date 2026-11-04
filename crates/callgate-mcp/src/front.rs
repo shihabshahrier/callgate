@@ -68,20 +68,28 @@ impl fmt::Debug for CallContext {
 }
 
 /// The stdio transport's stdout, watched: a write or flush that fails with
-/// a broken pipe (the client closed its end) cancels `left`.
+/// a broken pipe (the client closed its end) cancels `left`. From then on
+/// every write is taken and dropped, as nothing can read it, so rmcp sees
+/// no send error to log as a fault (#167); `left` ends the session.
 struct Watched<W> {
     inner: W,
     left: CancellationToken,
 }
 
 impl<W> Watched<W> {
-    fn seen<T>(&self, result: io::Result<T>) -> io::Result<T> {
-        if let Err(error) = &result
-            && error.kind() == io::ErrorKind::BrokenPipe
-        {
-            self.left.cancel();
+    /// `result` of the inner write, or `done` (what a taken write answers)
+    /// once the client has left, whether it left at this write or before.
+    fn seen<T>(&self, result: io::Result<T>, done: T) -> io::Result<T> {
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                if !self.left.is_cancelled() {
+                    tracing::debug!("the client closed stdout; the session ends");
+                    self.left.cancel();
+                }
+                Ok(done)
+            }
+            result => result,
         }
-        result
     }
 }
 
@@ -91,24 +99,33 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Watched<W> {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if self.left.is_cancelled() {
+            return std::task::Poll::Ready(Ok(buf.len()));
+        }
         let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-        polled.map(|result| self.seen(result))
+        polled.map(|result| self.seen(result, buf.len()))
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        if self.left.is_cancelled() {
+            return std::task::Poll::Ready(Ok(()));
+        }
         let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
-        polled.map(|result| self.seen(result))
+        polled.map(|result| self.seen(result, ()))
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        if self.left.is_cancelled() {
+            return std::task::Poll::Ready(Ok(()));
+        }
         let polled = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
-        polled.map(|result| self.seen(result))
+        polled.map(|result| self.seen(result, ()))
     }
 }
 
