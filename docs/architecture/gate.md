@@ -104,6 +104,8 @@ denials_per_run  = 3               # APP-008
 denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 ```
 
+`[limits]` also holds the four listing limits, which bound what one downstream server's `tools/list` may hold (#162): `listing_mb`, `listing_tools`, `tool_description_kb` and `tool_schema_kb`. data.md ("Downstream connections", "Listing limits") gives their defaults, bounds and what each counts.
+
 ### Expression context
 
 | Name | Type | Meaning |

@@ -3,7 +3,6 @@
 //! loop, and checked for health.
 
 use std::ffi::OsString;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,16 +14,18 @@ use rmcp::service::{
     ClientCacheConfig, ClientLifecycleMode, ClientServiceExt, Peer, RoleClient, RunningService,
     ServiceError,
 };
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::task::TaskTracker;
 
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
+use crate::child::ChildTransport;
 use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
+use crate::line::Oversized;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -129,6 +130,9 @@ pub(crate) struct Connection {
     /// Where this connection's progress notifications go (#19). Each
     /// connection numbers its requests' tokens afresh, so it has its own.
     routes: Arc<Routes>,
+    /// The ids of this connection's answers over the bound on one message
+    /// (#162), as the stdio reader saw them.
+    oversized: Arc<Oversized>,
     started_at: Instant,
     generation: u64,
 }
@@ -147,12 +151,17 @@ impl Connection {
 }
 
 /// What one request holds: a handle to the server, where its progress
-/// notifications go, and a concurrency slot.
+/// notifications go, which of its answers were over the bound on one
+/// message, and a concurrency slot.
 pub(crate) struct Lease<'s> {
     pub(crate) peer: Peer<RoleClient>,
     pub(crate) routes: Arc<Routes>,
+    pub(crate) oversized: Arc<Oversized>,
     _slot: SemaphorePermit<'s>,
 }
+
+/// A running connection's handles, as [`Lease`] holds them.
+type Handles = (Peer<RoleClient>, Arc<Routes>, Arc<Oversized>);
 
 impl Server {
     pub(crate) fn new(config: ServerConfig) -> Self {
@@ -190,20 +199,18 @@ impl Server {
             .acquire()
             .await
             .map_err(|_| unavailable(self.name(), "the dispatcher is shutting down"))?;
-        let (peer, routes) = self.peer(start).await?;
+        let (peer, routes, oversized) = self.peer(start).await?;
         Ok(Lease {
             peer,
             routes,
+            oversized,
             _slot: slot,
         })
     }
 
-    /// A handle for requests and the connection's progress routes, starting
-    /// the server first if it is not running.
-    async fn peer(
-        &self,
-        start: Start<'_>,
-    ) -> Result<(Peer<RoleClient>, Arc<Routes>), DispatchError> {
+    /// A handle for requests and the connection's progress routes and
+    /// oversized answers, starting the server first if it is not running.
+    async fn peer(&self, start: Start<'_>) -> Result<Handles, DispatchError> {
         let mut state = self.state.lock().await;
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
@@ -211,6 +218,7 @@ impl Server {
             return Ok((
                 connection.client.peer().clone(),
                 Arc::clone(&connection.routes),
+                Arc::clone(&connection.oversized),
             ));
         }
         if let Some(closed) = state.connection.take() {
@@ -231,7 +239,13 @@ impl Server {
         // it on the state lock, for longer.
         let limit = self.config.timeout;
         let routes = Arc::new(Routes::default());
-        let connecting = connect(&self.config, start, Arc::clone(&routes));
+        let oversized = Arc::new(Oversized::default());
+        let connecting = connect(
+            &self.config,
+            start,
+            Arc::clone(&routes),
+            Arc::clone(&oversized),
+        );
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
             Err(_) => Err(DispatchError::new(
@@ -248,12 +262,13 @@ impl Server {
                     client,
                     group,
                     routes: Arc::clone(&routes),
+                    oversized: Arc::clone(&oversized),
                     started_at,
                     generation: state.generation,
                 });
                 state.stopped_because = None;
                 tracing::info!(server = %self.name(), "the server started");
-                Ok((peer, routes))
+                Ok((peer, routes, oversized))
             }
             Err(error) => {
                 state.ended(self.is_stdio(), Duration::ZERO);
@@ -400,13 +415,16 @@ async fn probe(peer: &Peer<RoleClient>) -> Result<(), ServiceError> {
 }
 
 /// Starts `config`'s server and sets up the MCP lifecycle; the server's
-/// progress notifications go to `routes`. `secret:` references are resolved
-/// here, in this process only (#16). A stdio server comes with its process
-/// group, which ends if the start fails or is dropped (#138).
+/// progress notifications go to `routes`, and a stdio server's answers over
+/// the bound on one message are recorded in `oversized` (#162). `secret:`
+/// references are resolved here, in this process only (#16). A stdio server
+/// comes with its process group, which ends if the start fails or is
+/// dropped (#138).
 async fn connect(
     config: &ServerConfig,
     start: Start<'_>,
     routes: Arc<Routes>,
+    oversized: Arc<Oversized>,
 ) -> Result<(Client, Option<ProcessGroup>), DispatchError> {
     let Start {
         secrets,
@@ -446,15 +464,12 @@ async fn connect(
                 }
             }
             // Its stderr is read and logged, redacted and bounded (#103).
-            let (transport, pipe) = TokioChildProcess::builder(process)
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| {
-                    unavailable(
-                        name,
-                        format!("could not start `{}`: {error}", command.display()),
-                    )
-                })?;
+            let (transport, pipe) = ChildTransport::spawn(process, oversized).map_err(|error| {
+                unavailable(
+                    name,
+                    format!("could not start `{}`: {error}", command.display()),
+                )
+            })?;
             group = ProcessGroup::of(transport.id(), owner);
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));

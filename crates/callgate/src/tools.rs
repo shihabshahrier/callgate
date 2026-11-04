@@ -125,9 +125,24 @@ fn backend_name(backend: &str) -> &'static str {
 pub struct ServerListing {
     /// The server's name.
     pub name: String,
-    /// How many usable tools it lists, or why they could not be listed
-    /// (redacted).
-    pub tools: Result<usize, String>,
+    /// How many usable tools it lists, or why they could not be listed.
+    pub tools: Result<usize, ListingError>,
+}
+
+/// Why a server's tools could not be listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingError {
+    /// The dispatcher's code: `listing_too_large` when the listing went over
+    /// a limit in `[limits]` or the bound on one message (#162).
+    pub code: &'static str,
+    /// What went wrong, the code and the server first (redacted).
+    pub message: String,
+}
+
+impl fmt::Display for ListingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// One tool, as the model would see it: redacted.
@@ -191,12 +206,18 @@ pub enum ShowError {
     NoSuchTool(String),
     /// The tool's server could not list its tools (redacted).
     Unavailable(String),
+    /// The tool's server's listing went over a limit in `[limits]` or the
+    /// bound on one message (#162), so its tools are not offered
+    /// (redacted).
+    TooLarge(String),
 }
 
 impl fmt::Display for ShowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSuchTool(message) | Self::Unavailable(message) => f.write_str(message),
+            Self::NoSuchTool(message) | Self::Unavailable(message) | Self::TooLarge(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -225,7 +246,7 @@ impl Tools {
             .iter()
             .map(|server| server.name().to_owned())
             .collect();
-        let dispatcher = serve::dispatcher(loaded.servers, store, &secrets)
+        let dispatcher = serve::dispatcher(loaded.servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
         Ok(Tools {
             listings: Listings::new(dispatcher.clone(), names, secrets.clone()),
@@ -253,7 +274,10 @@ impl Tools {
                 }
                 Err(error) => servers.push(ServerListing {
                     name: server,
-                    tools: Err(self.secrets.text(&error.to_string())),
+                    tools: Err(ListingError {
+                        code: error.code(),
+                        message: self.secrets.text(&error.to_string()),
+                    }),
                 }),
             }
         }
@@ -299,9 +323,12 @@ impl Tools {
                 )));
             }
             Err(error) => {
-                return Err(ShowError::Unavailable(
-                    self.secrets.text(&error.to_string()),
-                ));
+                let message = self.secrets.text(&error.to_string());
+                return Err(if error.code() == "listing_too_large" {
+                    ShowError::TooLarge(message)
+                } else {
+                    ShowError::Unavailable(message)
+                });
             }
         };
         // Written from the redacted tool, as `get_tool` writes it (CRD-003).

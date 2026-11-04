@@ -11,3 +11,6 @@
 - Test kit: the scenario servers from testing.md (`mail`, `repo`, `crm`, `db`, `echo-secret`,
   `rug-pull`, `slow`, `flaky`, `huge`) and the scripted fake model, which plays the
   model's side of an MCP session from a script file.
+- Test kit: a mock scenario can answer `tools/list` in pages (`tools_page_size`) and list
+  made-up tools of a given description size (`generated_tools`), built page by page, so a
+  test can serve a listing of many large pages without writing it out (#162).

@@ -119,7 +119,7 @@ Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` o
 |---|---|
 | `config` | Finds the config in the discovery order above and validates it as `callgate check` does. `fail` names the files looked in, or quotes the first problems. |
 | `sandbox` | Linux: reads Landlock's ABI, seccomp, user namespaces and cgroup v2's controllers. Every platform: runs the sandbox probes (#27; each forbidden operation must be refused), then starts a real worker and runs a trivial script under the config's limits, reporting the start-up and run time. `fail` when the kernel has no Landlock, a probe gets through, or the worker does not start or run. `warn` on macOS, where a script that escapes the interpreter can read other processes' arguments and environment (`KERN_PROCARGS2`; the fix recommends the keychain backend, and says that a stdio server's `env` secrets are in its environment whatever the backend), and for a Landlock ABI under 6. Windows: `fail`, as `execute_code` needs EXE-014. |
-| `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. |
+| `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. A server whose listing is over a listing limit in `[limits]` is `fail` with `listing_too_large`, its error naming the limit (#162). |
 | `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. |
 | `policy` | The rules compiled and every preset is one callgate has (the config check fails otherwise). A preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
 | `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
@@ -229,7 +229,7 @@ Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool
 
 ### `callgate tools list [--config <FILE>] [--json]`
 
-Lists every tool, sorted by name. All servers are asked at once. A server that cannot list its tools (it does not start, does not answer within its timeout, or breaks the protocol) does not stop the others: their tools are listed, the failing server is named on stderr with its error, and the command exits 1 with `listing_failed`.
+Lists every tool, sorted by name. All servers are asked at once. A server that cannot list its tools (it does not start, does not answer within its timeout, or breaks the protocol) does not stop the others: their tools are listed, the failing server is named on stderr with its error, and the command exits 1 with `listing_failed`. A server whose listing is over one of the listing limits in `[limits]` (`listing_mb`, `listing_tools`, `tool_description_kb`, `tool_schema_kb`), or has a message over the MCP transport's 16 MiB bound, fails the same way with `listing_too_large`, its error naming the limit (#162; data.md, "Listing limits"). When every failing server failed so, the command's code is `listing_too_large`.
 
 Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). A last line says that labels have no effect on decisions until GAT-003 (Phase 2).
 
@@ -243,7 +243,7 @@ Without `--json`, a header and one line per tool: its name, its labels (`-` for 
 - `conditional_labels` lists the entries with `when` that match the tool, in config order: the labels each adds to a call whose arguments make `when` true.
 - `labels_in_effect` is `false` until the gate uses labels in its decisions (GAT-003, Phase 2).
 - `servers` has one entry per configured server, in config order: `status` `ok` with `tools`, the number listed, or `fail` with `error`, what went wrong (redacted).
-- When a server failed, the document also has `"error": {"code": "listing_failed", "message"}`.
+- When a server failed, the document also has `"error": {"code": "listing_failed", "message"}` (`"listing_too_large"` when every failing server was over a listing limit).
 
 ### `callgate tools search <QUERY> [--limit <N>] [--config <FILE>] [--json]`
 
@@ -270,7 +270,7 @@ Without `--json`: the tool's name, server, labels (with the line that they have 
 
 - `stub` is the stub as one string, line breaks included.
 - `output_schema` is `null` when the server gave none.
-- A tool that no configured server lists is exit 1 with `no_such_tool`. A server that cannot list its tools is exit 1 with `listing_failed`.
+- A tool that no configured server lists is exit 1 with `no_such_tool`. A server that cannot list its tools is exit 1 with `listing_failed`, or `listing_too_large` when its listing is over a listing limit.
 
 ### Failures
 
@@ -279,6 +279,7 @@ Without `--json`: the tool's name, server, labels (with the line that they have 
 | `io_error` | 1 | No config is found, or it cannot be read |
 | `config_invalid` | 1 | The discovered config is not valid |
 | `listing_failed` | 1 | `list`, `search`: a server could not list its tools (it did not start or answer, or a secret it refers to cannot be resolved), and the others' are shown; `show`: the tool's server could not list its tools |
+| `listing_too_large` | 1 | `list`, `search`: every server that could not list its tools was over a listing limit in `[limits]` or the 16 MiB bound on one message (#162), and the others' are shown; `show`: the tool's server was |
 | `no_such_tool` | 1 | `show`: no configured server lists the tool, or the name is not `server.tool` with a configured server |
 
 A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 characters is a usage error, exit 2.

@@ -74,6 +74,14 @@ pub struct Scenario {
     /// calls ([`MockServer::change_after_calls`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_changes: Vec<ToolChange>,
+    /// Answer `tools/list` in pages of this many tools
+    /// ([`MockServerBuilder::tools_page_size`](crate::MockServerBuilder::tools_page_size)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_page_size: Option<usize>,
+    /// Made-up tools listed after `tools`
+    /// ([`MockServerBuilder::generated_tools`](crate::MockServerBuilder::generated_tools)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_tools: Option<crate::mock::GeneratedTools>,
 }
 
 /// A tool that changes when the server receives its `after_calls`-th
@@ -263,6 +271,15 @@ impl Scenario {
         }
         if let Some(calls) = self.freeze_after_calls {
             builder = builder.freeze_after_calls(calls);
+        }
+        if let Some(size) = self.tools_page_size {
+            if size == 0 {
+                return Err("scenario: `tools_page_size` must be at least 1".into());
+            }
+            builder = builder.tools_page_size(size);
+        }
+        if let Some(generated) = self.generated_tools {
+            builder = builder.generated_tools(generated);
         }
         let mut tools = Vec::new();
         for tool in &self.tools {

@@ -133,6 +133,16 @@ The tool's server could not be started or reached, or its connection closed duri
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
 ```
 
+It also covers a server whose tool listing is over one of callgate's listing limits (`listing_too_large`, #162; data.md, "Listing limits"). callgate does not offer such a server's tools, so a call to one is refused before anything is sent: the call was not sent, and cannot have taken effect. `details` is `{"server", "cause": "listing_too_large", "limit"}`, where `limit` is the `[limits]` key the listing went over (`listing_mb`, `listing_tools`, `tool_description_kb` or `tool_schema_kb`), or `message` when one message of the listing was over the MCP transport's 16 MiB bound.
+
+```text
+server_unavailable: The call to `big__t1` failed: server `big` is unavailable. Its tool listing is over callgate's `listing_tools` limit (listing_too_large), so callgate does not offer its tools. The call was not sent. Ask the user to raise the limit under [limits] or to check the server.
+```
+
+```text
+server_unavailable: The call to `big__t1` failed: server `big` is unavailable. A message of its tool listing is over the MCP transport's 16 MiB bound on one message (listing_too_large), so callgate does not offer its tools. The call was not sent. Ask the user to check the server.
+```
+
 ### timeout
 
 The tool's server did not answer within its `timeout`.

@@ -177,6 +177,18 @@ const LIMITS_KEYS: &[&str] = &[
     "calls_per_run",
     "denials_per_run",
     "denials_per_conversation",
+    "listing_mb",
+    "listing_tools",
+    "tool_description_kb",
+    "tool_schema_kb",
+];
+/// The listing limits in `[limits]` (#162) and their largest values; each
+/// is at least 1.
+const LISTING_LIMITS: [(&str, i64); 4] = [
+    ("listing_mb", 256),
+    ("listing_tools", 10_000),
+    ("tool_description_kb", 1_024),
+    ("tool_schema_kb", 1_024),
 ];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
@@ -631,6 +643,10 @@ pub struct Loaded {
     pub output_store_mb: Option<u64>,
     /// `calls_per_run` in `[limits]`: most tool calls one run may make.
     pub calls_per_run: Option<u64>,
+    /// What one server's tool listing may hold: `listing_mb`,
+    /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
+    /// `[limits]`, each its default when not set (#162).
+    pub listing: callgate_mcp::ListingLimits,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
@@ -794,6 +810,19 @@ pub fn load_with(
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let listing_key = |key: &str, default: usize| {
+        table(root, "limits")
+            .and_then(|t| number(t, key))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(default)
+    };
+    let defaults = callgate_mcp::ListingLimits::DEFAULT;
+    let listing = callgate_mcp::ListingLimits::from_keys(
+        listing_key("listing_mb", defaults.listing_bytes / 1_048_576),
+        listing_key("listing_tools", defaults.tools),
+        listing_key("tool_description_kb", defaults.description_bytes / 1_024),
+        listing_key("tool_schema_kb", defaults.schema_bytes / 1_024),
+    );
     Ok(Loaded {
         servers,
         policy,
@@ -804,6 +833,7 @@ pub fn load_with(
         execute_limits,
         output_store_mb,
         calls_per_run,
+        listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
         warnings: summary.warnings,
@@ -1155,6 +1185,11 @@ impl Checker {
                 if let Some(v) = table.get(key) {
                     let (min, max) = DENIALS_RANGE;
                     self.bounded(v, &format!("`{key}` in [limits]"), min, max);
+                }
+            }
+            for (key, max) in LISTING_LIMITS {
+                if let Some(v) = table.get(key) {
+                    self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
                 }
             }
         }
@@ -2277,7 +2312,7 @@ impl Checker {
                 ),
                 None,
             ),
-            _ => self.wrong_type(value, what, "an integer"),
+            _ => self.wrong_type(value, what, &format!("an integer from {min} to {max}")),
         }
     }
 

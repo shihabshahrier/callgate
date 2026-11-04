@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rmcp::service::{ClientInitializeError, ServiceError};
 
+use crate::listing::{ListingLimits, Over};
 use crate::stderr::LineRedactor;
 
 /// A call or listing that did not reach a tool result. A tool that answers
@@ -14,6 +15,8 @@ pub struct DispatchError {
     code: &'static str,
     server: Option<String>,
     message: String,
+    /// For `listing_too_large`, the cap the listing went over.
+    limit: Option<&'static str>,
 }
 
 impl DispatchError {
@@ -26,6 +29,21 @@ impl DispatchError {
             code,
             server: server.map(str::to_owned),
             message: message.into(),
+            limit: None,
+        }
+    }
+
+    /// `server`'s tool listing went over `over` (#162).
+    pub(crate) fn too_large(
+        server: &str,
+        over: &Over,
+        limits: &ListingLimits,
+        redactor: Option<&dyn LineRedactor>,
+    ) -> Self {
+        let message = over.describe(limits, |name| quoted(name, redactor));
+        Self {
+            limit: Some(over.key()),
+            ..Self::new("listing_too_large", Some(server), message)
         }
     }
 
@@ -50,9 +68,20 @@ impl DispatchError {
     /// - `timeout`: the server did not answer in time;
     /// - `unsupported_response`: the server asked for input during the call
     ///   or answered with a task, which callgate does not pass through yet
-    ///   (EXP-003).
+    ///   (EXP-003);
+    /// - `listing_too_large`: the server's tool listing went over a cap
+    ///   (#162), which [`limit`](Self::limit) names; its tools are not
+    ///   offered.
     pub fn code(&self) -> &'static str {
         self.code
+    }
+
+    /// For `listing_too_large`, the cap the listing went over: its
+    /// `[limits]` key (`listing_mb`, `listing_tools`, `tool_description_kb`
+    /// or `tool_schema_kb`), or `message` for the MCP transport's 16 MiB
+    /// bound on one message.
+    pub fn limit(&self) -> Option<&'static str> {
+        self.limit
     }
 
     /// The server the error is about, when there is one.

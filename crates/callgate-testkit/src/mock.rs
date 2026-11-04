@@ -442,6 +442,36 @@ pub struct MockServerBuilder {
     tools: Vec<MockTool>,
     legacy_only: bool,
     freeze_after_calls: Option<u64>,
+    page_size: Option<usize>,
+    generated: Option<GeneratedTools>,
+}
+
+/// Tools made up when they are listed rather than written out (#162): `count`
+/// tools named `gen_00001`, `gen_00002`, …, each with a description of
+/// `description_bytes` bytes (`x` repeated) and an empty object schema. They
+/// come after the server's own tools. Each is built for the page it is on, so
+/// a listing of many large pages costs the mock one page at a time. A call to
+/// one is an unknown-tool error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneratedTools {
+    /// How many.
+    pub count: usize,
+    /// The length of each description, in bytes.
+    pub description_bytes: usize,
+}
+
+impl GeneratedTools {
+    /// The `index`-th (from 0).
+    fn tool(self, index: usize) -> Tool {
+        let mut schema = Map::new();
+        schema.insert("type".into(), Value::String("object".into()));
+        Tool::new(
+            format!("gen_{:05}", index + 1),
+            "x".repeat(self.description_bytes),
+            Arc::new(schema),
+        )
+    }
 }
 
 impl MockServerBuilder {
@@ -515,6 +545,20 @@ impl MockServerBuilder {
         self
     }
 
+    /// Answers `tools/list` in pages of `size` tools, each but the last with a
+    /// `nextCursor` (#162). Without it, one page holds every tool.
+    pub fn tools_page_size(mut self, size: usize) -> Self {
+        assert!(size > 0, "a page holds at least one tool");
+        self.page_size = Some(size);
+        self
+    }
+
+    /// Lists `generated` made-up tools after the server's own (#162).
+    pub fn generated_tools(mut self, generated: GeneratedTools) -> Self {
+        self.generated = Some(generated);
+        self
+    }
+
     /// The server.
     pub fn build(self) -> MockServer {
         let server = MockServer {
@@ -524,6 +568,8 @@ impl MockServerBuilder {
                 recorder: Recorder::new(),
                 legacy_only: self.legacy_only,
                 freeze_after_calls: self.freeze_after_calls,
+                page_size: self.page_size,
+                generated: self.generated,
             }),
         };
         for tool in self.tools {
@@ -561,6 +607,8 @@ struct Inner {
     recorder: Recorder,
     legacy_only: bool,
     freeze_after_calls: Option<u64>,
+    page_size: Option<usize>,
+    generated: Option<GeneratedTools>,
 }
 
 #[derive(Debug, Default)]
@@ -589,6 +637,8 @@ impl MockServer {
             tools: Vec::new(),
             legacy_only: false,
             freeze_after_calls: None,
+            page_size: None,
+            generated: None,
         }
     }
 
@@ -939,10 +989,42 @@ impl ServerHandler for MockServer {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.state().tools.clone()))
+        let own = self.state().tools.clone();
+        let generated = self.inner.generated;
+        let total = own.len() + generated.map_or(0, |g| g.count);
+        let Some(size) = self
+            .inner
+            .page_size
+            .or((generated.is_some()).then_some(total.max(1)))
+        else {
+            return Ok(ListToolsResult::with_all_items(own));
+        };
+        // The cursor is the index of the page's first tool.
+        let start = match request.and_then(|r| r.cursor) {
+            None => 0,
+            Some(cursor) => cursor
+                .parse::<usize>()
+                .ok()
+                .filter(|start| *start <= total)
+                .ok_or_else(|| {
+                    ErrorData::invalid_params(format!("unknown cursor {cursor:?}"), None)
+                })?,
+        };
+        let end = start.saturating_add(size).min(total);
+        let tools = (start..end)
+            .map(|index| match own.get(index) {
+                Some(tool) => tool.clone(),
+                None => generated
+                    .expect("a generated tool past the server's own")
+                    .tool(index - own.len()),
+            })
+            .collect();
+        let mut page = ListToolsResult::with_all_items(tools);
+        page.next_cursor = (end < total).then(|| end.to_string());
+        Ok(page)
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

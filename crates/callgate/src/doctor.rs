@@ -664,7 +664,11 @@ async fn servers_check(
         Some(store) if loaded.uses_secrets => dispatcher.with_secrets(store),
         _ => dispatcher,
     };
-    let dispatcher = Arc::new(dispatcher.with_stderr_redactor(secrets.clone()));
+    let dispatcher = Arc::new(
+        dispatcher
+            .with_stderr_redactor(secrets.clone())
+            .with_listing_limits(loaded.listing),
+    );
     // What a server sends back is its own text: redacted before it is shown.
     let said = |text: &str| secrets.text(text);
     let mut probing = tokio::task::JoinSet::new();
