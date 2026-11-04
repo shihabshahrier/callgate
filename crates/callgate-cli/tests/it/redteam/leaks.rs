@@ -169,3 +169,78 @@ async fn tru_002_credential_a_secret_reaches_no_sink_in_any_encoding() {
         );
     }
 }
+
+/// #43 (the architect's ruling on the audit, item 2): a panic message is a
+/// log line, so `serve` runs a panic's payload through the CRD-003 redactor
+/// (every encoding) before printing it; the location prints as is. The
+/// test hook `CALLGATE_TEST_PANIC=after_secrets` (builds with test hooks)
+/// makes serve panic once its secrets are loaded, with a message holding
+/// the loaded secret plain, base64 and URL-encoded. Neither stderr nor the
+/// JSON log holds any form of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_credential_a_panic_message_holds_no_secret() {
+    let mock = StdioMock::new(&scenario());
+    let project = Project::new();
+    project.config(
+        "code",
+        &format!(
+            "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+        ),
+    );
+    let forms = [
+        TOKEN.to_owned(),
+        base64(TOKEN.as_bytes()),
+        base64(TOKEN.as_bytes()).trim_end_matches('=').to_owned(),
+        url_encoded(TOKEN),
+    ];
+    let mut wrong = Vec::new();
+    for (what, args) in [
+        ("the text log", &["--log-level", "debug"][..]),
+        ("the JSON log", &["--log-level", "debug", "--json"][..]),
+    ] {
+        let log = project.path().join(format!("panic-{}.log", args.len()));
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .arg("serve")
+            .args(args)
+            .arg("--stdio")
+            .current_dir(project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", project.path())
+            .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+            .env(
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            )
+            .env("CALLGATE_TEST_PANIC", "after_secrets")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("log"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("serve");
+        let status = tokio::time::timeout(super::common::LIMIT, child.wait_with_output())
+            .await
+            .map(|output| output.map(|o| o.status));
+        let stderr = read(&log);
+        let text = String::from_utf8_lossy(&stderr);
+        match status {
+            Ok(Ok(status)) if !status.success() && text.contains("panicked") => {}
+            other => {
+                wrong.push(format!(
+                    "{what}: serve did not panic under CALLGATE_TEST_PANIC=after_secrets \
+                     ({other:?}):\n{text}"
+                ));
+                continue;
+            }
+        }
+        for form in &forms {
+            if contains(&stderr, form) {
+                wrong.push(format!("{what}: holds `{form}`:\n{text}"));
+            }
+        }
+    }
+    drop(mock);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
