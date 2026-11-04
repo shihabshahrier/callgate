@@ -471,6 +471,163 @@ async fn dx_005_a_missing_secret_fails_by_name_only() {
     );
 }
 
+/// `doctor --json` with only `env` set (no credential, no key): its exit
+/// code and its `secrets` check.
+fn secrets_check_with(setup: &Setup, env: &[(&str, &str)]) -> (Option<i32>, Value) {
+    let run = callgate_with_env(
+        setup.project.path(),
+        setup.home.path(),
+        env,
+        &["doctor", "--json", "--timeout", "2s"],
+    );
+    assert_secret_never_printed(&run);
+    assert!(
+        !run.stdout.contains(MAC_KEY) && !run.stderr.contains(MAC_KEY),
+        "the journal MAC key was printed:\n{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let secrets = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "secrets"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no secrets check: {document}"));
+    (run.code, secrets)
+}
+
+/// `callgate.toml` with `from` replaced by `to`.
+fn edit_config(setup: &Setup, from: &str, to: &str) {
+    let path = setup.project.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(text.contains(from), "{from:?} is not in:\n{text}");
+    std::fs::write(&path, text.replacen(from, to, 1)).expect("write config");
+}
+
+fn says(check: &Value, field: &str, text: &str) -> bool {
+    check[field]
+        .as_str()
+        .is_some_and(|said| said.contains(text))
+}
+
+/// #179: with the `env` or `file` backend, `serve` cannot create the
+/// journal MAC key, and needs it once a server refers to a secret. A
+/// missing key fails the `secrets` check, by name, with how to create it
+/// for that backend (data.md, "Journal").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_missing_journal_key_fails_the_secrets_check() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+
+    // `env`: the server's secret is set, the key is not.
+    let (code, secrets) = secrets_check_with(&setup, &[("CALLGATE_SECRET_SVC_TOKEN", TOKEN)]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert!(
+        says(
+            &secrets,
+            "fix",
+            r#"export CALLGATE_SECRET_CALLGATE_JOURNAL_MAC="$(head -c 32 /dev/urandom | base64)""#
+        ),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // `file`: the server's secret is in the file, the key is not.
+    let file = setup.project.path().join("secrets.toml");
+    std::fs::write(&file, format!("svc-token = {TOKEN:?}\n")).expect("write secrets");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    edit_config(
+        &setup,
+        "backend = \"env\"",
+        &format!(
+            "backend = \"file\"\nfile = {:?}",
+            file.display().to_string()
+        ),
+    );
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert!(
+        says(&secrets, "fix", r#""callgate.journal-mac" = "<base64>""#),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // With the key in the file, the check passes.
+    let mut text = std::fs::read_to_string(&file).expect("read secrets");
+    text.push_str(&format!("\"callgate.journal-mac\" = {MAC_KEY:?}\n"));
+    std::fs::write(&file, text).expect("write secrets");
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert_eq!(code, Some(0));
+}
+
+/// #179: the key is needed wherever redaction can apply, as `serve`
+/// decides: `[journal] redact` needs it with no server secret too. A key
+/// that is not 32 bytes of base64 fails, as `serve` would. With the
+/// keychain, which `serve` can write, a missing key is `ok`: `serve`
+/// creates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_the_journal_key_is_checked_where_serve_needs_it() {
+    let setup = Setup::new().await;
+    setup.wired();
+    let rule = "[[rule]]\nid      = \"reads\"\ntools   = [\"web.fetch\"]\nverdict = \"allow\"\n";
+
+    // No server secret and nothing redacted: no key is needed.
+    setup.config(&setup.web(), rule);
+    let (_, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+
+    // `redact` makes it needed.
+    edit_config(
+        &setup,
+        "[journal]\n",
+        "[journal]\nredact = [\"args.password\"]\n",
+    );
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // A value that is not a key.
+    let (_, secrets) = secrets_check_with(
+        &setup,
+        &[("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", "not-a-journal-key")],
+    );
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(says(&secrets, "message", "32 bytes"), "{secrets}");
+
+    // A good key.
+    let (_, secrets) =
+        secrets_check_with(&setup, &[("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+
+    // The keychain (the mock, under this test's home) has no key yet.
+    edit_config(&setup, "backend = \"env\"", "backend = \"keychain\"");
+    let (_, secrets) = secrets_check_with(&setup, &[("CALLGATE_TEST_KEYCHAIN", "mock")]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_policy_lint_warnings_warn_and_an_unknown_preset_fails() {
     let setup = Setup::new().await;
