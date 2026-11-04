@@ -477,6 +477,111 @@ async fn start_entry(entry: &Value, cwd: &Path, home: &Path) -> (Child, Client) 
     (child, client)
 }
 
+/// #183: `--config` into directories that do not exist yet (the user
+/// config directory on a new machine): `init` creates them, readable only
+/// by the user on Unix, and writes the config there.
+#[test]
+fn con_002_init_creates_the_config_directory() {
+    let machine = Machine::new().with_claude_code();
+    let config = machine
+        .home
+        .path()
+        .join(".config")
+        .join("callgate")
+        .join("callgate.toml");
+    let given = config.display().to_string();
+
+    let result = machine.init(&["--config", &given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_valid(
+        &callgate(machine.project.path(), &["check", &given]),
+        "callgate.toml",
+    );
+    assert_callgate_entry(&read_json(&machine.claude_user())["mcpServers"], &config);
+    #[cfg(unix)]
+    for created in [
+        machine.home.path().join(".config"),
+        machine.home.path().join(".config").join("callgate"),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&created)
+            .expect("created")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            "{} is {:o}",
+            created.display(),
+            mode & 0o777
+        );
+    }
+}
+
+/// #183: `--dry-run` creates no directory; it says it would.
+#[test]
+fn con_002_dry_run_creates_no_config_directory() {
+    let machine = Machine::new().with_claude_code();
+    let dir = machine.home.path().join("new");
+    let given = dir.join("callgate.toml").display().to_string();
+
+    let result = machine.init(&["--dry-run", "--config", &given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(!dir.exists(), "--dry-run created {}", dir.display());
+    assert!(
+        result
+            .stdout
+            .contains(&format!("would create: {}", dir.display())),
+        "{}",
+        result.stdout
+    );
+}
+
+/// #183: an `init` that stops changes nothing, so it leaves no directory
+/// behind: here the `env` store is missing its variables.
+#[test]
+fn con_002_a_failed_init_leaves_no_config_directory() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let dir = machine.home.path().join("new");
+    let given = dir
+        .join("deeper")
+        .join("callgate.toml")
+        .display()
+        .to_string();
+
+    let result = machine.init(&["--secrets", "env", "--config", &given]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(!dir.exists(), "a failed init created {}", dir.display());
+}
+
+/// #183: a directory that cannot be created (a file is in the way) stops
+/// `init` before the config is written, names the directory, and keeps no
+/// secret it stored.
+#[test]
+fn con_002_a_config_directory_that_cannot_be_created_stops_init() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+    let file = machine.home.path().join("a-file");
+    std::fs::write(&file, "not a directory").expect("write");
+    let given = file.join("callgate.toml").display().to_string();
+
+    let result = machine.init(&["--config", &given]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains(&file.display().to_string()),
+        "the directory is not named: {}",
+        result.stderr
+    );
+    assert_eq!(machine.client_files(), before, "a client changed");
+    assert!(mock_keychain(&machine).is_empty(), "a secret was kept");
+}
+
 /// An entry an earlier `init` wrote, without `--config`, is still callgate's:
 /// it is not imported again.
 #[test]
