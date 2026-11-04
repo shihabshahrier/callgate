@@ -2,7 +2,7 @@
 
 **Code mode you can ship.** callgate lets an AI agent write one script that calls many MCP tools, and it checks, approves, credentials and records every one of those calls.
 
-> Status: pre-alpha. No release yet; Phase 1 (the gate and code mode) builds from source.
+> Status: pre-alpha, Phase 1. No release yet; build it from source.
 
 ## Why
 
