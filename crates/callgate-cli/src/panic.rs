@@ -2,11 +2,15 @@
 //! redacted of every secret value the command has loaded, in any of its
 //! encodings (CRD-003), before it reaches stderr. The location prints as is.
 //! A message that cannot be redacted (a set of secrets stays locked, as when
-//! the panic came while it was) is withheld, never printed as it is.
+//! the panic came while it was) is withheld, never printed as it is. Under
+//! `--json` logs, the panic is one JSON log line like the others, written
+//! here, not through the subscriber, which a panic must not re-enter.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
+
+use serde_json::{Map, Value};
 
 /// Installs the hook, for every command.
 pub(crate) fn install() {
@@ -27,15 +31,32 @@ fn hook(info: &PanicHookInfo<'_>) {
     };
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
-    let location = info.location().map_or_else(String::new, |location| {
+    let place = info.location().map(|location| {
         format!(
-            " at {}:{}:{}",
+            "{}:{}:{}",
             location.file(),
             location.line(),
             location.column()
         )
     });
     let backtrace = Backtrace::capture();
+    let captured = backtrace.status() == BacktraceStatus::Captured;
+    if crate::logs::json_lines() {
+        let mut record = Map::new();
+        record.insert("level".into(), "error".into());
+        record.insert("target".into(), "callgate".into());
+        record.insert("message".into(), Value::String(message));
+        record.insert("location".into(), place.map_or(Value::Null, Value::String));
+        record.insert("thread".into(), name.into());
+        if captured {
+            record.insert("backtrace".into(), Value::String(backtrace.to_string()));
+        }
+        let _ = std::io::stderr()
+            .lock()
+            .write_all(crate::logs::json_line(record).as_bytes());
+        return;
+    }
+    let location = place.map_or_else(String::new, |place| format!(" at {place}"));
     let tail = match backtrace.status() {
         BacktraceStatus::Captured => format!("stack backtrace:\n{backtrace}"),
         _ => "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"

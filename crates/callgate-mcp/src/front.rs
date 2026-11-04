@@ -503,7 +503,10 @@ fn http_ended(ended: Result<io::Result<()>, tokio::task::JoinError>) -> Result<(
     match ended {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(FrontEndError(format!("HTTP server: {error}"))),
-        Err(error) => Err(FrontEndError(format!("HTTP server task: {error}"))),
+        Err(error) => Err(FrontEndError(format!(
+            "HTTP server task: {}",
+            callgate_proto::text::join_error_text(error.is_panic())
+        ))),
     }
 }
 

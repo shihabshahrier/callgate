@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use callgate_proto::errors::ErrorCode;
 use callgate_proto::python::READ_OUTPUT;
+use callgate_proto::text::join_error_text;
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, PROTOCOL_VERSION,
     ProtocolError, Stats, Stream, WorkerMessage,
@@ -754,7 +755,9 @@ impl Run<'_> {
 fn started_worker(
     started: Result<Result<Worker, ExecError>, tokio::task::JoinError>,
 ) -> Result<Worker, ExecError> {
-    started.map_err(|e| ExecError::WorkerStart(format!("start task: {e}")))?
+    started.map_err(|e| {
+        ExecError::WorkerStart(format!("start task: {}", join_error_text(e.is_panic())))
+    })?
 }
 
 #[cfg(test)]

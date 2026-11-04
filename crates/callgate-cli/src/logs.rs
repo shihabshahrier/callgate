@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use callgate::serve::Redaction;
@@ -55,6 +56,27 @@ pub struct Settings {
 
 /// Installs the subscriber. Returns a warning to print when `CALLGATE_LOG`
 /// holds directives that do not parse (the level is used instead).
+/// Whether the logs are JSON lines (`--json`), so the panic hook writes a
+/// panic as one too (#43).
+static JSON_LINES: AtomicBool = AtomicBool::new(false);
+
+/// Whether the logs installed are JSON lines.
+pub(crate) fn json_lines() -> bool {
+    JSON_LINES.load(Ordering::Relaxed)
+}
+
+/// `record`, with `ts` first, as one `--json` log line (its `\n` included),
+/// escaped as every log line is.
+pub(crate) fn json_line(mut record: Map<String, Value>) -> String {
+    let mut line = Map::new();
+    line.insert("ts".into(), Value::String(timestamp(SystemTime::now())));
+    line.append(&mut record);
+    format!(
+        "{}\n",
+        crate::escape::json(&Value::Object(line).to_string())
+    )
+}
+
 pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
     let mut warning = None;
     let filter = match std::env::var(LOG_ENV) {
@@ -75,6 +97,7 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
         .with_target("callgate", LevelFilter::TRACE)
         .with_default(LevelFilter::WARN);
     let writer = Redacting { redaction };
+    JSON_LINES.store(settings.json, Ordering::Relaxed);
     let layer = if settings.json {
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
