@@ -71,12 +71,14 @@ name = "tier0_latency"
 harness = false
 
 [features]
-# The mock keychain for tests (#32) and the protocol log (CRD-002); see
-# callgate-secrets', callgate-exec's and callgate-journal's `test-hooks`.
+# The mock keychain for tests (#32), the protocol log (CRD-002) and the
+# group member count (#152); see callgate-secrets', callgate-exec's,
+# callgate-journal's and callgate-mcp's `test-hooks`.
 test-hooks = [
   "callgate-secrets/test-hooks",
   "callgate-exec/test-hooks",
   "callgate-journal/test-hooks",
+  "callgate-mcp/test-hooks",
 ]
 # Entry points for the G7 benchmarks (`benches/`, #119); not callgate's API.
 bench = []
