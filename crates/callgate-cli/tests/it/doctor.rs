@@ -1222,9 +1222,10 @@ async fn dx_005_each_keychain_secret_is_read_once() {
     // Re-verification on #133, item 4: on macOS each read of a keychain item
     // by a binary the item does not trust can prompt, so doctor reads each
     // secret once, however many servers name it and whichever checks need
-    // it. Two servers share `svc-token`, one also has `other-token`: two
-    // reads. The mock keychain reads its file on every read; here the file
-    // is a FIFO, and a writer counts how often it is opened.
+    // it. Two servers share `svc-token`, one also has `other-token`, and
+    // `serve` needs the journal MAC key, which doctor checks too (#179):
+    // three reads. The mock keychain reads its file on every read; here the
+    // file is a FIFO, and a writer counts how often it is opened.
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1334,8 +1335,8 @@ async fn dx_005_each_keychain_secret_is_read_once() {
     assert!(!run.stdout.contains(TOKEN) && !run.stdout.contains(OTHER));
     assert_eq!(
         reads.load(Ordering::SeqCst),
-        2,
-        "doctor read the keychain {} times for 2 secrets",
+        3,
+        "doctor read the keychain {} times for 2 secrets and the journal MAC key",
         reads.load(Ordering::SeqCst)
     );
 }
