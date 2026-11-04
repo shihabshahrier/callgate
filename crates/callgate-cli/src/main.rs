@@ -66,6 +66,7 @@ mod escape;
 mod init;
 mod logs;
 mod output;
+mod panic;
 mod runs;
 mod tools;
 // Called on macOS only; the rest of unix builds and tests it.
@@ -296,6 +297,8 @@ fn cli() -> Command {
 }
 
 fn main() -> ExitCode {
+    // A panic's message is redacted of the secrets loaded (#43).
+    panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
     let matches = match cli().try_get_matches() {

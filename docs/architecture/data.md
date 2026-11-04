@@ -133,6 +133,7 @@ What the redactor matches (CRD-003, `callgate_secrets::Redactor`):
   | An unknown meta-tool argument key | `code.rs` `Args::of` | Debug-escaped, then quoted whole when the escaped form is at most 256 bytes, otherwise described by its length |
   | The `search_tools` query, echoed | `code.rs` | Redacted, cut at 100 characters, partial dropped |
   | A script's failure | `script.rs` `failure_message` | Cut at 4,000 characters by the worker (which holds no secret); redacted, partial dropped at that cut, cut at 900 bytes, partial dropped |
+  | A panic's message (#43) | `callgate-cli/src/panic.rs`, `redaction.rs` `redact_panic_message` | Redacted with every set of loaded secrets alive in the process (`serve`, `tools`, `doctor`), every encoding; the location as it is; withheld, never printed unredacted, when a set stays locked |
   | A worker's stderr | `exec/sandbox.rs` `tail_text` | Its last 4 KiB (a front cut): a split character dropped, redacted, the end of a secret at the front dropped (`partial_prefix`); the whole internal message redacted again before it is logged |
   | A name a script's worker asks for | `script.rs` `shown_name` | Redacted, escaped, cut at 128 characters, partial dropped |
   | A refused tool's name, an output handle | journal | Redacted, cut at 256 and 128 characters, partial dropped |

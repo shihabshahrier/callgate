@@ -59,10 +59,17 @@ impl fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 /// The secret values `serve` loads, shared with what writes its logs, so
-/// every log line can be redacted (CRD-003, #103). Clones share one set, which
-/// grows as servers start and their secrets are resolved.
-#[derive(Debug, Clone, Default)]
+/// every log line can be redacted (CRD-003, #103), and with the panic hook
+/// (#43). Clones share one set, which grows as servers start and their
+/// secrets are resolved.
+#[derive(Debug, Clone)]
 pub struct Redaction(Arc<LoadedSecrets>);
+
+impl Default for Redaction {
+    fn default() -> Self {
+        Self(LoadedSecrets::shared())
+    }
+}
 
 impl Redaction {
     /// `text` with every secret value loaded so far, in any of its encodings,
@@ -221,7 +228,40 @@ async fn open_secrets(
         ))
     })?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
+    #[cfg(feature = "test-hooks")]
+    panic_after_secrets(seen);
     Ok(Some(store))
+}
+
+/// The test hook `CALLGATE_TEST_PANIC=after_secrets` (#43): once the
+/// secrets are loaded, a panic whose message holds the first of them plain,
+/// base64 (with and without padding) and URL-encoded, which the panic hook
+/// must redact.
+#[cfg(feature = "test-hooks")]
+fn panic_after_secrets(seen: &LoadedSecrets) {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+    if std::env::var_os("CALLGATE_TEST_PANIC").is_none_or(|hook| hook != "after_secrets") {
+        return;
+    }
+    let Some(value) = seen.first_value() else {
+        return;
+    };
+    let url: String = value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect();
+    panic!(
+        "CALLGATE_TEST_PANIC after_secrets: {value} {} {} {url}",
+        STANDARD.encode(&value),
+        STANDARD_NO_PAD.encode(&value)
+    );
 }
 
 /// The secrets backend `loaded` names, opened, with every value it hands

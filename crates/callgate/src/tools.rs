@@ -232,7 +232,7 @@ impl Tools {
     /// Every value read joins what is redacted from all that is shown.
     /// Call it inside a tokio runtime.
     pub async fn open(loaded: Loaded) -> Result<Tools, OpenError> {
-        let secrets = Arc::new(LoadedSecrets::default());
+        let secrets = LoadedSecrets::shared();
         let store = loaded.uses_secrets.then(|| {
             serve::secrets_store(&loaded, &secrets).unwrap_or_else(|error| {
                 Arc::new(Unopened {

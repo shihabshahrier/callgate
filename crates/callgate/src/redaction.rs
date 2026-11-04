@@ -16,10 +16,16 @@
 //! empty an answer or break a schema. Everything a server supplied is
 //! redacted, keys included, and keys that meet once redacted are all kept
 //! ([`distinct_keys`]).
+//!
+//! A panic's message is a log line too (#43): every set of loaded secrets
+//! that a command makes with [`LoadedSecrets::shared`] is known to the
+//! process while it lives, and [`redact_panic_message`] redacts with all of
+//! them, for the command-line tool's panic hook.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use callgate_journal::SecretValues;
@@ -65,7 +71,62 @@ impl Default for LoadedSecrets {
     }
 }
 
+/// Every set of loaded secrets alive in this process (#43).
+static LIVE: Mutex<Vec<Weak<LoadedSecrets>>> = Mutex::new(Vec::new());
+
+/// `mutex`, locked, unless it stays held for about 20 ms: a panic can come
+/// while this thread holds it, and the panic hook must not wait for itself.
+fn lock_soon<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    for _ in 0..20 {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    None
+}
+
+/// `text` with every secret value loaded in this process so far, in any of
+/// its encodings, redacted: for a panic's message (#43). `None` when a set
+/// of secrets stays locked (the panic may have come while it was): then the
+/// message is withheld, never printed unredacted.
+pub fn redact_panic_message(text: &str) -> Option<String> {
+    let live: Vec<Arc<LoadedSecrets>> =
+        lock_soon(&LIVE)?.iter().filter_map(Weak::upgrade).collect();
+    let mut text = text.to_owned();
+    for secrets in live {
+        let inner = lock_soon(&secrets.inner)?;
+        if inner.secrets.is_empty() {
+            continue;
+        }
+        let redactor = inner.redactor.clone();
+        drop(inner);
+        text = redactor.redact(&text);
+    }
+    Some(text)
+}
+
 impl LoadedSecrets {
+    /// A new, empty set, which [`redact_panic_message`] redacts with while
+    /// it lives: every command that loads secrets makes its set so.
+    pub(crate) fn shared() -> Arc<Self> {
+        let secrets = Arc::new(Self::default());
+        let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.retain(|set| set.strong_count() > 0);
+        live.push(Arc::downgrade(&secrets));
+        secrets
+    }
+
+    /// The first value loaded, for the test hook that makes `serve` panic
+    /// with it (#43).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn first_value(&self) -> Option<String> {
+        let inner = self.lock();
+        let (_, value) = inner.secrets.values().next()?;
+        Some(value.expose_secret().to_owned())
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
@@ -482,6 +543,54 @@ mod tests {
     use rmcp::model::ContentBlock;
 
     use super::*;
+
+    /// #43: a panic's message is redacted with every set of secrets alive in
+    /// the process, in every encoding; a set dropped no longer counts.
+    #[test]
+    fn crd_003_a_panic_message_is_redacted_with_every_live_set() {
+        let value = SecretString::from("tok/PANIC+canary=7".to_owned());
+        let other = SecretString::from("second-PANIC-canary".to_owned());
+        let first = LoadedSecrets::shared();
+        first.add(&SecretName::parse("panic-a").expect("name"), &value);
+        let second = LoadedSecrets::shared();
+        second.add(&SecretName::parse("panic-b").expect("name"), &other);
+        use base64::Engine as _;
+        let forms = [
+            "tok/PANIC+canary=7".to_owned(),
+            base64::engine::general_purpose::STANDARD.encode("tok/PANIC+canary=7"),
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode("tok/PANIC+canary=7"),
+            "tok%2FPANIC%2Bcanary%3D7".to_owned(),
+            "second-PANIC-canary".to_owned(),
+        ];
+        let shown = redact_panic_message(&forms.join(" ")).expect("redacted");
+        for form in &forms {
+            assert!(!shown.contains(form.as_str()), "{form}: {shown}");
+        }
+        assert!(shown.contains("[REDACTED:panic-a]") && shown.contains("[REDACTED:panic-b]"));
+        drop(second);
+        let shown = redact_panic_message("second-PANIC-canary").expect("redacted");
+        assert_eq!(shown, "second-PANIC-canary", "a dropped set still redacts");
+        drop(first);
+    }
+
+    /// A set this thread holds locked (the panic came while it did) withholds
+    /// the message: it is never printed unredacted, and the hook does not
+    /// wait for itself.
+    #[test]
+    fn crd_003_a_panic_message_that_cannot_be_redacted_is_withheld() {
+        let secrets = LoadedSecrets::shared();
+        secrets.add(
+            &SecretName::parse("panic-locked").expect("name"),
+            &SecretString::from("locked-PANIC-canary".to_owned()),
+        );
+        let held = secrets.lock();
+        assert_eq!(redact_panic_message("locked-PANIC-canary"), None);
+        drop(held);
+        assert_eq!(
+            redact_panic_message("locked-PANIC-canary").as_deref(),
+            Some("[REDACTED:panic-locked]")
+        );
+    }
 
     /// A value the store hands out is redacted from then on, in results,
     /// in tool lists and for the journal; before, nothing is touched.
