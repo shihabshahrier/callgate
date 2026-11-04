@@ -655,6 +655,15 @@ pub struct Loaded {
     pub warnings: Vec<Diagnostic>,
 }
 
+impl Loaded {
+    /// Whether `serve` needs the journal MAC key: when redaction can apply,
+    /// that is, `[journal] redact` is set or a server refers to a secret
+    /// (data.md, "Journal"). `doctor` checks the key by the same rule.
+    pub fn needs_journal_mac(&self) -> bool {
+        !self.journal.redact.is_empty() || self.uses_secrets
+    }
+}
+
 /// Checks `bytes`, the config at `main`, and loads it.
 pub fn load(main: &Path, bytes: &[u8]) -> Result<Loaded, Vec<Diagnostic>> {
     load_with(main, bytes, &mut |path| read_config(path))

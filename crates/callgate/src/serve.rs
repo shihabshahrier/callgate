@@ -15,7 +15,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_journal::{Journal, JournalConfig, SqliteStore};
 use callgate_mcp::Dispatcher;
-use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString, env_var_name};
+use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 
@@ -30,6 +30,8 @@ use crate::script::{ScriptLimits, Scripts};
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+/// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
+pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
 /// What `callgate serve` runs for a loaded config: the front end, and what
 /// has to stop with it.
@@ -152,7 +154,7 @@ pub(crate) async fn open(
     seen: Redaction,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply.
-    let redaction = !loaded.journal.redact.is_empty() || loaded.uses_secrets;
+    let redaction = loaded.needs_journal_mac();
     let secrets_loaded = seen.0;
     let secrets = open_secrets(&loaded, &secrets_loaded, redaction).await?;
 
@@ -362,7 +364,7 @@ async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError
             "the journal MAC key, secret `{JOURNAL_MAC_SECRET}`, is missing ({missing}), and \
              the `{}` backend cannot store it; create it: {}",
             store.backend(),
-            how_to_create(store.backend(), &name)
+            journal_mac_how_to(store.backend())
         ))),
         Err(error) => Err(ServeError(format!(
             "cannot store a new journal MAC key as secret `{JOURNAL_MAC_SECRET}`: {error}"
@@ -370,13 +372,12 @@ async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError
     }
 }
 
-/// How to create the MAC key for `backend` (data.md, "Redaction").
-fn how_to_create(backend: &str, name: &SecretName) -> String {
+/// How to create the journal MAC key in `backend` (data.md, "Journal"):
+/// what `serve` says when the key is missing from a backend that cannot
+/// store it, and what `doctor` and `init` say too (#179).
+pub fn journal_mac_how_to(backend: &str) -> String {
     match backend {
-        "env" => format!(
-            "export {}=\"$(head -c 32 /dev/urandom | base64)\"",
-            env_var_name(name)
-        ),
+        "env" => format!("export {JOURNAL_MAC_VARIABLE}=\"$(head -c 32 /dev/urandom | base64)\""),
         "file" => format!(
             "add `\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"` to secrets.toml (mode 600), with \
              32 random bytes as base64"
@@ -385,6 +386,12 @@ fn how_to_create(backend: &str, name: &SecretName) -> String {
             format!("head -c 32 /dev/urandom | base64 | callgate secrets set {JOURNAL_MAC_SECRET}")
         }
     }
+}
+
+/// Why `text` is not a journal MAC key, if it is not one: the message
+/// `serve` would stop with, naming the secret, never the value.
+pub fn journal_mac_problem(text: &str) -> Option<String> {
+    decode_mac_key(text).err().map(|error| error.0)
 }
 
 /// `text`, base64 of exactly 32 bytes, surrounding whitespace ignored. The
@@ -405,9 +412,15 @@ fn decode_mac_key(text: &str) -> Result<[u8; 32], ServeError> {
 
 #[cfg(test)]
 mod tests {
-    use callgate_secrets::{EnvStore, SecretError, UserId};
+    use callgate_secrets::{EnvStore, SecretError, UserId, env_var_name};
 
     use super::*;
+
+    #[test]
+    fn jrn_001_the_journal_key_variable_is_the_env_backends_name_for_it() {
+        let name = SecretName::parse(JOURNAL_MAC_SECRET).expect("a valid name");
+        assert_eq!(env_var_name(&name), JOURNAL_MAC_VARIABLE);
+    }
 
     /// A writable store in memory.
     #[derive(Default)]

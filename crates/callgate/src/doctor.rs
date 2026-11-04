@@ -6,6 +6,7 @@
 //! Secret values are never printed: a secret is checked by name.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,7 +24,8 @@ use serde_json::{Map, Value, json};
 use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
-use crate::secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
+use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
+use crate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -547,10 +549,10 @@ struct Read {
 }
 
 impl Read {
-    /// Each reference of `loaded`'s servers read from the `opened`
-    /// backend, one after another, all within `timeout`. A read still
-    /// waiting then fails with `backend_unavailable`, and so does every
-    /// later one.
+    /// Each reference of `loaded`'s servers, and the journal MAC key when
+    /// `serve` needs it (#179), read from the `opened` backend, one after
+    /// another, all within `timeout`. A read still waiting then fails with
+    /// `backend_unavailable`, and so does every later one.
     async fn of(
         loaded: &Loaded,
         opened: &Result<crate::secrets::Backend, SecretError>,
@@ -562,6 +564,9 @@ impl Read {
             .iter()
             .flat_map(ServerConfig::secret_references)
             .collect();
+        if loaded.needs_journal_mac() {
+            wanted.push(JOURNAL_MAC_SECRET);
+        }
         wanted.sort_unstable();
         wanted.dedup();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -754,7 +759,8 @@ async fn servers_check(
 }
 
 /// Every `secret:` reference of a server is in the configured backend, by
-/// name; no value is read out or printed.
+/// name, and so is the journal MAC key wherever `serve` needs it and cannot
+/// create it (#179); no value is printed.
 fn secrets_check(
     loaded: &Loaded,
     opened: &Result<crate::secrets::Backend, SecretError>,
@@ -769,7 +775,8 @@ fn secrets_check(
     wanted.sort();
     wanted.dedup();
     let backend = loaded.secrets.backend.clone();
-    if wanted.is_empty() {
+    let journal_mac = loaded.needs_journal_mac();
+    if wanted.is_empty() && !journal_mac {
         return Check::new("secrets", Status::Ok, "no server refers to a secret")
             .details(json!({"backend": backend, "secrets": []}));
     }
@@ -800,38 +807,118 @@ fn secrets_check(
             }
         }
     }
+    let key = journal_mac.then(|| journal_mac_finding(&backend, read));
+    if let Some(finding) = &key {
+        reports.push(finding.report.clone());
+    }
     let details = json!({"backend": backend, "secrets": reports});
-    if missing.is_empty() {
-        return Check::new(
-            "secrets",
-            Status::Ok,
+    let key_problem = key.as_ref().and_then(|finding| finding.problem.clone());
+    if missing.is_empty() && key_problem.is_none() {
+        let mut message = if wanted.is_empty() {
+            "no server refers to a secret".to_owned()
+        } else {
             format!(
                 "{} found in the `{backend}` backend: {}",
                 count(wanted.len(), "secret"),
                 wanted.join(", ")
+            )
+        };
+        let key_said = match &key {
+            Some(finding) if finding.created_by_serve => format!(
+                "`serve` creates the journal MAC key `{JOURNAL_MAC_SECRET}` in the keychain at \
+                 its first start"
             ),
-        )
-        .details(details);
-    }
-    let fix = match backend.as_str() {
-        "env" => {
-            "set each missing secret as `CALLGATE_SECRET_<NAME>` in serve's environment".to_owned()
+            Some(_) if wanted.is_empty() => {
+                format!("the journal MAC key `{JOURNAL_MAC_SECRET}` is in the `{backend}` backend")
+            }
+            Some(_) => format!("the journal MAC key `{JOURNAL_MAC_SECRET}` too"),
+            None => String::new(),
+        };
+        if !key_said.is_empty() {
+            let _ = write!(message, "; {key_said}");
         }
-        "file" => "add each missing secret to the secrets file as `<name> = \"…\"`".to_owned(),
-        _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
-    };
-    Check::new(
-        "secrets",
-        Status::Fail,
-        format!(
+        return Check::new("secrets", Status::Ok, message).details(details);
+    }
+    let mut problems = Vec::new();
+    let mut fixes = Vec::new();
+    if !missing.is_empty() {
+        problems.push(format!(
             "{} of {} missing from the `{backend}` backend: {}",
             missing.len(),
             count(wanted.len(), "secret"),
             missing.join(", ")
+        ));
+        fixes.push(match backend.as_str() {
+            "env" => "set each missing secret as `CALLGATE_SECRET_<NAME>` in serve's environment"
+                .to_owned(),
+            "file" => "add each missing secret to the secrets file as `<name> = \"…\"`".to_owned(),
+            _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
+        });
+    }
+    if let Some(problem) = key_problem {
+        problems.push(problem);
+        fixes.push(format!(
+            "create the journal MAC key: {}",
+            journal_mac_how_to(&backend)
+        ));
+    }
+    Check::new("secrets", Status::Fail, problems.join("; "))
+        .fix(fixes.join("; "))
+        .details(details)
+}
+
+/// What the `secrets` check found for the journal MAC key.
+struct KeyFinding {
+    /// Its entry in the check's `details`.
+    report: Value,
+    /// Why `serve` would stop, if it would.
+    problem: Option<String>,
+    /// Not there yet, in a backend `serve` creates it in.
+    created_by_serve: bool,
+}
+
+/// The journal MAC key as `serve` will find it in `backend` (#179): there
+/// and valid, missing where `serve` can create it (the keychain), or a
+/// reason `serve` would stop.
+fn journal_mac_finding(backend: &str, read: &Read) -> KeyFinding {
+    let name = JOURNAL_MAC_SECRET;
+    let fail = |problem: String, error: &str| KeyFinding {
+        report: json!({"name": name, "status": "fail", "error": error}),
+        problem: Some(problem),
+        created_by_serve: false,
+    };
+    match read.found.get(name) {
+        Some(Ok((_, value))) => match journal_mac_problem(value.expose_secret()) {
+            None => KeyFinding {
+                report: json!({"name": name, "status": "ok"}),
+                problem: None,
+                created_by_serve: false,
+            },
+            Some(problem) => fail(problem, "not_a_journal_mac_key"),
+        },
+        Some(Err(error)) if error.code() == "secret_missing" && backend == "keychain" => {
+            KeyFinding {
+                report: json!({"name": name, "status": "ok", "created_by_serve": true}),
+                problem: None,
+                created_by_serve: true,
+            }
+        }
+        Some(Err(error)) if error.code() == "secret_missing" => fail(
+            format!(
+                "the journal MAC key, secret `{name}`, is missing from the `{backend}` \
+                 backend, which cannot create it, so `serve` would not start"
+            ),
+            error.code(),
         ),
-    )
-    .fix(fix)
-    .details(details)
+        Some(Err(error)) => fail(
+            format!("the journal MAC key, secret `{name}`, cannot be read: {error}"),
+            error.code(),
+        ),
+        None => fail(
+            format!("doctor did not read the journal MAC key, secret `{name}`"),
+            "backend_unavailable",
+        ),
+    }
 }
 
 /// The policy compiled and each preset is one callgate has (the config
