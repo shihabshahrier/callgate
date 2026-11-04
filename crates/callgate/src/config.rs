@@ -140,6 +140,26 @@ struct DurationRule {
     example: &'static str,
 }
 
+/// A key `check` accepts that has no effect in this phase (the ruling on
+/// #177): it loads with one warning naming the requirement that gives it
+/// its effect, and config.md marks its row "Not in effect yet". A test
+/// holds the two together.
+#[derive(Debug, Clone, Copy)]
+pub struct NotInEffect {
+    /// Its table, as `[<table>]` names it.
+    pub table: &'static str,
+    pub key: &'static str,
+    /// The values that have no effect yet; every value when empty.
+    pub values: &'static [&'static str],
+    /// The requirement that gives it its effect, and that requirement's
+    /// phase (requirements.md).
+    pub requirement: &'static str,
+    pub phase: u8,
+}
+
+/// Every key, or value, that has no effect yet.
+pub const NOT_IN_EFFECT: &[NotInEffect] = &[];
+
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
 const CONVERSATION_TTL: DurationRule = DurationRule {
     millis: false,
@@ -2628,6 +2648,67 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ruling on #177: one table, [`NOT_IN_EFFECT`], drives both the
+    /// warnings and config.md's "Not in effect yet" rows, so they cannot
+    /// drift. Each marked row is a key of the table, under its table's
+    /// heading, and names the requirement and phase its warning names; every
+    /// key of the table has such a row.
+    #[test]
+    fn dx_001_config_md_marks_the_keys_not_in_effect_yet() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
+        let text = std::fs::read_to_string(&path).expect("config.md");
+        assert!(
+            !text.contains("**No effect yet**"),
+            "config.md still marks a row the old way, \"**No effect yet**\""
+        );
+        let mut heading = "";
+        let mut marked = Vec::new();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("## ") {
+                heading = name.trim();
+            } else if let Some(cell) = line.strip_prefix("| `")
+                && let Some((key, _)) = cell.split_once("` |")
+                && line.contains("**Not in effect yet**")
+            {
+                marked.push((heading.to_owned(), key.to_owned(), line.to_owned()));
+            }
+        }
+        let mut wrong = Vec::new();
+        for entry in NOT_IN_EFFECT {
+            let heading = format!("`[{}]`", entry.table);
+            match marked
+                .iter()
+                .find(|(h, key, _)| *h == heading && key == entry.key)
+            {
+                None => wrong.push(format!(
+                    "{heading} `{}`: no \"**Not in effect yet**\" row",
+                    entry.key
+                )),
+                Some((_, _, row)) => {
+                    let phase = format!("Phase {}", entry.phase);
+                    if !row.contains(entry.requirement) || !row.contains(&phase) {
+                        wrong.push(format!(
+                            "{heading} `{}`: the row does not name {} ({phase}): {row}",
+                            entry.key, entry.requirement
+                        ));
+                    }
+                }
+            }
+        }
+        for (heading, key, _) in &marked {
+            if !NOT_IN_EFFECT
+                .iter()
+                .any(|entry| format!("`[{}]`", entry.table) == *heading && entry.key == key)
+            {
+                wrong.push(format!(
+                    "{heading} `{key}` is marked \"Not in effect yet\", but `check` gives it \
+                     no warning"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// #177: docs/reference/config.md gives every key the checker accepts,
     /// each under its table, and no key it refuses. A key added to a table

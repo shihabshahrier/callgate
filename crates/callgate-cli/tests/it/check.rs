@@ -571,6 +571,100 @@ fn dx_001_check_execute_tier_and_language_take_known_values() {
     }
 }
 
+/// The ruling on #177: each key `check` accepts that has no effect in this
+/// phase loads with one warning, at its line, naming the requirement and
+/// the phase it waits for.
+#[test]
+fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
+    let body = "[expose]\nmode   = \"code\"\ndirect = [\"github.get_issue\"]\n\n\
+                [taint]\nconversation_ttl = \"24h\"\n\n\
+                [limits]\ndenials_per_run = 3\ndenials_per_conversation = 5\n\n\
+                [approvals]\nchannels = [\"terminal\"]\ntimeout  = \"10m\"\n\n\
+                [telemetry]\notlp_endpoint = \"http://127.0.0.1:4317\"\n";
+
+    let result = check_text(&config_with(body));
+
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            (
+                "callgate.toml",
+                8,
+                "`direct` in [expose] has no effect until EXP-004 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                11,
+                "`conversation_ttl` in [taint] has no effect until GAT-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                14,
+                "`denials_per_run` in [limits] has no effect until APP-008 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                15,
+                "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                18,
+                "`channels` in [approvals] has no effect until APP-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                19,
+                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                22,
+                "`otlp_endpoint` in [telemetry] has no effect until JRN-006 (Phase 2)",
+            ),
+        ],
+    );
+    let said = "it is accepted so configs written for later phases still load";
+    assert_eq!(result.stderr.matches(said).count(), 7, "{}", result.stderr);
+}
+
+/// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
+/// has no effect yet; `auto` and `0` give none (above).
+#[test]
+fn dx_001_check_warns_that_tier_1_and_2_have_no_effect_yet() {
+    for (tier, requirement) in [("1", "EXE-008"), ("2", "EXE-011")] {
+        let said =
+            format!("`tier = \"{tier}\"` in [execute] has no effect until {requirement} (Phase 5)");
+
+        let result = check_text(&config_with(&format!("[execute]\ntier = \"{tier}\"\n")));
+
+        assert_valid_with_warnings_saying(&result, "callgate.toml", &[("callgate.toml", 7, &said)]);
+    }
+}
+
+/// The ruling on #177: an empty `otlp_endpoint` is off, so it is not a
+/// setting waiting for its feature, and gives no warning.
+#[test]
+fn dx_001_check_an_empty_otlp_endpoint_gives_no_warning() {
+    let result = check_text(&config_with("[telemetry]\notlp_endpoint = \"\"\n"));
+
+    assert_valid(&result, "callgate.toml");
+}
+
+/// The ruling on #177: `timeout` in [approvals] is a duration like every
+/// other, checked by the same parser: a positive whole number with a unit,
+/// no leading zero, within its bounds (1s to 30d, no `ms`).
+#[test]
+fn dx_001_check_approvals_timeout_is_a_bounded_duration() {
+    for bad in ["0s", "010m", "10", "1.5h", "500ms", "31d", "-1m"] {
+        let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["timeout"]);
+    }
+}
+
 #[test]
 fn dx_001_check_prints_at_most_50_errors() {
     let unknown = |count: usize| {
