@@ -814,6 +814,36 @@ mod tests {
         );
     }
 
+    /// #152 (the architect's ruling, "hidden member"): the count of a
+    /// group's live members only shortens a wait; it never skips a signal.
+    /// A group whose leader callgate has not reaped yet (it still leads the
+    /// group, in callgate's session) but whose count is 0 (a member that
+    /// `/proc` hides, one that changed uid, one forked between two scans)
+    /// still gets SIGTERM and the final SIGKILL, and the stop does not wait
+    /// out the grace for it.
+    #[tokio::test]
+    async fn con_003_a_group_counted_empty_still_gets_its_final_sigkill() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_061;
+        // No live member counted; the unreaped leader leads the group.
+        fake_set(a, false, Some(true));
+        let group = group(a, owner());
+        let began = Instant::now();
+        group.stop(std::future::ready(())).await;
+        let took = began.elapsed();
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        assert_eq!(
+            sent,
+            ["TERM", "KILL"],
+            "a group counted empty did not get both signals"
+        );
+        assert!(
+            took < GRACE,
+            "the stop waited {took:?} for a group counted empty"
+        );
+    }
+
     /// A stop does not wait out the grace for a group that is not ours:
     /// once `ours()` drops it, `settle` stops watching it (#140
     /// re-verification, non-blocking).
