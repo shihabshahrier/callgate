@@ -65,6 +65,9 @@ enum Reply {
     /// `200 OK`, `application/json`, a `Content-Length` of this many bytes,
     /// and then no body at all: the connection stays open.
     NoBody(usize),
+    /// This status line, `application/json`, this body sent chunked, with
+    /// no `Content-Length`: only reading it shows its size.
+    ChunkedBody(&'static str, String),
     /// `200 OK`, `application/json`, chunked: the call result for this id
     /// whose text is `bytes` long, written 1 MiB at a time until the client
     /// goes away.
@@ -235,6 +238,23 @@ async fn send(stream: &mut tokio::net::TcpStream, reply: Reply) -> bool {
                 .write_all(whole("200 OK", "text/event-stream", &body).as_bytes())
                 .await
                 .is_ok()
+        }
+        Reply::ChunkedBody(status, body) => {
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n"
+            );
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return false;
+            }
+            for piece in body.as_bytes().chunks(1_048_576) {
+                let mut framed = format!("{:x}\r\n", piece.len()).into_bytes();
+                framed.extend_from_slice(piece);
+                framed.extend_from_slice(b"\r\n");
+                if stream.write_all(&framed).await.is_err() {
+                    return false;
+                }
+            }
+            stream.write_all(b"0\r\n\r\n").await.is_ok()
         }
         Reply::NoBody(declared) => {
             let head = format!(
@@ -501,6 +521,51 @@ async fn con_001_a_non_2xx_body_over_16_mib_fails_as_too_large() {
             assert_eq!(web["status"], "fail", "{what}: {web}");
             let error = web["error"].as_str().unwrap_or_default();
             assert!(!error.contains("listing_too_large"), "{what}: {web}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_001_a_chunked_body_over_16_mib_fails_as_too_large() {
+    // Tester's review of #171: with no `Content-Length`, only reading the
+    // body shows its size, so these cover the chunked read's own bound (the
+    // other listing cases are refused from their heads). A listing, and a
+    // JSON 500 body (an HTTP error read for its JSON-RPC error).
+    for (status, json_error) in [("200 OK", false), ("500 Internal Server Error", true)] {
+        for (total, over) in [(BOUND - 1_024, false), (BOUND + 1_024, true)] {
+            let url = http_server(
+                Arc::new(move |id| {
+                    let body = if json_error {
+                        let error = json!({"jsonrpc": "2.0", "id": id,
+                                           "error": {"code": -32603, "message": ""}})
+                        .to_string();
+                        // Padded to `total` bytes in the error message.
+                        let pad = total - error.len();
+                        json!({"jsonrpc": "2.0", "id": id,
+                               "error": {"code": -32603, "message": "e".repeat(pad)}})
+                        .to_string()
+                    } else {
+                        listing_of(id, total)
+                    };
+                    assert_eq!(body.len(), total);
+                    Reply::ChunkedBody(status, body)
+                }),
+                Arc::new(|id| Reply::Json(answer_of(id, 100))),
+            )
+            .await;
+            let project = Project::http("code", &url);
+            let listing = project.listing();
+            let what = format!("a chunked {status} body of {total} bytes");
+            if over {
+                assert_listing_too_large(&what, &listing);
+            } else if json_error {
+                let web = &listing.0;
+                assert_eq!(web["status"], "fail", "{what}: {web}");
+                let error = web["error"].as_str().unwrap_or_default();
+                assert!(!error.contains("listing_too_large"), "{what}: {web}");
+            } else {
+                assert_eq!(listing.0["status"], "ok", "{what}: {}", listing.0);
+            }
         }
     }
 }
