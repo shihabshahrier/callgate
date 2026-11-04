@@ -226,7 +226,11 @@ async fn tru_002_credential_a_panic_message_holds_no_secret() {
         let stderr = read(&log);
         let text = String::from_utf8_lossy(&stderr);
         match status {
-            Ok(Ok(status)) if !status.success() && text.contains("panicked") => {}
+            // With text logs the panic is the default hook's text; with JSON
+            // logs, one JSON line with its `location` (#174's follow-up).
+            Ok(Ok(status))
+                if !status.success()
+                    && (text.contains("panicked") || text.contains("\"location\"")) => {}
             other => {
                 wrong.push(format!(
                     "{what}: serve did not panic under CALLGATE_TEST_PANIC=after_secrets \
