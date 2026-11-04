@@ -24,7 +24,14 @@
 //!   compact JSON;
 //! - `listing_mb` counts each tool as decoded, the length of its compact JSON
 //!   serialization (`serde_json::to_vec` of rmcp's `Tool`);
-//! - the error names the cap by its key.
+//! - the error names the cap by its key, and the per-message bound as
+//!   `16 MiB` (all five confirmed on #168).
+//!
+//! In `serve`, a capped server is `server_unavailable` to the model, with no
+//! new model code (the architect's ruling on #168): a call to its tool is
+//! not sent, the text names `listing_too_large` and the key, and `details`
+//! is `{"server", "cause": "listing_too_large", "limit"}`.
+//! `listing_too_large` is a CLI status, in cli.md's table.
 
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;
@@ -481,11 +488,14 @@ async fn dis_001_serve_leaves_a_server_over_a_cap_out_and_says_why() {
     assert!(names.contains(&"small__ping".to_owned()), "{names:?}");
     assert!(!names.iter().any(|n| n.starts_with("big__")), "{names:?}");
     let answer = serve.call("big__t1", json!({})).await;
-    assert_eq!(answer.is_error, Some(true), "{answer:?}");
-    assert!(
-        text(&answer).contains("listing_too_large"),
-        "{}",
-        text(&answer)
+    assert_unavailable(&answer);
+    assert_eq!(
+        text(&answer),
+        "server_unavailable: The call to `big__t1` failed: server `big` is unavailable. Its \
+         tool listing is over callgate's `listing_tools` limit (listing_too_large), so callgate \
+         does not offer its tools. The call was not sent. Ask the user to raise the limit under \
+         [limits] or to check the server.",
+        "{answer:?}"
     );
     serve.stop().await;
     // Code mode: `search_tools` finds `small`'s tool and none of `big`'s.
@@ -504,13 +514,41 @@ async fn dis_001_serve_leaves_a_server_over_a_cap_out_and_says_why() {
     let answer = serve
         .call("call_tool", json!({"tool": "big.t1", "arguments": {}}))
         .await;
-    assert_eq!(answer.is_error, Some(true), "{answer:?}");
-    assert!(
-        text(&answer).contains("listing_too_large"),
-        "{}",
-        text(&answer)
-    );
+    assert_unavailable(&answer);
     serve.stop().await;
+    // Neither call reached `big`.
+    let calls = big
+        .requests()
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(calls, 0, "a call was sent to the server over the cap");
+}
+
+/// A call to a tool of `big`, over `listing_tools`: `server_unavailable`
+/// (no new model code), saying why and that the call was not sent.
+#[track_caller]
+fn assert_unavailable(answer: &rmcp::model::CallToolResult) {
+    assert_eq!(answer.is_error, Some(true), "{answer:?}");
+    let structured = answer.structured_content.clone().unwrap_or(Value::Null);
+    assert_eq!(structured["code"], "server_unavailable", "{answer:?}");
+    assert_eq!(
+        structured["details"],
+        json!({"server": "big", "cause": "listing_too_large", "limit": "listing_tools"}),
+        "{answer:?}"
+    );
+    let said = text(answer);
+    for part in [
+        "listing_too_large",
+        "`listing_tools`",
+        "The call was not sent.",
+    ] {
+        assert!(said.contains(part), "the text lacks {part:?}: {said}");
+    }
+    assert!(
+        !said.contains("may or may not have taken effect"),
+        "the call was never sent: {said}"
+    );
 }
 
 #[test]
@@ -650,11 +688,28 @@ fn con_003_a_huge_listing_keeps_memory_bounded() {
 
 #[test]
 fn con_003_the_docs_give_the_listing_caps() {
+    // The architect's ruling on #168: `listing_too_large` is a CLI status
+    // (cli.md's table, next to `listing_failed`), and errors.md's
+    // `server_unavailable` covers a server over a listing limit.
     let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
-    let errors = std::fs::read_to_string(docs.join("reference/errors.md")).expect("errors.md");
+    let read = |path: &str| std::fs::read_to_string(docs.join(path)).expect(path);
+    let cli = read("reference/cli.md");
     assert!(
-        errors.contains("listing_too_large"),
-        "errors.md has no `listing_too_large`"
+        cli.lines()
+            .any(|line| line.starts_with('|') && line.contains("listing_too_large")),
+        "cli.md's code table has no `listing_too_large`"
+    );
+    let errors = read("reference/errors.md");
+    let start = errors
+        .find("### server_unavailable")
+        .expect("errors.md has a server_unavailable section");
+    let section = &errors[start..];
+    let section = &section[..section[4..]
+        .find("\n#")
+        .map_or(section.len(), |end| end + 4)];
+    assert!(
+        section.contains("listing_too_large") && section.contains("not sent"),
+        "errors.md's server_unavailable does not cover a server over a listing limit:\n{section}"
     );
     let mut texts = Vec::new();
     for dir in ["architecture", "reference", "security"] {
@@ -672,7 +727,7 @@ fn con_003_the_docs_give_the_listing_caps() {
         texts.iter().any(|(_, text)| KEYS
             .iter()
             .all(|(key, _, max)| text.contains(key) && has_number(text, *max))),
-        "no doc gives all four keys with their bounds"
+        "no config doc gives all four keys with their bounds"
     );
     let resources = ["architecture/data.md", "security/threat-model.md"];
     assert!(
