@@ -58,7 +58,7 @@ impl ChildTransport {
             return Err(io::Error::other("the server's pipes were not set up"));
         };
         let stderr = child.stderr.take();
-        let transport = AsyncRwTransport::new(Lines::new(stdout, oversized), stdin);
+        let transport = AsyncRwTransport::new(Lines::new(stdout, server, oversized), stdin);
         Ok((
             Self {
                 leader: Leader::new(server, child),

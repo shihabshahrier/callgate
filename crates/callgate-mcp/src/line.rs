@@ -1,17 +1,21 @@
-//! What a stdio server writes, seen line by line under rmcp (#162).
+//! What a server sends, seen before rmcp parses it (#162, #170).
 //!
-//! rmcp's stdio transport drops a line (one JSON-RPC message) longer than
-//! [`MAX_MESSAGE_BYTES`] and keeps the connection open, so the request it
-//! answered would wait for its timeout. [`Lines`] sees every byte before
-//! rmcp does: it counts each line and scans it, as it streams and in fixed
-//! memory, for the top-level `id` of an answer. An answer over the bound is
+//! rmcp bounds one message at [`MAX_MESSAGE_BYTES`]. On stdio it drops a
+//! longer line and logs an error, and the request it answered waits for its
+//! timeout. [`Lines`] sees every byte a stdio server writes before rmcp
+//! does: it counts each line and scans it ([`Message`]), as it streams and
+//! in fixed memory, for the top-level `id` of an answer. A line that reaches
+//! the bound is cut there for rmcp (it gets a short line it cannot parse,
+//! and ignores) and the rest of it is dropped. An answer over the bound is
 //! recorded in [`Oversized`] by its id, where the request waiting for it
-//! finds it.
+//! finds it and fails at once; any other message over the bound is logged
+//! at `warn`, naming the server and the size. The HTTP transport does the
+//! same for a body or an SSE event (`http.rs`, `sse.rs`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use rmcp::model::RequestId;
@@ -23,15 +27,25 @@ use crate::listing::MAX_MESSAGE_BYTES;
 /// Most ids of oversized answers kept for requests still to look for them.
 const KEPT: usize = 64;
 
-/// The ids of answers over the bound, on one connection.
+/// The ids of answers over the bound, on one connection, and the requests
+/// waiting for theirs.
 #[derive(Debug, Default)]
 pub(crate) struct Oversized {
     ids: Mutex<VecDeque<RequestId>>,
+    /// How many waits there are for each id.
+    waiting: Mutex<HashMap<RequestId, usize>>,
     seen: Notify,
 }
 
 impl Oversized {
-    fn record(&self, id: RequestId) {
+    /// Records that the answer to `id` was over the bound. Returns whether a
+    /// request is waiting for it: one that is not was given up already.
+    pub(crate) fn record(&self, id: RequestId) -> bool {
+        let waited = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&id);
         {
             let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
             if ids.len() == KEPT {
@@ -40,6 +54,13 @@ impl Oversized {
             ids.push_back(id);
         }
         self.seen.notify_waiters();
+        waited
+    }
+
+    /// The ids recorded and not taken yet, oldest first.
+    pub(crate) fn recorded(&self) -> Vec<RequestId> {
+        let ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
+        ids.iter().cloned().collect()
     }
 
     /// Takes `id` out, when its answer was over the bound.
@@ -57,6 +78,7 @@ impl Oversized {
     /// Returns once the answer to request `id` is seen over the bound; never
     /// for an answer within it.
     pub(crate) async fn answered(&self, id: &RequestId) {
+        let _waiting = Waiting::new(self, id);
         loop {
             let notified = self.seen.notified();
             tokio::pin!(notified);
@@ -70,19 +92,164 @@ impl Oversized {
     }
 }
 
-/// A stdio server's stdout, as rmcp reads it, with each line counted and
-/// scanned (see the module docs).
+/// One wait for an id, counted while it lasts.
+struct Waiting<'o> {
+    oversized: &'o Oversized,
+    id: RequestId,
+}
+
+impl<'o> Waiting<'o> {
+    fn new(oversized: &'o Oversized, id: &RequestId) -> Self {
+        *oversized
+            .waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(id.clone())
+            .or_default() += 1;
+        Self {
+            oversized,
+            id: id.clone(),
+        }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self
+            .oversized
+            .waiting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = waiting.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                waiting.remove(&self.id);
+            }
+        }
+    }
+}
+
+/// What a message over the bound was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The answer to request `id`.
+    Answer(RequestId),
+    /// Something else (a notification, a request of the server's own, or
+    /// no JSON-RPC message), of this many bytes.
+    Dropped(usize),
+}
+
+/// Records or logs what an oversized message was, for `server`.
+pub(crate) fn handle(server: &str, oversized: &Oversized, seen: Seen) {
+    let bound = MAX_MESSAGE_BYTES / 1_048_576;
+    match seen {
+        Seen::Answer(id) => {
+            if oversized.record(id) {
+                tracing::debug!(
+                    server,
+                    "an answer over the {bound} MiB bound on one message"
+                );
+            } else {
+                tracing::warn!(
+                    server,
+                    "an answer over the {bound} MiB bound on one message was dropped: no \
+                     request waits for it"
+                );
+            }
+        }
+        Seen::Dropped(bytes) => tracing::warn!(
+            server,
+            bytes,
+            "a message of {bytes} bytes, over the {bound} MiB bound on one message, was dropped"
+        ),
+    }
+}
+
+/// One stdio line's scan: its length, and the message it holds so far. A
+/// line that reaches the bound is cut there: the byte that would pass the
+/// bound becomes the line's `\n`, and the rest of the line, up to its own
+/// `\n`, is dropped. So no line rmcp reads is longer than the bound, its
+/// `\n` included.
+#[derive(Debug)]
+pub(crate) struct LineScan {
+    /// The longest line within the bound, its `\n` included.
+    bound: usize,
+    /// Bytes of the line so far, without its `\n`.
+    length: usize,
+    message: Message,
+    /// Whether the line was cut.
+    cut: bool,
+    /// Whether this line's answer was reported.
+    reported: bool,
+}
+
+impl LineScan {
+    pub(crate) fn new(bound: usize) -> Self {
+        Self {
+            bound,
+            length: 0,
+            message: Message::default(),
+            cut: false,
+            reported: false,
+        }
+    }
+
+    /// Takes one byte of the stream: returns the byte to pass on, if any,
+    /// and what an oversized line was, once that is known. Its answer is
+    /// known as soon as the line passes the bound when its id and a
+    /// `result` or `error` came first, otherwise at the line's end. Each
+    /// line is reported at most once.
+    pub(crate) fn byte(&mut self, byte: u8) -> (Option<u8>, Option<Seen>) {
+        if byte == b'\n' {
+            // rmcp ends a message at every `\n`, inside a string or not.
+            let seen = (self.cut && !self.reported).then(|| match self.message.answer() {
+                Some(id) => Seen::Answer(id.clone()),
+                None => Seen::Dropped(self.length.saturating_add(1)),
+            });
+            // A cut line had its `\n` already.
+            let pass = (!self.cut).then_some(b'\n');
+            *self = Self::new(self.bound);
+            return (pass, seen);
+        }
+        self.length = self.length.saturating_add(1);
+        self.message.byte(byte);
+        let pass = if self.cut {
+            None
+        } else if self.length.saturating_add(1) > self.bound {
+            // With its `\n`, the line would pass the bound: it ends here for
+            // rmcp.
+            self.cut = true;
+            Some(b'\n')
+        } else {
+            Some(byte)
+        };
+        let seen = if self.cut && !self.reported {
+            self.message.answer_so_far().cloned().map(|id| {
+                self.reported = true;
+                Seen::Answer(id)
+            })
+        } else {
+            None
+        };
+        (pass, seen)
+    }
+}
+
+/// A stdio server's stdout, as rmcp reads it, with each line counted,
+/// scanned and cut at the bound (see the module docs).
 pub(crate) struct Lines<R> {
     inner: R,
-    scan: Scan,
-    oversized: std::sync::Arc<Oversized>,
+    server: Arc<str>,
+    scan: LineScan,
+    oversized: Arc<Oversized>,
 }
 
 impl<R> Lines<R> {
-    pub(crate) fn new(inner: R, oversized: std::sync::Arc<Oversized>) -> Self {
+    pub(crate) fn new(inner: R, server: &str, oversized: Arc<Oversized>) -> Self {
         Self {
             inner,
-            scan: Scan::new(MAX_MESSAGE_BYTES),
+            server: server.into(),
+            scan: LineScan::new(MAX_MESSAGE_BYTES),
             oversized,
         }
     }
@@ -94,38 +261,59 @@ impl<R: AsyncRead + Unpin> AsyncRead for Lines<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
         let this = &mut *self;
-        ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
-        for &byte in &buf.filled()[before..] {
-            if let Some(id) = this.scan.byte(byte) {
-                tracing::debug!(
-                    "a server's answer is over the {} MiB bound on one message; rmcp drops it",
-                    MAX_MESSAGE_BYTES / 1_048_576
-                );
-                this.oversized.record(id);
+        let start = buf.filled().len();
+        loop {
+            ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
+            let read = buf.filled().len() - start;
+            if read == 0 {
+                // The end of the stream.
+                return Poll::Ready(Ok(()));
             }
+            // Each byte read passes on as at most one byte, so the bytes
+            // passed on are written over those read, in place.
+            let filled = &mut buf.filled_mut()[start..];
+            let mut kept = 0;
+            for at in 0..read {
+                let (pass, seen) = this.scan.byte(filled[at]);
+                if let Some(byte) = pass {
+                    filled[kept] = byte;
+                    kept += 1;
+                }
+                if let Some(seen) = seen {
+                    handle(&this.server, &this.oversized, seen);
+                }
+            }
+            buf.set_filled(start + kept);
+            if kept > 0 {
+                return Poll::Ready(Ok(()));
+            }
+            // All of it was the dropped part of a cut line: read on, since
+            // nothing passed on would read as the end of the stream.
         }
-        Poll::Ready(Ok(()))
     }
 }
 
-/// What the reader reports for `bytes` with lines bounded at `bound` bytes,
-/// their `\n` included: each report with the index of the line it is in.
-/// For the fuzz target (`fuzz/fuzz_targets/stdio_line_scan.rs`).
-pub fn scan_lines(bytes: &[u8], bound: usize) -> Vec<(usize, RequestId)> {
-    let mut scan = Scan::new(bound);
+/// What the reader does with `bytes`, its lines bounded at `bound` bytes
+/// with their `\n`: the bytes it passes on, and each answer over the bound
+/// with the index of its line. For the fuzz target
+/// (`fuzz/fuzz_targets/stdio_line_scan.rs`).
+pub fn scan_lines(bytes: &[u8], bound: usize) -> (Vec<u8>, Vec<(usize, RequestId)>) {
+    let mut scan = LineScan::new(bound);
     let mut line = 0;
-    let mut reports = Vec::new();
+    let mut passed = Vec::with_capacity(bytes.len());
+    let mut answers = Vec::new();
     for &byte in bytes {
-        if let Some(id) = scan.byte(byte) {
-            reports.push((line, id));
+        let (pass, seen) = scan.byte(byte);
+        passed.extend(pass);
+        if let Some(Seen::Answer(id)) = seen {
+            answers.push((line, id));
         }
         if byte == b'\n' {
             line += 1;
         }
     }
-    reports
+    (passed, answers)
 }
 
 /// Longest key, in its JSON form, read at the top of a message: enough for
@@ -134,10 +322,10 @@ const MAX_KEY: usize = 48;
 /// Longest `id` value, in its JSON form, read.
 const MAX_ID: usize = 256;
 
-/// Where the scan is in a line's top-level object.
+/// Where the scan is in a message's top-level object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Expect {
-    /// Before the line's first byte that is not white space.
+    /// Before the message's first byte that is not white space.
     #[default]
     Start,
     Key,
@@ -145,18 +333,17 @@ enum Expect {
     Value,
     /// After a value: `,` or `}`.
     Next,
-    /// The line is not one JSON object as the scan reads it: nothing in it
-    /// is taken for an id.
+    /// The message is not one JSON object as the scan reads it: nothing
+    /// in it is taken for an id.
     Unreadable,
 }
 
-/// One line's scan: its length, and what its top-level object holds so far.
+/// The scan of one message's top-level object, as it streams: its `id`, and
+/// whether it is an answer (`result` or `error`) or a request or a
+/// notification (`method`). Fixed memory: a key is kept to [`MAX_KEY`]
+/// bytes and the id to [`MAX_ID`].
 #[derive(Debug, Default)]
-struct Scan {
-    /// The longest line within the bound, its `\n` included.
-    bound: usize,
-    /// Bytes of the line so far, its `\n` included.
-    length: usize,
+pub(crate) struct Message {
     /// Nesting: 1 inside the top-level object.
     depth: usize,
     in_string: bool,
@@ -168,47 +355,30 @@ struct Scan {
     key_long: bool,
     /// The JSON form of the top-level `id` value being read.
     value: Option<Vec<u8>>,
-    /// The line's top-level `id`, once read whole.
+    /// The message's top-level `id`, once read whole.
     id: Option<RequestId>,
     /// A top-level `method`: a request or a notification, not an answer.
     method: bool,
     /// A top-level `result` or `error`: an answer.
     answer: bool,
-    /// Whether this line's id was reported.
-    reported: bool,
 }
 
-impl Scan {
-    fn new(bound: usize) -> Self {
-        Self {
-            bound,
-            ..Self::default()
-        }
+impl Message {
+    /// The id of the answer this is, as far as it was read: an id, and a
+    /// `result` or `error`, and no `method` so far.
+    pub(crate) fn answer_so_far(&self) -> Option<&RequestId> {
+        self.id.as_ref().filter(|_| self.answer && !self.method)
     }
 
-    /// Takes one byte of the stream. Returns the id of an answer once it is
-    /// known to be over the bound: as soon as the line passes the bound when
-    /// its id and a `result` or `error` were seen first, otherwise at the
-    /// line's end. Each line is reported at most once.
-    fn byte(&mut self, byte: u8) -> Option<RequestId> {
-        self.length = self.length.saturating_add(1);
-        if byte == b'\n' {
-            // rmcp ends a message at every `\n`, inside a string or not.
-            let reported = self.over() && !self.method && !self.reported;
-            let id = self.id.take().filter(|_| reported);
-            *self = Scan::new(self.bound);
-            return id;
-        }
+    /// The id of the answer this is, read whole: an id and no `method`.
+    pub(crate) fn answer(&self) -> Option<&RequestId> {
+        self.id.as_ref().filter(|_| !self.method)
+    }
+
+    /// Takes the next byte of the message. A `\n` is white space here: the
+    /// caller ends a message.
+    pub(crate) fn byte(&mut self, byte: u8) {
         self.read(byte);
-        if self.over() && self.answer && !self.method && !self.reported && self.id.is_some() {
-            self.reported = true;
-            return self.id.clone();
-        }
-        None
-    }
-
-    fn over(&self) -> bool {
-        self.length > self.bound
     }
 
     fn read(&mut self, byte: u8) {
@@ -230,7 +400,7 @@ impl Scan {
             return;
         }
         match byte {
-            b' ' | b'\t' | b'\r' => self.ended_literal(),
+            b' ' | b'\t' | b'\r' | b'\n' => self.ended_literal(),
             b'"' => {
                 if self.depth == 1 {
                     match self.expect {
@@ -388,14 +558,15 @@ mod tests {
     /// The bound the scans below use, so a line over it is short.
     const BOUND: usize = 200;
 
-    /// The ids a scan with `bound` reports for `line`, a `\n` added.
+    /// The answers a scan with `bound` reports for `line`, a `\n` added.
     fn reported_with(bound: usize, line: &[u8]) -> Vec<RequestId> {
-        let mut scan = Scan::new(bound);
-        let mut ids = Vec::new();
-        for &byte in line.iter().chain(b"\n") {
-            ids.extend(scan.byte(byte));
-        }
-        ids
+        let mut bytes = line.to_vec();
+        bytes.push(b'\n');
+        scan_lines(&bytes, bound)
+            .1
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect()
     }
 
     fn reported(line: &[u8]) -> Vec<RequestId> {
@@ -497,25 +668,80 @@ mod tests {
         );
     }
 
-    /// Reported as soon as the bound is passed when the id and `result`
-    /// came first; once per line; and the next line starts afresh.
+    /// Reported as soon as the line reaches the bound when the id and
+    /// `result` came first; once per line; and the next line starts afresh.
     #[test]
     fn con_003_an_early_id_is_reported_at_the_bound_once() {
         let long = over(&answer(json!(5)), false);
-        let mut scan = Scan::new(BOUND);
+        let mut scan = LineScan::new(BOUND);
         let mut at = None;
         for (i, &byte) in long.iter().enumerate() {
-            if scan.byte(byte).is_some() {
+            if scan.byte(byte).1.is_some() {
                 assert!(at.is_none(), "reported twice");
                 at = Some(i);
             }
         }
-        assert_eq!(at, Some(BOUND));
-        assert_eq!(scan.byte(b'\n'), None, "reported again at the end");
+        // The bound-th byte: with its `\n`, the line cannot fit.
+        assert_eq!(at, Some(BOUND - 1));
+        assert_eq!(scan.byte(b'\n'), (None, None), "reported again at the end");
         let short = line(&answer(json!(5)), 0, false);
-        for &byte in short.iter().chain(b"\n") {
-            assert_eq!(scan.byte(byte), None);
+        for &byte in short.iter() {
+            assert_eq!(scan.byte(byte), (Some(byte), None));
         }
+        assert_eq!(scan.byte(b'\n'), (Some(b'\n'), None));
+    }
+
+    /// #170: a line that reaches the bound is cut there for rmcp, which then
+    /// reads no line longer than the bound; the rest of it is dropped, and
+    /// the next line passes whole. A notification over the bound is
+    /// reported as dropped, with its size.
+    #[test]
+    fn con_001_a_line_over_the_bound_is_cut_for_rmcp() {
+        let notice = [
+            ("jsonrpc", json!("2.0")),
+            ("method", json!("notifications/message")),
+        ];
+        let long = over(&notice, false);
+        let short = line(&answer(json!(1)), 0, false);
+        let mut stream = long.clone();
+        stream.push(b'\n');
+        stream.extend(&short);
+        stream.push(b'\n');
+        let (passed, answers) = scan_lines(&stream, BOUND);
+        assert!(answers.is_empty(), "{answers:?}");
+        let lines: Vec<&[u8]> = passed.split_inclusive(|b| *b == b'\n').collect();
+        assert_eq!(lines.len(), 2, "{passed:?}");
+        assert_eq!(lines[0].len(), BOUND);
+        assert_eq!(&lines[0][..BOUND - 1], &long[..BOUND - 1]);
+        assert_eq!(lines[1], [&short[..], b"\n"].concat());
+        // The notification is reported dropped, with every byte it had.
+        let mut scan = LineScan::new(BOUND);
+        let dropped: Vec<Seen> = stream.iter().filter_map(|&b| scan.byte(b).1).collect();
+        assert_eq!(dropped, [Seen::Dropped(long.len() + 1)]);
+    }
+
+    #[tokio::test]
+    async fn con_001_the_reader_passes_cut_lines_and_never_an_empty_read() {
+        use tokio::io::AsyncReadExt as _;
+        // A long line, read through a small buffer, so a whole read can be
+        // the dropped part of it.
+        let notice = [("jsonrpc", json!("2.0")), ("method", json!("x"))];
+        let mut stream = line(&notice, 4 * MAX_MESSAGE_BYTES, false);
+        stream.push(b'\n');
+        stream.extend(b"{}\n");
+        let oversized = Arc::new(Oversized::default());
+        let mut lines = Lines::new(&stream[..], "s", oversized);
+        let mut passed = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = lines.read(&mut chunk).await.expect("read");
+            if n == 0 {
+                break;
+            }
+            passed.extend(&chunk[..n]);
+        }
+        assert_eq!(passed.len(), MAX_MESSAGE_BYTES + 3);
+        assert!(passed.ends_with(b"\n{}\n"));
     }
 
     #[tokio::test]
@@ -589,19 +815,26 @@ mod tests {
             prop_assert_eq!(reported(&long), expected);
         }
 
-        /// Any bytes at all: no panic, and at most one report per line.
+        /// Any bytes at all: no panic, at most one report per line, and no
+        /// line passed on is longer than the bound.
         #[test]
         fn con_003_the_scan_takes_any_bytes(bytes in prop::collection::vec(any::<u8>(), 0..2_048)) {
-            let mut scan = Scan::new(16);
+            let mut scan = LineScan::new(16);
             let mut reports = 0;
+            let mut passed = Vec::new();
             for byte in bytes {
-                if scan.byte(byte).is_some() {
+                let (pass, seen) = scan.byte(byte);
+                passed.extend(pass);
+                if seen.is_some() {
                     reports += 1;
                 }
                 prop_assert!(reports <= 1);
                 if byte == b'\n' {
                     reports = 0;
                 }
+            }
+            for line in passed.split_inclusive(|b| *b == b'\n') {
+                prop_assert!(line.len() <= 16, "{line:?}");
             }
         }
     }

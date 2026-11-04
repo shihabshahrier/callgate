@@ -505,7 +505,12 @@ async fn connect(
                 // that in mind before swapping in another HTTP client.
                 transport_config = transport_config.auth_header(token.expose_secret().to_owned());
             }
-            let transport = StreamableHttpClientTransport::from_config(transport_config);
+            // callgate's own client, which bounds every body and SSE event
+            // at 16 MiB (#170).
+            let client = crate::http::BoundedHttp::new(name, oversized).map_err(|error| {
+                unavailable(name, format!("could not set up the HTTP client: {error}"))
+            })?;
+            let transport = StreamableHttpClientTransport::with_client(client, transport_config);
             let transport = Watched {
                 inner: transport,
                 routes,

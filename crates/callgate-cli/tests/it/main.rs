@@ -13,6 +13,7 @@ mod init;
 mod isolation;
 mod json_errors;
 mod listing_caps;
+mod message_bound;
 mod meta_tools;
 mod model_errors;
 mod output;
