@@ -656,7 +656,25 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
             error.limit().unwrap_or("message"),
         );
     }
+    if error.code() == "message_too_large" {
+        return message_too_large(name, error.server().unwrap_or("?"));
+    }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call whose answer was over the bound on one message (#170): an answer
+/// callgate cannot pass on, which it dropped without reading the rest.
+fn message_too_large(name: &str, server: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::UnsupportedResponse,
+        format!("{} got an answer callgate cannot pass on.", the_call(name)),
+        format!(
+            "The answer is over the {} MiB bound on one message.",
+            callgate_mcp::MAX_MESSAGE_BYTES / 1_048_576
+        ),
+        "Use another tool, or ask for less (a narrower query or a smaller page).",
+    )
+    .details(json!({"server": server, "cause": "message_too_large"}))
 }
 
 /// The call `name`, as an error's first sentence starts: the model's name,

@@ -464,12 +464,13 @@ async fn connect(
                 }
             }
             // Its stderr is read and logged, redacted and bounded (#103).
-            let (transport, pipe) = ChildTransport::spawn(process, oversized).map_err(|error| {
-                unavailable(
-                    name,
-                    format!("could not start `{}`: {error}", command.display()),
-                )
-            })?;
+            let (transport, pipe) =
+                ChildTransport::spawn(name, process, oversized).map_err(|error| {
+                    unavailable(
+                        name,
+                        format!("could not start `{}`: {error}", command.display()),
+                    )
+                })?;
             group = ProcessGroup::of(transport.id(), owner);
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
@@ -501,7 +502,12 @@ async fn connect(
                 // that in mind before swapping in another HTTP client.
                 transport_config = transport_config.auth_header(token.expose_secret().to_owned());
             }
-            let transport = StreamableHttpClientTransport::from_config(transport_config);
+            // callgate's own client, which bounds every body and SSE event
+            // at 16 MiB (#170).
+            let client = crate::http::BoundedHttp::new(name, oversized).map_err(|error| {
+                unavailable(name, format!("could not set up the HTTP client: {error}"))
+            })?;
+            let transport = StreamableHttpClientTransport::with_client(client, transport_config);
             let transport = Watched {
                 inner: transport,
                 routes,

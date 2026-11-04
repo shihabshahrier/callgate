@@ -32,10 +32,11 @@ pub(crate) struct ChildTransport {
 }
 
 impl ChildTransport {
-    /// Spawns `command` with piped stdin, stdout and stderr. An answer over
-    /// the bound on one message is recorded in `oversized`. Returns the
-    /// transport and the server's stderr.
+    /// Spawns `command`, server `server`'s, with piped stdin, stdout and
+    /// stderr. An answer over the bound on one message is recorded in
+    /// `oversized`. Returns the transport and the server's stderr.
     pub(crate) fn spawn(
+        server: &str,
         mut command: tokio::process::Command,
         oversized: Arc<Oversized>,
     ) -> io::Result<(Self, Option<ChildStderr>)> {
@@ -48,7 +49,7 @@ impl ChildTransport {
             return Err(io::Error::other("the server's pipes were not set up"));
         };
         let stderr = child.stderr.take();
-        let transport = AsyncRwTransport::new(Lines::new(stdout, oversized), stdin);
+        let transport = AsyncRwTransport::new(Lines::new(stdout, server, oversized), stdin);
         Ok((
             Self {
                 child: Some(child),

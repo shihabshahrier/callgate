@@ -167,6 +167,12 @@ The tool's server answered in a way callgate does not pass on yet: it asked for 
 unsupported_response: The call to `repo__list_issues` got an answer callgate cannot pass on. The server asked for input during the call. Use another tool, or ask the user to make this call without callgate.
 ```
 
+It is also the answer to a call whose answer from the server was over the 16 MiB bound on one message (#170; data.md, "16 MiB per message"). callgate did not read the rest of it, and the call fails at once rather than after the server's `timeout`. `details` is `{"server", "cause": "message_too_large"}`.
+
+```text
+unsupported_response: The call to `docs__export` got an answer callgate cannot pass on. The answer is over the 16 MiB bound on one message. Use another tool, or ask for less (a narrower query or a smaller page).
+```
+
 ### credentials_unavailable
 
 The secret that the server's settings refer to could not be read. The log names the secret and the backend; the model is not told.

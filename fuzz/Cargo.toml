@@ -11,7 +11,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-# The stdio line scan (#162).
+# The stdio line scan (#162) and the SSE event split (#170).
 callgate-mcp = { path = "../crates/callgate-mcp" }
 callgate-proto = { path = "../crates/callgate-proto" }
 libfuzzer-sys = "0.4.13"
@@ -38,6 +38,13 @@ bench = false
 [[bin]]
 name = "stdio_line_scan"
 path = "fuzz_targets/stdio_line_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sse_events"
+path = "fuzz_targets/sse_events.rs"
 test = false
 doc = false
 bench = false

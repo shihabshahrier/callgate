@@ -1,0 +1,389 @@
+//! A server's SSE events, each bounded at [`MAX_MESSAGE_BYTES`] (#170).
+//!
+//! rmcp ends the whole stream at the first event over its bound. Here the
+//! bytes of a response are split into events first, in fixed memory: an
+//! event within the bound is passed on as it came (comment lines left out,
+//! line ends written as `\n`), to be parsed by `sse-stream` as rmcp does.
+//! An event over the bound is not kept: its data is scanned as it streams
+//! ([`Message`]) for the `id` of an answer. An answer is recorded in
+//! [`Oversized`], where the request waiting for it finds it, and replaced by
+//! an error for that id, so rmcp lets the request go at once. Anything else
+//! is dropped and logged at `warn`, naming the server and the size, and the
+//! stream goes on.
+//!
+//! An event's size is counted as rmcp counts it: the bytes of its lines that
+//! are not comments, plus one for each line's end, and the line being read.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use futures_util::Stream;
+use rmcp::model::{ErrorData, RequestId, ServerJsonRpcMessage};
+
+use crate::line::{Message, Oversized, Seen, handle};
+use crate::listing::MAX_MESSAGE_BYTES;
+
+/// What the error for an answer over the bound says, in its place.
+pub(crate) const TOO_LARGE: &str = "callgate dropped the answer: it is over the 16 MiB bound on \
+                                    one message";
+
+/// The answer to request `id` over the bound, as an error rmcp reads for
+/// it.
+pub(crate) fn too_large(id: RequestId) -> ServerJsonRpcMessage {
+    ServerJsonRpcMessage::error(ErrorData::internal_error(TOO_LARGE, None), Some(id))
+}
+
+/// Where the splitter is in the line being read.
+#[derive(Debug)]
+enum Field {
+    /// Reading the field's name: its length so far, and whether it is
+    /// `data` so far.
+    Name { length: usize, data: bool },
+    /// In a `data` field's value; `first` until its first byte (a single
+    /// space there is not part of the value).
+    Data { first: bool },
+    /// In another field's value, or a comment.
+    Other,
+}
+
+impl Default for Field {
+    fn default() -> Self {
+        Field::Name {
+            length: 0,
+            data: true,
+        }
+    }
+}
+
+/// The SSE events of one response, split and bounded.
+#[derive(Debug)]
+pub(crate) struct Events {
+    bound: usize,
+    server: Arc<str>,
+    oversized: Arc<Oversized>,
+    /// The event's lines so far, without its comments, each ended by `\n`;
+    /// emptied once the event is over the bound.
+    event: Vec<u8>,
+    /// The event's size so far, without the line being read.
+    retained: usize,
+    /// Bytes of the line being read, without its end.
+    line: usize,
+    comment: bool,
+    field: Field,
+    previous_cr: bool,
+    over: bool,
+    /// The event's data, scanned.
+    message: Message,
+    data_lines: usize,
+    /// The answer of an event over the bound, once reported.
+    answered: Option<RequestId>,
+}
+
+impl Events {
+    pub(crate) fn new(server: &str, oversized: Arc<Oversized>) -> Self {
+        Self::bounded(MAX_MESSAGE_BYTES, server, oversized)
+    }
+
+    fn bounded(bound: usize, server: &str, oversized: Arc<Oversized>) -> Self {
+        Self {
+            bound,
+            server: server.into(),
+            oversized,
+            event: Vec::new(),
+            retained: 0,
+            line: 0,
+            comment: false,
+            field: Field::default(),
+            previous_cr: false,
+            over: false,
+            message: Message::default(),
+            data_lines: 0,
+            answered: None,
+        }
+    }
+
+    /// Takes the next bytes of the response; each event they complete is
+    /// added to `out`.
+    pub(crate) fn chunk(&mut self, bytes: &[u8], out: &mut VecDeque<Bytes>) {
+        for &byte in bytes {
+            self.byte(byte, out);
+        }
+    }
+
+    /// The response ended: an event it left unfinished is passed on as it
+    /// is, for the SSE parser to treat as it does.
+    pub(crate) fn finish(&mut self, out: &mut VecDeque<Bytes>) {
+        if !self.over && !self.event.is_empty() {
+            out.push_back(Bytes::from(std::mem::take(&mut self.event)));
+        }
+    }
+
+    fn byte(&mut self, byte: u8, out: &mut VecDeque<Bytes>) {
+        if std::mem::take(&mut self.previous_cr) && byte == b'\n' {
+            // The `\n` of a `\r\n`.
+            return;
+        }
+        match byte {
+            b'\r' => {
+                self.end_line(out);
+                self.previous_cr = true;
+            }
+            b'\n' => self.end_line(out),
+            _ => {
+                if self.line == 0 {
+                    self.comment = byte == b':';
+                    self.field = if self.comment {
+                        Field::Other
+                    } else {
+                        Field::default()
+                    };
+                }
+                self.line = self.line.saturating_add(1);
+                if !self.comment && !self.over {
+                    self.event.push(byte);
+                }
+                self.field(byte);
+                self.check();
+            }
+        }
+    }
+
+    /// Follows `byte` through the line's field, scanning a `data` value.
+    fn field(&mut self, byte: u8) {
+        let named = match &mut self.field {
+            Field::Name { length, data } if byte == b':' => Some(*data && *length == 4),
+            Field::Name { length, data } => {
+                *data = *data && b"data".get(*length) == Some(&byte);
+                *length = length.saturating_add(1);
+                None
+            }
+            Field::Data { first } => {
+                if !std::mem::take(first) || byte != b' ' {
+                    self.message.byte(byte);
+                }
+                None
+            }
+            Field::Other => None,
+        };
+        match named {
+            Some(true) => {
+                self.data_line();
+                self.field = Field::Data { first: true };
+            }
+            Some(false) => self.field = Field::Other,
+            None => {}
+        }
+    }
+
+    /// A `data` line starts: after the first, the SSE parser joins them with
+    /// `\n`.
+    fn data_line(&mut self) {
+        if self.data_lines > 0 {
+            self.message.byte(b'\n');
+        }
+        self.data_lines = self.data_lines.saturating_add(1);
+    }
+
+    fn end_line(&mut self, out: &mut VecDeque<Bytes>) {
+        if self.line == 0 {
+            self.end_event(out);
+            return;
+        }
+        if let Field::Name {
+            length: 4,
+            data: true,
+        } = self.field
+        {
+            // `data` with no colon: a data line with an empty value.
+            self.data_line();
+        }
+        if !self.comment {
+            self.retained = self.retained.saturating_add(self.line).saturating_add(1);
+            if !self.over {
+                self.event.push(b'\n');
+            }
+        }
+        self.line = 0;
+        self.comment = false;
+        self.field = Field::default();
+        self.check();
+    }
+
+    /// Whether the event passed the bound; then it is no longer kept, and
+    /// an answer is reported as soon as its id is known.
+    fn check(&mut self) {
+        if !self.over && self.retained.saturating_add(self.line) > self.bound {
+            self.over = true;
+            self.event = Vec::new();
+        }
+        if self.over
+            && self.answered.is_none()
+            && let Some(id) = self.message.answer_so_far()
+        {
+            let id = id.clone();
+            handle(&self.server, &self.oversized, Seen::Answer(id.clone()));
+            self.answered = Some(id);
+        }
+    }
+
+    fn end_event(&mut self, out: &mut VecDeque<Bytes>) {
+        if self.over {
+            let answer = self.answered.take().or_else(|| {
+                let id = self.message.answer().cloned()?;
+                handle(&self.server, &self.oversized, Seen::Answer(id.clone()));
+                Some(id)
+            });
+            match answer {
+                // In its place, an error for the request, so rmcp lets it go.
+                Some(id) => {
+                    let error = serde_json::to_string(&too_large(id))
+                        .unwrap_or_else(|_| String::from("{}"));
+                    out.push_back(Bytes::from(format!("data: {error}\n\n")));
+                }
+                None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
+            }
+        } else if !self.event.is_empty() {
+            self.event.push(b'\n');
+            out.push_back(Bytes::from(std::mem::take(&mut self.event)));
+        }
+        self.event.clear();
+        self.retained = 0;
+        self.over = false;
+        self.message = Message::default();
+        self.data_lines = 0;
+        self.answered = None;
+    }
+}
+
+/// A response's bytes, as the events [`Events`] passes on.
+pub(crate) struct Bounded<E> {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>,
+    events: Events,
+    ready: VecDeque<Bytes>,
+    done: bool,
+}
+
+impl<E> Bounded<E> {
+    pub(crate) fn new(
+        inner: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
+        events: Events,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            events,
+            ready: VecDeque::new(),
+            done: false,
+        }
+    }
+}
+
+impl<E> Stream for Bounded<E> {
+    type Item = Result<Bytes, E>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        loop {
+            if let Some(event) = this.ready.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if this.done {
+                return Poll::Ready(None);
+            }
+            match this.inner.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(chunk))) => this.events.chunk(&chunk, &mut this.ready),
+                Poll::Ready(Some(Err(error))) => return Poll::Ready(Some(Err(error))),
+                Poll::Ready(None) => {
+                    this.events.finish(&mut this.ready);
+                    this.done = true;
+                }
+            }
+        }
+    }
+}
+
+/// What [`Events`] does with `bytes`, split into chunks at `cuts`, with
+/// events bounded at `bound`: the bytes it passes on, and the ids of the
+/// answers over the bound it reported. For the fuzz target
+/// (`fuzz/fuzz_targets/sse_events.rs`).
+pub fn split_events(bytes: &[u8], cuts: &[usize], bound: usize) -> (Vec<u8>, Vec<RequestId>) {
+    let oversized = Arc::new(Oversized::default());
+    let mut events = Events::bounded(bound, "fuzz", oversized.clone());
+    let mut out = VecDeque::new();
+    let mut at = 0;
+    for &cut in cuts.iter().chain(std::iter::once(&bytes.len())) {
+        let cut = cut.clamp(at, bytes.len());
+        events.chunk(&bytes[at..cut], &mut out);
+        at = cut;
+    }
+    events.finish(&mut out);
+    let passed: Vec<u8> = out.into_iter().flat_map(|b| b.to_vec()).collect();
+    (passed, oversized.recorded())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const BOUND: usize = 200;
+
+    fn split(bytes: &[u8]) -> (Vec<u8>, Vec<RequestId>) {
+        split_events(bytes, &[], BOUND)
+    }
+
+    fn event(message: &Value) -> String {
+        format!("event: message\ndata: {message}\n\n")
+    }
+
+    /// #170: events within the bound pass as they came, in any chunks.
+    #[test]
+    fn con_001_events_within_the_bound_pass_whole() {
+        let a = event(&json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let b = "id: 7\r\ndata: {\"jsonrpc\":\r\ndata: \"2.0\"}\r\n\r\n";
+        let stream = format!("{a}: a comment\n{b}");
+        let (passed, answers) = split(stream.as_bytes());
+        assert!(answers.is_empty());
+        let expected = format!("{a}id: 7\ndata: {{\"jsonrpc\":\ndata: \"2.0\"}}\n\n");
+        assert_eq!(String::from_utf8(passed).expect("utf8"), expected);
+        // Split at every byte, the same.
+        let cuts: Vec<usize> = (0..stream.len()).collect();
+        let (one_by_one, _) = split_events(stream.as_bytes(), &cuts, BOUND);
+        assert_eq!(String::from_utf8(one_by_one).expect("utf8"), expected);
+    }
+
+    /// An answer over the bound becomes an error for its id; a
+    /// notification over it is dropped; the events after pass.
+    #[test]
+    fn con_001_an_event_over_the_bound_is_replaced_or_dropped() {
+        let pad = "p".repeat(BOUND);
+        let answer = event(&json!({"jsonrpc": "2.0", "id": 9, "result": {"pad": pad}}));
+        let notice = event(&json!({"jsonrpc": "2.0", "method": "x", "params": {"pad": pad}}));
+        let small = event(&json!({"jsonrpc": "2.0", "id": 10, "result": {}}));
+        let (passed, answers) = split(format!("{notice}{answer}{small}").as_bytes());
+        assert_eq!(answers, [RequestId::Number(9)]);
+        let expected = format!(
+            "data: {}\n\n{small}",
+            serde_json::to_string(&too_large(RequestId::Number(9))).expect("json")
+        );
+        assert_eq!(String::from_utf8(passed).expect("utf8"), expected);
+    }
+
+    /// The size is rmcp's: data split over lines still counts whole, and a
+    /// comment line counts only while it is read.
+    #[test]
+    fn con_001_the_size_is_counted_as_rmcp_counts_it() {
+        // One line of exactly the bound, its end included: within.
+        let fits = format!("data:{}\n\n", "x".repeat(BOUND - 6));
+        assert_eq!(split(fits.as_bytes()).0, fits.as_bytes());
+        let over = format!("data:{}\n\n", "x".repeat(BOUND - 5));
+        assert!(split(over.as_bytes()).0.is_empty());
+        // Many comment lines, none over the bound alone: not counted.
+        let comments = ": c\n".repeat(BOUND);
+        let flood = format!("{comments}data: {{}}\n\n");
+        assert_eq!(split(flood.as_bytes()).0, b"data: {}\n\n");
+    }
+}

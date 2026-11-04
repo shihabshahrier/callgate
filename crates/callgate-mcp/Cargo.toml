@@ -14,6 +14,12 @@ include = ["src/**/*", "README.md"]
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+# callgate's own Streamable HTTP client (#170): each body and SSE event
+# read in chunks, bounded at 16 MiB.
+bytes.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
+reqwest.workspace = true
+sse-stream.workspace = true
 callgate-gate.workspace = true
 # Errors written for models (DX-002), rendered as tool results.
 callgate-proto.workspace = true
@@ -51,7 +57,6 @@ rustix = { workspace = true, features = ["process"] }
 # and the test kit is never published.
 callgate-testkit = { path = "../callgate-testkit" }
 callgate-policy.workspace = true
-futures-util = { workspace = true, features = ["alloc"] }
 # The stdio line scan (#162) against serde, over any message.
 proptest.workspace = true
 rmcp = { workspace = true, features = ["client", "server"] }
