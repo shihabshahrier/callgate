@@ -922,3 +922,43 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
     assert_eq!(status.code(), Some(143), "{status:?}");
     assert!(left.is_empty(), "left after tools' SIGTERM: {left:?}");
 }
+
+#[test]
+fn con_003_a_member_the_count_cannot_see_still_gets_the_final_sigkill() {
+    // #152 (the architect's ruling, "hidden member"): the stop counts a
+    // group's live members, and the count only shortens a wait; the final
+    // SIGKILL is always sent. With the count forced to 0 by the test hook
+    // `CALLGATE_TEST_GROUP_MEMBERS=0` (builds with test hooks), a member that
+    // ignores SIGTERM, which the count no longer sees, is still ended.
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let mark = marker(11);
+    let (_mock, command) = svc();
+    let hidden = project.path().join("hidden.sh");
+    executable(
+        &hidden,
+        &format!(
+            "#!/bin/sh\n(trap '' TERM; exec sleep {mark} < /dev/null > /dev/null 2>&1) &\nexec {command}\n"
+        ),
+    );
+    config(
+        project.path(),
+        "code",
+        &format!(
+            "[server.svc]\ncommand = {:?}\n",
+            hidden.display().to_string()
+        ),
+    );
+    let run = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[("CALLGATE_TEST_GROUP_MEMBERS", "0")],
+        &["tools", "list", "--json"],
+    );
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        left.is_empty(),
+        "a member the count did not see outlived the stop: {left:?}"
+    );
+}

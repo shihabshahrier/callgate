@@ -8,13 +8,26 @@
 //! servers that failed to start too, and [`stop_all`] ends every group in
 //! the process (`doctor` on Ctrl-C).
 //!
-//! A group's id is its leader's pid, and rmcp reaps the leader when it
-//! exits, so the id must not be trusted forever: once the whole group has
-//! gone, the kernel may give the number to another process. Before each
-//! signal, callgate checks ([`ours`]) that:
+//! A group's id is its leader's pid. callgate holds each server's leader
+//! ([`Leader`]) and reaps it only after the group's last signal (#152):
+//! until then the leader is a zombie at most, so its pid, the group's id,
+//! cannot go to another process, and every signal to the group reaches only
+//! the server's own processes. Because the unreaped leader keeps
+//! `kill(-id, 0)` answering, a group's live members are counted instead
+//! ([`alive`]: `/proc` on Linux, libproc on macOS, zombies skipped). The
+//! count only shortens a wait: a held group always gets its final SIGKILL,
+//! so a member the count cannot see (`hidepid`, another uid, a fork between
+//! two scans) still ends. Then the leader is reaped, and its exit status
+//! logged.
+//!
+//! The checks of #140 stay, as a second guard, and are the guard for a
+//! group whose leader callgate does not hold. Before each signal, callgate
+//! checks ([`ours`]) that:
 //! - the group is still registered as this server's: it is unregistered the
-//!   first time callgate sees it gone, and never signalled after that;
-//! - some process is still in the group (`kill(-id, 0)`);
+//!   first time callgate sees it gone (when it does not hold its leader),
+//!   and never signalled after that;
+//! - callgate holds its leader unreaped, or some live process is still in
+//!   the group;
 //! - if a process with the id exists (the leader, alive or not yet
 //!   reaped), it leads group `id` and is in callgate's session (`getpgid`,
 //!   `getsid`): a reused pid is another session's, or leads no group.
@@ -22,19 +35,16 @@
 //!   and they keep the number in use: it cannot have been reused while they
 //!   live.
 //!
-//! Left open until callgate owns the server's process and reaps the leader
-//! only after the group's last signal (#152): a group that empties, has its
-//! number reused by a new process in callgate's session, and is signalled
-//! before callgate saw it empty. A process that leaves the group
-//! (`setsid`, a double fork into a group of its own) is not ended.
+//! A process that leaves the group (`setsid`, a double fork into a group of
+//! its own) is not ended.
 //!
 //! Windows has no process groups; a job object is the equivalent, and is
 //! left to the Phase 3 platform work. There a server's own process is ended
 //! (`kill_on_drop`), not its children.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a server has to exit after its input closes, and its group to
@@ -59,10 +69,147 @@ static GROUPS: Mutex<BTreeMap<i32, Entry>> = Mutex::new(BTreeMap::new());
 /// Numbers dispatchers (as owners) and registrations (as tokens).
 static NUMBERS: AtomicU64 = AtomicU64::new(1);
 
+/// The leaders callgate holds, by the token of their group's registration
+/// (#152). A leader leaves only when it is reaped, after its group's last
+/// signal, even if the group was unregistered first.
+static LEADERS: Mutex<BTreeMap<u64, Leader>> = Mutex::new(BTreeMap::new());
+
 fn groups() -> std::sync::MutexGuard<'static, BTreeMap<i32, Entry>> {
     GROUPS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn leaders() -> std::sync::MutexGuard<'static, BTreeMap<u64, Leader>> {
+    LEADERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A stdio server's leader process, which callgate holds unreaped until its
+/// group has had its last signal (#152): while it is held, its pid cannot
+/// go to another process. Shared by the server's transport, which waits for
+/// it to exit and may kill it, and its [`ProcessGroup`], which reaps it.
+#[derive(Clone, Debug)]
+pub(crate) struct Leader {
+    server: Arc<str>,
+    pid: Option<u32>,
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+}
+
+impl Leader {
+    pub(crate) fn new(server: &str, child: tokio::process::Child) -> Self {
+        Self {
+            server: server.into(),
+            pid: child.id(),
+            child: Arc::new(Mutex::new(Some(child))),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<tokio::process::Child>> {
+        self.child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The leader's pid, as it was spawned.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Whether callgate still holds the leader unreaped.
+    fn held(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// Whether the leader has exited (or was reaped), without reaping it.
+    #[cfg(unix)]
+    pub(crate) fn exited(&self) -> bool {
+        let child = self.lock();
+        let Some(pid) = child
+            .as_ref()
+            .and(self.pid)
+            .and_then(|pid| i32::try_from(pid).ok())
+        else {
+            return true;
+        };
+        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+            return true;
+        };
+        // The lock is held, so the leader cannot be reaped meanwhile and
+        // `pid` is still its.
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        matches!(waitid(WaitId::Pid(pid), options), Ok(Some(_)))
+    }
+
+    /// SIGKILL to the leader alone, while it is held; it is not reaped.
+    pub(crate) fn kill(&self) {
+        if let Some(child) = self.lock().as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+
+    /// Reaps the leader, waiting at most `limit` for it to exit, and logs
+    /// how it ended. Returns whether it was reaped; one that was not is
+    /// still held.
+    pub(crate) async fn reap(&self, limit: Duration) -> bool {
+        let Some(mut child) = self.lock().take() else {
+            return true;
+        };
+        match tokio::time::timeout(limit, child.wait()).await {
+            Ok(status) => {
+                self.ended(status);
+                true
+            }
+            Err(_) => {
+                *self.lock() = Some(child);
+                false
+            }
+        }
+    }
+
+    /// [`reap`](Self::reap), from a thread outside the runtime.
+    fn reap_blocking(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        let mut child = self.lock();
+        while let Some(held) = child.as_mut() {
+            match held.try_wait() {
+                Ok(Some(status)) => {
+                    child.take();
+                    drop(child);
+                    self.ended(Ok(status));
+                    return;
+                }
+                Err(error) => {
+                    child.take();
+                    drop(child);
+                    self.ended(Err(error));
+                    return;
+                }
+                Ok(None) if Instant::now() >= deadline => return,
+                Ok(None) => {
+                    drop(child);
+                    std::thread::sleep(POLL);
+                    child = self.lock();
+                }
+            }
+        }
+    }
+
+    fn ended(&self, status: std::io::Result<std::process::ExitStatus>) {
+        let server = &*self.server;
+        match status {
+            Ok(status) if status.success() => {
+                tracing::debug!(server, %status, "the server's process was reaped");
+            }
+            // A crash, or the group's signals.
+            Ok(status) => tracing::info!(server, %status, "the server's process was reaped"),
+            Err(error) => {
+                tracing::warn!(server, %error, "the server's process could not be reaped")
+            }
+        }
+    }
 }
 
 fn next_number() -> u64 {
@@ -104,13 +251,22 @@ impl ProcessGroup {
         })
     }
 
+    /// The group holds `leader` (#152): it is reaped only after the group's
+    /// last signal, and until then the group is always signalled, its
+    /// count of members only shortening the waits.
+    pub(crate) fn holding(self, leader: Leader) -> Self {
+        leaders().insert(self.handle.token, leader);
+        self
+    }
+
     /// Ends the server as the MCP lifecycle has a client end a stdio server:
     /// `closing` closes its input and waits for it to exit; if it has not
     /// within [`GRACE`], the group gets SIGTERM, and SIGKILL once another
     /// [`GRACE`] has passed with any of it left. What is left of the group
     /// when its leader exits (a wrapper's children) gets SIGTERM then.
-    /// Returns once the group is gone. If this is dropped before it
-    /// returns, the group is still registered, and [`Drop`] ends it.
+    /// Returns once the group is gone and its leader reaped. If this is
+    /// dropped before it returns, the group is still registered, and
+    /// [`Drop`] ends it.
     pub(crate) async fn stop(self, closing: impl Future) {
         let _ = tokio::time::timeout(GRACE, closing).await;
         end([self.handle]).await;
@@ -120,26 +276,33 @@ impl ProcessGroup {
 impl Drop for ProcessGroup {
     /// Ends the group without waiting, unless it has ended already: SIGTERM
     /// now, SIGKILL from a thread once [`GRACE`] has passed with any of it
-    /// left.
+    /// left (always, for a group whose leader it holds), then the leader is
+    /// reaped.
     fn drop(&mut self) {
         let handle = self.handle;
-        if !registered(handle) {
-            return;
-        }
-        if !terminate(handle) {
+        if !registered(handle) || !terminate(handle) {
+            reap_blocking(handle);
             return;
         }
         let spawned = std::thread::Builder::new()
             .name("callgate-server-group".into())
             .spawn(move || {
                 let deadline = Instant::now() + GRACE;
-                while ours(handle) && Instant::now() < deadline {
+                while ours(handle) && alive(handle.id) && Instant::now() < deadline {
                     std::thread::sleep(POLL);
                 }
                 kill(handle);
+                // As `end` does: the leader is reaped once nothing live is
+                // left of the group, or a further grace has passed.
+                let deadline = Instant::now() + GRACE;
+                while alive(handle.id) && Instant::now() < deadline {
+                    std::thread::sleep(POLL);
+                }
+                reap_blocking(handle);
             });
         if spawned.is_err() {
             kill(handle);
+            reap_blocking(handle);
         }
     }
 }
@@ -209,13 +372,40 @@ async fn end(handles: impl IntoIterator<Item = Handle>) {
     while signalled.iter().any(|handle| alive(handle.id)) && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
+    // The groups have had their last signal: their leaders are reaped now
+    // (#152), and not before.
+    for handle in &handles {
+        reap(*handle).await;
+    }
 }
 
-/// Waits until no group of `handles` is still ours to signal, for at most
-/// [`GRACE`], before the SIGKILL. A group seen gone is unregistered at once,
-/// so a number reused meanwhile is never signalled (#140
-/// re-verification); one no longer registered (another session's, say) is
-/// not waited for.
+/// Reaps the leader of `handle`'s group, when callgate holds it; one that
+/// has not exited within [`GRACE`] of its SIGKILL (blocked in the kernel)
+/// is left to tokio, which kills and reaps a dropped child.
+async fn reap(handle: Handle) {
+    let leader = leaders().remove(&handle.token);
+    if let Some(leader) = leader
+        && !leader.reap(GRACE).await
+    {
+        leader.lock().take();
+    }
+}
+
+/// [`reap`], from a thread outside the runtime.
+fn reap_blocking(handle: Handle) {
+    let leader = leaders().remove(&handle.token);
+    if let Some(leader) = leader {
+        leader.reap_blocking(GRACE);
+        leader.lock().take();
+    }
+}
+
+/// Waits until no group of `handles` has a live member, for at most
+/// [`GRACE`], before the SIGKILL. A group seen gone whose leader callgate
+/// does not hold is unregistered at once, so a number reused meanwhile is
+/// never signalled (#140 re-verification); one whose leader it holds stays
+/// registered for its final SIGKILL (#152). One no longer registered
+/// (another session's, say) is not waited for.
 async fn settle(handles: &[Handle]) {
     let deadline = Instant::now() + GRACE;
     loop {
@@ -226,7 +416,7 @@ async fn settle(handles: &[Handle]) {
             }
             if alive(handle.id) {
                 left = true;
-            } else {
+            } else if !held(*handle) {
                 forget(*handle);
             }
         }
@@ -262,11 +452,22 @@ fn ours(handle: Handle) -> bool {
     if !registered(handle) {
         return false;
     }
-    if alive(handle.id) && leads_our_group(handle.id) {
+    if (held(handle) || alive(handle.id)) && leads_our_group(handle.id) {
         return true;
     }
     forget(handle);
     false
+}
+
+/// Whether callgate holds the leader of `handle`'s group unreaped (#152).
+fn held(handle: Handle) -> bool {
+    #[cfg(test)]
+    if let Some(fake) = fake::get(handle.id) {
+        // A process with the number that leads the group in callgate's
+        // session stands for its unreaped leader.
+        return fake.leader == Some(true);
+    }
+    leaders().get(&handle.token).is_some_and(Leader::held)
 }
 
 /// A fake process table for the unit tests, for groups numbered past any
@@ -352,8 +553,10 @@ fn pid(id: i32) -> Option<rustix::process::Pid> {
     rustix::process::Pid::from_raw(id)
 }
 
-/// Whether some process is still in group `id` (a leader not yet reaped
-/// counts).
+/// Whether some live process is still in group `id`: its members are
+/// counted, zombies skipped, so a leader callgate has not reaped yet does
+/// not count (#152). Where they cannot be counted, `kill(-id, 0)` answers,
+/// which counts such a leader, so a wait is only longer.
 fn alive(id: i32) -> bool {
     #[cfg(test)]
     if let Some(fake) = fake::get(id) {
@@ -361,12 +564,159 @@ fn alive(id: i32) -> bool {
     }
     #[cfg(unix)]
     {
-        pid(id).is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
+        let Some(pid) = pid(id) else {
+            return false;
+        };
+        // No process at all in it: nothing to count.
+        if rustix::process::test_kill_process_group(pid).is_err() {
+            return false;
+        }
+        members(id).is_none_or(|count| count > 0)
     }
     #[cfg(not(unix))]
     {
         let _ = id;
         false
+    }
+}
+
+/// The live processes in group `id`, zombies skipped, or `None` where they
+/// cannot be counted. In builds with test hooks,
+/// `CALLGATE_TEST_GROUP_MEMBERS=0` makes it 0 (#152: a member the count
+/// cannot see still gets the final SIGKILL).
+#[cfg(unix)]
+fn members(id: i32) -> Option<usize> {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_GROUP_MEMBERS").is_some_and(|count| count == "0") {
+        return Some(0);
+    }
+    count::members(id)
+}
+
+/// Counting a group's live members.
+#[cfg(unix)]
+mod count {
+    /// From `/proc/<pid>/stat`: field 3 is the state (`Z` a zombie, `X`
+    /// dead) and field 5 the process group.
+    #[cfg(target_os = "linux")]
+    pub(super) fn members(id: i32) -> Option<usize> {
+        let mut count = 0;
+        for entry in std::fs::read_dir("/proc").ok().into_iter().flatten() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(pid) = name
+                .to_str()
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            else {
+                continue;
+            };
+            // A process that ends between the listing and the read is gone.
+            let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            if live_member(&stat, id) {
+                count += 1;
+            }
+        }
+        Some(count)
+    }
+
+    /// Whether a `/proc/<pid>/stat` line is of a live process in group
+    /// `id`. The command name in parentheses may hold anything, so the
+    /// fields are read after its last `)`.
+    #[cfg(target_os = "linux")]
+    fn live_member(stat: &[u8], id: i32) -> bool {
+        let Some(close) = stat.iter().rposition(|b| *b == b')') else {
+            return false;
+        };
+        let mut fields = stat[close + 1..]
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let state = fields.next();
+        let _ppid = fields.next();
+        let group = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<i32>().ok());
+        group == Some(id) && !matches!(state, Some(b"Z" | b"X" | b"x"))
+    }
+
+    /// From libproc: the pids in the group (`proc_listpgrppids`), and for
+    /// each its status (`proc_pidinfo`, `PROC_PIDT_SHORTBSDINFO`), skipping
+    /// `SZOMB`. A process whose status cannot be read (it ended meanwhile,
+    /// or callgate may not read it) is not counted: the final SIGKILL still
+    /// reaches it.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub(super) fn members(id: i32) -> Option<usize> {
+        use std::mem::size_of;
+        let mut pids: Vec<libc::pid_t> = vec![0; 64];
+        let listed = loop {
+            let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>()).ok()?;
+            // SAFETY: `pids` is a live, writable allocation of `bytes`
+            // bytes for the whole call, and its length in bytes is what is
+            // passed; libproc writes at most that many bytes of pids into
+            // it and returns how many it wrote.
+            let written = unsafe { libc::proc_listpgrppids(id, pids.as_mut_ptr().cast(), bytes) };
+            let written = usize::try_from(written).ok()?;
+            if written < pids.len() * size_of::<libc::pid_t>() {
+                break written / size_of::<libc::pid_t>();
+            }
+            // Full: the group may have more; ask again with room.
+            if pids.len() >= 1 << 16 {
+                return None;
+            }
+            pids.resize(pids.len() * 4, 0);
+        };
+        let size = libc::c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).ok()?;
+        let live = pids[..listed]
+            .iter()
+            .filter(|pid| **pid > 0)
+            .filter(|pid| {
+                // SAFETY: an all-zero `proc_bsdshortinfo` is a valid value
+                // of the plain C struct.
+                let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+                // SAFETY: `info` is a live, writable `proc_bsdshortinfo` of
+                // `size` bytes for the whole call, and `size` is passed;
+                // libproc writes at most that many bytes and returns how many.
+                let got = unsafe {
+                    libc::proc_pidinfo(
+                        **pid,
+                        libc::PROC_PIDT_SHORTBSDINFO,
+                        0,
+                        std::ptr::from_mut(&mut info).cast(),
+                        size,
+                    )
+                };
+                got == size && info.pbsi_status != libc::SZOMB
+            })
+            .count();
+        Some(live)
+    }
+
+    /// Elsewhere the members are not counted.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn members(_id: i32) -> Option<usize> {
+        None
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    mod tests {
+        use super::live_member;
+
+        #[test]
+        fn con_003_a_stat_line_is_read_after_the_command_name() {
+            assert!(live_member(b"12 (sh) S 1 12 12 0", 12));
+            assert!(!live_member(b"12 (sh) Z 1 12 12 0", 12));
+            assert!(!live_member(b"12 (sh) S 1 13 13 0", 12));
+            // A name that holds `) Z 1 12` is the name, not the fields.
+            assert!(live_member(b"40 (a) Z 1 12 (b) R 1 12 12 0", 12));
+            assert!(!live_member(b"40 (a) R 1 12 (b) Z 1 12 12 0", 12));
+            assert!(!live_member(b"no parenthesis", 12));
+            assert!(!live_member(b"12 (sh)", 12));
+        }
     }
 }
 
@@ -811,6 +1161,36 @@ mod tests {
         assert!(
             waited,
             "stop_owned returned while the dropped group was still there: {sent:?}"
+        );
+    }
+
+    /// #152 (the architect's ruling, "hidden member"): the count of a
+    /// group's live members only shortens a wait; it never skips a signal.
+    /// A group whose leader callgate has not reaped yet (it still leads the
+    /// group, in callgate's session) but whose count is 0 (a member that
+    /// `/proc` hides, one that changed uid, one forked between two scans)
+    /// still gets SIGTERM and the final SIGKILL, and the stop does not wait
+    /// out the grace for it.
+    #[tokio::test]
+    async fn con_003_a_group_counted_empty_still_gets_its_final_sigkill() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_061;
+        // No live member counted; the unreaped leader leads the group.
+        fake_set(a, false, Some(true));
+        let group = group(a, owner());
+        let began = Instant::now();
+        group.stop(std::future::ready(())).await;
+        let took = began.elapsed();
+        let sent = fake_sent(a);
+        fake_clear(&[a]);
+        assert_eq!(
+            sent,
+            ["TERM", "KILL"],
+            "a group counted empty did not get both signals"
+        );
+        assert!(
+            took < GRACE,
+            "the stop waited {took:?} for a group counted empty"
         );
     }
 
