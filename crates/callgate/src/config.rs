@@ -1255,7 +1255,7 @@ impl Checker {
                     self.error(
                         Some(mode.span()),
                         "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
-                         EXP-004"
+                         EXP-004 (Phase 2)"
                             .to_owned(),
                         Some(format!("use {} for now", list(EXPOSE_MODES))),
                     );
@@ -1668,7 +1668,9 @@ impl Checker {
             // The dispatcher refuses it, so a config with it never starts (#181).
             self.error(
                 Some(value.span()),
-                format!("{what}: `oauth` is not available yet; OAuth arrives with CRD-004"),
+                format!(
+                    "{what}: `oauth` is not available yet; OAuth arrives with CRD-004 (Phase 4)"
+                ),
                 Some(
                     "for a bearer token, store it and use `secret:<name>`, for example \
                      `auth = \"secret:linear-token\"`"
