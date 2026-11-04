@@ -67,6 +67,51 @@ impl fmt::Debug for CallContext {
     }
 }
 
+/// The stdio transport's stdout, watched: a write or flush that fails with
+/// a broken pipe (the client closed its end) cancels `left`.
+struct Watched<W> {
+    inner: W,
+    left: CancellationToken,
+}
+
+impl<W> Watched<W> {
+    fn seen<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::BrokenPipe
+        {
+            self.left.cancel();
+        }
+        result
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Watched<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        polled.map(|result| self.seen(result))
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        polled.map(|result| self.seen(result))
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        polled.map(|result| self.seen(result))
+    }
+}
+
 impl CallContext {
     /// A call from an unnamed client.
     pub fn new() -> Self {
@@ -235,12 +280,21 @@ impl FrontEnd {
         self,
         stop: impl Future<Output = ()>,
     ) -> Result<(), FrontEndError> {
-        let session = self.serve(rmcp::transport::stdio());
+        // A write to a stdout whose reader went away means the client left
+        // (#155): the session then ends as when its input closes, at the
+        // handshake or later. rmcp only logs a failed send and keeps going.
+        let left = CancellationToken::new();
+        let stdout = Watched {
+            inner: tokio::io::stdout(),
+            left: left.clone(),
+        };
+        let session = self.serve((tokio::io::stdin(), stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
                 Ok(running) => running,
                 Err(ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+                Err(_) if left.is_cancelled() => return Ok(()),
                 Err(error) => return Err(FrontEndError(format!("stdio session: {error}"))),
             },
             // Stopped before the client finished its handshake.
@@ -252,6 +306,10 @@ impl FrontEnd {
         let ended = tokio::select! {
             ended = &mut waiting => ended,
             () = &mut stop => {
+                cancel.cancel();
+                waiting.await
+            }
+            () = left.cancelled() => {
                 cancel.cancel();
                 waiting.await
             }

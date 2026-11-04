@@ -200,14 +200,14 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 
 /// Prints `failure` on stderr, and with `--json` as the one document.
 fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
-    eprintln!(
+    errln!(
         "{what}: {}: {}",
         output.label("error"),
         escape::text(&failure.message)
     );
     if output.json {
         let document = json!({"error": {"code": failure.code, "message": failure.message}});
-        println!("{}", escape::json(&document.to_string()));
+        outln!("{}", escape::json(&document.to_string()));
     }
     ExitCode::FAILURE
 }
@@ -259,7 +259,7 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
     let bytes = config::read_config(&path)
         .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot read {name}: {error}")))?;
     let loaded = config::load(&path, &bytes).map_err(|diagnostics| {
-        eprint!("{}", crate::render_all(&name, &diagnostics, output));
+        err!("{}", crate::render_all(&name, &diagnostics, output));
         Failure::new(
             code::CONFIG_INVALID,
             format!("{name} is not a valid config; pass --store to read a journal anyway"),
@@ -292,9 +292,9 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
     if output.json {
         let runs: Vec<Value> = listed.iter().map(|run| run.summary.json()).collect();
-        println!("{}", escape::json(&json!({ "runs": runs }).to_string()));
+        outln!("{}", escape::json(&json!({ "runs": runs }).to_string()));
     } else if !output.quiet {
-        print!("{}", list_text(&listed));
+        out!("{}", list_text(&listed));
     }
     Ok(())
 }
@@ -418,9 +418,9 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             )
         })?;
     if output.json {
-        println!("{}", escape::json(&detail.json().to_string()));
+        outln!("{}", escape::json(&detail.json().to_string()));
     } else if !output.quiet {
-        print!("{}", show_text(&detail));
+        out!("{}", show_text(&detail));
     }
     Ok(())
 }

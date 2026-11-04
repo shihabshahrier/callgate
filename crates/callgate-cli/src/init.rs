@@ -172,7 +172,7 @@ pub fn run(options: &Options, output: Output) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => {
-            eprintln!(
+            errln!(
                 "callgate init: {}: {}",
                 output.label("error"),
                 failure.message
@@ -202,13 +202,13 @@ impl Report {
     /// A line for people, on stdout.
     fn line(&self, text: impl std::fmt::Display) {
         if !self.output.json && !self.output.quiet {
-            println!("{text}");
+            outln!("{text}");
         }
     }
 
     /// A warning, on stderr, and in the document's `warnings`.
     fn warn(&mut self, text: String) {
-        eprintln!("callgate init: {}: {text}", self.output.label("warning"));
+        errln!("callgate init: {}: {text}", self.output.label("warning"));
         self.push("warnings", Value::String(text));
     }
 
@@ -236,7 +236,7 @@ impl Report {
                 json!({ "code": failure.code, "message": failure.message }),
             );
         }
-        println!("{}", Value::Object(self.document));
+        outln!("{}", Value::Object(self.document));
     }
 }
 
