@@ -2156,6 +2156,35 @@ mod tests {
         ));
     }
 
+    /// #178: the entry `init` writes now names its config; the one an
+    /// earlier `init` wrote, without `--config`, is still recognized above.
+    #[test]
+    fn con_002_the_callgate_entry_with_its_config_is_recognized() {
+        let callgate = |args: Value| json!({"command": "/usr/local/bin/callgate", "args": args});
+        assert!(is_callgate_entry(&callgate(json!([
+            "serve",
+            "--stdio",
+            "--config",
+            "/home/me/.config/callgate/callgate.toml"
+        ]))));
+        for args in [
+            json!(["serve", "--stdio", "--config"]),
+            json!(["serve", "--stdio", "--config", ""]),
+            json!(["serve", "--stdio", "--config", 7]),
+            json!([
+                "serve",
+                "--stdio",
+                "--config",
+                "/a.toml",
+                "--http",
+                "127.0.0.1:1"
+            ]),
+            json!(["serve", "--stdio", "--log-level", "debug"]),
+        ] {
+            assert!(!is_callgate_entry(&callgate(args.clone())), "{args}");
+        }
+    }
+
     #[test]
     fn con_002_client_entries_are_checked_strictly() {
         let mut secrets = Names::default();
