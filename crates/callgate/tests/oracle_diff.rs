@@ -110,7 +110,10 @@ async fn decide(cases: &Value, scratch: &Path) -> Result<Value, String> {
         let mut decided = Vec::with_capacity(calls.len());
         let load = match config::load_with(&main, &bytes, &mut confined) {
             Err(diagnostics) => {
-                let messages: Vec<String> = diagnostics.iter().map(|d| d.message.clone()).collect();
+                let messages: Vec<String> = diagnostics
+                    .iter()
+                    .map(|d| case_relative(&d.message, &dir))
+                    .collect();
                 format!("error: {}", messages.join(" | "))
             }
             Ok(loaded) => {
@@ -192,6 +195,14 @@ impl CaseCall {
             run_calls,
         })
     }
+}
+
+/// `message` with the case's directory left out of every path in it, so
+/// the output names files as the case does and does not depend on where
+/// the scratch directory is (#164): `<dir>/../x.toml` reads `../x.toml`.
+fn case_relative(message: &str, dir: &Path) -> String {
+    let dir = dir.display().to_string();
+    message.replace(&format!("{dir}/"), "").replace(&dir, ".")
 }
 
 /// Whether `name` has the `server.tool` form of a tool callgate would list:
@@ -566,4 +577,44 @@ async fn gat_002_oracle_diff_refuses_bad_tool_names_and_duplicate_names() {
     let scratch = scratch();
     let ok = json!([{"name": "x", "files": files, "calls": [call("github.issues.list")]}]);
     assert!(decide(&ok, scratch.path()).await.is_ok());
+}
+
+/// #164: the output does not depend on the scratch directory: load errors
+/// name files relative to the case, so the same cases decided in two
+/// scratch directories give the same output.
+#[tokio::test]
+async fn gat_002_oracle_diff_output_does_not_name_the_scratch_directory() {
+    let cases = json!([
+        {"name": "outside", "files": {"main.toml": "version = 1\ninclude = [\"../x.toml\"]\n"}},
+        {"name": "missing", "files": {"main.toml": "version = 1\ninclude = [\"rules.toml\"]\n"}},
+        {"name": "sub", "main": "conf/main.toml",
+         "files": {"conf/main.toml": "version = 1\ninclude = [\"../rules.toml\"]\n",
+                   "rules.toml": "[[rule]]\nid = \"r\"\nverdict = \"allow\"\n"}},
+    ]);
+    let (first, second) = (scratch(), scratch());
+    let one = decide(&cases, first.path()).await.expect("decided");
+    let two = decide(&cases, second.path()).await.expect("decided");
+    assert_eq!(one, two);
+    let text = one.to_string();
+    for scratch in [&first, &second] {
+        let shown = scratch.path().display().to_string();
+        assert!(!text.contains(&shown), "{shown} is in the output: {text}");
+    }
+    assert!(
+        one[0]["load"]
+            .as_str()
+            .is_some_and(|load| load.contains("../x.toml")),
+        "{}",
+        one[0]
+    );
+    // A main file in a subdirectory cannot include a file above it: the
+    // path `conf/../rules.toml` stays in the case, but has a `..` part,
+    // which the confined reader refuses (oracle-diff.md, `files`).
+    assert!(
+        one[2]["load"]
+            .as_str()
+            .is_some_and(|load| load.starts_with("error: ")),
+        "{}",
+        one[2]
+    );
 }
