@@ -15,10 +15,12 @@ mod dispatcher;
 mod error;
 mod front;
 mod group;
+mod http;
 mod line;
 mod listing;
 mod progress;
 mod server;
+mod sse;
 mod stderr;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
@@ -34,4 +36,6 @@ pub use line::scan_lines as scan_stdio_lines;
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
+#[doc(hidden)]
+pub use sse::split_events as split_sse_events;
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

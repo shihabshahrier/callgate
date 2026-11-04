@@ -1,9 +1,10 @@
-//! CON-003 (#162): callgate's reader under rmcp scans every line a stdio
-//! server writes, which the server controls, for the `id` of an answer over
-//! the bound on one message. Any byte stream must scan without panics or
-//! unbounded allocation, report each line at most once and only when it is
-//! over the bound, and, for an answer serde reads unambiguously, report the
-//! id serde reads.
+//! CON-003 (#162), CON-001 (#170): callgate's reader under rmcp scans every
+//! line a stdio server writes, which the server controls, for the `id` of
+//! an answer over the bound on one message, and cuts such a line at the
+//! bound. Any byte stream must scan without panics or unbounded allocation,
+//! pass on no line longer than the bound (its `\n` included), report each
+//! line at most once and only when it does not fit, and, for an answer
+//! serde reads unambiguously, report the id serde reads.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -15,14 +16,17 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let bound = usize::from(bound);
-    let reports = callgate_mcp::scan_stdio_lines(bytes, bound);
+    let (passed, reports) = callgate_mcp::scan_stdio_lines(bytes, bound);
+    for line in passed.split_inclusive(|b| *b == b'\n') {
+        assert!(line.len() <= bound.max(1), "a line of {} bytes passed, over {bound}", line.len());
+    }
     let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').collect();
     let mut last = None;
     for (line, _) in &reports {
         assert!(last < Some(*line), "line {line} was reported twice");
         last = Some(*line);
-        // The line, its `\n` included when it has one.
-        let length = lines[*line].len() + usize::from(*line + 1 < lines.len());
+        // With its `\n`, the line does not fit in the bound.
+        let length = lines[*line].len() + 1;
         assert!(length > bound, "line {line} of {length} bytes is within {bound}");
     }
     for (index, line) in lines.iter().enumerate() {

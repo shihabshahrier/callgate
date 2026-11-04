@@ -5,4 +5,5 @@ mod connect;
 mod dispatch;
 mod headers;
 mod manager;
+mod reaping;
 mod support;

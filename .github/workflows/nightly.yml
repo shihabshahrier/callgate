@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sandbox_host_parser, sandbox_round_trip, stdio_line_scan]
+        target: [sandbox_host_parser, sandbox_round_trip, stdio_line_scan, sse_events]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

@@ -71,7 +71,9 @@ impl DispatchError {
     ///   (EXP-003);
     /// - `listing_too_large`: the server's tool listing went over a cap
     ///   (#162), which [`limit`](Self::limit) names; its tools are not
-    ///   offered.
+    ///   offered;
+    /// - `message_too_large`: the server's answer to a call was over the
+    ///   16 MiB bound on one message (#170), and was dropped.
     pub fn code(&self) -> &'static str {
         self.code
     }

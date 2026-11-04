@@ -68,6 +68,12 @@ regex = "1.13.1"
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
+# Chunks of an HTTP body or SSE stream, bounded per message (#170). Already in
+# the tree through reqwest and rmcp.
+bytes = "1.12.1"
+# SSE events parsed as rmcp parses them, from callgate's own bounded HTTP
+# client (#170). Already in the tree through rmcp.
+sse-stream = { version = "0.2.6", default-features = false }
 # Header names and values for rmcp's `custom_headers` (`[server] headers`, #17).
 http = "1.5.0"
 rmcp = { version = "3.8.0", default-features = false }

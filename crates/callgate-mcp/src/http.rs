@@ -1,0 +1,556 @@
+//! callgate's Streamable HTTP client, over reqwest (#170).
+//!
+//! It does what rmcp's reqwest client does (headers, sessions, statuses,
+//! `WWW-Authenticate`, redirects, the legacy discovery answer), but bounds
+//! every message from the server at [`MAX_MESSAGE_BYTES`]:
+//! - a JSON body, and the body of an HTTP error, is read in chunks and no
+//!   further than the bound; a `Content-Length` over it is refused before
+//!   any of the body is read;
+//! - an SSE event over the bound is handled by [`Events`] (`sse.rs`), and
+//!   the stream goes on.
+//!
+//! An answer over the bound is recorded in [`Oversized`] by the request's
+//! id, where the request waiting for it finds it and fails at once, and is
+//! replaced by an error for that id, so rmcp lets the request go. Anything
+//! else over the bound (the body of a notification's POST) is dropped and
+//! logged at `warn`, naming the server and the size.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures_util::StreamExt as _;
+use futures_util::stream::BoxStream;
+use http::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage,
+};
+use rmcp::transport::common::http_header::{
+    EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_MCP_PROTOCOL_VERSION, HEADER_SESSION_ID,
+    JSON_MIME_TYPE,
+};
+use rmcp::transport::streamable_http_client::{
+    AuthRequiredError, HttpStatusError, InsufficientScopeError, SseError, StreamableHttpClient,
+    StreamableHttpError, StreamableHttpPostResponse,
+};
+use sse_stream::{Sse, SseStream};
+
+use crate::line::{Oversized, Seen, handle};
+use crate::listing::MAX_MESSAGE_BYTES;
+use crate::sse::{Bounded, Events, too_large};
+
+/// Most redirects followed for one request, as rmcp's client follows.
+const MAX_REDIRECTS: usize = 10;
+
+/// Longest `Retry-After` value kept, as rmcp keeps it.
+const MAX_RETRY_AFTER_BYTES: usize = 128;
+
+/// One HTTP server's client.
+#[derive(Clone)]
+pub(crate) struct BoundedHttp {
+    client: reqwest::Client,
+    server: Arc<str>,
+    oversized: Arc<Oversized>,
+}
+
+impl BoundedHttp {
+    /// The client for server `server`, built as rmcp builds its default one:
+    /// no idle connections kept (a body left unread would stall the next
+    /// request), and same-origin 307 and 308 redirects only.
+    pub(crate) fn new(server: &str, oversized: Arc<Oversized>) -> Result<Self, reqwest::Error> {
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(same_origin_redirects())
+            .build()?;
+        Ok(Self {
+            client,
+            server: server.into(),
+            oversized,
+        })
+    }
+
+    /// `body` over the bound, for `message`: an answer is recorded and
+    /// replaced by an error for its request; anything else is logged.
+    fn too_large(
+        &self,
+        message: &ClientJsonRpcMessage,
+        bytes: Option<u64>,
+        session_id: Option<String>,
+    ) -> StreamableHttpPostResponse {
+        match message {
+            JsonRpcMessage::Request(request) => {
+                handle(
+                    &self.server,
+                    &self.oversized,
+                    Seen::Answer(request.id.clone()),
+                );
+                StreamableHttpPostResponse::Json(too_large(request.id.clone()), session_id)
+            }
+            _ => {
+                let bytes = bytes
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .unwrap_or(MAX_MESSAGE_BYTES + 1);
+                handle(&self.server, &self.oversized, Seen::Dropped(bytes));
+                StreamableHttpPostResponse::Accepted
+            }
+        }
+    }
+
+    /// The SSE events of `response`, each bounded.
+    fn events(&self, response: reqwest::Response) -> BoxStream<'static, Result<Sse, SseError>> {
+        let events = Events::new(&self.server, self.oversized.clone());
+        SseStream::from_bytes_stream(Bounded::new(response.bytes_stream(), events)).boxed()
+    }
+}
+
+/// A body read no further than the bound: the body, or, when it is over,
+/// how many bytes it has (declared, or read so far).
+enum Body {
+    Whole(Vec<u8>),
+    Over(Option<u64>),
+}
+
+/// Reads `response`'s body in chunks, no further than the bound. A
+/// `Content-Length` over it is refused before any of the body is read.
+async fn read_bounded(mut response: reqwest::Response) -> Result<Body, reqwest::Error> {
+    let bound = MAX_MESSAGE_BYTES as u64;
+    let declared = response.content_length();
+    if let Some(declared) = declared.filter(|declared| *declared > bound) {
+        return Ok(Body::Over(Some(declared)));
+    }
+    let mut body = Vec::with_capacity(declared.map_or(0, |n| n as usize));
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
+            // The rest is not read: the connection closes with the response.
+            return Ok(Body::Over(Some((body.len() + chunk.len()) as u64)));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Body::Whole(body))
+}
+
+/// The redirect policy of rmcp's client: same-origin 307 and 308 only (they
+/// keep the method and the body), at most [`MAX_REDIRECTS`]; a 301, 302 or
+/// 303, or a redirect to another origin, is returned as it is.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_body = matches!(
+            attempt.status(),
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        );
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|original| original.origin() == attempt.url().origin());
+        if !keeps_body || !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error(format!("exceeded {MAX_REDIRECTS} redirects"))
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
+/// Adds `custom` to `request`, refusing a header the transport sets itself
+/// (`MCP-Protocol-Version` is allowed: rmcp's worker sets it through here).
+fn with_custom_headers(
+    mut request: reqwest::RequestBuilder,
+    custom: HashMap<HeaderName, HeaderValue>,
+) -> Result<reqwest::RequestBuilder, StreamableHttpError<reqwest::Error>> {
+    for (name, value) in custom {
+        let reserved = ["accept", HEADER_SESSION_ID, HEADER_LAST_EVENT_ID]
+            .iter()
+            .any(|reserved| name.as_str().eq_ignore_ascii_case(reserved));
+        if reserved
+            && !name
+                .as_str()
+                .eq_ignore_ascii_case(HEADER_MCP_PROTOCOL_VERSION)
+        {
+            return Err(StreamableHttpError::ReservedHeaderConflict(
+                name.to_string(),
+            ));
+        }
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+/// The `scope=` of a `WWW-Authenticate` value, quoted or not.
+fn scope(header: &str) -> Option<String> {
+    let at = header.to_ascii_lowercase().find("scope=")? + "scope=".len();
+    let value = &header[at..];
+    if let Some(quoted) = value.strip_prefix('"') {
+        return quoted.find('"').map(|end| quoted[..end].to_owned());
+    }
+    let end = value
+        .find(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .unwrap_or(value.len());
+    (end > 0).then(|| value[..end].to_owned())
+}
+
+/// `AuthRequired` for a 401 with a challenge, `InsufficientScope` for a 403
+/// with one, as rmcp's client reports them.
+fn challenge(
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<StreamableHttpError<reqwest::Error>> {
+    let header = headers.get(WWW_AUTHENTICATE)?;
+    let Ok(text) = header.to_str() else {
+        return Some(StreamableHttpError::UnexpectedServerResponse(Cow::from(
+            "invalid www-authenticate header value",
+        )));
+    };
+    match status {
+        StatusCode::UNAUTHORIZED => Some(StreamableHttpError::AuthRequired(
+            AuthRequiredError::new(text.to_owned()),
+        )),
+        StatusCode::FORBIDDEN => Some(StreamableHttpError::InsufficientScope(
+            InsufficientScopeError::new(text.to_owned(), scope(text)),
+        )),
+        _ => None,
+    }
+}
+
+/// The status and a bounded `Retry-After` of a 429 or a 5xx.
+fn status_error(status: StatusCode, headers: &HeaderMap) -> Option<HttpStatusError> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let retry_after = headers
+        .get(RETRY_AFTER)
+        .filter(|value| value.as_bytes().len() <= MAX_RETRY_AFTER_BYTES)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Some(HttpStatusError::new(status.as_u16(), retry_after))
+}
+
+/// A sessionless `server/discover` that a 2025-era server refused with a
+/// 4xx, as rmcp's client reports it: the server's own JSON-RPC error when
+/// the body has one, else `invalid_request`, for the discover's id, so the
+/// lifecycle can fall back to `initialize`.
+fn refused_discovery(
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    status: StatusCode,
+    body: &str,
+) -> Option<StreamableHttpPostResponse> {
+    if session_was_attached
+        || !status.is_client_error()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    {
+        return None;
+    }
+    let JsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    if !matches!(request.request, ClientRequest::DiscoverRequest(_)) {
+        return None;
+    }
+    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(JsonRpcMessage::Error(error)) => error.error,
+        _ => ErrorData::invalid_request(
+            format!("server/discover rejected with HTTP {status}: {body}"),
+            None,
+        ),
+    };
+    Some(StreamableHttpPostResponse::Json(
+        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
+        None,
+    ))
+}
+
+fn starts_with(content_type: Option<&HeaderValue>, mime: &str) -> bool {
+    content_type.is_some_and(|value| value.as_bytes().starts_with(mime.as_bytes()))
+}
+
+impl StreamableHttpClient for BoundedHttp {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let mut request = self
+            .client
+            .post(uri.as_ref())
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(token) = auth_token {
+            request = request.bearer_auth(token);
+        }
+        request = with_custom_headers(request, custom_headers)?;
+        let session_was_attached = session_id.is_some();
+        if let Some(session_id) = session_id {
+            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        let body = serde_json::to_vec(&message).map_err(|error| {
+            StreamableHttpError::UnexpectedServerResponse(Cow::Owned(format!(
+                "cannot encode the message: {error}"
+            )))
+        })?;
+        let response = request
+            .header(CONTENT_TYPE, JSON_MIME_TYPE)
+            .body(body)
+            .send()
+            .await
+            .map_err(StreamableHttpError::Client)?;
+        let status = response.status();
+        if let Some(error) = challenge(status, response.headers()) {
+            return Err(error);
+        }
+        if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        if status == StatusCode::NOT_FOUND && session_was_attached {
+            return Err(StreamableHttpError::SessionExpired);
+        }
+        let new_session = response
+            .headers()
+            .get(HEADER_SESSION_ID)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let content_type = response.headers().get(CONTENT_TYPE).cloned();
+        // A body declared over the bound is refused from the head, whatever
+        // the status, before any of it is read. Not an SSE stream: its bound
+        // is per event.
+        if let Some(declared) = response
+            .content_length()
+            .filter(|declared| *declared > MAX_MESSAGE_BYTES as u64)
+            && !starts_with(content_type.as_ref(), EVENT_STREAM_MIME_TYPE)
+        {
+            return Ok(self.too_large(&message, Some(declared), new_session));
+        }
+        let is_json = starts_with(content_type.as_ref(), JSON_MIME_TYPE);
+        // Rate limits and failures that are not JSON return without reading
+        // the body; a JSON failure is read for its JSON-RPC error.
+        let failure = match (status_error(status, response.headers()), is_json) {
+            (Some(error), is_json) if !is_json || status == StatusCode::TOO_MANY_REQUESTS => {
+                return Err(error.into());
+            }
+            (error, _) => error,
+        };
+        let notice = matches!(
+            message,
+            JsonRpcMessage::Notification(_)
+                | JsonRpcMessage::Response(_)
+                | JsonRpcMessage::Error(_)
+        );
+        // Some servers answer a notification with an empty 200.
+        if status.is_success() && response.content_length() == Some(0) && notice {
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+        if !status.is_success() {
+            let body = match read_bounded(response).await {
+                Ok(Body::Whole(body)) => String::from_utf8_lossy(&body).into_owned(),
+                Ok(Body::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
+                Err(_) => "<failed to read response body>".to_owned(),
+            };
+            if let Some(response) = refused_discovery(&message, session_was_attached, status, &body)
+            {
+                return Ok(response);
+            }
+            // A 401 or 403 without a challenge keeps its status.
+            let auth_failure = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+            if !auth_failure && is_json {
+                match serde_json::from_str::<ServerJsonRpcMessage>(&body) {
+                    Ok(error @ JsonRpcMessage::Error(_)) => {
+                        return Ok(StreamableHttpPostResponse::Json(error, new_session));
+                    }
+                    _ => tracing::warn!(
+                        server = &*self.server,
+                        "HTTP {status}: the body is not a JSON-RPC error"
+                    ),
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error.into());
+            }
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}: {body}"),
+            )));
+        }
+        if starts_with(content_type.as_ref(), EVENT_STREAM_MIME_TYPE) {
+            return Ok(StreamableHttpPostResponse::Sse(
+                self.events(response),
+                new_session,
+            ));
+        }
+        if !is_json {
+            tracing::error!(
+                server = &*self.server,
+                "unexpected content type: {content_type:?}"
+            );
+            return Err(StreamableHttpError::UnexpectedContentType(
+                content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+            ));
+        }
+        let body = match read_bounded(response)
+            .await
+            .map_err(StreamableHttpError::Client)?
+        {
+            Body::Whole(body) => body,
+            Body::Over(bytes) => return Ok(self.too_large(&message, bytes, new_session)),
+        };
+        match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
+            Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),
+            // A notification's or an answer's POST waits for no reply.
+            Err(error) if notice => {
+                tracing::warn!(
+                    server = &*self.server,
+                    "the answer to a notification is not a JSON-RPC message ({error}); taken as \
+                     accepted"
+                );
+                Ok(StreamableHttpPostResponse::Accepted)
+            }
+            Err(error) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!(
+                    "the answer is not a JSON-RPC message ({error}): {}",
+                    String::from_utf8_lossy(&body[..body.len().min(1_024)])
+                ),
+            ))),
+        }
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session: Arc<str>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        let mut request = self.client.delete(uri.as_ref());
+        if let Some(token) = auth_token {
+            request = request.bearer_auth(token);
+        }
+        request = request.header(HEADER_SESSION_ID, session.as_ref());
+        request = with_custom_headers(request, custom_headers)?;
+        let response = request.send().await.map_err(StreamableHttpError::Client)?;
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+            tracing::debug!(
+                server = &*self.server,
+                "the server does not support deleting a session"
+            );
+            return Ok(());
+        }
+        response
+            .error_for_status()
+            .map_err(StreamableHttpError::Client)?;
+        Ok(())
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        let mut request = self
+            .client
+            .get(uri.as_ref())
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(session_id) = session_id {
+            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        if let Some(last_event_id) = last_event_id {
+            request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
+        }
+        if let Some(token) = auth_token {
+            request = request.bearer_auth(token);
+        }
+        request = with_custom_headers(request, custom_headers)?;
+        let response = request.send().await.map_err(StreamableHttpError::Client)?;
+        let status = response.status();
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(StreamableHttpError::ServerDoesNotSupportSse);
+        }
+        if let Some(error) = challenge(status, response.headers()) {
+            return Err(error);
+        }
+        if let Some(error) = status_error(status, response.headers()) {
+            return Err(error.into());
+        }
+        let response = response
+            .error_for_status()
+            .map_err(StreamableHttpError::Client)?;
+        let content_type = response.headers().get(CONTENT_TYPE);
+        if !starts_with(content_type, EVENT_STREAM_MIME_TYPE)
+            && !starts_with(content_type, JSON_MIME_TYPE)
+        {
+            return Err(StreamableHttpError::UnexpectedContentType(
+                content_type.map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
+            ));
+        }
+        Ok(self.events(response))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// The architect's review of #171: no body is decompressed, so a
+    /// compression bomb has nothing to inflate, and the bound counts the
+    /// bytes as they come. reqwest asks for compression (`Accept-Encoding`)
+    /// exactly when a decompression feature is on: turning one on must
+    /// first make the bound apply to the decoded bytes.
+    #[tokio::test]
+    async fn con_001_the_http_client_asks_for_no_compression() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        let client = BoundedHttp::new("web", Arc::new(Oversized::default())).expect("client");
+        let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        ))
+        .expect("a notification");
+        let answer = client
+            .post_message(url.into(), notice, None, None, HashMap::new())
+            .await
+            .expect("accepted");
+        assert!(matches!(answer, StreamableHttpPostResponse::Accepted));
+        let head = heard.await.expect("the request");
+        assert!(
+            !head.contains("accept-encoding"),
+            "the client asks for compression, so a body is decoded before the bound sees it:\n{head}"
+        );
+    }
+
+    #[test]
+    fn con_001_the_scope_of_a_challenge() {
+        assert_eq!(
+            scope(r#"Bearer scope="files:read files:write", error="x""#).as_deref(),
+            Some("files:read files:write")
+        );
+        assert_eq!(
+            scope("Bearer scope=read:data, x").as_deref(),
+            Some("read:data")
+        );
+        assert_eq!(scope("Bearer realm=x"), None);
+        assert_eq!(scope("Bearer scope="), None);
+    }
+}

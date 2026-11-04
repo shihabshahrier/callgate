@@ -302,15 +302,26 @@ impl Dispatcher {
             params = params.with_arguments(arguments);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.
+        // An answer over the bound on one message fails the call at once
+        // (#170).
+        let too_large = || {
+            DispatchError::new(
+                "message_too_large",
+                Some(server_name),
+                format!(
+                    "its answer is over the {} MiB bound on one message",
+                    crate::MAX_MESSAGE_BYTES / 1_048_576
+                ),
+            )
+        };
         let response = match progress {
-            None => {
-                request(
-                    server,
-                    redactor.as_deref(),
-                    lease.peer.call_tool_once(params),
-                )
-                .await?
-            }
+            None => request(
+                server,
+                redactor.as_deref(),
+                call_once(&lease.peer, &lease.oversized, params),
+            )
+            .await?
+            .map_err(|_| too_large())?,
             Some(sink) => {
                 let redactor = self
                     .inner
@@ -321,11 +332,14 @@ impl Dispatcher {
                 let followed = call_followed(
                     &lease.peer,
                     &lease.routes,
+                    &lease.oversized,
                     params,
                     sink,
                     redactor.as_deref(),
                 );
-                let (response, dropped) = request(server, redactor.as_deref(), followed).await?;
+                let (response, dropped) = request(server, redactor.as_deref(), followed)
+                    .await?
+                    .map_err(|_| too_large())?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped
@@ -509,10 +523,11 @@ async fn health_checks(inner: Weak<Inner>) {
 async fn call_followed(
     peer: &Peer<RoleClient>,
     routes: &Arc<Routes>,
+    oversized: &Oversized,
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
-) -> Result<(CallToolResponse, u64), ServiceError> {
+) -> Result<Result<(CallToolResponse, u64), Over>, ServiceError> {
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -525,13 +540,18 @@ async fn call_followed(
         id: Some(handle.id.clone()),
     };
     let mut forward = Forward::new(sink, redactor);
+    let id = handle.id.clone();
     let answer = handle.await_response();
     tokio::pin!(answer);
+    let too_large = oversized.answered(&id);
+    tokio::pin!(too_large);
     let answer = loop {
         tokio::select! {
-            // What came before the answer goes before it.
+            // What came before the answer goes before it; an answer over the
+            // bound fails the call at once, as in `list_page`.
             biased;
             Some(notification) = route.updates.recv() => forward.pass(notification).await,
+            () = &mut too_large => return Ok(Err(Over::Message)),
             answer = &mut answer => break answer,
         }
     };
@@ -540,13 +560,46 @@ async fn call_followed(
     }
     abandoned.id = None;
     let dropped = forward.dropped + route.dropped();
-    let response = match answer? {
-        ServerResult::CallToolResult(result) => CallToolResponse::Complete(result),
-        ServerResult::InputRequiredResult(result) => CallToolResponse::InputRequired(result),
-        ServerResult::CreateTaskResult(result) => CallToolResponse::Task(result),
-        _ => return Err(ServiceError::UnexpectedResponse),
+    Ok(Ok((call_response(answer?)?, dropped)))
+}
+
+/// What a server's answer to `tools/call` is, as rmcp's `call_tool_once`
+/// reads it.
+fn call_response(answer: ServerResult) -> Result<CallToolResponse, ServiceError> {
+    match answer {
+        ServerResult::CallToolResult(result) => Ok(CallToolResponse::Complete(result)),
+        ServerResult::InputRequiredResult(result) => Ok(CallToolResponse::InputRequired(result)),
+        ServerResult::CreateTaskResult(result) => Ok(CallToolResponse::Task(result)),
+        _ => Err(ServiceError::UnexpectedResponse),
+    }
+}
+
+/// One `tools/call`, as rmcp's `call_tool_once` sends it, or
+/// [`Over::Message`] when its answer was over the bound on one message
+/// (#170).
+async fn call_once(
+    peer: &Peer<RoleClient>,
+    oversized: &Oversized,
+    params: CallToolRequestParams,
+) -> Result<Result<CallToolResponse, Over>, ServiceError> {
+    let handle = peer
+        .send_request_with_option(
+            ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+            PeerRequestOptions::no_options(),
+        )
+        .await?;
+    let mut abandoned = Abandoned {
+        peer: peer.clone(),
+        id: Some(handle.id.clone()),
     };
-    Ok((response, dropped))
+    let id = handle.id.clone();
+    let answer = tokio::select! {
+        biased;
+        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        answer = handle.await_response() => answer,
+    };
+    abandoned.id = None;
+    Ok(Ok(call_response(answer?)?))
 }
 
 /// One `tools/list` page, or [`Over::Message`] when its answer was over the
@@ -573,12 +626,14 @@ async fn list_page(
     };
     let id = handle.id.clone();
     let answer = tokio::select! {
+        // First: an answer over the bound may also come as an error for
+        // the request (HTTP), which must not pass for the server's own.
         biased;
-        answer = handle.await_response() => answer,
-        // The server answered, and rmcp dropped the answer. rmcp still
-        // holds the request: `abandoned`'s cancellation lets it go (the
-        // server, which answered, ignores it).
+        // The server answered over the bound, and the answer was dropped.
+        // rmcp may still hold the request: `abandoned`'s cancellation lets
+        // it go (the server, which answered, ignores it).
         () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        answer = handle.await_response() => answer,
     };
     abandoned.id = None;
     match answer? {

@@ -2,10 +2,12 @@
 //!
 //! callgate spawns the server itself, instead of through rmcp's
 //! `TokioChildProcess`, so that its stdout passes through [`Lines`] before
-//! rmcp reads it (#162). Closing behaves as `TokioChildProcess` does: the
-//! server's input closes, it has [`EXIT_WAIT`] to exit, and then it is
-//! killed. The process group around it is ended by callgate as before
-//! (#138).
+//! rmcp reads it (#162), and so that callgate holds the server's process
+//! ([`Leader`]). Closing behaves as `TokioChildProcess` does: the server's
+//! input closes, it has [`EXIT_WAIT`] to exit, and then it is killed. On
+//! Unix the transport never reaps it: its process group reaps it after the
+//! group's last signal (#152). Elsewhere, where there are no groups, the
+//! transport reaps it.
 
 use std::future::Future;
 use std::io;
@@ -17,25 +19,33 @@ use rmcp::RoleClient;
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use rmcp::transport::async_rw::AsyncRwTransport;
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
+use crate::group::Leader;
 use crate::line::{Lines, Oversized};
 
 /// How long a server whose input closed has to exit before it is killed,
 /// as rmcp's `TokioChildProcess` gives it.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 
+/// How often a closing transport looks whether the server has exited.
+#[cfg(unix)]
+const POLL: Duration = Duration::from_millis(20);
+
 /// A spawned stdio server, as an MCP client transport.
 pub(crate) struct ChildTransport {
-    child: Option<Child>,
+    leader: Leader,
+    /// Whether the transport closed (and waited for the server).
+    closed: bool,
     transport: AsyncRwTransport<RoleClient, Lines<ChildStdout>, ChildStdin>,
 }
 
 impl ChildTransport {
-    /// Spawns `command` with piped stdin, stdout and stderr. An answer over
-    /// the bound on one message is recorded in `oversized`. Returns the
-    /// transport and the server's stderr.
+    /// Spawns `command`, server `server`'s, with piped stdin, stdout and
+    /// stderr. An answer over the bound on one message is recorded in
+    /// `oversized`. Returns the transport and the server's stderr.
     pub(crate) fn spawn(
+        server: &str,
         mut command: tokio::process::Command,
         oversized: Arc<Oversized>,
     ) -> io::Result<(Self, Option<ChildStderr>)> {
@@ -48,50 +58,60 @@ impl ChildTransport {
             return Err(io::Error::other("the server's pipes were not set up"));
         };
         let stderr = child.stderr.take();
-        let transport = AsyncRwTransport::new(Lines::new(stdout, oversized), stdin);
+        let transport = AsyncRwTransport::new(Lines::new(stdout, server, oversized), stdin);
         Ok((
             Self {
-                child: Some(child),
+                leader: Leader::new(server, child),
+                closed: false,
                 transport,
             },
             stderr,
         ))
     }
 
-    /// The server's process id, while it has not been reaped.
-    pub(crate) fn id(&self) -> Option<u32> {
-        self.child.as_ref()?.id()
+    /// The server's process, which its process group reaps (#152).
+    pub(crate) fn leader(&self) -> Leader {
+        self.leader.clone()
     }
 
     /// Closes the server's input, waits up to [`EXIT_WAIT`] for it to exit,
-    /// then kills it.
+    /// then kills it. On Unix it is not reaped here.
     async fn shut_down(&mut self) -> io::Result<()> {
-        let Some(mut child) = self.child.take() else {
+        if std::mem::replace(&mut self.closed, true) {
             return Ok(());
-        };
-        self.transport.close().await?;
-        match tokio::time::timeout(EXIT_WAIT, child.wait()).await {
-            Ok(Ok(status)) => {
-                tracing::debug!(%status, "a stdio server exited once its input closed");
-                Ok(())
-            }
-            Ok(Err(error)) => Err(error),
-            Err(_) => child.kill().await,
         }
+        self.transport.close().await?;
+        #[cfg(unix)]
+        {
+            let deadline = tokio::time::Instant::now() + EXIT_WAIT;
+            while !self.leader.exited() {
+                if tokio::time::Instant::now() >= deadline {
+                    self.leader.kill();
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+        #[cfg(not(unix))]
+        if !self.leader.reap(EXIT_WAIT).await {
+            self.leader.kill();
+            self.leader.reap(EXIT_WAIT).await;
+        }
+        Ok(())
     }
 }
 
 impl Drop for ChildTransport {
     fn drop(&mut self) {
-        // Killed and reaped, as `TokioChildProcess` does, so it leaves no
-        // zombie; outside a runtime, `kill_on_drop` still kills it.
-        if let Some(mut child) = self.child.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        // Where there are no process groups, killed and reaped, as
+        // `TokioChildProcess` does, so it leaves no zombie; outside a
+        // runtime, `kill_on_drop` still kills it. On Unix its group does.
+        #[cfg(not(unix))]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let leader = self.leader.clone();
             runtime.spawn(async move {
-                if let Err(error) = child.kill().await {
-                    tracing::warn!(%error, "a stdio server could not be killed");
-                }
+                leader.kill();
+                leader.reap(EXIT_WAIT).await;
             });
         }
     }
