@@ -509,8 +509,13 @@ async fn dis_001_serve_leaves_a_server_over_a_cap_out_and_says_why() {
     };
     let found = text(&search("ping").await);
     assert!(found.contains("small.ping"), "{found}");
+    // A hit is a line `server.tool`; the no-match sentence quotes the query,
+    // so only whole lines are read as hits (as on #153).
     let found = text(&search("big.t1").await);
-    assert!(!found.contains("big."), "{found}");
+    assert!(
+        !found.lines().any(|line| line.starts_with("big.")),
+        "{found}"
+    );
     let answer = serve
         .call("call_tool", json!({"tool": "big.t1", "arguments": {}}))
         .await;
