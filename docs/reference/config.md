@@ -2,7 +2,7 @@
 
 Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
 
-Some keys are accepted so that configs written for later phases load today, but have **no effect yet**. They are marked so. `check` warns only for `[policy] presets`; the others are accepted silently until their feature lands.
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
 
 ## Values
 
@@ -55,14 +55,14 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004; until then `check` refuses it (#181). |
-| `direct` | array of tool patterns | none | | **No effect yet** (EXP-004): the tools `hybrid` exposes directly. |
+| `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
 
 ## `[execute]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `language` | string | `"python"` | `"python"` | Python is the only language; any other value is refused (#182). |
-| `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | Tier 0 is the only tier in Phase 1, and `auto` and `"0"` choose it. Any other value is refused (#182). |
+| `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | Tier 0 is the only tier in Phase 1, and `auto` and `"0"` choose it. `"1"` and `"2"` are **Not in effect yet**: EXE-008 and EXE-011 (Phase 5). Any other value is refused (#182). |
 | `limits` | table | | | `[execute.limits]`, below. |
 | `output_store_mb` | integer | `256` | 1 to 4096 | MiB of script outputs kept for `callgate.read_output`, for all sessions together ([interface.md](../architecture/interface.md#meta-tools)). |
 
@@ -99,7 +99,7 @@ Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, th
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict` | **No effect yet** (GAT-006): `check` warns for each. The gate loads only the config's own rules. |
+| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict` | **Not in effect yet**: GAT-006 (Phase 2). `check` warns for each preset named. The gate loads only the config's own rules. |
 
 ## `[[rule]]`
 
@@ -117,15 +117,15 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | **No effect yet** (GAT-005): how long a conversation's taint lasts. |
+| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | **Not in effect yet**: GAT-005 (Phase 2). How long a conversation's taint lasts. |
 
 ## `[limits]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `calls_per_run` | integer | `100` | 0 or more | Most tool calls one script may make; `0` lets a script call none. |
-| `denials_per_run` | integer | none | 1 to 1000 | **No effect yet** (APP-008): denials after which a run stops. |
-| `denials_per_conversation` | integer | `5` | 1 to 1000 | **No effect yet** (APP-008): the same for direct calls, per conversation. |
+| `denials_per_run` | integer | none | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). Denials after which a run stops. |
+| `denials_per_conversation` | integer | `5` | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The same for direct calls, per conversation. |
 | `listing_mb` | integer | `16` | 1 to 256 | MiB of one server's tool listing, each tool counted as its compact JSON once decoded (#162; data.md, "Listing limits"). |
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
 | `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |
@@ -137,8 +137,8 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | none | | **No effect yet** (APP-005, Phase 2): where approval requests go. Any strings are accepted today. |
-| `timeout` | duration | none | | **No effect yet** (Phase 2): how long a request waits. Unlike the other durations, any `<digits><unit>` is accepted today. |
+| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go. Any strings are accepted today. |
+| `timeout` | duration | none | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits. |
 
 ## `[journal]`
 
@@ -158,7 +158,7 @@ When redaction can apply (a `redact` path, or any secret loaded), the journal ne
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | may be empty | **No effect yet** (JRN-006): an OpenTelemetry collector. |
+| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
 
 ## `[secrets]`
 

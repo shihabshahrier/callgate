@@ -18,3 +18,11 @@
 - `callgate check` refuses a `[execute] tier` other than `auto`, `0`, `1` or `2`, and a
   `language` other than `python`, naming the values there are (#182, DX-001). It checked only
   that each was a string.
+
+### Changed
+
+- `callgate check` warns once for each key, or value, that it accepts but that has no effect
+  yet, naming the requirement and phase that give it its effect: `[expose] direct`, `tier`
+  `1` and `2`, `conversation_ttl`, the denial limits, `[approvals]` and `otlp_endpoint` (the
+  ruling on #177). One table drives both these warnings and config.md's "Not in effect yet"
+  rows. `[approvals] timeout` is now a duration of `1s` to `30d`, checked like every other.

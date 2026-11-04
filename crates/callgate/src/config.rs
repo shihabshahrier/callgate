@@ -148,17 +148,93 @@ struct DurationRule {
 pub struct NotInEffect {
     /// Its table, as `[<table>]` names it.
     pub table: &'static str,
+    /// The key in that table.
     pub key: &'static str,
     /// The values that have no effect yet; every value when empty.
     pub values: &'static [&'static str],
-    /// The requirement that gives it its effect, and that requirement's
-    /// phase (requirements.md).
+    /// The requirement that gives it its effect (requirements.md).
     pub requirement: &'static str,
+    /// That requirement's phase (requirements.md).
     pub phase: u8,
 }
 
-/// Every key, or value, that has no effect yet.
-pub const NOT_IN_EFFECT: &[NotInEffect] = &[];
+/// `[policy] presets`, which warn by name.
+const PRESETS_NOT_IN_EFFECT: NotInEffect = NotInEffect {
+    table: "policy",
+    key: "presets",
+    values: &[],
+    requirement: "GAT-006",
+    phase: 2,
+};
+
+/// Every key, or value, that has no effect yet. Presets warn by name
+/// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
+pub const NOT_IN_EFFECT: &[NotInEffect] = &[
+    NotInEffect {
+        table: "expose",
+        key: "direct",
+        values: &[],
+        requirement: "EXP-004",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "execute",
+        key: "tier",
+        values: &["1"],
+        requirement: "EXE-008",
+        phase: 5,
+    },
+    NotInEffect {
+        table: "execute",
+        key: "tier",
+        values: &["2"],
+        requirement: "EXE-011",
+        phase: 5,
+    },
+    PRESETS_NOT_IN_EFFECT,
+    NotInEffect {
+        table: "taint",
+        key: "conversation_ttl",
+        values: &[],
+        requirement: "GAT-005",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "limits",
+        key: "denials_per_run",
+        values: &[],
+        requirement: "APP-008",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "limits",
+        key: "denials_per_conversation",
+        values: &[],
+        requirement: "APP-008",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "approvals",
+        key: "channels",
+        values: &[],
+        requirement: "APP-005",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "approvals",
+        key: "timeout",
+        values: &[],
+        requirement: "APP-005",
+        phase: 2,
+    },
+    NotInEffect {
+        table: "telemetry",
+        key: "otlp_endpoint",
+        values: &[],
+        requirement: "JRN-006",
+        phase: 2,
+    },
+];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
 const CONVERSATION_TTL: DurationRule = DurationRule {
@@ -167,6 +243,16 @@ const CONVERSATION_TTL: DurationRule = DurationRule {
     max_ms: 30 * 24 * 60 * 60 * 1000,
     range: "1m to 30d",
     example: "conversation_ttl = \"24h\"",
+};
+
+/// `[approvals] timeout`: 1 second to 30 days, as other long settings
+/// without `ms` (the ruling on #177).
+const APPROVAL_TIMEOUT: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 1000,
+    max_ms: 30 * 24 * 60 * 60 * 1000,
+    range: "1s to 30d",
+    example: "timeout = \"10m\"",
 };
 
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
@@ -1237,7 +1323,7 @@ impl Checker {
                 self.strings(channels, "`channels` in [approvals]");
             }
             if let Some(timeout) = table.get("timeout") {
-                self.duration(timeout, "`timeout` in [approvals]");
+                self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
             }
         }
         if let Some(value) = root.get("journal")
@@ -1307,7 +1393,47 @@ impl Checker {
             }
             self.optional_string(table, "file", "[secrets]");
         }
+        self.not_in_effect(root);
         summary
+    }
+
+    /// One warning for each key, or value, of [`NOT_IN_EFFECT`] that `root`
+    /// sets (the ruling on #177). An empty string is off, not a setting.
+    /// Included files hold only labels and rules, so only the main file can.
+    fn not_in_effect(&mut self, root: &DeTable<'_>) {
+        for entry in NOT_IN_EFFECT {
+            if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
+            {
+                continue;
+            }
+            let Some(value) = root
+                .get(entry.table)
+                .and_then(|table| table.get_ref().as_table())
+                .and_then(|table| table.get(entry.key))
+            else {
+                continue;
+            };
+            let text = value.get_ref().as_str();
+            let setting = match text {
+                Some("") => continue,
+                _ if entry.values.is_empty() => format!("`{}` in [{}]", entry.key, entry.table),
+                Some(text) if entry.values.contains(&text) => {
+                    format!("`{} = {text:?}` in [{}]", entry.key, entry.table)
+                }
+                _ => continue,
+            };
+            let diagnostic = Diagnostic {
+                file: self.file.clone(),
+                position: Some(position(self.source.as_bytes(), value.span().start)),
+                message: format!(
+                    "{setting} has no effect until {} (Phase {}); it is accepted so configs \
+                     written for later phases still load",
+                    entry.requirement, entry.phase
+                ),
+                hint: None,
+            };
+            self.warnings.push((self.order, diagnostic));
+        }
     }
 
     // --- sections ------------------------------------------------------------------
@@ -2153,10 +2279,12 @@ impl Checker {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), value.span().start)),
             message: format!(
-                "{} {} no effect yet: presets arrive with GAT-006 (Phase 2), and until then \
-                 the gate loads only the config's own rules",
+                "{} {} no effect yet: presets arrive with {} (Phase {}), and until then the \
+                 gate loads only the config's own rules",
                 named.join(", "),
-                if named.len() == 1 { "has" } else { "have" }
+                if named.len() == 1 { "has" } else { "have" },
+                PRESETS_NOT_IN_EFFECT.requirement,
+                PRESETS_NOT_IN_EFFECT.phase
             ),
             hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
         };
@@ -2316,18 +2444,6 @@ impl Checker {
                 None,
             ),
             Some(_) => {}
-        }
-    }
-
-    fn duration(&mut self, value: &Value<'_>, what: &str) {
-        if let Some(text) = self.string(value, what)
-            && !is_duration(text)
-        {
-            self.error(
-                Some(value.span()),
-                format!("{what} must be a duration such as `30s`, `10m` or `1h`, found `{text}`"),
-                None,
-            );
         }
     }
 
@@ -2555,12 +2671,6 @@ fn is_env_name(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// `<digits><unit>` with unit `ms`, `s`, `m`, `h` or `d`.
-fn is_duration(text: &str) -> bool {
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
 }
 
 /// Milliseconds in `^[1-9][0-9]*(ms|s|m|h|d)$`, where `ms` counts only when
