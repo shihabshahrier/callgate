@@ -1074,6 +1074,55 @@ fn con_002_the_rerun_hint_repeats_the_flags_given() {
     }
 }
 
+/// #180: the lines `init --secrets file` says to add, filled in with values
+/// and written to the secrets file as they are, give a file the store reads,
+/// so `init` then succeeds. Each names its secret in quotes, as TOML needs
+/// for a name with a `.`.
+#[cfg(unix)]
+#[test]
+fn crd_001_the_file_stores_lines_filled_in_let_init_succeed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let first = machine.init(&["--secrets", "file"]);
+    assert_eq!(first.code, Some(1), "{}", first.stderr);
+    let lines: Vec<&str> = first
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "two secrets and the journal key:\n{}",
+        first.stderr
+    );
+    for line in &lines {
+        assert!(line.starts_with('"'), "the name is not quoted: {line}");
+    }
+
+    let filled: String = lines
+        .iter()
+        .map(|line| {
+            let line = line.replace("\"…\"", "\"value-CANARY-180-file\"").replace(
+                "\"<base64>\"",
+                "\"aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=\"",
+            );
+            format!("{line}\n")
+        })
+        .collect();
+    let file = machine.home.path().join(".config/callgate/secrets.toml");
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(&file, filled).expect("write secrets");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let second = machine.init(&["--secrets", "file"]);
+
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert!(!second.stderr.contains("CANARY") && !second.stdout.contains("CANARY"));
+}
+
 #[test]
 fn con_002_an_unknown_store_is_a_usage_error() {
     let machine = Machine::new().with_claude_code();

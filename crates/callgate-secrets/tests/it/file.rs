@@ -88,6 +88,46 @@ async fn crd_001_a_missing_file_secret_names_the_secret_the_file_and_the_fix() {
     assert!(!text.contains("CANARY"), "shows a value: {text}");
 }
 
+/// #180: the line the hint for a missing secret gives, written into the
+/// file with a value, makes that secret readable, whatever valid name it
+/// has. Unquoted, a name with a `.` is a TOML dotted key (a table), which
+/// breaks the whole file.
+#[rstest]
+#[case::dot("callgate.journal-mac")]
+#[case::dots_dashes_underscores("a.b-c_d.e")]
+#[case::dash("linear-token")]
+#[case::underscore("my_token")]
+#[case::digits("0day")]
+#[case::longest("x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.x.")]
+#[tokio::test]
+async fn crd_001_the_hint_for_a_missing_secret_is_a_line_that_adds_it(#[case] text: &str) {
+    let (_dir, path) = secrets_file("", 0o600);
+    let store = FileStore::open(&path).expect("an empty file opens");
+    let message = store
+        .get(&name(text), None)
+        .await
+        .expect_err("missing")
+        .to_string();
+    let line = message
+        .split_once("add a line `")
+        .and_then(|(_, rest)| rest.split_once('`'))
+        .map(|(line, _)| line)
+        .unwrap_or_else(|| panic!("no line to add in: {message}"));
+
+    std::fs::write(
+        &path,
+        format!("{}\n", line.replace('…', "value-CANARY-180")),
+    )
+    .expect("write");
+
+    let store = FileStore::open(&path).unwrap_or_else(|e| panic!("{line:?} breaks the file: {e}"));
+    let value = store
+        .get(&name(text), None)
+        .await
+        .unwrap_or_else(|e| panic!("{line:?} does not add `{text}`: {e}"));
+    assert_eq!(value.expose_secret(), "value-CANARY-180");
+}
+
 #[rstest]
 #[case::unterminated_string("github-readonly = \"ghp-CANARY-broken\n", "line 1")]
 #[case::not_a_string("github-readonly = 12345\n", "github-readonly")]
