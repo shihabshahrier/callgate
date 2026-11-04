@@ -306,6 +306,31 @@ mod tests {
         (original.into(), shown.into(), json!(value))
     }
 
+    /// #43 follow-up: a value shown with `{:?}` (a panic's message, a quoted
+    /// unknown key) is Debug-escaped, which differs from JSON for a control
+    /// character other than `\n`, `\t` and `\r` (`\u{1b}`, not `\u001b`) and
+    /// for a character Debug shows as `\u{…}`. That form is matched too.
+    #[test]
+    fn crd_003_a_debug_escaped_value_is_redacted() {
+        for value in [
+            "tok\u{1b}[31mpanic-canary",
+            "tok\u{200b}panic-canary",
+            "tok\0panic-canary",
+        ] {
+            let redactor = Redactor::new([(
+                SecretName::parse("tok").expect("name"),
+                SecretString::from(value.to_owned()),
+            )]);
+            let shown = format!("{value:?}");
+            let redacted = redactor.redact(&format!("panicked with {shown}"));
+            assert!(
+                !redacted.contains("panic-canary"),
+                "{value:?}: the Debug form {shown} is not redacted: {redacted}"
+            );
+            assert!(redacted.contains("[REDACTED:tok]"), "{redacted}");
+        }
+    }
+
     #[test]
     fn crd_003_partial_suffix_finds_the_start_of_a_secret_at_the_end() {
         let redactor = Redactor::new([(
