@@ -634,7 +634,9 @@ fn assert_journal_has_the_error(project: &Project) {
     );
     let run: Value = serde_json::from_str(&show.stdout).expect("runs show --json");
     let call = &run["calls"][0];
-    assert_eq!(call["result"]["status"], "error", "{call}");
+    // A call that got no result is `failed` in the journal (`CallStatus`:
+    // `ok`, `tool_error`, `failed`, `abandoned`), with the model's code.
+    assert_eq!(call["result"]["status"], "failed", "{call}");
     assert_eq!(
         call["result"]["error_code"], "unsupported_response",
         "{call}"
