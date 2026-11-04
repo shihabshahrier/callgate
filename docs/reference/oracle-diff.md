@@ -1,6 +1,6 @@
 # Oracle differential harness
 
-BikroyBuddy's scenario oracle (`internal/scenario/oracle`, in the BikroyBuddy repository) predicts the decisions callgate's gate makes for its scenarios. The harness decides the same cases with callgate's own config loader (`config::load`) and gate (`Gate::check`), and writes what they decided. BikroyBuddy's test then compares its oracle's predictions with that output. Any difference is a bug in one of the two, or a decision to document (#156; BikroyBuddy #132).
+BikroyBuddy's scenario oracle (`internal/scenario/oracle`, in the BikroyBuddy repository) predicts the decisions callgate's gate makes for its scenarios. The harness decides the same cases with callgate's own config loader (`config::load_with`, with a reader confined to each case's files) and gate (`Gate::check`), and writes what they decided. BikroyBuddy's test then compares its oracle's predictions with that output. Any difference is a bug in one of the two, or a decision to document (#156; BikroyBuddy #132).
 
 ```sh
 cargo xtask oracle-diff <cases.json> <out.json>
@@ -45,7 +45,7 @@ The file is a JSON array of cases:
 | Key | Type | Meaning |
 |---|---|---|
 | `name` | string, required | The case's name, copied to the output; no two cases share one |
-| `files` | object, required | Each config file of the case: a relative path of plain names (no `..`, no leading `/`) and its text. Included files are given here too, at the paths the main file's `include` names; an `include` of anything else (another case's file, an absolute path) is a load error |
+| `files` | object, required | Each config file of the case: a relative path of plain names (no `..`, no leading `/`) and its text. Included files are given here too, at the paths the main file's `include` names. An `include` of anything else (another case's file, an absolute path) is a load error, and so is any include path with a `..` part, even one that stays in the case: a main file in `conf/` cannot include `../rules.toml` |
 | `main` | string, optional | The main config file, one of `files`; `main.toml` when left out |
 | `calls` | array, optional | The calls to decide, in order; none when left out |
 
@@ -77,7 +77,7 @@ A JSON array with one entry per case, in input order:
 ]
 ```
 
-- `load` is `ok`, or `error: ` followed by the config's diagnostics joined with ` | `, as `callgate check` reports them. A case that does not load has no calls.
+- `load` is `ok`, or `error: ` followed by the config's diagnostics joined with ` | `, as `callgate check` reports them, with every path relative to the case (`../x.toml`, never the harness's scratch directory), so the same cases always give the same output. A case that does not load has no calls.
 - Each call has, from the gate's decision record:
   - `verdict`: `allow`, `ask` or `deny`. An ask stays `ask`, although Phase 1 enforces it as a deny.
   - `code`: `no_matching_rule`, `denied_by_rule` or `approval_unavailable`, or `""` for an allow.

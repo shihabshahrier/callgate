@@ -849,11 +849,11 @@ fn con_003_ctrl_c_to_tools_list_ends_a_server_that_ignores_it() {
 
 #[test]
 fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
-    // `tools list --json` has printed its document and is stopping a server
-    // that ignores SIGTERM (so the stop takes the grace). SIGTERM then: the
-    // server's group is still ended, the exit is 143, and stdout holds the
-    // one document, with no `interrupted` document after it.
-    use std::io::BufRead as _;
+    // `tools list --json` has its result and is stopping a server that
+    // ignores SIGTERM (so the stop takes the grace); the result is printed
+    // once the servers are stopped (#161 review). SIGTERM then: the server's
+    // group is still ended, the exit is 143, and stdout holds the one
+    // document, with no `interrupted` document instead of it or after it.
     let project = tempfile::tempdir().expect("project");
     let home = tempfile::tempdir().expect("home");
     let mark = marker(10);
@@ -883,9 +883,7 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
         .stderr(Stdio::null())
         .spawn()
         .expect("tools");
-    let mut stdout = std::io::BufReader::new(tools.stdout.take().expect("stdout"));
-    let mut first = String::new();
-    stdout.read_line(&mut first).expect("the document");
+    let mut stdout = tools.stdout.take().expect("stdout");
     // The stop has begun once it closed the server's input and the mock
     // ended (not after a fixed time, #157). The script lingers, so the stop
     // now waits out the grace.
@@ -908,13 +906,19 @@ fn con_003_a_signal_while_tools_stops_its_servers_prints_no_second_document() {
         std::thread::sleep(Duration::from_millis(20));
     }
     signal(tools.id(), "-TERM");
-    let mut rest = String::new();
-    std::io::Read::read_to_string(&mut stdout, &mut rest).expect("the rest");
+    let mut all = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut all).expect("stdout");
     let status = tools.wait().expect("wait");
     let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
-    let document: serde_json::Value = serde_json::from_str(&first).expect("one JSON document");
+    let mut lines = all.lines();
+    let first = lines.next().unwrap_or_default();
+    let rest: Vec<&str> = lines.collect();
+    let document: serde_json::Value = serde_json::from_str(first).expect("one JSON document");
     assert_eq!(document["tools"][0]["name"], "svc.ping", "{document}");
-    assert_eq!(rest.trim(), "", "a second document after the first: {rest}");
+    assert!(
+        rest.is_empty(),
+        "a second document after the first: {rest:?}"
+    );
     assert_eq!(status.code(), Some(143), "{status:?}");
     assert!(left.is_empty(), "left after tools' SIGTERM: {left:?}");
 }
