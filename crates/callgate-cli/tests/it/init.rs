@@ -192,8 +192,9 @@ fn servers(path: &Path) -> BTreeMap<String, Value> {
     map.into_iter().collect()
 }
 
-/// The entry `init` puts in a client config.
-fn assert_callgate_entry(servers: &Value) {
+/// The entry `init` puts in a client config: this callgate, serving
+/// `config` by its canonical path (#178).
+fn assert_callgate_entry(servers: &Value, config: &Path) {
     let Value::Object(map) = servers else {
         panic!("mcpServers is not an object: {servers}");
     };
@@ -206,7 +207,12 @@ fn assert_callgate_entry(servers: &Value) {
         expected.canonicalize().expect("callgate exists"),
         "{entry}"
     );
-    assert_eq!(entry["args"], json!(["serve", "--stdio"]), "{entry}");
+    let config = config.canonicalize().expect("the config exists");
+    assert_eq!(
+        entry["args"],
+        json!(["serve", "--stdio", "--config", config.display().to_string()]),
+        "{entry}"
+    );
 }
 
 #[test]
@@ -328,11 +334,12 @@ fn con_002_rewires_each_client_to_a_single_callgate_entry_and_keeps_the_rest() {
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let user = read_json(&machine.claude_user());
     let project_key = machine.project_path().display().to_string();
-    assert_callgate_entry(&user["mcpServers"]);
-    assert_callgate_entry(&user["projects"][&project_key]["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.claude_project())["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.cursor_user())["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.cursor_project())["mcpServers"]);
+    let config = machine.callgate_toml();
+    assert_callgate_entry(&user["mcpServers"], &config);
+    assert_callgate_entry(&user["projects"][&project_key]["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.claude_project())["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.cursor_user())["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.cursor_project())["mcpServers"], &config);
     // Everything else in ~/.claude.json keeps its content.
     assert_eq!(user["numStartups"], user_before["numStartups"]);
     assert_eq!(user["theme"], user_before["theme"]);
