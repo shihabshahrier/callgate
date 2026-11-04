@@ -551,3 +551,103 @@ async fn dx_001_serve_stdio_with_a_closed_stderr_keeps_serving() {
         .expect("wait");
     assert_eq!(status.code(), Some(0));
 }
+
+/// Tester's re-review of #161: a session that ends because its stdout
+/// closed mid-session stops its servers, as a session whose input closed
+/// does. The server is a shell that leaves a `sleep` in its process group,
+/// then becomes the mock; a call starts it.
+#[cfg(unix)]
+#[tokio::test]
+async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
+    use std::io::{BufRead as _, Write as _};
+
+    let project = Project::new().await;
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [
+                {"name": "ping", "description": "Answers.", "inputSchema": {"type": "object"}}
+            ], "responses": {"ping": {"text": "pong"}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let command: Vec<String> = std::iter::once(mock.program().display().to_string())
+        .chain(mock.args())
+        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+        .collect();
+    let mark = format!("{}", 3_300_000 + std::process::id() * 10 + 7);
+    let server = project.dir.path().join("svc.sh");
+    std::fs::write(
+        &server,
+        format!(
+            "#!/bin/sh\nsleep {mark} < /dev/null > /dev/null 2>&1 &\nexec {}\n",
+            command.join(" ")
+        ),
+    )
+    .expect("server");
+    std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod");
+    let config = project.dir.path().join("callgate.toml");
+    let base = std::fs::read_to_string(&config).expect("config");
+    std::fs::write(
+        &config,
+        format!(
+            "{base}\n[expose]\nmode = \"passthrough\"\n\n[server.svc]\ncommand = {:?}\n\n\
+             [[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
+            server.display().to_string()
+        ),
+    )
+    .expect("config");
+
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(project.dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", project.home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve");
+    let mut stdin = serve.stdin.take().expect("stdin");
+    let mut stdout = std::io::BufReader::new(serve.stdout.take().expect("stdout"));
+    let mut send = |message: Value| writeln!(stdin, "{message}").expect("write");
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "closed-stdout", "version": "1"}}}));
+    let mut answer = String::new();
+    stdout
+        .read_line(&mut answer)
+        .expect("the initialize answer");
+    send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "svc__ping", "arguments": {}}}));
+    answer.clear();
+    stdout.read_line(&mut answer).expect("the call's answer");
+    assert!(answer.contains("pong"), "{answer}");
+    // The server runs, with its `sleep`; the client closes its end of
+    // serve's stdout, then asks for something.
+    let running = Command::new("pgrep")
+        .args(["-f", &format!("sleep {mark}")])
+        .status()
+        .expect("pgrep");
+    assert!(running.success(), "the server's sleep is not running");
+    drop(stdout);
+    send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
+    let (done, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(serve.wait_with_output());
+        drop(stdin);
+    });
+    let output = receive
+        .recv_timeout(Duration::from_secs(30))
+        .expect("serve ends once it cannot answer")
+        .expect("wait");
+    let left = left_after(&format!("sleep {mark}"), Duration::from_secs(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(left.is_empty(), "left after serve ended: {left:?}");
+    drop(mock);
+}
