@@ -1658,6 +1658,35 @@ auth = "ghp_CANARYpastedtoken0123456789"
     }
 }
 
+/// #181: the dispatcher refuses every `auth` that is not `secret:<name>`
+/// until OAuth arrives with CRD-004, so a config with `auth = "oauth"`
+/// never starts. `check` refuses it, saying when it arrives and what to use
+/// meanwhile, as a config it accepts is one that loads.
+#[test]
+fn dx_001_check_refuses_oauth_until_crd_004() {
+    let result = check_text(
+        "version = 1\n\n[server.linear]\nurl  = \"https://mcp.linear.example/mcp\"\nauth = \"oauth\"\n",
+    );
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert_mentions(&result.stderr, &["CRD-004"]);
+    assert!(
+        result.stderr.contains("secret:<name>"),
+        "the message does not say what to use: {}",
+        result.stderr
+    );
+}
+
+/// #181 and the ruling on #177: `serve` refuses `hybrid` until EXP-004, so
+/// `check` refuses it too, naming the modes there are.
+#[test]
+fn dx_001_check_refuses_hybrid_until_exp_004() {
+    let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["EXP-004", "code", "passthrough"]);
+}
+
 #[test]
 fn dx_001_check_reports_every_error_in_file_order() {
     let dir = tempfile::tempdir().expect("temporary directory");
