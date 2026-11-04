@@ -493,7 +493,52 @@ impl StreamableHttpClient for BoundedHttp {
 
 #[cfg(test)]
 mod tests {
-    use super::scope;
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// The architect's review of #171: no body is decompressed, so a
+    /// compression bomb has nothing to inflate, and the bound counts the
+    /// bytes as they come. reqwest asks for compression (`Accept-Encoding`)
+    /// exactly when a decompression feature is on: turning one on must
+    /// first make the bound apply to the decoded bytes.
+    #[tokio::test]
+    async fn con_001_the_http_client_asks_for_no_compression() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&head).to_lowercase()
+        });
+        let client = BoundedHttp::new("web", Arc::new(Oversized::default())).expect("client");
+        let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        ))
+        .expect("a notification");
+        let answer = client
+            .post_message(url.into(), notice, None, None, HashMap::new())
+            .await
+            .expect("accepted");
+        assert!(matches!(answer, StreamableHttpPostResponse::Accepted));
+        let head = heard.await.expect("the request");
+        assert!(
+            !head.contains("accept-encoding"),
+            "the client asks for compression, so a body is decoded before the bound sees it:\n{head}"
+        );
+    }
 
     #[test]
     fn con_001_the_scope_of_a_challenge() {
