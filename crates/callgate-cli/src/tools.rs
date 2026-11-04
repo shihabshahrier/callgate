@@ -155,7 +155,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             stop = &mut stop => return Ended::Stopped(stop),
             opened = open(loaded) => match opened {
                 Ok(tools) => tools,
-                Err(failure) => return Ended::Done(Err(failure)),
+                Err(failure) => return Ended::Done((Printed::default(), Err(failure))),
             },
         };
         let done = tokio::select! {
@@ -163,9 +163,10 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             stop = &mut stop => return Ended::Stopped(stop),
             done = subcommand(&tools, name, sub, &what, output) => done,
         };
-        // The command's result is out (or `fail` prints it below): a signal
-        // while the servers stop ends them, and the command with its status,
-        // with no second document.
+        // The command's result is ready, and printed once the servers have
+        // stopped (#161 review): a closed output then ends the command with
+        // nothing left running. A signal while they stop ends them, and the
+        // command with its status, with one document.
         tokio::select! {
             biased;
             stop = &mut stop => Ended::After(done, stop),
@@ -173,16 +174,18 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
     });
     match ended {
-        Ended::Done(done) => {
+        Ended::Done((printed, done)) => {
             runtime.shutdown_background();
+            printed.print();
             match done {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(failure) => fail(&what, &failure, output),
             }
         }
-        Ended::After(done, stop) => {
+        Ended::After((printed, done), stop) => {
             runtime.block_on(callgate::stop_all_servers());
             runtime.shutdown_background();
+            printed.print();
             if let Err(failure) = done {
                 fail(&what, &failure, output);
             }
@@ -197,9 +200,9 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             );
             if output.json {
                 let document = json!({"error": {"code": code::INTERRUPTED, "message": message}});
-                println!("{}", escape::json(&document.to_string()));
+                outln!("{}", escape::json(&document.to_string()));
             } else {
-                eprintln!("{what}: {}: {message}", output.label("error"));
+                errln!("{what}: {}: {message}", output.label("error"));
             }
             ExitCode::from(stop.status())
         }
@@ -209,11 +212,29 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
 /// How `run`'s work ended.
 enum Ended {
     /// The command ran, and its servers stopped.
-    Done(Result<(), Failure>),
+    Done((Printed, Result<(), Failure>)),
     /// A signal stopped it before its result.
     Stopped(crate::Stop),
     /// A signal came while its servers stopped, after its result.
-    After(Result<(), Failure>, crate::Stop),
+    After((Printed, Result<(), Failure>), crate::Stop),
+}
+
+/// What a subcommand prints, kept until its servers have stopped.
+#[derive(Default)]
+struct Printed {
+    stdout: String,
+    stderr: String,
+}
+
+impl Printed {
+    fn print(&self) {
+        if !self.stdout.is_empty() {
+            out!("{}", self.stdout);
+        }
+        if !self.stderr.is_empty() {
+            err!("{}", self.stderr);
+        }
+    }
 }
 
 /// `loaded`'s servers, ready to list.
@@ -223,25 +244,27 @@ async fn open(loaded: config::Loaded) -> Result<Tools, Failure> {
         .map_err(|error| Failure::new(code::CONFIG_INVALID, error.to_string()))
 }
 
-/// The command `name`, on `tools`.
+/// The command `name`, on `tools`: what it prints, and how it ended.
 async fn subcommand(
     tools: &Tools,
     name: &str,
     sub: &ArgMatches,
     what: &str,
     output: Output,
-) -> Result<(), Failure> {
-    match name {
-        "list" => list(tools, what, output).await,
-        "search" => search(tools, sub, what, output).await,
-        _ => show(tools, sub, output).await,
-    }
+) -> (Printed, Result<(), Failure>) {
+    let mut printed = Printed::default();
+    let done = match name {
+        "list" => list(tools, what, output, &mut printed).await,
+        "search" => search(tools, sub, what, output, &mut printed).await,
+        _ => show(tools, sub, output, &mut printed).await,
+    };
+    (printed, done)
 }
 
 /// Prints `failure` on stderr, and with `--json` as the one document's
 /// `error`.
 fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
-    eprintln!(
+    errln!(
         "{what}: {}: {}",
         output.label("error"),
         escape::line(&failure.message)
@@ -249,7 +272,7 @@ fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
     if output.json {
         let mut document = failure.document.clone().unwrap_or_else(|| json!({}));
         document["error"] = json!({"code": failure.code, "message": failure.message});
-        println!("{}", escape::json(&document.to_string()));
+        outln!("{}", escape::json(&document.to_string()));
     }
     ExitCode::FAILURE
 }
@@ -275,7 +298,7 @@ fn load(args: &ArgMatches, output: Output) -> Result<config::Loaded, Failure> {
     let bytes = config::read_config(&path)
         .map_err(|error| Failure::new(code::IO_ERROR, format!("cannot read {name}: {error}")))?;
     config::load(&path, &bytes).map_err(|diagnostics| {
-        eprint!("{}", crate::render_all(&name, &diagnostics, output));
+        err!("{}", crate::render_all(&name, &diagnostics, output));
         Failure::new(
             code::CONFIG_INVALID,
             format!("{name} is not a valid config; `callgate check {name}` says why"),
@@ -304,19 +327,24 @@ fn tool_json(tool: &Listed) -> Value {
     })
 }
 
-async fn list(tools: &Tools, what: &str, output: Output) -> Result<(), Failure> {
+async fn list(
+    tools: &Tools,
+    what: &str,
+    output: Output,
+    printed: &mut Printed,
+) -> Result<(), Failure> {
     let (servers, listed) = tools.list().await;
     let document = output.json.then(|| {
         let all: Vec<Value> = listed.iter().map(tool_json).collect();
         json!({"tools": all, "servers": servers_json(&servers)})
     });
     if !output.json && !output.quiet {
-        print!("{}", list_text(&listed));
+        printed.stdout.push_str(&list_text(&listed));
         if !listed.is_empty() {
-            println!("\nnote: {LABELS_NOTE}");
+            let _ = writeln!(printed.stdout, "\nnote: {LABELS_NOTE}");
         }
     }
-    finish(document, &servers, what, output)
+    finish(document, &servers, what, output, printed)
 }
 
 /// Each server's listing, for `--json`.
@@ -339,6 +367,7 @@ fn finish(
     servers: &[ServerListing],
     what: &str,
     output: Output,
+    printed: &mut Printed,
 ) -> Result<(), Failure> {
     let failed: Vec<(&str, &str)> = servers
         .iter()
@@ -349,12 +378,13 @@ fn finish(
         .collect();
     if failed.is_empty() {
         if let Some(document) = document {
-            println!("{}", escape::json(&document.to_string()));
+            let _ = writeln!(printed.stdout, "{}", escape::json(&document.to_string()));
         }
         return Ok(());
     }
     for (name, error) in &failed {
-        eprintln!(
+        let _ = writeln!(
+            printed.stderr,
             "{what}: {}: server `{name}` could not list its tools: {}",
             output.label("error"),
             escape::line(error)
@@ -456,6 +486,7 @@ async fn search(
     args: &ArgMatches,
     what: &str,
     output: Output,
+    printed: &mut Printed,
 ) -> Result<(), Failure> {
     let query = args.get_one::<String>("query").map_or("", String::as_str);
     let limit = args
@@ -469,19 +500,30 @@ async fn search(
     });
     if !output.json && !output.quiet {
         if found.is_empty() {
-            println!("no tool matches {}", escape::line(&format!("{query:?}")));
+            let _ = writeln!(
+                printed.stdout,
+                "no tool matches {}",
+                escape::line(&format!("{query:?}"))
+            );
         } else {
             let rows: Vec<[String; 2]> = found
                 .iter()
                 .map(|tool| [escape::line(&tool.name), one_line(&tool.description)])
                 .collect();
-            print!("{}", table(&["TOOL", "DESCRIPTION"], &rows));
+            printed
+                .stdout
+                .push_str(&table(&["TOOL", "DESCRIPTION"], &rows));
         }
     }
-    finish(document, &servers, what, output)
+    finish(document, &servers, what, output, printed)
 }
 
-async fn show(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+async fn show(
+    tools: &Tools,
+    args: &ArgMatches,
+    output: Output,
+    printed: &mut Printed,
+) -> Result<(), Failure> {
     let name = args.get_one::<String>("tool").map_or("", String::as_str);
     let shown = tools.show(name).await.map_err(|error| match error {
         ShowError::NoSuchTool(message) => Failure::new(code::NO_SUCH_TOOL, message),
@@ -492,9 +534,9 @@ async fn show(tools: &Tools, args: &ArgMatches, output: Output) -> Result<(), Fa
         document["stub"] = json!(shown.stub);
         document["input_schema"] = shown.input_schema.clone();
         document["output_schema"] = shown.output_schema.clone().unwrap_or(Value::Null);
-        println!("{}", escape::json(&document.to_string()));
+        let _ = writeln!(printed.stdout, "{}", escape::json(&document.to_string()));
     } else if !output.quiet {
-        print!("{}", show_text(&shown));
+        printed.stdout.push_str(&show_text(&shown));
     }
     Ok(())
 }

@@ -94,7 +94,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
-            eprintln!("callgate doctor: {error}: cannot read the current directory: {err}");
+            errln!("callgate doctor: {error}: cannot read the current directory: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -109,7 +109,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("callgate doctor: {error}: cannot start the async runtime: {err}");
+            errln!("callgate doctor: {error}: cannot start the async runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -138,9 +138,9 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 let document = json!({
                     "error": { "code": codes::INTERRUPTED, "message": message },
                 });
-                println!("{document}");
+                outln!("{document}");
             } else {
-                eprintln!("callgate doctor: {error}: {message}");
+                errln!("callgate doctor: {error}: {message}");
             }
             return ExitCode::from(stop.status());
         }
@@ -165,18 +165,18 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 "message": format!("{} {noun} failed: {}", failed.len(), failed.join(", ")),
             });
         }
-        println!("{}", escape::json(&document.to_string()));
+        outln!("{}", escape::json(&document.to_string()));
     } else if output.quiet {
         // Only what needs attention, on stderr.
         for check in checks
             .iter()
             .filter(|c| matches!(c.status, Status::Warn | Status::Fail))
         {
-            eprint!("{}", line(check, output));
+            err!("{}", line(check, output));
         }
     } else {
         for check in &checks {
-            print!("{}", line(check, output));
+            out!("{}", line(check, output));
         }
     }
     if failed.is_empty() {

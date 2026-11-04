@@ -2,6 +2,7 @@
 //! crate, see docs/engineering/testing.md).
 
 mod check;
+mod closed_output;
 mod conventions;
 mod dispatch;
 mod doctor;
