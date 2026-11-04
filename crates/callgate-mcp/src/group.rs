@@ -292,6 +292,12 @@ impl Drop for ProcessGroup {
                     std::thread::sleep(POLL);
                 }
                 kill(handle);
+                // As `end` does: the leader is reaped once nothing live is
+                // left of the group, or a further grace has passed.
+                let deadline = Instant::now() + GRACE;
+                while alive(handle.id) && Instant::now() < deadline {
+                    std::thread::sleep(POLL);
+                }
                 reap_blocking(handle);
             });
         if spawned.is_err() {
