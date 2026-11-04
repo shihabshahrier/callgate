@@ -2480,3 +2480,32 @@ fn gat_002_check_warns_about_a_case_insensitive_pattern() {
         "--json has no warning about the pattern: {document}"
     );
 }
+
+/// #177: every TOML example in the README and in config.md passes
+/// `callgate check` (a fragment without `version` is checked with it), so
+/// what a reader copies from them loads.
+#[test]
+fn dx_001_the_readme_and_config_md_examples_check() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut wrong = Vec::new();
+    for doc in ["README.md", "docs/reference/config.md"] {
+        let text = std::fs::read_to_string(docs.join(doc)).expect(doc);
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("```toml\n") {
+            let block = &rest[start + "```toml\n".len()..];
+            let end = block.find("```").expect("the end of the block");
+            let example = &block[..end];
+            let config = if example.contains("version = ") {
+                example.to_owned()
+            } else {
+                format!("version = 1\n\n{example}")
+            };
+            let run = check_text(&config);
+            if run.code != Some(0) {
+                wrong.push(format!("{doc}:\n{example}\n{}", run.stderr));
+            }
+            rest = &block[end..];
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

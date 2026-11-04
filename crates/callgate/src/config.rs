@@ -2587,6 +2587,82 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// #177: docs/reference/config.md gives every key the checker accepts,
+    /// each under its table, and no key it refuses. A key added to a table
+    /// without a row there, or a row for a key that is gone, fails here.
+    #[test]
+    fn dx_001_config_md_gives_every_key() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
+        let text = std::fs::read_to_string(&path).expect("config.md");
+        let tables: [(&str, &[&str]); 15] = [
+            ("Top level", TOP_LEVEL_KEYS),
+            ("`[server.<name>]`", SERVER_KEYS),
+            ("`[expose]`", EXPOSE_KEYS),
+            ("`[execute]`", EXECUTE_KEYS),
+            ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
+            ("`[[label]]`", LABEL_KEYS),
+            ("`[label_kinds]`", LABEL_KINDS_KEYS),
+            ("`[policy]`", POLICY_KEYS),
+            ("`[[rule]]`", RULE_KEYS),
+            ("`[taint]`", TAINT_KEYS),
+            ("`[limits]`", LIMITS_KEYS),
+            ("`[approvals]`", APPROVALS_KEYS),
+            ("`[journal]`", JOURNAL_KEYS),
+            ("`[telemetry]`", TELEMETRY_KEYS),
+            ("`[secrets]`", SECRETS_KEYS),
+        ];
+        // Each `## <table>` section's rows: the key in the first cell.
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        for line in text.lines() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                sections.push((heading.trim().to_owned(), Vec::new()));
+            } else if let Some((_, rows)) = sections.last_mut()
+                && let Some(cell) = line.strip_prefix("| `")
+                && let Some((key, _)) = cell.split_once("` |")
+            {
+                rows.push(key.to_owned());
+            }
+        }
+        let mut wrong = Vec::new();
+        for (heading, keys) in tables {
+            let Some((_, rows)) = sections.iter().find(|(name, _)| name == heading) else {
+                wrong.push(format!("no `## {heading}` section"));
+                continue;
+            };
+            for key in keys {
+                if !rows.iter().any(|row| row == key) {
+                    wrong.push(format!("{heading}: `{key}` has no row"));
+                }
+            }
+            for row in rows {
+                if !keys.contains(&row.as_str()) {
+                    wrong.push(format!(
+                        "{heading}: `{row}` is not a key the checker accepts"
+                    ));
+                }
+            }
+        }
+        // Every bound the checker enforces is the one the rows give.
+        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+            let row = text
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{key}` |")))
+                .unwrap_or_default();
+            let max = max.to_string();
+            let grouped = if max.len() > 4 {
+                format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
+            } else {
+                max.clone()
+            };
+            if !row.contains(&format!("1 to {max}")) && !row.contains(&format!("1 to {grouped}")) {
+                wrong.push(format!(
+                    "`{key}`: its row does not give `1 to {grouped}`: {row}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// DX-001's discovery order, first found wins.
     #[test]
     fn dx_001_config_discovery_order() {
