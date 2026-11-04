@@ -81,7 +81,8 @@ const RESERVED_HEADERS: &[&str] = &[
 ];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
+/// `hybrid` is refused until EXP-004 (#181).
+const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `output_store_mb` in [execute] (interface.md, "Kept outputs"; decision
 /// on #109): most MiB of outputs kept for all sessions together.
@@ -1137,13 +1138,24 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
-                && !EXPOSE_MODES.contains(&text)
             {
-                self.error(
-                    Some(mode.span()),
-                    format!("unknown mode `{text}` in [expose]"),
-                    Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                );
+                if text == "hybrid" {
+                    // `serve` refuses it, so a config with it never starts
+                    // (#181, the ruling on #177).
+                    self.error(
+                        Some(mode.span()),
+                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
+                         EXP-004"
+                            .to_owned(),
+                        Some(format!("use {} for now", list(EXPOSE_MODES))),
+                    );
+                } else if !EXPOSE_MODES.contains(&text) {
+                    self.error(
+                        Some(mode.span()),
+                        format!("unknown mode `{text}` in [expose]"),
+                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                    );
+                }
             }
             if let Some(direct) = table.get("direct") {
                 self.tool_patterns(direct, "`direct` in [expose]");
@@ -1502,11 +1514,22 @@ impl Checker {
         };
         if auth.starts_with("secret:") {
             self.secret_reference(auth, value.span(), &what);
-        } else if auth != "oauth" {
+        } else if auth == "oauth" {
+            // The dispatcher refuses it, so a config with it never starts (#181).
+            self.error(
+                Some(value.span()),
+                format!("{what}: `oauth` is not available yet; OAuth arrives with CRD-004"),
+                Some(
+                    "for a bearer token, store it and use `secret:<name>`, for example \
+                     `auth = \"secret:linear-token\"`"
+                        .into(),
+                ),
+            );
+        } else {
             // The value is not repeated: it may be a credential pasted by mistake.
             self.error(
                 Some(value.span()),
-                format!("{what} must be `oauth` or `secret:<name>`"),
+                format!("{what} must be `secret:<name>`"),
                 Some(
                     "never put a credential in the config; store it and use `secret:<name>`".into(),
                 ),

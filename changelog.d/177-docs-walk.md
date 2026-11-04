@@ -12,3 +12,6 @@
   `--log-level`), `init --config` and `--client`, and `--json` on `serve`; interface.md's
   identifier collisions, `auth = "oauth"`, and its command list; data.md's stdio environment;
   gate.md's included files; runtime.md's limits (#177).
+- `callgate check` refuses `auth = "oauth"` until CRD-004 and `[expose] mode = "hybrid"` until
+  EXP-004 (#181, DX-001). It accepted both, and every start then failed: the dispatcher
+  refuses `oauth`, and `serve` refuses `hybrid`.

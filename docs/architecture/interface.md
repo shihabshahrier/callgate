@@ -34,7 +34,7 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `passthrough` | Every downstream tool, namespaced `server__tool`, plus `search_tools` | Clients that want only the gate (EXP-003) |
 | `hybrid` | Meta-tools plus tools marked `direct` in config | Frequent single-call tools stay one hop away (EXP-004) |
 
-Until EXP-004, `callgate serve` refuses to start in `hybrid` mode.
+Until EXP-004, `callgate check` refuses `hybrid` mode, so no config with it loads (#181).
 
 ### Passthrough mode (EXP-003)
 
@@ -260,7 +260,7 @@ Each `[server.<name>]` also takes two connection-manager limits (CON-003):
 
 An HTTP server takes its credentials from the secret store, resolved when callgate connects to it (CON-001) and never logged:
 
-- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"`, per-user OAuth, arrives with CRD-004; until then `check` accepts it but every start refuses it (#181).
+- **`auth = "secret:<name>"`** sends `Authorization: Bearer <value>`; `auth = "oauth"`, per-user OAuth, arrives with CRD-004; until then `check` refuses it, so no config with it loads (#181).
 - **`headers = { "<Name>" = "secret:<name>" }`** sends each header with its secret's value, for servers that take an API key in a header of their own (#17). The rules:
   - every value is a `secret:` reference: a literal is a config error, because headers are where credentials live;
   - names are HTTP tokens, compared without case, and each appears once;

@@ -44,7 +44,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `env` | table of strings | `{}` | names `[A-Za-z_][A-Za-z0-9_]*`; a literal or `secret:<name>` | Variables set for the server's process; they win over the inherited ones. Not used for an HTTP server. ([cli.md](cli.md), `serve`, "What a stdio server's process gets") |
 | `env_inherit` | array of strings | `[]` | names `[A-Z_][A-Z0-9_]*`, not `CALLGATE_*` | Variables of `serve`'s environment the server also gets, besides `HOME`, `LANG`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`. Stdio servers only. |
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
-| `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `check` also accepts `oauth`, which every start refuses until CRD-004 (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
+| `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004; until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
 | `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
@@ -54,7 +54,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `mode` | string | `"code"` | `code`, `passthrough`, `hybrid` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `serve` refuses `hybrid` until EXP-004. |
+| `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004; until then `check` refuses it (#181). |
 | `direct` | array of tool patterns | none | | **No effect yet** (EXP-004): the tools `hybrid` exposes directly. |
 
 ## `[execute]`
