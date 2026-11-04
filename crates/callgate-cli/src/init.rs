@@ -451,15 +451,26 @@ pub(crate) fn home() -> Option<PathBuf> {
     home_dir()
 }
 
-/// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`./// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`.
+/// Whether `entry` is one `init` writes: this callgate, `serve --stdio
+/// --config <file>` (#178), or `serve --stdio` as an earlier `init` wrote it.
 fn is_callgate_entry(entry: &Value) -> bool {
     let Some(command) = entry.get("command").and_then(Value::as_str) else {
         return false;
     };
     // The last part of the path, with `/` or `\` (a config written on Windows).
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let named_callgate = file == "callgate" || file.eq_ignore_ascii_case("callgate.exe");
-    named_callgate && entry.get("args") == Some(&json!(["serve", "--stdio"]))
+    if !(file == "callgate" || file.eq_ignore_ascii_case("callgate.exe")) {
+        return false;
+    }
+    let args: Option<Vec<&str>> = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| args.iter().map(Value::as_str).collect());
+    match args.as_deref() {
+        Some(["serve", "--stdio"]) => true,
+        Some(["serve", "--stdio", "--config", config]) => !config.is_empty(),
+        _ => false,
+    }
 }
 
 /// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment, as
@@ -959,6 +970,7 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ),
         ));
     }
+    let entry_config = entry_config(&config_path)?;
     let stored = store_secrets(options.store, &config_text, &secrets)?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
@@ -984,7 +996,30 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
-    rewire(&files, report)
+    rewire(&files, &entry_config, report)
+}
+
+/// The config file as the client entry names it (#178): its canonical
+/// path, once written. A client starts callgate in whatever directory it
+/// runs in, so the entry never depends on one.
+fn entry_config(path: &Path) -> Result<String, Failure> {
+    let shown = path.display();
+    let Some(name) = path.file_name() else {
+        return Err(Failure::io(format!("{shown} does not name a file")));
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let canonical = fs::canonicalize(directory)
+        .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?
+        .join(name);
+    canonical.to_str().map(str::to_owned).ok_or_else(|| {
+        Failure::io(format!(
+            "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
+            canonical.display()
+        ))
+    })
 }
 
 impl Server {
@@ -1312,23 +1347,25 @@ struct Changed {
 }
 
 /// Backs up every client file, records the backups for `--undo`, then points
-/// each imported `mcpServers` section at callgate.
-fn rewire(files: &[ClientFile], report: &mut Report) -> Result<(), Failure> {
-    rewire_with(files, &mut || {}, report)
+/// each imported `mcpServers` section at callgate, serving `config`.
+fn rewire(files: &[ClientFile], config: &str, report: &mut Report) -> Result<(), Failure> {
+    rewire_with(files, config, &mut || {}, report)
 }
 
 /// [`rewire`], running `between` after each edit is computed and before the
 /// file is compared and replaced: where another program's write would land.
 fn rewire_with(
     files: &[ClientFile],
+    config: &str,
     between: &mut dyn FnMut(),
     report: &mut Report,
 ) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
-    let entry = json!({
-        "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
-    });
+    let entry = json!({"callgate": {
+        "command": exe.display().to_string(),
+        "args": ["serve", "--stdio", "--config", config],
+    }});
     let written = section_hash(&entry);
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
