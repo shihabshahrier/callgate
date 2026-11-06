@@ -3,6 +3,20 @@
 //! callgate is cut (#146): redacted first, then cut, and never cut so that
 //! the start of a secret is left at the end.
 
+/// What a failed task's `JoinError` is shown as (#43): "the task panicked"
+/// or "the task was cancelled", from `error.is_panic()`. Never its own
+/// `Display` or `Debug`, which carry a panicked task's payload: that may
+/// hold a secret, and the panic hook, which redacts payloads, never sees
+/// that copy. `cargo xtask join-errors` holds every crate to it. It takes
+/// the flag, not the error, so this crate needs no tokio.
+pub fn join_error_text(panicked: bool) -> &'static str {
+    if panicked {
+        "the task panicked"
+    } else {
+        "the task was cancelled"
+    }
+}
+
 /// Characters that are invisible or reorder text: bidi controls, zero-width
 /// characters, other format characters and line or paragraph separators.
 /// A view of untrusted text escapes them (the CLI) or drops them (the
