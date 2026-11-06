@@ -1014,6 +1014,72 @@ async fn dx_005_a_failing_client_is_not_hidden_by_a_relative_config_warning() {
     assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
 }
 
+/// The review of #195: Claude Code's file holds a callgate entry whose
+/// `--config` is relative (`warn`) or missing (`fail`), and a server it
+/// still runs itself (`warn`). One problem does not hide the other: the
+/// check reports both, with both fixes, at the worse status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_client_reports_its_config_and_its_own_servers_together() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let project = setup.project.path().canonicalize().expect("project");
+    let healthy = project.join("callgate.toml").display().to_string();
+    let missing = project.join("moved-away.toml").display().to_string();
+    let mut wrong = Vec::new();
+    // `(case, --config, what the message shows of it, status, exit)`.
+    for (what, config, shown, status, exit) in [
+        (
+            "a relative config",
+            "callgate.toml",
+            "callgate.toml",
+            "warn",
+            0,
+        ),
+        (
+            "a missing config",
+            missing.as_str(),
+            "moved-away.toml",
+            "fail",
+            1,
+        ),
+    ] {
+        let entry = |config: &str| {
+            json!({"command": env!("CARGO_BIN_EXE_callgate"),
+                   "args": ["serve", "--stdio", "--config", config]})
+        };
+        write_json(
+            &setup.home.path().join(".claude.json"),
+            &json!({"mcpServers": {"callgate": entry(config),
+                                   "notes": {"command": "notes-mcp"}}}),
+        );
+        write_json(
+            &setup.home.path().join(".cursor/mcp.json"),
+            &json!({"mcpServers": {"callgate": entry(&healthy)}}),
+        );
+        let (run, checks) = setup.report(&[]);
+        let wiring = check(&checks, "client_wiring");
+        let message = wiring["message"].as_str().unwrap_or_default();
+        let fix = wiring["fix"].as_str().unwrap_or_default();
+        if wiring["status"] != status {
+            wrong.push(format!("{what}: not `{status}`: {wiring}"));
+        }
+        if !(message.contains(shown) && message.contains("notes")) {
+            wrong.push(format!(
+                "{what}: the message does not report both the config and `notes`: {wiring}"
+            ));
+        }
+        if !(fix.contains("callgate init --undo") && fix.contains("to import them")) {
+            wrong.push(format!(
+                "{what}: the fix does not give both the config's fix and the import: {wiring}"
+            ));
+        }
+        if run.code != Some(exit) {
+            wrong.push(format!("{what}: exit {:?}, not {exit}", run.code));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn dx_005_the_timeout_is_1s_to_60s() {
     let dir = tempfile::tempdir().expect("dir");
