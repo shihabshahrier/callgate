@@ -738,6 +738,20 @@ fn dx_001_check_warns_for_trust_annotations_on_each_server() {
     );
 }
 
+/// The architect on #191: `trust_annotations = false` is the default, so it
+/// gives no warning; only `true` on a server does.
+#[test]
+fn dx_001_check_trust_annotations_false_gives_no_warning() {
+    let result = check_text(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = false\n\n\
+         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
+    );
+
+    let linear = "`trust_annotations` in [server.linear] has no effect on decisions until GAT-003 \
+                  (Phase 2)";
+    assert_valid_with_warnings_saying(&result, "callgate.toml", &[("callgate.toml", 9, linear)]);
+}
+
 /// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
 /// has no effect yet; `auto` and `0` give none (above).
 #[test]
