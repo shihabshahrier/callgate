@@ -22,7 +22,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_label_warnings,
     assert_valid_with_warnings_saying, callgate, check_fixture, fixture_dir, names_position,
 };
 
@@ -47,11 +47,22 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do `direct` and [approvals] (the ruling on #177).
+    // So do `direct`, [approvals] and the label settings (the rulings on
+    // #177).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
         &[
+            (
+                "full.toml",
+                16,
+                "`trust_annotations` in [server.shop] has no effect on decisions until GAT-003",
+            ),
+            (
+                "full.toml",
+                29,
+                "`[[label]]` has no effect on decisions until GAT-003",
+            ),
             (
                 "full.toml",
                 20,
@@ -108,8 +119,9 @@ fn dx_001_check_accepts_policy_example() {
 
 #[test]
 fn dx_001_check_accepts_labels() {
-    // [[label]] with and without `when`, and custom label names.
-    assert_valid(&check_fixture("valid", "labels.toml"), "labels.toml");
+    // [[label]] with and without `when`, and custom label names. Labels
+    // have no effect on decisions yet, which `check` warns about (#177).
+    assert_valid_with_label_warnings(&check_fixture("valid", "labels.toml"), "labels.toml");
 }
 
 #[test]
@@ -340,7 +352,7 @@ fn dx_001_check_label_empty_add_without_when_means_no_labels() {
         "[[label]]\ntools = [\"github.get_issue\"]\nadd   = []\n",
     ));
 
-    assert_valid(&result, "callgate.toml");
+    assert_valid_with_label_warnings(&result, "callgate.toml");
 }
 
 #[test]
@@ -798,7 +810,7 @@ fn dx_001_check_prints_at_most_50_errors() {
 
 #[test]
 fn dx_001_check_label_kinds_accepts_declared_custom_labels() {
-    assert_valid(
+    assert_valid_with_label_warnings(
         &check_fixture("valid", "label-kinds.toml"),
         "label-kinds.toml",
     );
@@ -1074,7 +1086,24 @@ fn dx_001_check_include_accepts_a_split_config() {
 
     // `shop-reads` uses labels, so it loads with a fail-closed warning (#31),
     // reported in the included file.
-    assert_valid_with_warnings(&result, "callgate.toml", &[("policy/shop.toml", 4)]);
+    // Plus the label settings' warnings (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            ("policy/shop.toml", 4, "fail-closed"),
+            (
+                "labels/shop.toml",
+                1,
+                "`[label_kinds]` has no effect on decisions",
+            ),
+            (
+                "labels/shop.toml",
+                4,
+                "`[[label]]` has no effect on decisions",
+            ),
+        ],
+    );
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
 }
@@ -1093,7 +1122,24 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    assert_valid_with_warnings(&result, "conf/callgate.toml", &[("policy/shop.toml", 4)]);
+    // Plus the label settings' warnings (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &result,
+        "conf/callgate.toml",
+        &[
+            ("policy/shop.toml", 4, "fail-closed"),
+            (
+                "labels/shop.toml",
+                1,
+                "`[label_kinds]` has no effect on decisions",
+            ),
+            (
+                "labels/shop.toml",
+                4,
+                "`[[label]]` has no effect on decisions",
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -1247,7 +1293,7 @@ fn dx_001_check_include_conditional_labels_may_repeat_a_pattern() {
         "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\n\n[[label]]\ntools = [\"github.x\"]\nwhen  = 'args.private'\nadd   = [\"private\"]\n",
     ));
 
-    assert_valid(&result, "callgate.toml");
+    assert_valid_with_label_warnings(&result, "callgate.toml");
 }
 
 #[test]
