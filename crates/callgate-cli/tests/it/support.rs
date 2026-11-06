@@ -146,19 +146,6 @@ pub fn assert_valid(run: &Run, file: &str) {
     assert_eq!(run.stderr, "", "a valid config prints nothing on stderr");
 }
 
-/// A valid config whose rules use taint or labels (#31): exit code 0, the
-/// `ok` line on stdout, and on stderr exactly one fail-closed warning per
-/// `(file, line)` in `warnings`, each at its condition's position, and
-/// nothing else (no error).
-#[track_caller]
-pub fn assert_valid_with_warnings(run: &Run, file: &str, warnings: &[(&str, u32)]) {
-    let warnings: Vec<(&str, u32, &str)> = warnings
-        .iter()
-        .map(|(warned_file, line)| (*warned_file, *line, "fail-closed"))
-        .collect();
-    assert_valid_with_warnings_saying(run, file, &warnings);
-}
-
 /// A valid config with exactly one warning per `(file, line, text)` in
 /// `warnings`, each at its position and containing `text`, and nothing else
 /// (no error).
@@ -199,6 +186,33 @@ pub fn assert_valid_with_warnings_saying(run: &Run, file: &str, warnings: &[(&st
                 .iter()
                 .any(|l| names_position(l, warned_file, *line) && l.contains(text)),
             "no warning saying {text:?} at {warned_file}:{line}:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// A valid config whose warnings, at least one, all say that a label
+/// setting has no effect on decisions until GAT-003 (the ruling on #177).
+#[track_caller]
+pub fn assert_valid_with_label_warnings(run: &Run, file: &str) {
+    assert_no_panic(run);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "expected exit code 0 (valid config); stderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains(file),
+        "a valid config prints a line naming {file} on stdout; stdout:\n{}",
+        run.stdout
+    );
+    assert!(!run.stderr.is_empty(), "no label warning");
+    for line in run.stderr.lines() {
+        assert!(
+            line.contains(": warning: ")
+                && line.contains("has no effect on decisions until GAT-003"),
+            "not a label warning: {line}\nstderr:\n{}",
             run.stderr
         );
     }

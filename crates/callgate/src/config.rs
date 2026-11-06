@@ -81,8 +81,13 @@ const RESERVED_HEADERS: &[&str] = &[
 ];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
+/// `hybrid` is refused until EXP-004 (#181).
+const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+/// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
+const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
+/// `[execute] language`: Python is the only one (#182).
+const EXECUTE_LANGUAGES: &[&str] = &["python"];
 /// `output_store_mb` in [execute] (interface.md, "Kept outputs"; decision
 /// on #109): most MiB of outputs kept for all sessions together.
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
@@ -135,6 +140,87 @@ struct DurationRule {
     example: &'static str,
 }
 
+/// A key `check` accepts that has no effect in this phase (the ruling on
+/// #177): it loads with one warning naming the requirement that gives it
+/// its effect, and config.md marks its row "Not in effect yet". A test
+/// holds the two together.
+#[derive(Debug, Clone, Copy)]
+pub struct NotInEffect {
+    /// Its table, as `[<table>]` names it: `server.<name>` for every
+    /// server, and empty for a top-level key.
+    pub table: &'static str,
+    /// The key in that table.
+    pub key: &'static str,
+    /// The values that have no effect yet; every value when empty.
+    pub values: &'static [&'static str],
+    /// The requirement that gives it its effect (requirements.md).
+    pub requirement: &'static str,
+    /// That requirement's phase (requirements.md).
+    pub phase: u8,
+    /// What it has no effect on yet, as the warning says it: empty for
+    /// anything, or ` on decisions` for what only `callgate tools` uses.
+    pub scope: &'static str,
+    /// The warning's last clause.
+    pub note: &'static str,
+}
+
+/// The last clause of the warning for a key accepted ahead of its phase.
+const LATER_PHASES: &str = "it is accepted so configs written for later phases still load";
+
+/// A key accepted ahead of its phase (the ruling on #177).
+const fn later(
+    table: &'static str,
+    key: &'static str,
+    values: &'static [&'static str],
+    requirement: &'static str,
+    phase: u8,
+) -> NotInEffect {
+    NotInEffect {
+        table,
+        key,
+        values,
+        requirement,
+        phase,
+        scope: "",
+        note: LATER_PHASES,
+    }
+}
+
+/// A label setting: until GAT-003 it shapes only what `callgate tools`
+/// shows (`labels_in_effect: false`), not a decision (the ruling on #177).
+const fn labels(table: &'static str, key: &'static str) -> NotInEffect {
+    NotInEffect {
+        table,
+        key,
+        values: &[],
+        requirement: "GAT-003",
+        phase: 2,
+        scope: " on decisions",
+        note: "`callgate tools` shows the labels it would give",
+    }
+}
+
+/// `[policy] presets`, which warn by name.
+const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-006", 2);
+
+/// Every key, or value, that has no effect yet. Presets warn by name
+/// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
+pub const NOT_IN_EFFECT: &[NotInEffect] = &[
+    labels("", "label"),
+    labels("", "label_kinds"),
+    labels("server.<name>", "trust_annotations"),
+    later("expose", "direct", &[], "EXP-004", 2),
+    later("execute", "tier", &["1"], "EXE-008", 5),
+    later("execute", "tier", &["2"], "EXE-011", 5),
+    PRESETS_NOT_IN_EFFECT,
+    later("taint", "conversation_ttl", &[], "GAT-005", 2),
+    later("limits", "denials_per_run", &[], "APP-008", 2),
+    later("limits", "denials_per_conversation", &[], "APP-008", 2),
+    later("approvals", "channels", &[], "APP-005", 2),
+    later("approvals", "timeout", &[], "APP-005", 2),
+    later("telemetry", "otlp_endpoint", &[], "JRN-006", 2),
+];
+
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
 const CONVERSATION_TTL: DurationRule = DurationRule {
     millis: false,
@@ -142,6 +228,16 @@ const CONVERSATION_TTL: DurationRule = DurationRule {
     max_ms: 30 * 24 * 60 * 60 * 1000,
     range: "1m to 30d",
     example: "conversation_ttl = \"24h\"",
+};
+
+/// `[approvals] timeout`: 1 second to 30 days, as other long settings
+/// without `ms` (the ruling on #177).
+const APPROVAL_TIMEOUT: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 1000,
+    max_ms: 30 * 24 * 60 * 60 * 1000,
+    range: "1s to 30d",
+    example: "timeout = \"10m\"",
 };
 
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
@@ -1106,6 +1202,7 @@ impl Checker {
         if let Some(value) = root.get("label") {
             self.labels(value);
         }
+        self.not_in_effect(root, true);
         root.get("rule").map_or(0, |value| self.rules(value))
     }
 
@@ -1137,13 +1234,24 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
-                && !EXPOSE_MODES.contains(&text)
             {
-                self.error(
-                    Some(mode.span()),
-                    format!("unknown mode `{text}` in [expose]"),
-                    Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                );
+                if text == "hybrid" {
+                    // `serve` refuses it, so a config with it never starts
+                    // (#181, the ruling on #177).
+                    self.error(
+                        Some(mode.span()),
+                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
+                         EXP-004 (Phase 2)"
+                            .to_owned(),
+                        Some(format!("use {} for now", list(EXPOSE_MODES))),
+                    );
+                } else if !EXPOSE_MODES.contains(&text) {
+                    self.error(
+                        Some(mode.span()),
+                        format!("unknown mode `{text}` in [expose]"),
+                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                    );
+                }
             }
             if let Some(direct) = table.get("direct") {
                 self.tool_patterns(direct, "`direct` in [expose]");
@@ -1201,7 +1309,7 @@ impl Checker {
                 self.strings(channels, "`channels` in [approvals]");
             }
             if let Some(timeout) = table.get("timeout") {
-                self.duration(timeout, "`timeout` in [approvals]");
+                self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
             }
         }
         if let Some(value) = root.get("journal")
@@ -1271,7 +1379,80 @@ impl Checker {
             }
             self.optional_string(table, "file", "[secrets]");
         }
+        self.not_in_effect(root, false);
         summary
+    }
+
+    /// One warning for each key, or value, of [`NOT_IN_EFFECT`] that `root`
+    /// sets (the ruling on #177). An empty string is off, not a setting. An
+    /// included file holds only labels and rules, so it is checked for the
+    /// top-level keys only.
+    fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
+        for entry in NOT_IN_EFFECT {
+            if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
+            {
+                continue;
+            }
+            if included && !entry.table.is_empty() {
+                continue;
+            }
+            // Each setting of the key: what the warning names, and where.
+            let mut found: Vec<(String, Range<usize>)> = Vec::new();
+            if entry.table.is_empty() {
+                if let Some((key, value)) = root.iter().find(|(key, _)| key.get_ref() == entry.key)
+                {
+                    let named = if value.get_ref().as_array().is_some() {
+                        format!("`[[{}]]`", entry.key)
+                    } else {
+                        format!("`[{}]`", entry.key)
+                    };
+                    found.push((named, key.span()));
+                }
+            } else if let Some(servers) = entry.table.strip_suffix(".<name>") {
+                let servers = root
+                    .get(servers)
+                    .and_then(|table| table.get_ref().as_table())
+                    .into_iter()
+                    .flat_map(|table| table.iter());
+                for (name, server) in servers {
+                    if let Some(value) = server.get_ref().as_table().and_then(|t| t.get(entry.key))
+                    {
+                        found.push((
+                            format!("`{}` in [server.{}]", entry.key, name.get_ref()),
+                            value.span(),
+                        ));
+                    }
+                }
+            } else if let Some(value) = root
+                .get(entry.table)
+                .and_then(|table| table.get_ref().as_table())
+                .and_then(|table| table.get(entry.key))
+            {
+                let setting = match value.get_ref().as_str() {
+                    Some("") => continue,
+                    _ if entry.values.is_empty() => {
+                        format!("`{}` in [{}]", entry.key, entry.table)
+                    }
+                    Some(text) if entry.values.contains(&text) => {
+                        format!("`{} = {text:?}` in [{}]", entry.key, entry.table)
+                    }
+                    _ => continue,
+                };
+                found.push((setting, value.span()));
+            }
+            for (setting, span) in found {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), span.start)),
+                    message: format!(
+                        "{setting} has no effect{} until {} (Phase {}); {}",
+                        entry.scope, entry.requirement, entry.phase, entry.note
+                    ),
+                    hint: None,
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
+        }
     }
 
     // --- sections ------------------------------------------------------------------
@@ -1502,11 +1683,24 @@ impl Checker {
         };
         if auth.starts_with("secret:") {
             self.secret_reference(auth, value.span(), &what);
-        } else if auth != "oauth" {
+        } else if auth == "oauth" {
+            // The dispatcher refuses it, so a config with it never starts (#181).
+            self.error(
+                Some(value.span()),
+                format!(
+                    "{what}: `oauth` is not available yet; OAuth arrives with CRD-004 (Phase 4)"
+                ),
+                Some(
+                    "for a bearer token, store it and use `secret:<name>`, for example \
+                     `auth = \"secret:linear-token\"`"
+                        .into(),
+                ),
+            );
+        } else {
             // The value is not repeated: it may be a credential pasted by mistake.
             self.error(
                 Some(value.span()),
-                format!("{what} must be `oauth` or `secret:<name>`"),
+                format!("{what} must be `secret:<name>`"),
                 Some(
                     "never put a credential in the config; store it and use `secret:<name>`".into(),
                 ),
@@ -1601,8 +1795,7 @@ impl Checker {
             return;
         };
         self.unknown_keys(table, "in [execute]", EXECUTE_KEYS);
-        self.optional_string(table, "language", "[execute]");
-        // Values are checked in Phase 1 (GAT-002); for now only the type.
+        self.one_of(table, "language", "[execute]", EXECUTE_LANGUAGES);
         match table.get("tier") {
             Some(tier) if !tier.get_ref().is_str() => {
                 let found = tier.get_ref().type_str();
@@ -1616,7 +1809,7 @@ impl Checker {
                 );
             }
             _ => {
-                self.optional_string(table, "tier", "[execute]");
+                self.one_of(table, "tier", "[execute]", EXECUTE_TIERS);
             }
         }
         if let Some(value) = table.get("output_store_mb") {
@@ -2107,10 +2300,12 @@ impl Checker {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), value.span().start)),
             message: format!(
-                "{} {} no effect yet: presets arrive with GAT-006 (Phase 2), and until then \
-                 the gate loads only the config's own rules",
+                "{} {} no effect yet: presets arrive with {} (Phase {}), and until then the \
+                 gate loads only the config's own rules",
                 named.join(", "),
-                if named.len() == 1 { "has" } else { "have" }
+                if named.len() == 1 { "has" } else { "have" },
+                PRESETS_NOT_IN_EFFECT.requirement,
+                PRESETS_NOT_IN_EFFECT.phase
             ),
             hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
         };
@@ -2273,18 +2468,6 @@ impl Checker {
         }
     }
 
-    fn duration(&mut self, value: &Value<'_>, what: &str) {
-        if let Some(text) = self.string(value, what)
-            && !is_duration(text)
-        {
-            self.error(
-                Some(value.span()),
-                format!("{what} must be a duration such as `30s`, `10m` or `1h`, found `{text}`"),
-                None,
-            );
-        }
-    }
-
     fn count(&mut self, value: &Value<'_>, what: &str, min: i64) {
         match value.get_ref() {
             DeValue::Integer(i) if integer(i).is_some_and(|n| n >= min) => {}
@@ -2343,6 +2526,22 @@ impl Checker {
             );
         }
         Some((text.to_owned(), value.span()))
+    }
+
+    /// `key` in `ctx`, if set: a string that is one of `values` (#182).
+    fn one_of(&mut self, table: &DeTable<'_>, key: &str, ctx: &str, values: &[&str]) {
+        let Some(value) = table.get(key) else {
+            return;
+        };
+        if let Some(text) = self.string(value, &format!("`{key}` in {ctx}"))
+            && !values.contains(&text)
+        {
+            self.error(
+                Some(value.span()),
+                format!("unknown `{key}` {text:?} in {ctx}"),
+                Some(format!("`{key}` is one of {}", list(values))),
+            );
+        }
     }
 
     fn string<'v>(&mut self, value: &'v Value<'_>, what: &str) -> Option<&'v str> {
@@ -2495,12 +2694,6 @@ fn is_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// `<digits><unit>` with unit `ms`, `s`, `m`, `h` or `d`.
-fn is_duration(text: &str) -> bool {
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    digits > 0 && matches!(&text[digits..], "ms" | "s" | "m" | "h" | "d")
-}
-
 /// Milliseconds in `^[1-9][0-9]*(ms|s|m|h|d)$`, where `ms` counts only when
 /// `millis` is set; `None` when the text does not match (or is too large to
 /// count).
@@ -2586,6 +2779,151 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ruling on #177: one table, [`NOT_IN_EFFECT`], drives both the
+    /// warnings and config.md's "Not in effect yet" rows, so they cannot
+    /// drift. Each marked row is a key of the table, under its table's
+    /// heading, and names the requirement and phase its warning names; every
+    /// key of the table has such a row.
+    #[test]
+    fn dx_001_config_md_marks_the_keys_not_in_effect_yet() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
+        let text = std::fs::read_to_string(&path).expect("config.md");
+        assert!(
+            !text.contains("**No effect yet**"),
+            "config.md still marks a row the old way, \"**No effect yet**\""
+        );
+        let mut heading = "";
+        let mut marked = Vec::new();
+        for line in text.lines() {
+            if let Some(name) = line.strip_prefix("## ") {
+                heading = name.trim();
+            } else if let Some(cell) = line.strip_prefix("| `")
+                && let Some((key, _)) = cell.split_once("` |")
+                && line.contains("**Not in effect yet**")
+            {
+                marked.push((heading.to_owned(), key.to_owned(), line.to_owned()));
+            }
+        }
+        // A top-level key (`[[label]]`, `[label_kinds]`) is a row of "Top level".
+        let heading_of = |table: &str| {
+            if table.is_empty() {
+                "Top level".to_owned()
+            } else {
+                format!("`[{table}]`")
+            }
+        };
+        let mut wrong = Vec::new();
+        for entry in NOT_IN_EFFECT {
+            let heading = heading_of(entry.table);
+            match marked
+                .iter()
+                .find(|(h, key, _)| *h == heading && key == entry.key)
+            {
+                None => wrong.push(format!(
+                    "{heading} `{}`: no \"**Not in effect yet**\" row",
+                    entry.key
+                )),
+                Some((_, _, row)) => {
+                    let phase = format!("Phase {}", entry.phase);
+                    if !row.contains(entry.requirement) || !row.contains(&phase) {
+                        wrong.push(format!(
+                            "{heading} `{}`: the row does not name {} ({phase}): {row}",
+                            entry.key, entry.requirement
+                        ));
+                    }
+                }
+            }
+        }
+        for (heading, key, _) in &marked {
+            if !NOT_IN_EFFECT
+                .iter()
+                .any(|entry| heading_of(entry.table) == *heading && entry.key == key)
+            {
+                wrong.push(format!(
+                    "{heading} `{key}` is marked \"Not in effect yet\", but `check` gives it \
+                     no warning"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// #177: docs/reference/config.md gives every key the checker accepts,
+    /// each under its table, and no key it refuses. A key added to a table
+    /// without a row there, or a row for a key that is gone, fails here.
+    #[test]
+    fn dx_001_config_md_gives_every_key() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
+        let text = std::fs::read_to_string(&path).expect("config.md");
+        let tables: [(&str, &[&str]); 15] = [
+            ("Top level", TOP_LEVEL_KEYS),
+            ("`[server.<name>]`", SERVER_KEYS),
+            ("`[expose]`", EXPOSE_KEYS),
+            ("`[execute]`", EXECUTE_KEYS),
+            ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
+            ("`[[label]]`", LABEL_KEYS),
+            ("`[label_kinds]`", LABEL_KINDS_KEYS),
+            ("`[policy]`", POLICY_KEYS),
+            ("`[[rule]]`", RULE_KEYS),
+            ("`[taint]`", TAINT_KEYS),
+            ("`[limits]`", LIMITS_KEYS),
+            ("`[approvals]`", APPROVALS_KEYS),
+            ("`[journal]`", JOURNAL_KEYS),
+            ("`[telemetry]`", TELEMETRY_KEYS),
+            ("`[secrets]`", SECRETS_KEYS),
+        ];
+        // Each `## <table>` section's rows: the key in the first cell.
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        for line in text.lines() {
+            if let Some(heading) = line.strip_prefix("## ") {
+                sections.push((heading.trim().to_owned(), Vec::new()));
+            } else if let Some((_, rows)) = sections.last_mut()
+                && let Some(cell) = line.strip_prefix("| `")
+                && let Some((key, _)) = cell.split_once("` |")
+            {
+                rows.push(key.to_owned());
+            }
+        }
+        let mut wrong = Vec::new();
+        for (heading, keys) in tables {
+            let Some((_, rows)) = sections.iter().find(|(name, _)| name == heading) else {
+                wrong.push(format!("no `## {heading}` section"));
+                continue;
+            };
+            for key in keys {
+                if !rows.iter().any(|row| row == key) {
+                    wrong.push(format!("{heading}: `{key}` has no row"));
+                }
+            }
+            for row in rows {
+                if !keys.contains(&row.as_str()) {
+                    wrong.push(format!(
+                        "{heading}: `{row}` is not a key the checker accepts"
+                    ));
+                }
+            }
+        }
+        // Every bound the checker enforces is the one the rows give.
+        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+            let row = text
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{key}` |")))
+                .unwrap_or_default();
+            let max = max.to_string();
+            let grouped = if max.len() > 4 {
+                format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
+            } else {
+                max.clone()
+            };
+            if !row.contains(&format!("1 to {max}")) && !row.contains(&format!("1 to {grouped}")) {
+                wrong.push(format!(
+                    "`{key}`: its row does not give `1 to {grouped}`: {row}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 
     /// DX-001's discovery order, first found wins.
     #[test]
@@ -2958,10 +3296,10 @@ mod tests {
     #[test]
     fn dx_001_durations() {
         for ok in ["10m", "30s", "1h", "250ms", "2d"] {
-            assert!(is_duration(ok), "{ok}");
+            assert!(duration_ms(ok, true).is_some(), "{ok}");
         }
         for bad in ["", "m", "10", "10 m", "1.5h", "-1s", "10min"] {
-            assert!(!is_duration(bad), "{bad}");
+            assert!(duration_ms(bad, true).is_none(), "{bad}");
         }
     }
 

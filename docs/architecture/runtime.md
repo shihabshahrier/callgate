@@ -114,9 +114,9 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 
 ## Worker pool
 
-- One pool per tier per replica, pre-warmed to a configurable size (default: number of CPUs).
+- One pool per tier per replica, pre-warmed to the number of CPUs (a config key for the size is planned).
 - Checkout target: p50 under 5 ms.
-- A worker is recycled after a configurable number of runs (default 50) and killed and replaced after any limit violation, crash or protocol error.
+- A worker is recycled after 50 runs (a config key for it is planned) and killed and replaced after any limit violation, crash or protocol error.
 - **Nothing outside a run (#135).** A worker sends nothing between its `done` or `failed` for one run and the host's `start` of the next. When a run ends, the host checks the channel before the worker may go back to the pool, and checks it again at checkout, right before `start`. Neither check waits. Anything found, whole message or part of a frame, is a protocol violation (`malformed`, or `oversized`), with `after_end` or `before_start`. The worker is killed and never serves another run. The run keeps its outcome: an `after_end` is journaled in the run that just ended, and a `before_start` in the run being started, which takes another worker. So no message a worker sent for one run is read as another's.
   - Messages carry no run id, so a worker that holds a message back and sends it only after the next `start` cannot be told from that run's own traffic. Such a worker has escaped its interpreter, and it can then act in the next run anyway: it reads that run's `start` and makes its calls, each gated as that run's. What bounds it is the sandbox, the gate, and recycling every 50 runs.
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
@@ -164,7 +164,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | `calls_per_run` + 1,000 | Worker |
 
-All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`) and can be tightened per tool or user by policy. Each is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `callgate check` refuses anything else. The 16 MiB output cap and the 8 MiB message size are fixed.
+All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`; calls per run in `[limits] calls_per_run`); tightening them per tool or user by policy is planned. Each `[execute.limits]` key is an integer from 1 to its hard maximum: 600,000 for `wall_ms` and `cpu_ms`, 4,096 for `memory_mb`, 1,024 for `output_kb` and 10,000 for `recursion`; `calls_per_run` is 0 or more (0: a script calls no tool); `callgate check` refuses anything else ([config.md](../reference/config.md)). The 16 MiB output cap and the 8 MiB message size are fixed.
 
 How each limit ends a run:
 

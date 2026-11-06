@@ -68,7 +68,7 @@ add   = ["private"]
 
 ## Policy file
 
-Policies live in `callgate.toml` or in files it includes ([interface.md](interface.md#included-files)). The file has one top-level `version = 1`; sections do not carry their own versions. Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
+Policies live in `callgate.toml` or in files it includes ([interface.md](interface.md#included-files)); an included file holds only `[[label]]`, `[label_kinds]` and `[[rule]]`, so `[policy]` and `[limits]`, as below, stay in the main file. Every key is in [config.md](../reference/config.md). The file has one top-level `version = 1`; sections do not carry their own versions. Expressions use **CEL** (Common Expression Language), proposed in [decisions.md](decisions.md) (ADR-004).
 
 ```toml
 [policy]
@@ -326,7 +326,7 @@ Waiting for a person must not hold resources or break on restarts (APP-006). A s
 ### Escalation and fatigue
 
 - After `denials_per_run` denials the run stops with `too_many_denials` and a message telling the model what was refused (APP-008). Direct calls are one-call runs, so for them the counter is per conversation: after `denials_per_conversation` denials (default 5) within the conversation TTL, further direct calls in that conversation are denied with `too_many_denials` until an approval or a new conversation.
-- The journal records each approval's latency and outcome; `callgate runs stats` reports approvals per task and approve rate (APP-009).
+- The journal records each approval's latency and outcome; `callgate runs stats` (planned, APP-009) will report approvals per task and approve rate.
 
 ### Receipts
 
