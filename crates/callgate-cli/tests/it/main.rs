@@ -3,6 +3,7 @@
 
 mod check;
 mod closed_output;
+mod config_defaults;
 mod conventions;
 mod dispatch;
 mod doctor;
