@@ -2,7 +2,7 @@
 
 **Code mode you can ship.** callgate lets an AI agent write one script that calls many MCP tools, and it checks, approves, credentials and records every one of those calls.
 
-> Status: pre-alpha. Design and planning stage; no usable release yet.
+> Status: pre-alpha, Phase 1. No release yet; build it from source.
 
 ## Why
 
@@ -16,6 +16,61 @@ callgate is a model-neutral MCP proxy and library that removes that choice:
 - **A journal of every call**, with idempotent resume, partial-failure reports and replay.
 - **Sandboxed execution** in OS-isolated worker processes, with heavier tiers available.
 
+## Quickstart
+
+Pre-alpha: build it from source. You need [Rust](https://rustup.rs); the toolchain the repository names is installed on the first build.
+
+```sh
+git clone https://github.com/shihabshahrier/callgate && cd callgate
+cargo install --locked --path crates/callgate-cli
+```
+
+This installs `callgate` and `callgate-worker` side by side; `serve` runs scripts in the worker it finds next to it.
+
+**1. Import your servers.** `callgate init` reads Claude Code's and Cursor's MCP configs, moves each literal token into your secret store, writes a config, and points each client at callgate, keeping a backup of every file it changes. Write the config to your user config directory (`~/.config/callgate/` on Linux, `~/Library/Application Support/callgate/` on macOS). `init` creates the directory if it is missing. The client entry it writes names the config by its path, so the client finds it from every project it opens, and `check` and `doctor` find it there without `--config`:
+
+```sh
+callgate init --dry-run --config ~/.config/callgate/callgate.toml   # what it would do
+callgate init --config ~/.config/callgate/callgate.toml
+```
+
+The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `~/.config/callgate/secrets.toml` (mode 600) and stops; add them, plus the journal's key, and run it again:
+
+```sh
+printf '"callgate.journal-mac" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
+chmod 600 ~/.config/callgate/secrets.toml
+callgate init --secrets file --config ~/.config/callgate/callgate.toml
+```
+
+`callgate init --undo` puts the clients' servers back.
+
+**2. Check it.** `callgate check` validates the file; `callgate doctor` also starts the servers, the sandbox and the secret store:
+
+```sh
+callgate check ~/.config/callgate/callgate.toml
+callgate doctor
+```
+
+**3. Allow what agents may do.** A new config has no rules, so the gate denies every tool call. Add rules to it ([gate.md](docs/architecture/gate.md#policy-file); every key is in [config.md](docs/reference/config.md)), for example to let agents read issues:
+
+```toml
+[[rule]]
+id = "read-issues"
+tools = ["github.list_issues", "github.get_issue"]
+verdict = "allow"
+```
+
+`callgate tools list` shows the tools by `server.tool` name, with the labels the gate sees.
+
+**4. Use it.** Restart the client. It now sees callgate's four tools (`search_tools`, `get_tool`, `call_tool`, `execute_code`), and every call, direct or from a script, passes the gate and is journaled:
+
+```sh
+callgate runs list
+callgate runs show <ID>
+```
+
+The CLI is in [cli.md](docs/reference/cli.md), and what each error means is in [errors.md](docs/reference/errors.md).
+
 ## Documentation
 
 | | |
@@ -27,6 +82,9 @@ callgate is a model-neutral MCP proxy and library that removes that choice:
 | [Architecture](docs/architecture/overview.md) | Components, lifecycle, scaling, performance budgets |
 | [Threat model](docs/security/threat-model.md) | What callgate protects, and what it does not |
 | [Benchmark plan](docs/benchmark/plan.md) | callgate-bench and the harness conformance suite |
+| [CLI reference](docs/reference/cli.md) | Every command, flag, exit status and `--json` document |
+| [Config reference](docs/reference/config.md) | Every key of `callgate.toml` |
+| [Errors](docs/reference/errors.md) | What the model is told when a call does not succeed |
 | [Engineering](docs/engineering/workflow.md) | How we work, test-first rules, releases |
 | [Launch](docs/launch.md) | Distribution and launch plan |
 

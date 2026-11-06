@@ -452,15 +452,26 @@ pub(crate) fn home() -> Option<PathBuf> {
     home_dir()
 }
 
-/// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`./// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`.
+/// Whether `entry` is one `init` writes: this callgate, `serve --stdio
+/// --config <file>` (#178), or `serve --stdio` as an earlier `init` wrote it.
 fn is_callgate_entry(entry: &Value) -> bool {
     let Some(command) = entry.get("command").and_then(Value::as_str) else {
         return false;
     };
     // The last part of the path, with `/` or `\` (a config written on Windows).
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let named_callgate = file == "callgate" || file.eq_ignore_ascii_case("callgate.exe");
-    named_callgate && entry.get("args") == Some(&json!(["serve", "--stdio"]))
+    if !(file == "callgate" || file.eq_ignore_ascii_case("callgate.exe")) {
+        return false;
+    }
+    let args: Option<Vec<&str>> = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| args.iter().map(Value::as_str).collect());
+    match args.as_deref() {
+        Some(["serve", "--stdio"]) => true,
+        Some(["serve", "--stdio", "--config", config]) => !config.is_empty(),
+        _ => false,
+    }
 }
 
 /// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment, as
@@ -936,6 +947,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 secret_names(&secrets)
             ));
         }
+        if let Some(dir) = missing_directories(&config_path).last() {
+            report.line(format_args!("would create: {}", dir.display()));
+        }
         report.line(format_args!("would write: {}", config_path.display()));
         for file in &files {
             report.line(format_args!(
@@ -960,6 +974,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ),
         ));
     }
+    // Removed again if the config is not written (#183).
+    let directories = NewDirectories::create(&config_path)?;
+    let entry_config = entry_config(&config_path)?;
     let stored = store_secrets(options.store, &config_text, &secrets, &again(options))?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
@@ -967,6 +984,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             "cannot write {}: {error}",
             config_path.display()
         )));
+    }
+    if let Some(dir) = directories.keep() {
+        report.line(format_args!("created: {}", dir.display()));
     }
     report.line(format_args!("wrote: {}", config_path.display()));
     if !secrets.is_empty() {
@@ -985,7 +1005,94 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
-    rewire(&files, report)
+    rewire(&files, &entry_config, report)
+}
+
+/// The config file as the client entry names it (#178): its canonical
+/// path, once written. A client starts callgate in whatever directory it
+/// runs in, so the entry never depends on one.
+fn entry_config(path: &Path) -> Result<String, Failure> {
+    let shown = path.display();
+    let Some(name) = path.file_name() else {
+        return Err(Failure::io(format!("{shown} does not name a file")));
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = fs::canonicalize(directory)
+        .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?;
+    if !directory.is_dir() {
+        return Err(Failure::io(format!(
+            "cannot write {shown}: {} is not a directory",
+            directory.display()
+        )));
+    }
+    let canonical = directory.join(name);
+    canonical.to_str().map(str::to_owned).ok_or_else(|| {
+        Failure::io(format!(
+            "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
+            canonical.display()
+        ))
+    })
+}
+
+/// The directories above `file` that do not exist yet, outermost first.
+fn missing_directories(file: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut dir = file.parent();
+    while let Some(next) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        if fs::symlink_metadata(next).is_ok() {
+            break;
+        }
+        missing.push(next.to_owned());
+        dir = next.parent();
+    }
+    missing.reverse();
+    missing
+}
+
+/// The directories `init` created for the config (#183): readable only by
+/// the user on Unix, as the user config directory is. They are removed again
+/// when dropped, unless [`keep`](Self::keep) was called, so an `init` that
+/// stops leaves none behind; only an empty directory is removed.
+struct NewDirectories(Vec<PathBuf>);
+
+impl NewDirectories {
+    /// Creates each directory above `file` that does not exist yet.
+    fn create(file: &Path) -> Result<Self, Failure> {
+        let mut created = NewDirectories(Vec::new());
+        for dir in missing_directories(file) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&dir) {
+                Ok(()) => created.0.push(dir),
+                // Another program made it meanwhile.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(error) => {
+                    return Err(Failure::io(format!(
+                        "cannot create the directory {}: {error}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Keeps the directories; the innermost one, if any were created.
+    fn keep(mut self) -> Option<PathBuf> {
+        std::mem::take(&mut self.0).pop()
+    }
+}
+
+impl Drop for NewDirectories {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 impl Server {
@@ -1375,23 +1482,25 @@ struct Changed {
 }
 
 /// Backs up every client file, records the backups for `--undo`, then points
-/// each imported `mcpServers` section at callgate.
-fn rewire(files: &[ClientFile], report: &mut Report) -> Result<(), Failure> {
-    rewire_with(files, &mut || {}, report)
+/// each imported `mcpServers` section at callgate, serving `config`.
+fn rewire(files: &[ClientFile], config: &str, report: &mut Report) -> Result<(), Failure> {
+    rewire_with(files, config, &mut || {}, report)
 }
 
 /// [`rewire`], running `between` after each edit is computed and before the
 /// file is compared and replaced: where another program's write would land.
 fn rewire_with(
     files: &[ClientFile],
+    config: &str,
     between: &mut dyn FnMut(),
     report: &mut Report,
 ) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
-    let entry = json!({
-        "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
-    });
+    let entry = json!({"callgate": {
+        "command": exe.display().to_string(),
+        "args": ["serve", "--stdio", "--config", config],
+    }});
     let written = section_hash(&entry);
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
@@ -2217,6 +2326,35 @@ mod tests {
         assert!(!is_callgate_entry(
             &json!({"command": "other", "args": ["serve", "--stdio"]})
         ));
+    }
+
+    /// #178: the entry `init` writes now names its config; the one an
+    /// earlier `init` wrote, without `--config`, is still recognized above.
+    #[test]
+    fn con_002_the_callgate_entry_with_its_config_is_recognized() {
+        let callgate = |args: Value| json!({"command": "/usr/local/bin/callgate", "args": args});
+        assert!(is_callgate_entry(&callgate(json!([
+            "serve",
+            "--stdio",
+            "--config",
+            "/home/me/.config/callgate/callgate.toml"
+        ]))));
+        for args in [
+            json!(["serve", "--stdio", "--config"]),
+            json!(["serve", "--stdio", "--config", ""]),
+            json!(["serve", "--stdio", "--config", 7]),
+            json!([
+                "serve",
+                "--stdio",
+                "--config",
+                "/a.toml",
+                "--http",
+                "127.0.0.1:1"
+            ]),
+            json!(["serve", "--stdio", "--log-level", "debug"]),
+        ] {
+            assert!(!is_callgate_entry(&callgate(args.clone())), "{args}");
+        }
     }
 
     #[test]

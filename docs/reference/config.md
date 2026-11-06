@@ -1,0 +1,170 @@
+# Config reference
+
+Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
+
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) shape only what `callgate tools` shows until GAT-003, so their warning says "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the labels it would give", once for each file that sets them. Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
+
+## Values
+
+- **Durations** are strings: a whole number with no leading zero and a unit, `ms`, `s`, `m`, `h` or `d`, such as `"500ms"`, `"30s"`, `"10m"`, `"1h"` or `"2d"`. Each duration key gives its bounds. `[taint] conversation_ttl` and `[approvals] timeout` take no `ms`.
+- **Tool patterns** are `*` (every tool) or `<server>.<tool>`, each part letters, digits, `_`, `-` and `*` (the tool part may also hold `.`), where `*` matches any run of characters within its part: `github.*` is every tool of `github`, and `*.read_*` every tool whose name starts with `read_`.
+- **Secret references** are `secret:<name>`, where a name is 1 to 64 characters of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or a digit. The value comes from the `[secrets]` store when the server starts (data.md, "Secrets").
+- **Labels** are `untrusted`, `private`, `write`, `egress`, `public` and `destructive`, and any name declared in `[label_kinds]`. A label name is a lower-case letter, then up to 31 lower-case letters, digits, `_` and `-`.
+
+## Top level
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `version` | integer | required | `1` | The format version. |
+| `include` | array of strings | none | at most 32 files | Paths relative to the main file's directory, each at most 1 MiB. An included file may hold only `[[label]]`, `[label_kinds]` and `[[rule]]`. No file twice, and not the main file. Only the main file may include. ([interface.md](../architecture/interface.md#included-files)) |
+| `server` | table of tables | none | | `[server.<name>]`, below. |
+| `expose` | table | | | `[expose]`, below. |
+| `execute` | table | | | `[execute]`, below. |
+| `label` | array of tables | none | | `[[label]]`, below. **Not in effect yet**: GAT-003 (Phase 2). Labels shape what `callgate tools` shows, not decisions. |
+| `label_kinds` | table | | | `[label_kinds]`, below. **Not in effect yet**: GAT-003 (Phase 2), as `label`. |
+| `policy` | table | | | `[policy]`, below. |
+| `rule` | array of tables | none | | `[[rule]]`, below. With no rule, every tool call is denied. |
+| `taint` | table | | | `[taint]`, below. |
+| `limits` | table | | | `[limits]`, below. |
+| `approvals` | table | | | `[approvals]`, below. |
+| `journal` | table | | | `[journal]`, below. |
+| `telemetry` | table | | | `[telemetry]`, below. |
+| `secrets` | table | | | `[secrets]`, below. |
+
+A config is at most 1 MiB of UTF-8.
+
+## `[server.<name>]`
+
+One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `command` | string | | non-empty | A stdio server's program. |
+| `args` | array of strings | `[]` | | Its arguments. Not used for an HTTP server. |
+| `env` | table of strings | `{}` | names `[A-Za-z_][A-Za-z0-9_]*`; a literal or `secret:<name>` | Variables set for the server's process; they win over the inherited ones. Not used for an HTTP server. ([cli.md](cli.md), `serve`, "What a stdio server's process gets") |
+| `env_inherit` | array of strings | `[]` | names `[A-Z_][A-Z0-9_]*`, not `CALLGATE_*` | Variables of `serve`'s environment the server also gets, besides `HOME`, `LANG`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `TMPDIR` and `USER`. Stdio servers only. |
+| `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
+| `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
+| `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
+| `trust_annotations` | boolean | `false` | | **Not in effect yet**: GAT-003 (Phase 2), as `label`. Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
+| `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
+
+## `[expose]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004 (Phase 2); until then `check` refuses it (#181). |
+| `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
+
+## `[execute]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `language` | string | `"python"` | `"python"` | Python is the only language; any other value is refused (#182). |
+| `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | Tier 0 is the only tier in Phase 1, and `auto` and `"0"` choose it. `"1"` and `"2"` are **Not in effect yet**: EXE-008 and EXE-011 (Phase 5). Any other value is refused (#182). |
+| `limits` | table | | | `[execute.limits]`, below. |
+| `output_store_mb` | integer | `256` | 1 to 4096 | MiB of script outputs kept for `callgate.read_output`, for all sessions together ([interface.md](../architecture/interface.md#meta-tools)). |
+
+## `[execute.limits]`
+
+A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-003)). The limit on its tool calls is `[limits] calls_per_run`; `calls` here is refused with that hint.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. |
+| `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. |
+| `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. |
+| `output_kb` | integer | `64` | 1 to 1024 | Output returned to the model, in KB; the rest is kept, with a handle. |
+| `recursion` | integer | `1000` | 1 to 10,000 | Deepest call stack. |
+
+## `[[label]]`
+
+Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, the most specific entry without `when` wins; two equally specific ones are refused.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `tools` | array of tool patterns | required | non-empty | |
+| `add` | array of labels | required | | Built-in or declared labels. Empty only without `when`, to say a tool has none. |
+| `when` | string | none | a CEL condition | Labels that depend on the call's arguments (`conditional_labels`). |
+
+## `[label_kinds]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `sources` | array of label names | `[]` | not built in | Labels you declare as sources of data. |
+| `sinks` | array of label names | `[]` | not built in | Labels you declare as sinks. A name is in at most one of the two, declared once across all files. |
+
+## `[policy]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict` | **Not in effect yet**: GAT-006 (Phase 2). `check` warns for each preset named. The gate loads only the config's own rules. |
+
+## `[[rule]]`
+
+One policy rule (gate.md, "How a decision is made"). Order does not matter: every rule whose `tools` match and whose `when` holds counts, the verdict is the most restrictive of them (`deny` over `ask` over `allow`), and a call no rule matches is denied.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
+| `tools` | array of tool patterns | every tool | non-empty | |
+| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). A condition that reads taint or labels is evaluated fail-closed until Phase 2, and `check` warns for it. |
+| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
+| `reason` | string | none | non-empty | Shown to the model with a denial. |
+
+## `[taint]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `conversation_ttl` | duration | `"24h"` | `1m` to `30d`, no `ms` | **Not in effect yet**: GAT-005 (Phase 2). How long a conversation's taint lasts. |
+
+## `[limits]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `calls_per_run` | integer | `100` | 0 or more | Most tool calls one script may make; `0` lets a script call none. |
+| `denials_per_run` | integer | none | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). Denials after which a run stops. |
+| `denials_per_conversation` | integer | `5` | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The same for direct calls, per conversation. |
+| `listing_mb` | integer | `16` | 1 to 256 | MiB of one server's tool listing, each tool counted as its compact JSON once decoded (#162; data.md, "Listing limits"). |
+| `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
+| `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |
+| `tool_schema_kb` | integer | `64` | 1 to 1024 | KiB of one tool's `inputSchema` and `outputSchema` together, as compact JSON. |
+
+A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
+
+## `[approvals]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go. Any strings are accepted today. |
+| `timeout` | duration | none | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits. |
+
+## `[journal]`
+
+The record of every run and call (data.md, "Journal").
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `store` | string | `callgate/journal.db` in the user data directory | `sqlite:<path>` | A relative path is relative to the main config file's directory, and a leading `~/` is the home directory. The user data directory is `$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |
+| `redact` | array of strings | `[]` | argument paths | Arguments kept out of the journal: the journal keeps their MAC, not their value (data.md, "Redaction"). |
+| `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
+| `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
+| `durability` | string | `"process"` | `process`, `fsync` | `fsync` makes every commit survive a power loss, at a cost per write. |
+
+When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
+
+## `[telemetry]`
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
+
+## `[secrets]`
+
+Where `secret:<name>` references are resolved (CRD-001; data.md, "Secrets").
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `backend` | string | `"keychain"` | `keychain`, `env`, `file` | `keychain` is the OS keychain (Secret Service on Linux). `env` reads `CALLGATE_SECRET_<NAME>` (the name in upper case, `-` and `.` as `_`). `file` reads a TOML file of `"<name>" = "<value>"` lines that only you can read (mode 600). `env` and `file` are read-only to callgate. |
+| `file` | string | `callgate/secrets.toml` in the user config directory | non-empty | The `file` backend's file; a leading `~/` is the home directory. The user config directory is `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |

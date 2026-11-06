@@ -5,7 +5,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 ## Shared conventions
 
 - **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below). `141`: stdout or stderr closed (below).
-- **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr.
+- **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr. `serve` is the exception: its stdout is the MCP protocol (or the `listening` line), so there `--json` makes its logs JSON lines, and its own errors stay text on stderr.
 - **A closed stdout or stderr** (#155), as when `| head` has read what it wanted and gone, is not a crash: the command stops writing, stops any server it still runs (as on a signal), and exits `141` (128 + SIGPIPE, what a shell reports for a process SIGPIPE ended), with no message and whether or not its work was done. Help, `--version` and usage errors follow it too. `serve --stdio` is the exception for stdout, which is its MCP transport: a closed stdout there means the client left, and the session ends as when its input closes (exit `0`). A closed stderr does not end a running `serve`: its logs are dropped and it keeps serving. What `serve` writes to stderr itself, such as a config warning before it serves or the error it ends with, follows the rule above and exits `141`. Any other failed write (a full disk under a redirected stdout) is said on stderr and is exit `1`.
 - **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Three are shared:
 
@@ -17,9 +17,10 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 
 - **`--quiet`** (`-q`) prints nothing on stdout on success. With `--json`, the document is still printed: it is what was asked for. Problems still go to stderr.
 - **`--color auto|always|never`** colors the `error`, `warning` and `hint` labels on stderr. `auto` (the default) colors only on a terminal and only when `NO_COLOR` is unset or empty. An explicit `always` colors even when `NO_COLOR` is set. Another value is a usage error.
-- **Config discovery**, for every command that reads the config except `check`: `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
+- **Config discovery**, for every command that reads the config except `check` (`init` writes a config: its `--config` is the file to write): `--config <file>`, then `$CALLGATE_CONFIG`, then `./callgate.toml`, then `callgate/callgate.toml` in the user config directory (`$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). The first one found is read.
 - **Secret values are never printed**, in any mode and in no error message.
 - **Untrusted text is escaped** (#131, #133): what a command prints from a config, the journal, a server or a client's config shows each control character but newline as an escape (`\t`, `\r`, `\u{1b}`), and so each invisible or reordering character (bidi controls, zero-width characters, line separators: `\u{202e}`), so it can neither drive the terminal nor show other text than it holds. A value shown within one line (a table cell, a field, a check's message) shows a newline as `\n` too, so it cannot start a line that looks like another row. In `--json` output, DEL, C1 and those characters are `\uXXXX` escapes inside the strings.
+- **`--help`** (`-h`) and **`--version`** (`-V`) print to stdout and exit `0`.
 - **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
@@ -28,9 +29,10 @@ Validates a config without starting servers or resolving secrets. `FILE` default
 
 Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
 
-Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. A valid config still warns:
+Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 and `[expose] mode = "hybrid"` until EXP-004 (#181). A valid config still warns:
 - for each condition that reads taint or labels, which is evaluated fail-closed until Phase 2;
 - when `[policy] presets` names a preset, since presets have no effect before GAT-006 (Phase 2). The gate loads only the config's own rules.
+- once for each other key, or value, that has no effect yet, at its line, naming the requirement that gives it its effect and its phase. [config.md](config.md) marks these rows **Not in effect yet**. Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) warn that they have no effect on decisions until GAT-003, since `callgate tools` already shows the labels they give.
 - for each rule with a `matches()` pattern that sets the `i` flag: `(?i)` folds case by Unicode's rules (`k` also matches U+212A), which widens what an allow rule, or a negation in any rule, lets through (#150).
 
 With `--json`:
@@ -52,9 +54,13 @@ With `--json`:
 Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, `./.mcp.json`) and Cursor (`~/.cursor/mcp.json`, `./.cursor/mcp.json`) into a new `callgate.toml`, and points each client at callgate (CON-002).
 
 - **Secrets.** Each literal `env` value, and each header value, becomes a secret `<server>-<key>` in the `--secrets` store (`keychain`, the default; `env` or `file`, which `init` cannot write, so it lists what to add, says to run `init` again with the same flags, and stops). It is referenced as `secret:<name>`. `env` values shorter than 4 characters stay literal and are listed by name; a header value that short stops the import. Values are never printed. With `env` or `file`, a config that refers to a secret also needs the journal MAC key, `callgate.journal-mac`, which those stores cannot create: `init` lists it with how to create it, until the store holds a valid one. The keychain needs nothing: `serve` creates the key there.
-- **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired.
+- **Rewiring.** Before a client file changes, it is copied to `<file>.callgate-<time>.bak`, readable only by the user, because it holds the original tokens. Only the `mcpServers` sections change, to one `callgate` entry, by compare-and-swap: what the client writes elsewhere in the file meanwhile is kept, and a file whose servers change meanwhile is not rewired. The entry runs this `callgate` binary as `serve --stdio --config <file>`, where `<file>` is the new config's absolute path with symlinks resolved, so the client finds that config from whatever directory it starts callgate in. An entry an earlier `init` wrote without `--config` still counts as callgate's: `init` does not import it again, `--undo` restores it, and `doctor` counts the client as wired.
+- **The config file**, `./callgate.toml` or `--config <FILE>`, must not exist yet: `init` never merges into a config. Directories above it that do not exist are created, readable only by the user (mode 700 on Unix), so `--config ~/.config/callgate/callgate.toml` works on a new machine. If `init` stops before the config is written, it removes the directories it created.
 - **`--undo`** puts the original servers back from the backups and leaves the rest of each file as it is now, then deletes the backups. If the servers in a file changed since `init`, it changes nothing and names the backup. `callgate.toml` stays.
-- **`--dry-run`** prints the servers, secrets and files, and changes nothing.
+- **`--dry-run`** prints the servers, secrets and files, and the directory it would create, and changes nothing.
+- **`--client <CLIENT>`** (`claude-code` or `cursor`) imports from that client only; by default, from every client that has a config.
+- **`--config <FILE>`** is where the new config is written, `./callgate.toml` by default. The client entry names it by its absolute path ("Rewiring" above), so it can be anywhere. To import servers every project uses, `--config ~/.config/callgate/callgate.toml` (on Linux; the user config directory elsewhere) also lets `check`, `doctor` and `tools` find it from any directory without `--config`.
+- `--undo` takes none of `--dry-run`, `--client`, `--secrets` and `--config`; with one, it is a usage error.
 
 With `--json`:
 
@@ -85,12 +91,12 @@ With `--json`:
 
 Exit status: `0` imported (or nothing changed with `--dry-run`, or restored with `--undo`); `1` nothing to import, the config exists, a secret is missing from the `env` or `file` store, a file could not be changed, or `--undo` found the servers changed; `2` usage error.
 
-## `callgate serve [--stdio | --http <ADDR>]`
+## `callgate serve [--stdio | --http <ADDR>] [--config <FILE>] [--log-level <LEVEL>] [--json]`
 
 Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp-surface)). The config is found in the discovery order above, and `serve` refuses to start if `callgate check` would refuse it.
 
 - `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin, or until SIGINT or SIGTERM.
-- `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address (`127.0.0.1` or `::1`; port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
+- `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address and port, `127.0.0.1:<port>` or `[::1]:<port>` (port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
 - **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`). Everything else goes to stderr.
 - **Logs** (#103) go to stderr and are redacted with every secret value `serve` has loaded, the same set as the answers and the journal.
   - `--log-level <error|warn|info|debug|trace>` sets the level; the default is `info`, and `--quiet` means `error`. `CALLGATE_LOG` overrides both with `EnvFilter` directives, for example `CALLGATE_LOG=error,callgate=debug`.
@@ -122,7 +128,7 @@ Checks what `serve` needs, before it runs (DX-005). Each check is `ok`, `warn` o
 | `servers` | Starts every server at once and lists its tools, each within `--timeout`: the negotiated protocol revision, the tool count and the round trip. Any server that does not answer is `fail`, with its error. A server whose listing is over a listing limit in `[limits]` is `fail` with `listing_too_large`, its error naming the limit (#162). |
 | `secrets` | Every `secret:` reference of a server is in the configured backend. Each is read once, before any server starts, and all within `--timeout` (#133); the servers check starts the servers with the values read. A missing one is `fail`, named with the backend's code; a backend that does not answer in time is `fail` with `backend_unavailable`. Wherever `serve` needs the journal MAC key, `callgate.journal-mac` (once a server refers to a secret, or `[journal] redact` is set; data.md, "Journal"), it is read too, within the same `--timeout`. Missing from `env` or `file`, which cannot create it, or not 32 bytes of base64, it is `fail`, with how to create it for that backend as the fix. Missing from the keychain is `ok`: `serve` creates it at its first start. |
 | `policy` | The rules compiled and every preset is one callgate has (the config check fails otherwise). A preset (`read-only`, `ask-on-write`, `no-trifecta`, `strict`) is `warn`: presets take effect with GAT-006 (Phase 2). An `allow` rule on every tool (`*`, `*.*`, or no `tools`) without `when` is `warn`, naming the rule. |
-| `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
+| `client_wiring` | Reads Claude Code's and Cursor's MCP configs as `callgate init` does. A client's `callgate` entry, with or without `--config`, counts as wired. A server they still run themselves is `warn`, with the `callgate init --client <CLIENT>` that wires them; a client with no config is `ok`. |
 
 `--timeout` is a duration from `1s` to `60s` (`10s` by default), whole seconds or minutes, for each server's start and its listing.
 
@@ -165,9 +171,9 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 
 A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
 
-### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--json]`
+### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--config <FILE>] [--json]`
 
-Lists runs, newest first. `--since` takes a duration back from now (`90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default.
+Lists runs, newest first. `--since` takes a duration back from now (`500ms`, `90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default.
 
 Without `--json`, a header and one line per run: the id's shortest prefix of at least 16 characters (its time, and the start of its random part) that no other run in the journal has, as long for every run listed, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
 
@@ -180,9 +186,9 @@ Without `--json`, a header and one line per run: the id's shortest prefix of at 
 - `calls` counts every call, refused ones included; `denials` the calls the gate did not allow.
 - No other field appears.
 
-### `callgate runs show <ID> [--store <URL>] [--json]`
+### `callgate runs show <ID> [--store <URL>] [--config <FILE>] [--json]`
 
-Shows one run in full. `ID` is the whole id or any prefix of it of at least 6 characters (letters, digits and `_`); a prefix that several runs share is exit 1, naming them (at most 20).
+Shows one run in full. `ID` is the whole id or any prefix of it of at least 6 characters and at most 128 (letters, digits and `_`); a prefix that several runs share is exit 1, naming them (at most 20).
 
 Without `--json`: the run, its script (redacted), each call in order with its arguments (redacted), the gate's decision and its result, then the output and the status. Control characters in the script, the arguments, the output and the names are escaped.
 
@@ -288,7 +294,7 @@ A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 cha
 
 Manages secrets in the store that `[secrets] backend` names (CRD-001): `keychain` (the default), `env` or `file`. The config is found in the discovery order above. Without a config, the store is the keychain. `env` and `file` are read-only, so `set` and `rm` fail on them with `read_only`.
 
-### `callgate secrets set <NAME> [--json]`
+### `callgate secrets set [--config <FILE>] [--json] <NAME>`
 
 Stores a secret. The value is read from stdin without its final newline. When stdin is a terminal, callgate asks for the value without echoing it. A value is never taken from the command line: an extra argument is refused with exit 2 and is not echoed. Everything after `NAME` counts as that refused value, flags included, so put `--json` and the other flags before `NAME`: `callgate secrets set --json github-readonly`.
 
@@ -296,7 +302,7 @@ Stores a secret. The value is read from stdin without its final newline. When st
 {"backend": "keychain", "name": "github-readonly", "action": "stored"}
 ```
 
-### `callgate secrets rm <NAME> [--json]`
+### `callgate secrets rm <NAME> [--config <FILE>] [--json]`
 
 Removes a secret.
 
@@ -304,7 +310,7 @@ Removes a secret.
 {"backend": "keychain", "name": "github-readonly", "action": "removed"}
 ```
 
-### `callgate secrets list [--json]`
+### `callgate secrets list [--config <FILE>] [--json]`
 
 Lists the secrets in the store by name, never by value. For the `env` backend it lists the `CALLGATE_SECRET_*` variable names instead. Without `--json` it prints one line per secret: the name, a tab, and the backend.
 

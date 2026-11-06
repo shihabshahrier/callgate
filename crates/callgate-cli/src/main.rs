@@ -1025,6 +1025,81 @@ mod tests {
     use super::*;
     use callgate::config::Position;
 
+    /// #177: cli.md's heading for each command (`## \`callgate <command> …\``,
+    /// or `###` for a subcommand) names exactly the long flags the command
+    /// takes, its parent's included (`runs --store`, `tools --config`), and
+    /// no other. The global `--json`, `--quiet` and `--color` are left out of
+    /// the comparison, and so are hidden arguments.
+    #[test]
+    fn dx_001_cli_md_headings_name_every_flag() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/cli.md"),
+        )
+        .expect("cli.md");
+        let global = ["json", "quiet", "color", "help", "version"];
+        let longs = |command: &Command| -> Vec<String> {
+            command
+                .get_arguments()
+                .filter(|arg| !arg.is_hide_set())
+                .filter_map(|arg| arg.get_long())
+                .filter(|long| !global.contains(long))
+                .map(str::to_owned)
+                .collect()
+        };
+        // Each leaf command, with the flags its parent passes down.
+        let mut leaves: Vec<(String, Vec<String>)> = Vec::new();
+        for command in cli().get_subcommands() {
+            let name = command.get_name().to_owned();
+            if command.has_subcommands() {
+                for sub in command.get_subcommands() {
+                    let mut flags = longs(command);
+                    flags.extend(longs(sub));
+                    leaves.push((format!("{name} {}", sub.get_name()), flags));
+                }
+            } else {
+                leaves.push((name, longs(command)));
+            }
+        }
+        let mut wrong = Vec::new();
+        for (path, flags) in leaves {
+            let prefix = format!("`callgate {path}");
+            let Some(heading) = text.lines().find(|line| {
+                (line.starts_with("## ") || line.starts_with("### "))
+                    && line.split_once(' ').is_some_and(|(_, rest)| {
+                        rest.strip_prefix(&prefix)
+                            .is_some_and(|after| after.starts_with([' ', '`']))
+                    })
+            }) else {
+                wrong.push(format!("`callgate {path}` has no heading"));
+                continue;
+            };
+            for flag in &flags {
+                if !heading.contains(&format!("--{flag}")) {
+                    wrong.push(format!("`callgate {path}`: the heading lacks `--{flag}`"));
+                }
+            }
+            let named = heading
+                .split("--")
+                .skip(1)
+                .filter_map(|rest| {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    (!name.is_empty()).then_some(name)
+                })
+                .filter(|name| !global.contains(&name.as_str()));
+            for name in named {
+                if !flags.contains(&name) {
+                    wrong.push(format!(
+                        "`callgate {path}`: the heading names `--{name}`, which it does not take"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     const PLAIN: Output = Output {
         json: false,
         quiet: false,

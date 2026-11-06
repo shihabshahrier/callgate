@@ -744,6 +744,31 @@ async fn dx_005_a_client_not_wired_to_callgate_warns_with_the_init_command() {
     );
 }
 
+/// #178: `init` now wires a client to `serve --stdio --config <file>`. That
+/// entry counts as wired, as the one an earlier `init` wrote still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_an_entry_that_names_its_config_is_wired() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let config = setup
+        .project
+        .path()
+        .join("callgate.toml")
+        .canonicalize()
+        .expect("the config exists");
+    let entry = json!({"mcpServers": {"callgate": {
+        "command": env!("CARGO_BIN_EXE_callgate"),
+        "args": ["serve", "--stdio", "--config", config.display().to_string()]}}});
+    write_json(&setup.home.path().join(".claude.json"), &entry);
+    write_json(&setup.home.path().join(".cursor/mcp.json"), &entry);
+
+    let (run, checks) = setup.report(&[]);
+
+    let wiring = check(&checks, "client_wiring");
+    assert_eq!(wiring["status"], "ok", "{wiring}");
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+}
+
 #[test]
 fn dx_005_the_timeout_is_1s_to_60s() {
     let dir = tempfile::tempdir().expect("dir");
