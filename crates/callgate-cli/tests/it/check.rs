@@ -47,17 +47,12 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do `direct`, [approvals] and the label settings (the rulings on
-    // #177).
+    // So do `direct`, [approvals] and `[[label]]` (the rulings on #177).
+    // Its `trust_annotations = false` is the default and gives none (#191).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
         &[
-            (
-                "full.toml",
-                16,
-                "`trust_annotations` in [server.shop] has no effect on decisions until GAT-003",
-            ),
             (
                 "full.toml",
                 29,
@@ -716,6 +711,40 @@ fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
             ("labels.toml", 1, &label),
         ],
     );
+}
+
+/// The tester's look at `b119dd6` (#184): each server's `trust_annotations`
+/// is a key of its own, so each gets its warning, naming its server; the
+/// full example has only one such server.
+#[test]
+fn dx_001_check_warns_for_trust_annotations_on_each_server() {
+    let result = check_text(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = true\n\n\
+         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
+    );
+
+    let said = "has no effect on decisions until GAT-003 (Phase 2)";
+    let github = format!("`trust_annotations` in [server.github] {said}");
+    let linear = format!("`trust_annotations` in [server.linear] {said}");
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[("callgate.toml", 5, &github), ("callgate.toml", 9, &linear)],
+    );
+}
+
+/// The architect on #191: `trust_annotations = false` is the default, so it
+/// gives no warning; only `true` on a server does.
+#[test]
+fn dx_001_check_trust_annotations_false_gives_no_warning() {
+    let result = check_text(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = false\n\n\
+         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
+    );
+
+    let linear = "`trust_annotations` in [server.linear] has no effect on decisions until GAT-003 \
+                  (Phase 2)";
+    assert_valid_with_warnings_saying(&result, "callgate.toml", &[("callgate.toml", 9, linear)]);
 }
 
 /// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it

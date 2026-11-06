@@ -208,7 +208,11 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     labels("", "label"),
     labels("", "label_kinds"),
-    labels("server.<name>", "trust_annotations"),
+    // `false` is the default and can change nothing: only `true` warns (#191).
+    NotInEffect {
+        values: &["true"],
+        ..labels("server.<name>", "trust_annotations")
+    },
     later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
@@ -1393,9 +1397,9 @@ impl Checker {
     }
 
     /// One warning for each key, or value, of [`NOT_IN_EFFECT`] that `root`
-    /// sets (the ruling on #177). An empty string is off, not a setting. An
-    /// included file holds only labels and rules, so it is checked for the
-    /// top-level keys only.
+    /// sets (the ruling on #177), or each of its `values` when it lists some.
+    /// An empty string is off, not a setting. An included file holds only
+    /// labels and rules, so it is checked for the top-level keys only.
     fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
         for entry in NOT_IN_EFFECT {
             if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
@@ -1425,6 +1429,9 @@ impl Checker {
                     .flat_map(|table| table.iter());
                 for (name, server) in servers {
                     if let Some(value) = server.get_ref().as_table().and_then(|t| t.get(entry.key))
+                        && (entry.values.is_empty()
+                            || scalar_text(value.get_ref())
+                                .is_some_and(|text| entry.values.contains(&text.as_str())))
                     {
                         found.push((
                             format!("`{}` in [server.{}]", entry.key, name.get_ref()),
@@ -2758,6 +2765,16 @@ fn either(items: &[&str]) -> String {
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => quoted.concat(),
+    }
+}
+
+/// A string's or a boolean's text (`"true"`, `"false"`), to compare with a
+/// [`NotInEffect`]'s `values`.
+fn scalar_text(value: &DeValue<'_>) -> Option<String> {
+    match value {
+        DeValue::String(text) => Some(text.to_string()),
+        DeValue::Boolean(flag) => Some(flag.to_string()),
+        _ => None,
     }
 }
 
