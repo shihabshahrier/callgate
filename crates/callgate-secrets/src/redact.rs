@@ -45,10 +45,11 @@ impl fmt::Debug for Redactor {
 
 impl Redactor {
     /// A redactor for `secrets`. Each value is matched as written,
-    /// JSON-escaped, Debug-escaped (as `{:?}` shows it), base64-encoded (standard and URL-safe, padded and not,
-    /// and inside a longer base64 string at each of the three byte
-    /// alignments), and percent-encoded (upper- and lower-case hex, with `%20`
-    /// or `+` for a space). Where matches overlap, the longest wins.
+    /// JSON-escaped, Debug-escaped (as `{:?}` shows it), base64-encoded
+    /// (standard and URL-safe, padded and not, and inside a longer base64
+    /// string at each of the three byte alignments), and percent-encoded
+    /// (upper- and lower-case hex, with `%20` or `+` for a space). Where
+    /// matches overlap, the longest wins.
     pub fn new(secrets: impl IntoIterator<Item = (SecretName, SecretString)>) -> Redactor {
         // Pattern text to marker; for the same text, the first secret wins.
         let mut patterns: BTreeMap<String, String> = BTreeMap::new();
