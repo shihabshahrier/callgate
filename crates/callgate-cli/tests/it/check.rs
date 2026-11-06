@@ -718,6 +718,26 @@ fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
     );
 }
 
+/// The tester's look at `b119dd6` (#184): each server's `trust_annotations`
+/// is a key of its own, so each gets its warning, naming its server; the
+/// full example has only one such server.
+#[test]
+fn dx_001_check_warns_for_trust_annotations_on_each_server() {
+    let result = check_text(
+        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = true\n\n\
+         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
+    );
+
+    let said = "has no effect on decisions until GAT-003 (Phase 2)";
+    let github = format!("`trust_annotations` in [server.github] {said}");
+    let linear = format!("`trust_annotations` in [server.linear] {said}");
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[("callgate.toml", 5, &github), ("callgate.toml", 9, &linear)],
+    );
+}
+
 /// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
 /// has no effect yet; `auto` and `0` give none (above).
 #[test]
