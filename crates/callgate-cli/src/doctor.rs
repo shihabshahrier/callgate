@@ -291,7 +291,12 @@ fn wiring_check(cwd: &Path) -> Check {
                 "file": file, "config": config, "problem": problem, "relative": relative,
             })).collect::<Vec<_>>(),
         }));
+        // Each problem of the client is reported, with its fix, whatever
+        // else is wrong with it (#195): a config its entry names, servers it
+        // runs itself, files that cannot be read.
+        let mut problems = false;
         if !broken.is_empty() {
+            problems = true;
             status = Status::Fail;
             parts.push(format!(
                 "{} cannot start callgate: {}",
@@ -303,7 +308,9 @@ fn wiring_check(cwd: &Path) -> Check {
                  `callgate init --client {} --config <FILE>`",
                 client.client, client.flag
             ));
-        } else if !relative.is_empty() {
+        }
+        if !relative.is_empty() {
+            problems = true;
             status = worse(status, Status::Warn);
             parts.push(format!(
                 "{} may not start callgate: {}",
@@ -315,7 +322,9 @@ fn wiring_check(cwd: &Path) -> Check {
                  --client {} --config <absolute path>`",
                 client.flag
             ));
-        } else if !unwired.is_empty() {
+        }
+        if !unwired.is_empty() {
+            problems = true;
             status = worse(status, Status::Warn);
             parts.push(format!(
                 "{} is not wired to callgate: it runs {} itself",
@@ -326,7 +335,9 @@ fn wiring_check(cwd: &Path) -> Check {
                 "run `callgate init --client {}` to import them and point {} at callgate",
                 client.flag, client.client
             ));
-        } else if !unreadable.is_empty() {
+        }
+        if !unreadable.is_empty() {
+            problems = true;
             status = worse(status, Status::Warn);
             parts.push(format!(
                 "{}'s config cannot be read: {}",
@@ -337,14 +348,17 @@ fn wiring_check(cwd: &Path) -> Check {
                 "fix the file, then run `callgate init --client {}`",
                 client.flag
             ));
-        } else if wired.is_empty() {
-            parts.push(format!("{}: no MCP config found", client.client));
-        } else {
-            parts.push(format!(
-                "{} points at callgate ({})",
-                client.client,
-                wired.join(", ")
-            ));
+        }
+        if !problems {
+            if wired.is_empty() {
+                parts.push(format!("{}: no MCP config found", client.client));
+            } else {
+                parts.push(format!(
+                    "{} points at callgate ({})",
+                    client.client,
+                    wired.join(", ")
+                ));
+            }
         }
     }
     let mut check = Check::new("client_wiring", status, parts.join("; "))
