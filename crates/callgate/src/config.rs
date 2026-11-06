@@ -1256,7 +1256,7 @@ impl Checker {
                         "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
                          EXP-004 (Phase 2)"
                             .to_owned(),
-                        Some(format!("use {} for now", list(EXPOSE_MODES))),
+                        Some(format!("use {} for now", either(EXPOSE_MODES))),
                     );
                 } else if !EXPOSE_MODES.contains(&text) {
                     self.error(
@@ -1365,7 +1365,7 @@ impl Checker {
                     Some(format!(
                         "`durability` is {}: `process` survives a crash of callgate, `fsync` \
                          also a power loss, at a disk sync per decision",
-                        list(&names)
+                        either(&names)
                     )),
                 );
             }
@@ -2756,6 +2756,15 @@ fn article(word: &str) -> &'static str {
         "an"
     } else {
         "a"
+    }
+}
+
+/// `items` quoted as a choice: "`a`", "`a` or `b`", "`a`, `b` or `c`".
+fn either(items: &[&str]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => quoted.concat(),
     }
 }
 
