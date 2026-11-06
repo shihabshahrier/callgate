@@ -46,7 +46,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
 | `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
-| `trust_annotations` | boolean | `false` | | **Not in effect yet**: GAT-003 (Phase 2), as `label`. Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `trust_annotations` | boolean | `false` | | **Not in effect yet**: GAT-003 (Phase 2), as `label`; only `true` warns, since `false` is the default. Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
