@@ -47,17 +47,12 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do `direct`, [approvals] and the label settings (the rulings on
-    // #177).
+    // So do `direct`, [approvals] and `[[label]]` (the rulings on #177).
+    // Its `trust_annotations = false` is the default and gives none (#191).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
         &[
-            (
-                "full.toml",
-                16,
-                "`trust_annotations` in [server.shop] has no effect on decisions until GAT-003",
-            ),
             (
                 "full.toml",
                 29,
