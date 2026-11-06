@@ -1219,6 +1219,11 @@ fn con_002_with_the_env_store_init_succeeds_once_the_variables_exist() {
             "ghp_CANARYset0123456789",
         ),
         ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+        // The config refers to secrets, so `serve` needs the journal MAC key.
+        (
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=",
+        ),
     ];
 
     let result = machine.init_with_env(&env, &["--secrets", "env"]);
@@ -1256,6 +1261,271 @@ fn con_002_with_the_file_store_init_prints_the_lines_without_values_and_changes_
     assert!(!said.contains("CANARY"), "a value was printed:\n{said}");
     assert_eq!(machine.client_files(), before);
     assert!(!machine.callgate_toml().exists());
+}
+
+/// #179: once the config refers to a secret, `serve` needs the journal
+/// MAC key, which the `env` and `file` stores cannot create. `init` lists
+/// it with what to add, and how to create it (data.md, "Journal"), until it
+/// is there.
+#[test]
+fn con_002_the_env_and_file_stores_list_the_journal_key() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+
+    // `env`: the server secrets are exported, the key is not.
+    let env = [
+        (
+            "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+            "ghp_CANARYset0123456789",
+        ),
+        ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+    ];
+    let result = machine.init_with_env(&env, &["--secrets", "env"]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains(
+            r#"export CALLGATE_SECRET_CALLGATE_JOURNAL_MAC="$(head -c 32 /dev/urandom | base64)""#
+        ),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result
+            .stderr
+            .contains("CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN"),
+        "a variable that is set is listed:\n{}",
+        result.stderr
+    );
+    assert!(!machine.callgate_toml().exists());
+    assert_eq!(machine.client_files(), before);
+
+    // `file`: the server secrets are in the file, the key is not.
+    let file = machine.home.path().join(".config/callgate/secrets.toml");
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+    let mut text = "github-github-personal-access-token = \"ghp_CANARYfile0123456789\"\n\
+                    linear-authorization = \"lin_CANARYfile987\"\n"
+        .to_owned();
+    std::fs::write(&file, &text).expect("write secrets");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let result = machine.init(&["--secrets", "file"]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result
+            .stderr
+            .contains(r#""callgate.journal-mac" = "<base64>""#),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("linear-authorization ="),
+        "a secret the file holds is listed:\n{}",
+        result.stderr
+    );
+    assert!(!machine.callgate_toml().exists());
+    assert!(!result.stderr.contains("CANARY"), "{}", result.stderr);
+
+    // With the key in the file, `init` writes the config.
+    text.push_str("\"callgate.journal-mac\" = \"aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=\"\n");
+    std::fs::write(&file, &text).expect("write secrets");
+    let result = machine.init(&["--secrets", "file"]);
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+}
+
+/// #179: a key the store holds that is not 32 bytes of base64 is listed
+/// too, since `serve` refuses it.
+#[test]
+fn con_002_a_journal_key_that_is_not_a_key_is_listed() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let env = [
+        (
+            "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+            "ghp_CANARYset0123456789",
+        ),
+        ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+        ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", "not-a-journal-key"),
+    ];
+
+    let result = machine.init_with_env(&env, &["--secrets", "env"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result
+            .stderr
+            .contains("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC")
+            && result.stderr.contains("32 bytes"),
+        "{}",
+        result.stderr
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// #179, review: a journal MAC key that is not one may still be a real key
+/// (64 hex characters, base64 of 31 bytes). `init` lists it with why it is
+/// refused, never with what it holds, from the `env` store and from the
+/// `file` store.
+#[cfg(unix)]
+#[test]
+fn con_002_a_journal_key_that_is_not_a_key_is_never_printed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for wrong in crate::doctor::NOT_JOURNAL_KEYS {
+        // `env`.
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let env = [
+            (
+                "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+                "ghp_CANARYset0123456789",
+            ),
+            ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", wrong),
+        ];
+        let from_env = machine.init_with_env(&env, &["--secrets", "env"]);
+
+        // `file`.
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let file = machine.home.path().join(".config/callgate/secrets.toml");
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(
+            &file,
+            format!(
+                "\"github-github-personal-access-token\" = \"ghp_CANARYfile0123456789\"\n\
+                 \"linear-authorization\" = \"lin_CANARYfile987\"\n\
+                 \"callgate.journal-mac\" = \"{wrong}\"\n"
+            ),
+        )
+        .expect("write secrets");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let from_file = machine.init(&["--secrets", "file"]);
+
+        for (store, result) in [("env", &from_env), ("file", &from_file)] {
+            let what = format!("--secrets {store}, {wrong}");
+            assert_eq!(result.code, Some(1), "{what}: {}", result.stderr);
+            assert!(
+                result.stderr.contains("callgate.journal-mac")
+                    || result
+                        .stderr
+                        .contains("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC"),
+                "{what}: the key is not listed:\n{}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.contains("32 bytes"),
+                "{what}: does not say why:\n{}",
+                result.stderr
+            );
+            for shown in [wrong, &wrong[..12]] {
+                assert!(
+                    !result.stdout.contains(shown) && !result.stderr.contains(shown),
+                    "{what}: `{shown}` was printed:\n{}\n{}",
+                    result.stdout,
+                    result.stderr
+                );
+            }
+            assert!(
+                !result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"),
+                "{what}: a secret was printed:\n{}\n{}",
+                result.stdout,
+                result.stderr
+            );
+        }
+    }
+}
+
+/// #179: a config without secrets needs no journal key, so the `env`
+/// store writes it at once.
+#[test]
+fn con_002_without_secrets_the_env_store_needs_no_journal_key() {
+    let machine = Machine::new().with_claude_code();
+
+    let result = machine.init(&["--secrets", "env"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(machine.callgate_toml().exists());
+}
+
+/// #179: "run `callgate init …` again" repeats the flags given, so
+/// following it writes the same config, quoted for a shell.
+#[test]
+fn con_002_the_rerun_hint_repeats_the_flags_given() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    for store in ["env", "file"] {
+        let result = machine.init(&[
+            "--client",
+            "claude-code",
+            "--secrets",
+            store,
+            "--config",
+            "my gate.toml",
+        ]);
+
+        assert_eq!(result.code, Some(1), "{}", result.stderr);
+        let hint = format!(
+            "`callgate init --client claude-code --secrets {store} --config 'my gate.toml'`"
+        );
+        assert!(
+            result.stderr.contains(&hint),
+            "no {hint}:\n{}",
+            result.stderr
+        );
+    }
+}
+
+/// #180: the lines `init --secrets file` says to add, filled in with values
+/// and written to the secrets file as they are, give a file the store reads,
+/// so `init` then succeeds. Each names its secret in quotes, as TOML needs
+/// for a name with a `.`.
+#[cfg(unix)]
+#[test]
+fn crd_001_the_file_stores_lines_filled_in_let_init_succeed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let first = machine.init(&["--secrets", "file"]);
+    assert_eq!(first.code, Some(1), "{}", first.stderr);
+    let lines: Vec<&str> = first
+        .stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "two secrets and the journal key:\n{}",
+        first.stderr
+    );
+    for line in &lines {
+        assert!(line.starts_with('"'), "the name is not quoted: {line}");
+    }
+
+    let filled: String = lines
+        .iter()
+        .map(|line| {
+            let line = line.replace("\"…\"", "\"value-CANARY-180-file\"").replace(
+                "\"<base64>\"",
+                "\"aW5pdC1qb3VybmFsLW1hYy1rZXktY29uLTAwMi0xNzk=\"",
+            );
+            format!("{line}\n")
+        })
+        .collect();
+    let file = machine.home.path().join(".config/callgate/secrets.toml");
+    std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(&file, filled).expect("write secrets");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let second = machine.init(&["--secrets", "file"]);
+
+    assert_eq!(second.code, Some(0), "{}", second.stderr);
+    assert!(!second.stderr.contains("CANARY") && !second.stdout.contains("CANARY"));
 }
 
 #[test]

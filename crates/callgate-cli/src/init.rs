@@ -25,6 +25,7 @@ use callgate::secrets::{
     EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretName, SecretStore, SecretString,
     env_var_name,
 };
+use callgate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -976,7 +977,7 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
     // Removed again if the config is not written (#183).
     let directories = NewDirectories::create(&config_path)?;
     let entry_config = entry_config(&config_path)?;
-    let stored = store_secrets(options.store, &config_text, &secrets)?;
+    let stored = store_secrets(options.store, &config_text, &secrets, &again(options))?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
         return Err(Failure::io(format!(
@@ -1201,12 +1202,16 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
 }
 
 /// Makes sure every secret is in `store`: stores them in the keychain, or,
-/// for `env` and `file`, says what to add and stops when one is missing.
+/// for `env` and `file`, says what to add and stops when one is missing,
+/// then to run `again`. Those two cannot create the journal MAC key, which
+/// `serve` needs once the config refers to a secret, so it is checked with
+/// them (#179); the keychain `serve` writes it to itself.
 /// The names stored, so a later failure can remove them.
 fn store_secrets(
     store: Store,
     config_text: &str,
     secrets: &[&Setting],
+    again: &str,
 ) -> Result<Vec<SecretName>, Failure> {
     let settings = config::secrets_settings(config_text.as_bytes());
     let wanted: Vec<(&SecretName, &SecretString)> = secrets
@@ -1219,23 +1224,26 @@ fn store_secrets(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
+    let journal_mac = SecretName::parse(JOURNAL_MAC_SECRET)
+        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
     match store {
         Store::Env => {
             let env = EnvStore::from_process();
-            let missing: Vec<String> = wanted
+            let mut lines: Vec<String> = wanted
                 .iter()
                 .filter(|(name, _)| block_on(env.get(name, None)).is_err())
-                .map(|(name, _)| env_var_name(name))
+                .map(|(name, _)| format!("export {}=…", env_var_name(name)))
                 .collect();
-            if missing.is_empty() {
+            lines.extend(journal_mac_line(Store::Env, Some(&env), &journal_mac));
+            if lines.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut message =
-                "the `env` store needs these variables; export them (with the values from \
-                               your client config) and run `callgate init --secrets env` again:"
-                    .to_owned();
-            for variable in missing {
-                let _ = write!(message, "\n  export {variable}=…");
+            let mut message = format!(
+                "the `env` store needs these variables; export them (each secret with its \
+                 value from your client config), then run `{again}` again:"
+            );
+            for line in lines {
+                let _ = write!(message, "\n  {line}");
             }
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
@@ -1246,33 +1254,32 @@ fn store_secrets(
                      was found",
                 )
             })?;
-            let present: Vec<bool> = match FileStore::open(&path) {
-                Ok(file) => wanted
-                    .iter()
-                    .map(|(name, _)| block_on(file.get(name, None)).is_ok())
-                    .collect(),
-                Err(error) if error.code() == "unreadable_file" && !path.exists() => {
-                    vec![false; wanted.len()]
-                }
+            let file = match FileStore::open(&path) {
+                Ok(file) => Some(file),
+                Err(error) if error.code() == "unreadable_file" && !path.exists() => None,
                 Err(error) => return Err(Failure::new(error.code(), error.to_string())),
             };
-            let missing: Vec<&SecretName> = wanted
+            let mut lines: Vec<String> = wanted
                 .iter()
-                .zip(&present)
-                .filter(|(_, present)| !**present)
-                .map(|((name, _), _)| *name)
+                .filter(|(name, _)| {
+                    file.as_ref()
+                        .is_none_or(|file| block_on(file.get(name, None)).is_err())
+                })
+                .map(|(name, _)| FileStore::line(name))
                 .collect();
-            if missing.is_empty() {
+            let reader = file.as_ref().map(|file| file as &dyn SecretStore);
+            lines.extend(journal_mac_line(Store::File, reader, &journal_mac));
+            if lines.is_empty() {
                 return Ok(Vec::new());
             }
             let mut message = format!(
-                "the `file` store needs these lines in {} (with the values from your client \
-                 config; the file must be readable only by you, `chmod 600`), then run \
-                 `callgate init --secrets file` again:",
+                "the `file` store needs these lines in {} (each secret with its value from your \
+                 client config; the file must be readable only by you, `chmod 600`), then run \
+                 `{again}` again:",
                 path.display()
             );
-            for name in missing {
-                let _ = write!(message, "\n  {name} = \"…\"");
+            for line in lines {
+                let _ = write!(message, "\n  {line}");
             }
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
@@ -1293,6 +1300,62 @@ fn store_secrets(
             }
             Ok(stored)
         }
+    }
+}
+
+/// The line to add for the journal MAC key to `store` (`env` or `file`,
+/// read from `reader`, or `None` when the file does not exist yet), with
+/// what it is as a comment; `None` when it holds a valid key.
+fn journal_mac_line(
+    store: Store,
+    reader: Option<&dyn SecretStore>,
+    name: &SecretName,
+) -> Option<String> {
+    let why = match reader.map(|reader| block_on(reader.get(name, None))) {
+        Some(Ok(value)) => format!(
+            "{}; replace it",
+            journal_mac_problem(value.expose_secret())?
+        ),
+        _ => "the journal MAC key, which serve needs".to_owned(),
+    };
+    Some(match store {
+        Store::Env => format!("{}  # {why}", journal_mac_how_to("env")),
+        _ => format!(
+            "\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"  # {why}: 32 random bytes as base64, from \
+             `head -c 32 /dev/urandom | base64`"
+        ),
+    })
+}
+
+/// `callgate init` with this run's flags, for "run … again": following it
+/// writes the same config (#179). Quoted for a POSIX shell.
+fn again(options: &Options) -> String {
+    let mut command = "callgate init".to_owned();
+    if let Some(client) = options.client {
+        let _ = write!(command, " --client {}", client.flag());
+    }
+    let _ = write!(command, " --secrets {}", options.store.backend());
+    if let Some(config) = &options.config {
+        let _ = write!(
+            command,
+            " --config {}",
+            shell_word(&config.display().to_string())
+        );
+    }
+    command
+}
+
+/// `word` as one POSIX shell word: as it is when nothing in it is special
+/// to a shell, otherwise in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,~".contains(c));
+    if plain && !word.starts_with('~') {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 

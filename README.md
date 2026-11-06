@@ -34,7 +34,7 @@ callgate init --dry-run --config ~/.config/callgate/callgate.toml   # what it wo
 callgate init --config ~/.config/callgate/callgate.toml
 ```
 
-The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `~/.config/callgate/secrets.toml` (mode 600) and stops; add them, plus the journal's key, and run it again:
+The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `~/.config/callgate/secrets.toml` (mode 600), the journal's key among them, and stops; add them and run it again. The journal's key is 32 random bytes; this adds one:
 
 ```sh
 printf '"callgate.journal-mac" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml
