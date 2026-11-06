@@ -100,7 +100,7 @@ impl Service {
         if expose == ExposeMode::Hybrid {
             return Err(ServeError(
                 "`mode = \"hybrid\"` in [expose] is not available yet (EXP-004); use \
-                 `passthrough` or `code`"
+                 `code` or `passthrough`"
                     .into(),
             ));
         }

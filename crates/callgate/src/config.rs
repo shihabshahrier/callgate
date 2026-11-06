@@ -1361,7 +1361,7 @@ impl Checker {
                     Some(format!(
                         "`durability` is {}: `process` survives a crash of callgate, `fsync` \
                          also a power loss, at a disk sync per decision",
-                        list(&names)
+                        either(&names)
                     )),
                 );
             }
