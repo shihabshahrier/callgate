@@ -112,6 +112,7 @@ In `callgate serve`, every secret the config refers to (`env`, `auth` and `heade
 What the redactor matches (CRD-003, `callgate_secrets::Redactor`):
 - **Encodings.** Each value is matched as written, and in these forms:
   - JSON-escaped, as inside a JSON string;
+  - Debug-escaped, as Rust's `{:?}` shows it (a panic's message, a quoted key), where that differs from JSON: a control character other than `\n`, `\t` and `\r`, or a character Debug writes as `\u{…}`;
   - base64: standard and URL-safe, padded and unpadded;
   - inside a longer base64 string, at each of the three byte alignments, as in `Authorization: Basic base64("user:" + token)`. Every character determined by the value is replaced;
   - percent-encoded, with upper- and lower-case hex, and `%20` or `+` for a space.
@@ -147,7 +148,7 @@ What the redactor matches (CRD-003, `callgate_secrets::Redactor`):
   | Stub, `get_tool` and `search_tools` descriptions (160, 200, 500 characters) | `catalog/stubs.rs`, `describe` | Written from tools redacted whole first; no partial drop, since a cut of redacted text cannot split a secret |
   | A serde error's reason (200 characters), a duplicate key (64) | `proto/lib.rs` `malformed`, `visit_map` | Not reached by secrets: only `Broken::Protocol`, which is never logged or journaled |
 
-  One residual: a quoted unknown key is Debug-escaped, and the final redaction matches a secret as written, JSON-escaped, base64- and percent-encoded. A secret holding a character that Debug escapes and JSON does not (a control character other than `\n`, `\t` and `\r`, or one Debug shows as `\u{…}`) would not be matched inside such a quote.
+  A quoted unknown key is Debug-escaped, and the final redaction matches a secret's Debug-escaped form too, so a secret holding a character that Debug escapes and JSON does not is matched inside such a quote.
 
 Hashes must not undo redaction: an unkeyed SHA-256 of arguments that contain a low-entropy value (a password, a one-time code) can be brute-forced by anyone who reads the journal. A call counts as redacted when any part of its arguments was redacted: a configured argument path, or a loaded secret value found anywhere in the arguments in any of its encodings. For a redacted call, the journal stores the redacted arguments, `redacted: true`, and `args_mac` and `idempotency_key_mac` (HMAC-SHA256 over the same bytes as the plain values, with the journal MAC key) instead of `args_hash` and `idempotency_key`; the run manager looks redacted calls up by `idempotency_key_mac` on resume (the MAC key is persistent, so lookups survive restarts). The downstream `_meta["io.callgate/idempotency-key"]` stays the plain key, because the server sees the arguments anyway. Results follow the same rule: a result in which anything was redacted stores `result_mac` instead of `result_hash`. Calls and results without redactions store the plain values.
 
