@@ -582,6 +582,78 @@ fn con_002_a_config_directory_that_cannot_be_created_stops_init() {
     assert!(mock_keychain(&machine).is_empty(), "a secret was kept");
 }
 
+/// #183, the directories that were already there: `init` creates only the
+/// missing ones. One that existed keeps its mode when `init` succeeds, and
+/// stays, empty as it is, when `init` stops; only what `init` created is
+/// removed. Here `~/.config` exists (mode 755, empty) and
+/// `~/.config/callgate` does not.
+#[test]
+fn con_002_init_leaves_the_directories_that_were_there_as_they_were() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    for succeeds in [false, true] {
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let existing = machine.home.path().join(".config");
+        std::fs::create_dir(&existing).expect("mkdir ~/.config");
+        #[cfg(unix)]
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        let created = existing.join("callgate");
+        let given = created.join("callgate.toml").display().to_string();
+
+        // The `env` store without its variables stops `init` after the
+        // directory is made; the keychain lets it finish.
+        let store = if succeeds { "keychain" } else { "env" };
+        let result = machine.init(&["--secrets", store, "--config", &given]);
+
+        let what = format!("--secrets {store}");
+        assert_eq!(
+            result.code,
+            Some(if succeeds { 0 } else { 1 }),
+            "{what}: {}",
+            result.stderr
+        );
+        assert!(existing.is_dir(), "{what}: ~/.config was removed");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&existing)
+                .expect("~/.config")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o755,
+                "{what}: ~/.config is now {:o}",
+                mode & 0o777
+            );
+        }
+        if succeeds {
+            assert!(created.is_dir(), "{what}: no {}", created.display());
+            assert!(
+                result
+                    .stdout
+                    .contains(&format!("created: {}", created.display())),
+                "{what}: {}",
+                result.stdout
+            );
+            assert!(
+                !result
+                    .stdout
+                    .contains(&format!("created: {}\n", existing.display())),
+                "{what}: names ~/.config as created: {}",
+                result.stdout
+            );
+        } else {
+            assert!(
+                !created.exists(),
+                "{what}: a failed init left {}",
+                created.display()
+            );
+        }
+    }
+}
+
 /// An entry an earlier `init` wrote, without `--config`, is still callgate's:
 /// it is not imported again.
 #[test]
