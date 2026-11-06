@@ -245,6 +245,109 @@ async fn tru_002_credential_a_panic_message_holds_no_secret() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #187 (the architect's ruling): serve's logs escape what they write. Text
+/// logs show each field's Debug text with its control characters escaped;
+/// JSON logs show the serialized record with DEL, C1 and invisible
+/// characters as `\uXXXX`. The line-level redaction runs after that, so it
+/// missed a secret holding a character either escaper rewrites. Each field
+/// is now redacted before it is escaped or serialized.
+///
+/// The test hook `CALLGATE_TEST_LOG=after_secrets` (builds with test hooks)
+/// makes serve log one `warn` event once its secrets are loaded, holding
+/// the first of them three ways: in the message, in a `%` field and in a
+/// `?` field. For each secret, with text and with JSON logs, that is one
+/// line showing `[REDACTED:svc-token]` three times, and the log holds no
+/// form of the secret. Each secret holds `CANARY`, which no escaper and no
+/// URL encoding changes, so every form but base64 shows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_credential_a_log_line_holds_no_secret_whatever_it_escapes() {
+    const HOOK: &str = "CALLGATE_TEST_LOG after_secrets";
+    const MARKER: &str = "[REDACTED:svc-token]";
+    let secrets = [
+        // Text: `\u{1b}` and a raw tab; the Debug form has `\t`.
+        ("ESC with a tab", "esc\u{1b}\tCANARY-tab"),
+        // JSON: serde_json leaves DEL raw, and the log writes `\u007f`.
+        ("DEL", "del\u{7f}CANARY-del"),
+        // JSON: as DEL, a C1 character becomes `\u0085`.
+        ("U+0085", "nel\u{85}CANARY-c1"),
+        // Text: `\u{1b}` and a raw U+200B; JSON: `\u001b​`.
+        ("U+200B with ESC", "zw\u{200b}\u{1b}CANARY-zwsp"),
+        // JSON: the `?` field's Debug form, JSON-escaped: `\\\"` and `\\\\`.
+        ("a quote and a backslash", "q\"\\CANARY-quote"),
+    ];
+    let mock = StdioMock::new(&scenario());
+    let project = Project::new();
+    project.config(
+        "code",
+        &format!(
+            "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+        ),
+    );
+    let mut wrong = Vec::new();
+    for (index, (what, secret)) in secrets.into_iter().enumerate() {
+        for (format, args) in [("text", &[][..]), ("JSON", &["--json"][..])] {
+            let case = format!("{what}, {format} log");
+            let log = project.path().join(format!("log-{index}-{format}.log"));
+            let serve = project
+                .serve(
+                    args,
+                    &[
+                        ("CALLGATE_SECRET_SVC_TOKEN", secret),
+                        ("CALLGATE_TEST_LOG", "after_secrets"),
+                    ],
+                    Some(&log),
+                )
+                .await;
+            serve.stop().await;
+            let bytes = read(&log);
+            let text = String::from_utf8_lossy(&bytes);
+            let shown = text.escape_debug();
+            let lines: Vec<&str> = text.lines().filter(|line| line.contains(HOOK)).collect();
+            match lines.as_slice() {
+                [line] => {
+                    let markers = line.matches(MARKER).count();
+                    if markers < 3 {
+                        wrong.push(format!(
+                            "{case}: the hook's line shows {MARKER} {markers} times, not 3 \
+                             (message, `%` field, `?` field):\n{shown}"
+                        ));
+                    }
+                    let warns = if format == "JSON" {
+                        serde_json::from_str::<Value>(line)
+                            .is_ok_and(|record| record["level"] == "warn")
+                    } else {
+                        line.contains("WARN")
+                    };
+                    if !warns {
+                        wrong.push(format!(
+                            "{case}: the hook's line is not a `warn` line:\n{shown}"
+                        ));
+                    }
+                }
+                lines => wrong.push(format!(
+                    "{case}: {} lines from CALLGATE_TEST_LOG=after_secrets, not 1 (is it a \
+                     test-hooks build?):\n{shown}",
+                    lines.len()
+                )),
+            }
+            if contains(&bytes, "CANARY") {
+                wrong.push(format!(
+                    "{case}: the secret, in a form that keeps `CANARY`:\n{shown}"
+                ));
+            }
+            let encoded = base64(secret.as_bytes());
+            for form in [encoded.trim_end_matches('='), encoded.as_str()] {
+                if contains(&bytes, form) {
+                    wrong.push(format!("{case}: the secret, base64 `{form}`:\n{shown}"));
+                }
+            }
+        }
+    }
+    drop(mock);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// Every form of `secret` the CRD-003 redactor knows: plain, base64 with
 /// and without padding, URL-encoded.
 fn forms(secret: &str) -> Vec<String> {
