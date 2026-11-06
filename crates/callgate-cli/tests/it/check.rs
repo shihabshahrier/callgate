@@ -667,6 +667,45 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
     assert_eq!(result.stderr.matches(said).count(), 7, "{}", result.stderr);
 }
 
+/// The ruling on #177 (the tester's question): `[[label]]`, `[label_kinds]`
+/// and `trust_annotations` shape only what `callgate tools` shows until
+/// GAT-003, so each warns that it has no effect on decisions yet, at its
+/// line, in the main file and in an included one.
+#[test]
+fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\ninclude = [\"labels.toml\"]\n\n[server.github]\ncommand = \"g\"\n\
+         trust_annotations = true\n\n[label_kinds]\nsinks = [\"webhook\"]\n\n[[label]]\n\
+         tools = [\"github.create_issue\"]\nadd = [\"webhook\"]\n",
+    );
+    write(
+        dir.path(),
+        "labels.toml",
+        "[[label]]\ntools = [\"github.list_issues\"]\nadd = [\"private\"]\n",
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    let said = "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the \
+                labels it would give";
+    let trust = format!("`trust_annotations` in [server.github] {said}");
+    let kinds = format!("`[label_kinds]` {said}");
+    let label = format!("`[[label]]` {said}");
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            ("callgate.toml", 6, &trust),
+            ("callgate.toml", 8, &kinds),
+            ("callgate.toml", 11, &label),
+            ("labels.toml", 1, &label),
+        ],
+    );
+}
+
 /// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
 /// has no effect yet; `auto` and `0` give none (above).
 #[test]
