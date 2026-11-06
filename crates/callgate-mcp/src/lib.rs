@@ -35,7 +35,7 @@ pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 pub use line::scan_lines as scan_stdio_lines;
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
-pub use server::{DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
+pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
 #[doc(hidden)]
 pub use sse::split_events as split_sse_events;
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

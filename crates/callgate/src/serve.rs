@@ -25,7 +25,7 @@ use crate::config::{ExposeMode, Loaded};
 use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
-use crate::script::{ScriptLimits, Scripts};
+use crate::script::Scripts;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -104,8 +104,10 @@ impl Service {
                     .into(),
             ));
         }
-        let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
-        let outputs = Outputs::from_config(loaded.output_store_mb);
+        // Every default applied once, as `config::effective` shows it (#197).
+        let resolved = crate::config::resolve(&loaded);
+        let limits = resolved.script;
+        let outputs = Outputs::from_mb(resolved.output_store_mb);
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
@@ -158,13 +160,11 @@ pub(crate) async fn open(
     let secrets_loaded = seen.0;
     let secrets = open_secrets(&loaded, &secrets_loaded, redaction).await?;
 
-    let mut config = JournalConfig::default().redact(loaded.journal.redact.iter().cloned());
-    if let Some(capacity) = loaded.journal.queue_capacity {
-        config = config.queue_capacity(capacity);
-    }
-    if let Some(timeout) = loaded.journal.write_timeout {
-        config = config.write_timeout(timeout);
-    }
+    let resolved = crate::config::resolve(&loaded);
+    let mut config = JournalConfig::default()
+        .redact(loaded.journal.redact.iter().cloned())
+        .queue_capacity(resolved.queue_capacity)
+        .write_timeout(resolved.write_timeout);
     if let Some(store) = &secrets {
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)

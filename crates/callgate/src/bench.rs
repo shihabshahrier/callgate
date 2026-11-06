@@ -25,7 +25,7 @@ use crate::code::CodeMode;
 use crate::config::Loaded;
 use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
-use crate::script::{ScriptLimits, Scripts};
+use crate::script::Scripts;
 use crate::serve::{Parts, Redaction, open};
 
 /// The calls of a loaded config, as `serve` makes them, without a front end.
@@ -46,8 +46,9 @@ impl Bench {
     /// Opens `loaded` as `serve` does (journal, dispatcher, gate); scripts
     /// run in one `worker` process.
     pub async fn open(loaded: Loaded, worker: PathBuf) -> Result<Self, String> {
-        let limits = ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run);
-        let outputs = Outputs::from_config(loaded.output_store_mb);
+        let resolved = crate::config::resolve(&loaded);
+        let limits = resolved.script;
+        let outputs = Outputs::from_mb(resolved.output_store_mb);
         let (calls, parts) = open(loaded, Redaction::default())
             .await
             .map_err(|error| error.to_string())?;
