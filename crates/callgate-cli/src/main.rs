@@ -66,6 +66,7 @@ mod escape;
 mod init;
 mod logs;
 mod output;
+mod panic;
 mod runs;
 mod tools;
 // Called on macOS only; the rest of unix builds and tests it.
@@ -296,6 +297,8 @@ fn cli() -> Command {
 }
 
 fn main() -> ExitCode {
+    // A panic's message is redacted of the secrets loaded (#43).
+    panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
     // closed stdout or stderr exits 141 there as well (#161 review).
     let matches = match cli().try_get_matches() {
@@ -827,6 +830,10 @@ fn run_secrets(
         }
         ("set", Some(name)) => {
             let value = read_secret_value(&name)?;
+            // Held while the command runs, so a panic's message is redacted
+            // of it (#43).
+            callgate::secrets::hold_secret(&name, &value);
+            callgate::secrets::test_panic("after_secret_read", value.expose_secret());
             block_on(backend.store().put(&name, None, value))?;
             Ok(Some("stored"))
         }

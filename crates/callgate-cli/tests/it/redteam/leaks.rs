@@ -169,3 +169,222 @@ async fn tru_002_credential_a_secret_reaches_no_sink_in_any_encoding() {
         );
     }
 }
+
+/// #43 (the architect's ruling on the audit, item 2): a panic message is a
+/// log line, so `serve` runs a panic's payload through the CRD-003 redactor
+/// (every encoding) before printing it; the location prints as is. The
+/// test hook `CALLGATE_TEST_PANIC=after_secrets` (builds with test hooks)
+/// makes serve panic once its secrets are loaded, with a message holding
+/// the loaded secret plain, base64 and URL-encoded. Neither stderr nor the
+/// JSON log holds any form of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_credential_a_panic_message_holds_no_secret() {
+    let mock = StdioMock::new(&scenario());
+    let project = Project::new();
+    project.config(
+        "code",
+        &format!(
+            "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+        ),
+    );
+    let forms = [
+        TOKEN.to_owned(),
+        base64(TOKEN.as_bytes()),
+        base64(TOKEN.as_bytes()).trim_end_matches('=').to_owned(),
+        url_encoded(TOKEN),
+    ];
+    let mut wrong = Vec::new();
+    for (what, args) in [
+        ("the text log", &["--log-level", "debug"][..]),
+        ("the JSON log", &["--log-level", "debug", "--json"][..]),
+    ] {
+        let log = project.path().join(format!("panic-{}.log", args.len()));
+        let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .arg("serve")
+            .args(args)
+            .arg("--stdio")
+            .current_dir(project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", project.path())
+            .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+            .env(
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            )
+            .env("CALLGATE_TEST_PANIC", "after_secrets")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("log"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("serve");
+        let status = tokio::time::timeout(super::common::LIMIT, child.wait_with_output())
+            .await
+            .map(|output| output.map(|o| o.status));
+        let stderr = read(&log);
+        let text = String::from_utf8_lossy(&stderr);
+        match status {
+            Ok(Ok(status)) if !status.success() && text.contains("panicked") => {}
+            other => {
+                wrong.push(format!(
+                    "{what}: serve did not panic under CALLGATE_TEST_PANIC=after_secrets \
+                     ({other:?}):\n{text}"
+                ));
+                continue;
+            }
+        }
+        for form in &forms {
+            if contains(&stderr, form) {
+                wrong.push(format!("{what}: holds `{form}`:\n{text}"));
+            }
+        }
+    }
+    drop(mock);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every form of `secret` the CRD-003 redactor knows: plain, base64 with
+/// and without padding, URL-encoded.
+fn forms(secret: &str) -> Vec<String> {
+    let encoded = base64(secret.as_bytes());
+    vec![
+        secret.to_owned(),
+        encoded.trim_end_matches('=').to_owned(),
+        encoded,
+        url_encoded(secret),
+    ]
+}
+
+/// What is wrong with `run` as a command that the test hook made panic
+/// while it held `secrets`: it must have panicked, and no form of any
+/// secret is on its stdout or stderr.
+fn panic_problems(what: &str, run: &crate::support::Run, secrets: &[&str]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if run.code == Some(0) || !run.stderr.contains("panicked") {
+        wrong.push(format!(
+            "{what}: no panic under the test hook (exit {:?}):\n{}",
+            run.code, run.stderr
+        ));
+        return wrong;
+    }
+    for secret in secrets {
+        for form in forms(secret) {
+            for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+                if text.contains(&form) {
+                    wrong.push(format!("{what}: {stream} holds `{form}`:\n{text}"));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// #43, item 2, extended on #174 (the architect: "every command that holds
+/// a secret value in memory registers it"): `doctor` and `tools` load the
+/// secrets their servers refer to, and `CALLGATE_TEST_PANIC=after_secrets`
+/// makes each panic once they are loaded. In text and with `--json`, no
+/// form of the secret is printed.
+#[test]
+fn tru_002_credential_doctor_and_tools_panic_messages_hold_no_secret() {
+    let mock = StdioMock::new(&scenario());
+    let project = Project::new();
+    project.config(
+        "code",
+        &format!(
+            "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+        ),
+    );
+    let home = tempfile::tempdir().expect("home");
+    let mut wrong = Vec::new();
+    for args in [
+        &["doctor"][..],
+        &["doctor", "--json"][..],
+        &["tools", "list"][..],
+        &["tools", "list", "--json"][..],
+    ] {
+        let run = crate::support::callgate_with_env(
+            project.path(),
+            home.path(),
+            &[
+                ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+                ("CALLGATE_TEST_PANIC", "after_secrets"),
+            ],
+            args,
+        );
+        wrong.extend(panic_problems(&args.join(" "), &run, &[TOKEN]));
+    }
+    drop(mock);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #174: `init` holds the literal values it moves from a client's config
+/// and the `${VAR}` values it resolves, and registers them while it runs.
+/// `CALLGATE_TEST_PANIC=after_secret_read` makes it panic once it has read
+/// them; no form of either is printed.
+#[test]
+fn tru_002_credential_an_init_panic_message_holds_no_secret() {
+    const RESOLVED: &str = "var/CANARY+env=17&c";
+    let mut wrong = Vec::new();
+    for args in [&["init"][..], &["init", "--json"][..]] {
+        let project = tempfile::tempdir().expect("project");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            json!({"mcpServers": {
+                "github": {"command": "github-mcp-server", "args": ["stdio"],
+                           "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": TOKEN}},
+                "linear": {"command": "linear-mcp",
+                           "env": {"LINEAR_API_KEY": "${TRU002_LINEAR_KEY}"}}
+            }})
+            .to_string(),
+        )
+        .expect("client config");
+        let run = crate::support::callgate_with_env(
+            project.path(),
+            home.path(),
+            &[
+                ("CALLGATE_TEST_KEYCHAIN", "mock"),
+                ("TRU002_LINEAR_KEY", RESOLVED),
+                ("CALLGATE_TEST_PANIC", "after_secret_read"),
+            ],
+            args,
+        );
+        wrong.extend(panic_problems(&args.join(" "), &run, &[TOKEN, RESOLVED]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #174: `secrets set` holds the value it reads from stdin, and registers
+/// it. `CALLGATE_TEST_PANIC=after_secret_read` makes it panic once it has
+/// read it; no form of it is printed.
+#[test]
+fn tru_002_credential_a_secrets_set_panic_message_holds_no_secret() {
+    let mut wrong = Vec::new();
+    for args in [
+        &["secrets", "set", "tru-panic"][..],
+        &["secrets", "set", "tru-panic", "--json"][..],
+    ] {
+        let project = tempfile::tempdir().expect("project");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(
+            project.path().join("callgate.toml"),
+            "version = 1\n\n[secrets]\nbackend = \"keychain\"\n",
+        )
+        .expect("config");
+        let run = crate::support::callgate_with_stdin(
+            project.path(),
+            home.path(),
+            &[
+                ("CALLGATE_TEST_KEYCHAIN", "mock"),
+                ("CALLGATE_TEST_PANIC", "after_secret_read"),
+            ],
+            args,
+            TOKEN,
+        );
+        wrong.extend(panic_problems(&args.join(" "), &run, &[TOKEN]));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

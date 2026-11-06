@@ -165,10 +165,11 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             // credential, or another's).
             let opened = crate::secrets::open(&loaded.secrets);
             let read = Read::of(&loaded, &opened, timeout).await;
-            let secrets = Arc::new(LoadedSecrets::default());
+            let secrets = LoadedSecrets::shared();
             for (name, value) in read.found.values().flatten() {
                 secrets.add(name, value);
             }
+            secrets.test_panic_after_loading();
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
             checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
             checks.push(secrets_check(&loaded, &opened, &read));

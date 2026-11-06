@@ -59,10 +59,17 @@ impl fmt::Display for ServeError {
 impl std::error::Error for ServeError {}
 
 /// The secret values `serve` loads, shared with what writes its logs, so
-/// every log line can be redacted (CRD-003, #103). Clones share one set, which
-/// grows as servers start and their secrets are resolved.
-#[derive(Debug, Clone, Default)]
+/// every log line can be redacted (CRD-003, #103), and with the panic hook
+/// (#43). Clones share one set, which grows as servers start and their
+/// secrets are resolved.
+#[derive(Debug, Clone)]
 pub struct Redaction(Arc<LoadedSecrets>);
+
+impl Default for Redaction {
+    fn default() -> Self {
+        Self(LoadedSecrets::shared())
+    }
+}
 
 impl Redaction {
     /// `text` with every secret value loaded so far, in any of its encodings,
@@ -221,6 +228,7 @@ async fn open_secrets(
         ))
     })?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
+    seen.test_panic_after_loading();
     Ok(Some(store))
 }
 

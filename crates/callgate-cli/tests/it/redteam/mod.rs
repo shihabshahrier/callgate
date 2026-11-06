@@ -17,3 +17,5 @@ mod injection;
 mod leaks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod protocol;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sandbox;
