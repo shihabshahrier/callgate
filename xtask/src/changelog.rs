@@ -571,6 +571,40 @@ mod tests {
         ]));
     }
 
+    /// The ruling on #193: a change confined to a crate's `tests/` (its
+    /// integration tests, fixtures and snapshots) changes nothing a user
+    /// gets, so it needs no fragment. Anything else under `crates/` still
+    /// does, alone or beside tests.
+    #[test]
+    fn a_change_confined_to_tests_needs_no_fragment() {
+        let change = |status: char, path: &str| (status, path.to_owned());
+        assert!(!touches_crates(&[
+            change('M', "crates/callgate-cli/tests/it/message_bound.rs"),
+            change(
+                'A',
+                "crates/callgate-cli/tests/fixtures/check/valid/new.toml"
+            ),
+            change('D', "crates/callgate/tests/it/old.rs"),
+            change('M', "docs/roadmap.md"),
+        ]));
+        for counts in [
+            "crates/callgate/src/lib.rs",
+            "crates/callgate/src/tests/mod.rs",
+            "crates/callgate/Cargo.toml",
+            "crates/callgate/tests.rs",
+            "crates/tests/lib.rs",
+        ] {
+            assert!(touches_crates(&[change('M', counts)]), "{counts}");
+            assert!(
+                touches_crates(&[
+                    change('M', "crates/callgate-cli/tests/it/check.rs"),
+                    change('M', counts),
+                ]),
+                "{counts} beside a test"
+            );
+        }
+    }
+
     #[test]
     fn name_status_output_is_split_into_changes() {
         let output = b"M\0crates/a b.rs\0A\0changelog.d/35-journal.md\0";
