@@ -2786,9 +2786,17 @@ mod tests {
                 marked.push((heading.to_owned(), key.to_owned(), line.to_owned()));
             }
         }
+        // A top-level key (`[[label]]`, `[label_kinds]`) is a row of "Top level".
+        let heading_of = |table: &str| {
+            if table.is_empty() {
+                "Top level".to_owned()
+            } else {
+                format!("`[{table}]`")
+            }
+        };
         let mut wrong = Vec::new();
         for entry in NOT_IN_EFFECT {
-            let heading = format!("`[{}]`", entry.table);
+            let heading = heading_of(entry.table);
             match marked
                 .iter()
                 .find(|(h, key, _)| *h == heading && key == entry.key)
@@ -2811,7 +2819,7 @@ mod tests {
         for (heading, key, _) in &marked {
             if !NOT_IN_EFFECT
                 .iter()
-                .any(|entry| format!("`[{}]`", entry.table) == *heading && entry.key == key)
+                .any(|entry| heading_of(entry.table) == *heading && entry.key == key)
             {
                 wrong.push(format!(
                     "{heading} `{key}` is marked \"Not in effect yet\", but `check` gives it \
