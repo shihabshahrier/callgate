@@ -54,8 +54,6 @@ pub struct Settings {
     pub color: bool,
 }
 
-/// Installs the subscriber. Returns a warning to print when `CALLGATE_LOG`
-/// holds directives that do not parse (the level is used instead).
 /// Whether the logs are JSON lines (`--json`), so the panic hook writes a
 /// panic as one too (#43).
 static JSON_LINES: AtomicBool = AtomicBool::new(false);
@@ -77,6 +75,8 @@ pub(crate) fn json_line(mut record: Map<String, Value>) -> String {
     )
 }
 
+/// Installs the subscriber. Returns a warning to print when `CALLGATE_LOG`
+/// holds directives that do not parse (the level is used instead).
 pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
     let mut warning = None;
     let filter = match std::env::var(LOG_ENV) {
