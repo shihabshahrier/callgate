@@ -146,7 +146,8 @@ struct DurationRule {
 /// holds the two together.
 #[derive(Debug, Clone, Copy)]
 pub struct NotInEffect {
-    /// Its table, as `[<table>]` names it.
+    /// Its table, as `[<table>]` names it: `server.<name>` for every
+    /// server, and empty for a top-level key.
     pub table: &'static str,
     /// The key in that table.
     pub key: &'static str,
@@ -156,84 +157,68 @@ pub struct NotInEffect {
     pub requirement: &'static str,
     /// That requirement's phase (requirements.md).
     pub phase: u8,
+    /// What it has no effect on yet, as the warning says it: empty for
+    /// anything, or ` on decisions` for what only `callgate tools` uses.
+    pub scope: &'static str,
+    /// The warning's last clause.
+    pub note: &'static str,
+}
+
+/// The last clause of the warning for a key accepted ahead of its phase.
+const LATER_PHASES: &str = "it is accepted so configs written for later phases still load";
+
+/// A key accepted ahead of its phase (the ruling on #177).
+const fn later(
+    table: &'static str,
+    key: &'static str,
+    values: &'static [&'static str],
+    requirement: &'static str,
+    phase: u8,
+) -> NotInEffect {
+    NotInEffect {
+        table,
+        key,
+        values,
+        requirement,
+        phase,
+        scope: "",
+        note: LATER_PHASES,
+    }
+}
+
+/// A label setting: until GAT-003 it shapes only what `callgate tools`
+/// shows (`labels_in_effect: false`), not a decision (the ruling on #177).
+const fn labels(table: &'static str, key: &'static str) -> NotInEffect {
+    NotInEffect {
+        table,
+        key,
+        values: &[],
+        requirement: "GAT-003",
+        phase: 2,
+        scope: " on decisions",
+        note: "`callgate tools` shows the labels it would give",
+    }
 }
 
 /// `[policy] presets`, which warn by name.
-const PRESETS_NOT_IN_EFFECT: NotInEffect = NotInEffect {
-    table: "policy",
-    key: "presets",
-    values: &[],
-    requirement: "GAT-006",
-    phase: 2,
-};
+const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-006", 2);
 
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    NotInEffect {
-        table: "expose",
-        key: "direct",
-        values: &[],
-        requirement: "EXP-004",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "execute",
-        key: "tier",
-        values: &["1"],
-        requirement: "EXE-008",
-        phase: 5,
-    },
-    NotInEffect {
-        table: "execute",
-        key: "tier",
-        values: &["2"],
-        requirement: "EXE-011",
-        phase: 5,
-    },
+    labels("", "label"),
+    labels("", "label_kinds"),
+    labels("server.<name>", "trust_annotations"),
+    later("expose", "direct", &[], "EXP-004", 2),
+    later("execute", "tier", &["1"], "EXE-008", 5),
+    later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
-    NotInEffect {
-        table: "taint",
-        key: "conversation_ttl",
-        values: &[],
-        requirement: "GAT-005",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "limits",
-        key: "denials_per_run",
-        values: &[],
-        requirement: "APP-008",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "limits",
-        key: "denials_per_conversation",
-        values: &[],
-        requirement: "APP-008",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "approvals",
-        key: "channels",
-        values: &[],
-        requirement: "APP-005",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "approvals",
-        key: "timeout",
-        values: &[],
-        requirement: "APP-005",
-        phase: 2,
-    },
-    NotInEffect {
-        table: "telemetry",
-        key: "otlp_endpoint",
-        values: &[],
-        requirement: "JRN-006",
-        phase: 2,
-    },
+    later("taint", "conversation_ttl", &[], "GAT-005", 2),
+    later("limits", "denials_per_run", &[], "APP-008", 2),
+    later("limits", "denials_per_conversation", &[], "APP-008", 2),
+    later("approvals", "channels", &[], "APP-005", 2),
+    later("approvals", "timeout", &[], "APP-005", 2),
+    later("telemetry", "otlp_endpoint", &[], "JRN-006", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -1217,6 +1202,7 @@ impl Checker {
         if let Some(value) = root.get("label") {
             self.labels(value);
         }
+        self.not_in_effect(root, true);
         root.get("rule").map_or(0, |value| self.rules(value))
     }
 
@@ -1393,46 +1379,79 @@ impl Checker {
             }
             self.optional_string(table, "file", "[secrets]");
         }
-        self.not_in_effect(root);
+        self.not_in_effect(root, false);
         summary
     }
 
     /// One warning for each key, or value, of [`NOT_IN_EFFECT`] that `root`
-    /// sets (the ruling on #177). An empty string is off, not a setting.
-    /// Included files hold only labels and rules, so only the main file can.
-    fn not_in_effect(&mut self, root: &DeTable<'_>) {
+    /// sets (the ruling on #177). An empty string is off, not a setting. An
+    /// included file holds only labels and rules, so it is checked for the
+    /// top-level keys only.
+    fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
         for entry in NOT_IN_EFFECT {
             if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
             {
                 continue;
             }
-            let Some(value) = root
+            if included && !entry.table.is_empty() {
+                continue;
+            }
+            // Each setting of the key: what the warning names, and where.
+            let mut found: Vec<(String, Range<usize>)> = Vec::new();
+            if entry.table.is_empty() {
+                if let Some((key, value)) = root.iter().find(|(key, _)| key.get_ref() == entry.key)
+                {
+                    let named = if value.get_ref().as_array().is_some() {
+                        format!("`[[{}]]`", entry.key)
+                    } else {
+                        format!("`[{}]`", entry.key)
+                    };
+                    found.push((named, key.span()));
+                }
+            } else if let Some(servers) = entry.table.strip_suffix(".<name>") {
+                let servers = root
+                    .get(servers)
+                    .and_then(|table| table.get_ref().as_table())
+                    .into_iter()
+                    .flat_map(|table| table.iter());
+                for (name, server) in servers {
+                    if let Some(value) = server.get_ref().as_table().and_then(|t| t.get(entry.key))
+                    {
+                        found.push((
+                            format!("`{}` in [server.{}]", entry.key, name.get_ref()),
+                            value.span(),
+                        ));
+                    }
+                }
+            } else if let Some(value) = root
                 .get(entry.table)
                 .and_then(|table| table.get_ref().as_table())
                 .and_then(|table| table.get(entry.key))
-            else {
-                continue;
-            };
-            let text = value.get_ref().as_str();
-            let setting = match text {
-                Some("") => continue,
-                _ if entry.values.is_empty() => format!("`{}` in [{}]", entry.key, entry.table),
-                Some(text) if entry.values.contains(&text) => {
-                    format!("`{} = {text:?}` in [{}]", entry.key, entry.table)
-                }
-                _ => continue,
-            };
-            let diagnostic = Diagnostic {
-                file: self.file.clone(),
-                position: Some(position(self.source.as_bytes(), value.span().start)),
-                message: format!(
-                    "{setting} has no effect until {} (Phase {}); it is accepted so configs \
-                     written for later phases still load",
-                    entry.requirement, entry.phase
-                ),
-                hint: None,
-            };
-            self.warnings.push((self.order, diagnostic));
+            {
+                let setting = match value.get_ref().as_str() {
+                    Some("") => continue,
+                    _ if entry.values.is_empty() => {
+                        format!("`{}` in [{}]", entry.key, entry.table)
+                    }
+                    Some(text) if entry.values.contains(&text) => {
+                        format!("`{} = {text:?}` in [{}]", entry.key, entry.table)
+                    }
+                    _ => continue,
+                };
+                found.push((setting, value.span()));
+            }
+            for (setting, span) in found {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), span.start)),
+                    message: format!(
+                        "{setting} has no effect{} until {} (Phase {}); {}",
+                        entry.scope, entry.requirement, entry.phase, entry.note
+                    ),
+                    hint: None,
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
         }
     }
 

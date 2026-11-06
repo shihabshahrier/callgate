@@ -2,11 +2,11 @@
 
 Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
 
-Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) shape only what `callgate tools` shows until GAT-003, so their warning says "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the labels it would give", once for each file that sets them. Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
 
 ## Values
 
-- **Durations** are strings: a whole number with no leading zero and a unit, `ms`, `s`, `m`, `h` or `d`, such as `"500ms"`, `"30s"`, `"10m"`, `"1h"` or `"2d"`. Each duration key gives its bounds. `[taint] conversation_ttl` takes no `ms`; `[approvals] timeout` is the exception noted there.
+- **Durations** are strings: a whole number with no leading zero and a unit, `ms`, `s`, `m`, `h` or `d`, such as `"500ms"`, `"30s"`, `"10m"`, `"1h"` or `"2d"`. Each duration key gives its bounds. `[taint] conversation_ttl` and `[approvals] timeout` take no `ms`.
 - **Tool patterns** are `*` (every tool) or `<server>.<tool>`, each part letters, digits, `_`, `-` and `*` (the tool part may also hold `.`), where `*` matches any run of characters within its part: `github.*` is every tool of `github`, and `*.read_*` every tool whose name starts with `read_`.
 - **Secret references** are `secret:<name>`, where a name is 1 to 64 characters of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or a digit. The value comes from the `[secrets]` store when the server starts (data.md, "Secrets").
 - **Labels** are `untrusted`, `private`, `write`, `egress`, `public` and `destructive`, and any name declared in `[label_kinds]`. A label name is a lower-case letter, then up to 31 lower-case letters, digits, `_` and `-`.
@@ -20,8 +20,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `server` | table of tables | none | | `[server.<name>]`, below. |
 | `expose` | table | | | `[expose]`, below. |
 | `execute` | table | | | `[execute]`, below. |
-| `label` | array of tables | none | | `[[label]]`, below. |
-| `label_kinds` | table | | | `[label_kinds]`, below. |
+| `label` | array of tables | none | | `[[label]]`, below. **Not in effect yet**: GAT-003 (Phase 2). Labels shape what `callgate tools` shows, not decisions. |
+| `label_kinds` | table | | | `[label_kinds]`, below. **Not in effect yet**: GAT-003 (Phase 2), as `label`. |
 | `policy` | table | | | `[policy]`, below. |
 | `rule` | array of tables | none | | `[[rule]]`, below. With no rule, every tool call is denied. |
 | `taint` | table | | | `[taint]`, below. |
@@ -46,7 +46,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
 | `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
-| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `trust_annotations` | boolean | `false` | | **Not in effect yet**: GAT-003 (Phase 2), as `label`. Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 

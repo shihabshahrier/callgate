@@ -26,3 +26,6 @@
   `1` and `2`, `conversation_ttl`, the denial limits, `[approvals]` and `otlp_endpoint` (the
   ruling on #177). One table drives both these warnings and config.md's "Not in effect yet"
   rows. `[approvals] timeout` is now a duration of `1s` to `30d`, checked like every other.
+- `callgate check` also warns that `[[label]]`, `[label_kinds]` and `[server]
+  trust_annotations` have no effect on decisions until GAT-003 (Phase 2): today they shape only
+  what `callgate tools` shows. Each file that sets them gets the warning, included files too.
