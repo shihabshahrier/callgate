@@ -271,7 +271,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
     }
 }
 
-/// A problem `callgate check` found, on one line: `<line>:<column>: <message>`.
 /// Why `serve --config <path>` would not start on `path`, if it would not
 /// (#189): the file does not exist or cannot be read, or the config does not
 /// load (its first problem, as `callgate check` reports it).
@@ -292,6 +291,8 @@ pub fn config_problem(path: &Path) -> Option<String> {
     }
 }
 
+/// A problem `callgate check` found, on one line: `line <l>, column <c>:
+/// <message>`.
 fn problem(diagnostic: &Diagnostic) -> String {
     match diagnostic.position {
         Some(at) => format!(
