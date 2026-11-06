@@ -1,6 +1,6 @@
 # Changelog fragments
 
-Every pull request that changes `crates/` adds one file here instead of editing `CHANGELOG.md`, so pull requests do not conflict over the changelog. CI checks that the fragment exists and is well formed (`cargo xtask changelog --check`).
+Every pull request that changes `crates/` adds one file here instead of editing `CHANGELOG.md`, so pull requests do not conflict over the changelog. A change confined to a crate's `tests/` (`crates/<crate>/tests/`: integration tests, fixtures, snapshots) needs none, since it changes nothing a user gets (#193). CI checks that the fragment exists and is well formed (`cargo xtask changelog --check`).
 
 ## Name
 

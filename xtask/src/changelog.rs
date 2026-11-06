@@ -359,8 +359,18 @@ fn parse_name_status(output: &[u8]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
+/// Whether the change touches what a crate ships: any path under
+/// `crates/` but a crate's `tests/` (integration tests, fixtures and
+/// snapshots), which needs no fragment (#193).
 fn touches_crates(changed: &[Change]) -> bool {
-    changed.iter().any(|(_, path)| path.starts_with("crates/"))
+    changed.iter().any(|(_, path)| {
+        let mut parts = path.split('/');
+        parts.next() == Some("crates")
+            && !matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(_), Some("tests"), Some(_))
+            )
+    })
 }
 
 /// Whether a fragment was added or edited (deleting one does not count).
@@ -569,6 +579,40 @@ mod tests {
             change('M', "docs/roadmap.md"),
             change('M', "xtask/src/main.rs")
         ]));
+    }
+
+    /// The ruling on #193: a change confined to a crate's `tests/` (its
+    /// integration tests, fixtures and snapshots) changes nothing a user
+    /// gets, so it needs no fragment. Anything else under `crates/` still
+    /// does, alone or beside tests.
+    #[test]
+    fn a_change_confined_to_tests_needs_no_fragment() {
+        let change = |status: char, path: &str| (status, path.to_owned());
+        assert!(!touches_crates(&[
+            change('M', "crates/callgate-cli/tests/it/message_bound.rs"),
+            change(
+                'A',
+                "crates/callgate-cli/tests/fixtures/check/valid/new.toml"
+            ),
+            change('D', "crates/callgate/tests/it/old.rs"),
+            change('M', "docs/roadmap.md"),
+        ]));
+        for counts in [
+            "crates/callgate/src/lib.rs",
+            "crates/callgate/src/tests/mod.rs",
+            "crates/callgate/Cargo.toml",
+            "crates/callgate/tests.rs",
+            "crates/tests/lib.rs",
+        ] {
+            assert!(touches_crates(&[change('M', counts)]), "{counts}");
+            assert!(
+                touches_crates(&[
+                    change('M', "crates/callgate-cli/tests/it/check.rs"),
+                    change('M', counts),
+                ]),
+                "{counts} beside a test"
+            );
+        }
     }
 
     #[test]
