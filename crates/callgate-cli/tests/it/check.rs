@@ -703,6 +703,34 @@ fn dx_001_check_approvals_timeout_is_a_bounded_duration() {
     }
 }
 
+/// The ruling on #177, review: `timeout` in [approvals] takes 1s to 30d,
+/// whatever unit names the bound. The test above refuses values far
+/// outside; this one holds both ends, so a narrower range fails too.
+#[test]
+fn dx_001_check_approvals_timeout_takes_1s_to_30d() {
+    for good in ["1s", "59s", "30d", "720h", "43200m", "2592000s"] {
+        let result = check_text(&config_with(&format!(
+            "[approvals]\ntimeout = \"{good}\"\n"
+        )));
+
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[(
+                "callgate.toml",
+                7,
+                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
+            )],
+        );
+    }
+    for bad in ["721h", "43201m", "2592001s"] {
+        let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["timeout"]);
+    }
+}
+
 #[test]
 fn dx_001_check_prints_at_most_50_errors() {
     let unknown = |count: usize| {
