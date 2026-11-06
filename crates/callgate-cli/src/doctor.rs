@@ -233,18 +233,41 @@ fn wiring_check(cwd: &Path) -> Check {
     let mut details = Vec::new();
     for client in &clients {
         let wired: Vec<String> = client.wired.iter().map(|p| shown(p)).collect();
-        // Each named config, and why its `serve` would not start, if so.
-        let named: Vec<(String, String, Option<String>)> = client
+        // Each named config, and why its `serve` would not start, if so. A
+        // relative path is not judged: the client resolves it from the
+        // directory it starts `serve` in, which doctor cannot know (#194).
+        let named: Vec<(String, String, Option<String>, bool)> = client
             .named
             .iter()
             .map(|(file, config)| {
                 let path = Path::new(config);
-                (shown(file), shown(path), doctor::config_problem(path))
+                if path.is_relative() {
+                    (shown(file), config.clone(), None, true)
+                } else {
+                    (
+                        shown(file),
+                        shown(path),
+                        doctor::config_problem(path),
+                        false,
+                    )
+                }
+            })
+            .collect();
+        let relative: Vec<String> = client
+            .named
+            .iter()
+            .filter(|(_, config)| Path::new(config).is_relative())
+            .map(|(file, config)| {
+                format!(
+                    "its entry in {} names {config}, a relative path, which depends on the \
+                     directory the client starts `serve` in",
+                    shown(file)
+                )
             })
             .collect();
         let broken: Vec<String> = named
             .iter()
-            .filter_map(|(file, config, problem)| {
+            .filter_map(|(file, config, problem, _)| {
                 let problem = problem.as_ref()?;
                 Some(format!(
                     "its entry in {file} names {config}, which {problem}"
@@ -264,8 +287,8 @@ fn wiring_check(cwd: &Path) -> Check {
         details.push(json!({
             "client": client.client, "wired": wired, "not_wired": unwired,
             "unreadable": unreadable,
-            "configs": named.iter().map(|(file, config, problem)| json!({
-                "file": file, "config": config, "problem": problem,
+            "configs": named.iter().map(|(file, config, problem, relative)| json!({
+                "file": file, "config": config, "problem": problem, "relative": relative,
             })).collect::<Vec<_>>(),
         }));
         if !broken.is_empty() {
@@ -279,6 +302,18 @@ fn wiring_check(cwd: &Path) -> Check {
                 "restore the config, or wire {} to another: `callgate init --undo`, then \
                  `callgate init --client {} --config <FILE>`",
                 client.client, client.flag
+            ));
+        } else if !relative.is_empty() {
+            status = worse(status, Status::Warn);
+            parts.push(format!(
+                "{} may not start callgate: {}",
+                client.client,
+                relative.join("; ")
+            ));
+            fixes.push(format!(
+                "give the entry an absolute path: `callgate init --undo`, then `callgate init \
+                 --client {} --config <absolute path>`",
+                client.flag
             ));
         } else if !unwired.is_empty() {
             status = worse(status, Status::Warn);
