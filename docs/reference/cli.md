@@ -59,7 +59,7 @@ Imports the MCP servers of Claude Code (`~/.claude.json` user and local scopes, 
 - **`--undo`** puts the original servers back from the backups and leaves the rest of each file as it is now, then deletes the backups. If the servers in a file changed since `init`, it changes nothing and names the backup. `callgate.toml` stays.
 - **`--dry-run`** prints the servers, secrets and files, and the directory it would create, and changes nothing.
 - **`--client <CLIENT>`** (`claude-code` or `cursor`) imports from that client only; by default, from every client that has a config.
-- **`--config <FILE>`** is where the new config is written, `./callgate.toml` by default. Each client is pointed at `callgate serve --stdio`, which finds the config by the discovery order above, from the directory the client starts it in: so a config outside it (and outside the user config directory) is not found until #178. To import servers every project uses, pass `--config ~/.config/callgate/callgate.toml` (on Linux; the user config directory elsewhere).
+- **`--config <FILE>`** is where the new config is written, `./callgate.toml` by default. The client entry names it by its absolute path ("Rewiring" above), so it can be anywhere. To import servers every project uses, `--config ~/.config/callgate/callgate.toml` (on Linux; the user config directory elsewhere) also lets `check`, `doctor` and `tools` find it from any directory without `--config`.
 - `--undo` takes none of `--dry-run`, `--client`, `--secrets` and `--config`; with one, it is a usage error.
 
 With `--json`:
