@@ -25,6 +25,7 @@ use callgate::secrets::{
     EnvStore, ExposeSecret, FileStore, MIN_SECRET_CHARS, SecretName, SecretStore, SecretString,
     env_var_name,
 };
+use callgate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -451,15 +452,26 @@ pub(crate) fn home() -> Option<PathBuf> {
     home_dir()
 }
 
-/// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`./// Whether `entry` is the one `init` writes: this callgate, `serve --stdio`.
+/// Whether `entry` is one `init` writes: this callgate, `serve --stdio
+/// --config <file>` (#178), or `serve --stdio` as an earlier `init` wrote it.
 fn is_callgate_entry(entry: &Value) -> bool {
     let Some(command) = entry.get("command").and_then(Value::as_str) else {
         return false;
     };
     // The last part of the path, with `/` or `\` (a config written on Windows).
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
-    let named_callgate = file == "callgate" || file.eq_ignore_ascii_case("callgate.exe");
-    named_callgate && entry.get("args") == Some(&json!(["serve", "--stdio"]))
+    if !(file == "callgate" || file.eq_ignore_ascii_case("callgate.exe")) {
+        return false;
+    }
+    let args: Option<Vec<&str>> = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| args.iter().map(Value::as_str).collect());
+    match args.as_deref() {
+        Some(["serve", "--stdio"]) => true,
+        Some(["serve", "--stdio", "--config", config]) => !config.is_empty(),
+        _ => false,
+    }
 }
 
 /// `${VAR}` and `${VAR:-default}` in `text` replaced from the environment, as
@@ -935,6 +947,9 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
                 secret_names(&secrets)
             ));
         }
+        if let Some(dir) = missing_directories(&config_path).last() {
+            report.line(format_args!("would create: {}", dir.display()));
+        }
         report.line(format_args!("would write: {}", config_path.display()));
         for file in &files {
             report.line(format_args!(
@@ -959,13 +974,19 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             ),
         ));
     }
-    let stored = store_secrets(options.store, &config_text, &secrets)?;
+    // Removed again if the config is not written (#183).
+    let directories = NewDirectories::create(&config_path)?;
+    let entry_config = entry_config(&config_path)?;
+    let stored = store_secrets(options.store, &config_text, &secrets, &again(options))?;
     if let Err(error) = write_new(&config_path, config_text.as_bytes(), None) {
         forget(&stored);
         return Err(Failure::io(format!(
             "cannot write {}: {error}",
             config_path.display()
         )));
+    }
+    if let Some(dir) = directories.keep() {
+        report.line(format_args!("created: {}", dir.display()));
     }
     report.line(format_args!("wrote: {}", config_path.display()));
     if !secrets.is_empty() {
@@ -984,7 +1005,94 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
-    rewire(&files, report)
+    rewire(&files, &entry_config, report)
+}
+
+/// The config file as the client entry names it (#178): its canonical
+/// path, once written. A client starts callgate in whatever directory it
+/// runs in, so the entry never depends on one.
+fn entry_config(path: &Path) -> Result<String, Failure> {
+    let shown = path.display();
+    let Some(name) = path.file_name() else {
+        return Err(Failure::io(format!("{shown} does not name a file")));
+    };
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = fs::canonicalize(directory)
+        .map_err(|error| Failure::io(format!("cannot write {shown}: {error}")))?;
+    if !directory.is_dir() {
+        return Err(Failure::io(format!(
+            "cannot write {shown}: {} is not a directory",
+            directory.display()
+        )));
+    }
+    let canonical = directory.join(name);
+    canonical.to_str().map(str::to_owned).ok_or_else(|| {
+        Failure::io(format!(
+            "{} is not valid UTF-8, so a client config cannot name it; pass --config <another file>",
+            canonical.display()
+        ))
+    })
+}
+
+/// The directories above `file` that do not exist yet, outermost first.
+fn missing_directories(file: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut dir = file.parent();
+    while let Some(next) = dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        if fs::symlink_metadata(next).is_ok() {
+            break;
+        }
+        missing.push(next.to_owned());
+        dir = next.parent();
+    }
+    missing.reverse();
+    missing
+}
+
+/// The directories `init` created for the config (#183): readable only by
+/// the user on Unix, as the user config directory is. They are removed again
+/// when dropped, unless [`keep`](Self::keep) was called, so an `init` that
+/// stops leaves none behind; only an empty directory is removed.
+struct NewDirectories(Vec<PathBuf>);
+
+impl NewDirectories {
+    /// Creates each directory above `file` that does not exist yet.
+    fn create(file: &Path) -> Result<Self, Failure> {
+        let mut created = NewDirectories(Vec::new());
+        for dir in missing_directories(file) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&dir) {
+                Ok(()) => created.0.push(dir),
+                // Another program made it meanwhile.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Err(error) => {
+                    return Err(Failure::io(format!(
+                        "cannot create the directory {}: {error}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    /// Keeps the directories; the innermost one, if any were created.
+    fn keep(mut self) -> Option<PathBuf> {
+        std::mem::take(&mut self.0).pop()
+    }
+}
+
+impl Drop for NewDirectories {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
 }
 
 impl Server {
@@ -1094,12 +1202,16 @@ fn print_plan(files: &[ClientFile], servers: &[Server], report: &mut Report) {
 }
 
 /// Makes sure every secret is in `store`: stores them in the keychain, or,
-/// for `env` and `file`, says what to add and stops when one is missing.
+/// for `env` and `file`, says what to add and stops when one is missing,
+/// then to run `again`. Those two cannot create the journal MAC key, which
+/// `serve` needs once the config refers to a secret, so it is checked with
+/// them (#179); the keychain `serve` writes it to itself.
 /// The names stored, so a later failure can remove them.
 fn store_secrets(
     store: Store,
     config_text: &str,
     secrets: &[&Setting],
+    again: &str,
 ) -> Result<Vec<SecretName>, Failure> {
     let settings = config::secrets_settings(config_text.as_bytes());
     let wanted: Vec<(&SecretName, &SecretString)> = secrets
@@ -1112,23 +1224,26 @@ fn store_secrets(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
+    let journal_mac = SecretName::parse(JOURNAL_MAC_SECRET)
+        .map_err(|error| Failure::new(error.code(), error.to_string()))?;
     match store {
         Store::Env => {
             let env = EnvStore::from_process();
-            let missing: Vec<String> = wanted
+            let mut lines: Vec<String> = wanted
                 .iter()
                 .filter(|(name, _)| block_on(env.get(name, None)).is_err())
-                .map(|(name, _)| env_var_name(name))
+                .map(|(name, _)| format!("export {}=…", env_var_name(name)))
                 .collect();
-            if missing.is_empty() {
+            lines.extend(journal_mac_line(Store::Env, Some(&env), &journal_mac));
+            if lines.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut message =
-                "the `env` store needs these variables; export them (with the values from \
-                               your client config) and run `callgate init --secrets env` again:"
-                    .to_owned();
-            for variable in missing {
-                let _ = write!(message, "\n  export {variable}=…");
+            let mut message = format!(
+                "the `env` store needs these variables; export them (each secret with its \
+                 value from your client config), then run `{again}` again:"
+            );
+            for line in lines {
+                let _ = write!(message, "\n  {line}");
             }
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
@@ -1139,33 +1254,32 @@ fn store_secrets(
                      was found",
                 )
             })?;
-            let present: Vec<bool> = match FileStore::open(&path) {
-                Ok(file) => wanted
-                    .iter()
-                    .map(|(name, _)| block_on(file.get(name, None)).is_ok())
-                    .collect(),
-                Err(error) if error.code() == "unreadable_file" && !path.exists() => {
-                    vec![false; wanted.len()]
-                }
+            let file = match FileStore::open(&path) {
+                Ok(file) => Some(file),
+                Err(error) if error.code() == "unreadable_file" && !path.exists() => None,
                 Err(error) => return Err(Failure::new(error.code(), error.to_string())),
             };
-            let missing: Vec<&SecretName> = wanted
+            let mut lines: Vec<String> = wanted
                 .iter()
-                .zip(&present)
-                .filter(|(_, present)| !**present)
-                .map(|((name, _), _)| *name)
+                .filter(|(name, _)| {
+                    file.as_ref()
+                        .is_none_or(|file| block_on(file.get(name, None)).is_err())
+                })
+                .map(|(name, _)| FileStore::line(name))
                 .collect();
-            if missing.is_empty() {
+            let reader = file.as_ref().map(|file| file as &dyn SecretStore);
+            lines.extend(journal_mac_line(Store::File, reader, &journal_mac));
+            if lines.is_empty() {
                 return Ok(Vec::new());
             }
             let mut message = format!(
-                "the `file` store needs these lines in {} (with the values from your client \
-                 config; the file must be readable only by you, `chmod 600`), then run \
-                 `callgate init --secrets file` again:",
+                "the `file` store needs these lines in {} (each secret with its value from your \
+                 client config; the file must be readable only by you, `chmod 600`), then run \
+                 `{again}` again:",
                 path.display()
             );
-            for name in missing {
-                let _ = write!(message, "\n  {name} = \"…\"");
+            for line in lines {
+                let _ = write!(message, "\n  {line}");
             }
             Err(Failure::new(codes::SECRET_MISSING, message))
         }
@@ -1186,6 +1300,62 @@ fn store_secrets(
             }
             Ok(stored)
         }
+    }
+}
+
+/// The line to add for the journal MAC key to `store` (`env` or `file`,
+/// read from `reader`, or `None` when the file does not exist yet), with
+/// what it is as a comment; `None` when it holds a valid key.
+fn journal_mac_line(
+    store: Store,
+    reader: Option<&dyn SecretStore>,
+    name: &SecretName,
+) -> Option<String> {
+    let why = match reader.map(|reader| block_on(reader.get(name, None))) {
+        Some(Ok(value)) => format!(
+            "{}; replace it",
+            journal_mac_problem(value.expose_secret())?
+        ),
+        _ => "the journal MAC key, which serve needs".to_owned(),
+    };
+    Some(match store {
+        Store::Env => format!("{}  # {why}", journal_mac_how_to("env")),
+        _ => format!(
+            "\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"  # {why}: 32 random bytes as base64, from \
+             `head -c 32 /dev/urandom | base64`"
+        ),
+    })
+}
+
+/// `callgate init` with this run's flags, for "run … again": following it
+/// writes the same config (#179). Quoted for a POSIX shell.
+fn again(options: &Options) -> String {
+    let mut command = "callgate init".to_owned();
+    if let Some(client) = options.client {
+        let _ = write!(command, " --client {}", client.flag());
+    }
+    let _ = write!(command, " --secrets {}", options.store.backend());
+    if let Some(config) = &options.config {
+        let _ = write!(
+            command,
+            " --config {}",
+            shell_word(&config.display().to_string())
+        );
+    }
+    command
+}
+
+/// `word` as one POSIX shell word: as it is when nothing in it is special
+/// to a shell, otherwise in single quotes.
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:@%+=,~".contains(c));
+    if plain && !word.starts_with('~') {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -1312,23 +1482,25 @@ struct Changed {
 }
 
 /// Backs up every client file, records the backups for `--undo`, then points
-/// each imported `mcpServers` section at callgate.
-fn rewire(files: &[ClientFile], report: &mut Report) -> Result<(), Failure> {
-    rewire_with(files, &mut || {}, report)
+/// each imported `mcpServers` section at callgate, serving `config`.
+fn rewire(files: &[ClientFile], config: &str, report: &mut Report) -> Result<(), Failure> {
+    rewire_with(files, config, &mut || {}, report)
 }
 
 /// [`rewire`], running `between` after each edit is computed and before the
 /// file is compared and replaced: where another program's write would land.
 fn rewire_with(
     files: &[ClientFile],
+    config: &str,
     between: &mut dyn FnMut(),
     report: &mut Report,
 ) -> Result<(), Failure> {
     let exe = std::env::current_exe()
         .map_err(|error| Failure::io(format!("cannot find this callgate binary: {error}")))?;
-    let entry = json!({
-        "callgate": {"command": exe.display().to_string(), "args": ["serve", "--stdio"]}
-    });
+    let entry = json!({"callgate": {
+        "command": exe.display().to_string(),
+        "args": ["serve", "--stdio", "--config", config],
+    }});
     let written = section_hash(&entry);
     let stamp = utc_stamp(SystemTime::now());
     let mut changed = Vec::new();
@@ -2154,6 +2326,35 @@ mod tests {
         assert!(!is_callgate_entry(
             &json!({"command": "other", "args": ["serve", "--stdio"]})
         ));
+    }
+
+    /// #178: the entry `init` writes now names its config; the one an
+    /// earlier `init` wrote, without `--config`, is still recognized above.
+    #[test]
+    fn con_002_the_callgate_entry_with_its_config_is_recognized() {
+        let callgate = |args: Value| json!({"command": "/usr/local/bin/callgate", "args": args});
+        assert!(is_callgate_entry(&callgate(json!([
+            "serve",
+            "--stdio",
+            "--config",
+            "/home/me/.config/callgate/callgate.toml"
+        ]))));
+        for args in [
+            json!(["serve", "--stdio", "--config"]),
+            json!(["serve", "--stdio", "--config", ""]),
+            json!(["serve", "--stdio", "--config", 7]),
+            json!([
+                "serve",
+                "--stdio",
+                "--config",
+                "/a.toml",
+                "--http",
+                "127.0.0.1:1"
+            ]),
+            json!(["serve", "--stdio", "--log-level", "debug"]),
+        ] {
+            assert!(!is_callgate_entry(&callgate(args.clone())), "{args}");
+        }
     }
 
     #[test]
