@@ -628,6 +628,56 @@ async fn dx_005_the_journal_key_is_checked_where_serve_needs_it() {
     );
 }
 
+/// Values a journal MAC key can hold that are not one: a 32-byte key
+/// written as 64 hex characters (valid base64 of 48 bytes), and base64 of
+/// 31 bytes. Either may still be a real key, so neither may be printed.
+pub(crate) const NOT_JOURNAL_KEYS: [&str; 2] = [
+    "JRNKEYCANARY0123456789abcdef0123456789abcdef0123456789abcdef0123",
+    "SlJOS0VZQ0FOQVJZLWpvdXJuYWwta2V5LTMxYnl0ZQ==",
+];
+
+/// #179, review: doctor says what is wrong with a journal MAC key that is
+/// not one, never what it holds, in text and in JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_journal_key_that_is_not_a_key_is_never_printed() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    for wrong in NOT_JOURNAL_KEYS {
+        for json in [false, true] {
+            let mut args = vec!["doctor", "--timeout", "2s"];
+            if json {
+                args.push("--json");
+            }
+            let run = callgate_with_env(
+                setup.project.path(),
+                setup.home.path(),
+                &[
+                    ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+                    ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", wrong),
+                ],
+                &args,
+            );
+            let what = format!("{wrong} (--json: {json})");
+            assert_eq!(run.code, Some(1), "{what}:\n{}\n{}", run.stdout, run.stderr);
+            assert!(
+                run.stdout.contains("32 bytes"),
+                "{what}: does not say why:\n{}",
+                run.stdout
+            );
+            for shown in [wrong, &wrong[..12]] {
+                assert!(
+                    !run.stdout.contains(shown) && !run.stderr.contains(shown),
+                    "{what}: `{shown}` was printed:\n{}\n{}",
+                    run.stdout,
+                    run.stderr
+                );
+            }
+            assert_secret_never_printed(&run);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_policy_lint_warnings_warn_and_an_unknown_preset_fails() {
     let setup = Setup::new().await;

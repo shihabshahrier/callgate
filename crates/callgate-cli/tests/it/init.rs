@@ -1034,6 +1034,80 @@ fn con_002_a_journal_key_that_is_not_a_key_is_listed() {
     assert!(!machine.callgate_toml().exists());
 }
 
+/// #179, review: a journal MAC key that is not one may still be a real key
+/// (64 hex characters, base64 of 31 bytes). `init` lists it with why it is
+/// refused, never with what it holds, from the `env` store and from the
+/// `file` store.
+#[cfg(unix)]
+#[test]
+fn con_002_a_journal_key_that_is_not_a_key_is_never_printed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for wrong in crate::doctor::NOT_JOURNAL_KEYS {
+        // `env`.
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let env = [
+            (
+                "CALLGATE_SECRET_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN",
+                "ghp_CANARYset0123456789",
+            ),
+            ("CALLGATE_SECRET_LINEAR_AUTHORIZATION", "lin_CANARYset987"),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", wrong),
+        ];
+        let from_env = machine.init_with_env(&env, &["--secrets", "env"]);
+
+        // `file`.
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let file = machine.home.path().join(".config/callgate/secrets.toml");
+        std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(
+            &file,
+            format!(
+                "\"github-github-personal-access-token\" = \"ghp_CANARYfile0123456789\"\n\
+                 \"linear-authorization\" = \"lin_CANARYfile987\"\n\
+                 \"callgate.journal-mac\" = \"{wrong}\"\n"
+            ),
+        )
+        .expect("write secrets");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let from_file = machine.init(&["--secrets", "file"]);
+
+        for (store, result) in [("env", &from_env), ("file", &from_file)] {
+            let what = format!("--secrets {store}, {wrong}");
+            assert_eq!(result.code, Some(1), "{what}: {}", result.stderr);
+            assert!(
+                result.stderr.contains("callgate.journal-mac")
+                    || result
+                        .stderr
+                        .contains("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC"),
+                "{what}: the key is not listed:\n{}",
+                result.stderr
+            );
+            assert!(
+                result.stderr.contains("32 bytes"),
+                "{what}: does not say why:\n{}",
+                result.stderr
+            );
+            for shown in [wrong, &wrong[..12]] {
+                assert!(
+                    !result.stdout.contains(shown) && !result.stderr.contains(shown),
+                    "{what}: `{shown}` was printed:\n{}\n{}",
+                    result.stdout,
+                    result.stderr
+                );
+            }
+            assert!(
+                !result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"),
+                "{what}: a secret was printed:\n{}\n{}",
+                result.stdout,
+                result.stderr
+            );
+        }
+    }
+}
+
 /// #179: a config without secrets needs no journal key, so the `env`
 /// store writes it at once.
 #[test]
