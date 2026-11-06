@@ -120,6 +120,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "clippy: a JoinError is shown only through join_error_text",
+            minutes(30),
+            "cargo",
+            &["xtask", "join-errors"],
+            None,
+            &[],
+        ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
         // `RUST_BACKTRACE` is set as `ci.yml` sets it.
         command(

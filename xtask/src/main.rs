@@ -9,6 +9,7 @@ mod bench;
 mod changelog;
 mod ci;
 mod conformance;
+mod join_errors;
 mod oracle;
 mod package;
 mod reconcile;
@@ -39,6 +40,8 @@ commands:
                                          in UTC) and delete them
   disk                                   print the size of each target/ directory and the
                                          free space; fails when free space is under 8 GiB
+  join-errors                            check that no JoinError is shown as text but through
+                                         callgate_proto::join_error_text (#43)
   mcp-conformance                        run the official MCP conformance suite against
                                          callgate serve (passthrough, in front of the
                                          everything server) on both protocol revisions
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
             changelog::release(&workspace_root(), Some(date))
         }
         ["disk"] => disk(&workspace_root()),
+        ["join-errors"] => join_errors::check(&workspace_root()),
         ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["oracle-diff", cases, out] => oracle::run(&workspace_root(), cases, out),
         ["package", "--check"] => package::check(&workspace_root()),
