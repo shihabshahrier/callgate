@@ -2563,6 +2563,22 @@ fn jrn_001_check_accepts_only_known_durability_values() {
     assert!(wrong.is_empty(), "accepted:\n{}", wrong.join("\n"));
 }
 
+/// The review of #188: the hint for an unknown durability names the two
+/// values with "or", as the `hybrid` hint does, not as a comma list.
+#[test]
+fn dx_001_check_durability_hint_names_the_values_with_or() {
+    let result = check_text(&config_with_journal("durability", "\"eventually\""));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result
+            .stderr
+            .contains("hint: `durability` is `process` or `fsync`: "),
+        "{}",
+        result.stderr
+    );
+}
+
 #[test]
 fn exe_004_check_output_store_mb_is_1_to_4096() {
     // `[execute] output_store_mb`: the most MiB of stored outputs the
