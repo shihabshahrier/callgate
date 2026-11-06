@@ -23,9 +23,9 @@
 //! 1 KiB under the bound (64 KiB for a call's answer, which callgate passes
 //! on to its own client, whose line has the same bound); a non-2xx body
 //! over the bound on a listing is `listing_too_large` like any oversized
-//! listing message; "at once" is within 5 s with the server's timeout at
-//! 30 s (the issue says under 1 s; 5 s keeps the test steady under load
-//! and still far from the timeout).
+//! listing message; "at once" is within 15 s with the server's timeout at
+//! 60 s (the issue says under 1 s; the ruling on #170 set 15 s, clear of
+//! load noise on the shared box and still 4x away from the timeout).
 
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;
@@ -43,13 +43,13 @@ use crate::support::{Run, callgate_with_env};
 const BOUND: usize = 16 * 1_048_576;
 
 /// What a test may wait for "at once" (see the module documentation).
-const AT_ONCE: Duration = Duration::from_secs(5);
+const AT_ONCE: Duration = Duration::from_secs(15);
 
 const LIMIT: Duration = Duration::from_secs(120);
 
-/// How long a test waits for a call's answer: past the server's 30 s
+/// How long a test waits for a call's answer: past the server's 60 s
 /// timeout, so a call that waits it out still gets its `timeout` answer.
-const CALL_LIMIT: Duration = Duration::from_secs(40);
+const CALL_LIMIT: Duration = Duration::from_secs(70);
 
 // --- a hand-written Streamable HTTP MCP server -----------------------------------------
 
@@ -332,7 +332,7 @@ impl Project {
     fn http(mode: &str, url: &str) -> Project {
         Project::new(
             mode,
-            &format!("[server.web]\nurl = {url:?}\ntimeout = \"30s\"\n"),
+            &format!("[server.web]\nurl = {url:?}\ntimeout = \"60s\"\n"),
         )
     }
 
@@ -573,7 +573,7 @@ async fn con_001_a_chunked_body_over_16_mib_fails_as_too_large() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_001_a_content_length_over_the_bound_is_refused_before_the_body() {
     // The head says 17 MiB, and no body ever comes: callgate refuses it from
-    // the head, without waiting for the body or the 30 s timeout.
+    // the head, without waiting for the body or the 60 s timeout.
     let url = http_server(
         Arc::new(|_| Reply::NoBody(17 * 1_048_576)),
         Arc::new(|id| Reply::Json(answer_of(id, 100))),
@@ -670,7 +670,7 @@ async fn con_001_a_stdio_call_answer_over_16_mib_fails_at_once() {
         let project = Project::new(
             "passthrough",
             &format!(
-                "[server.svc]\ncommand = {:?}\nargs = [{}]\ntimeout = \"30s\"\n",
+                "[server.svc]\ncommand = {:?}\nargs = [{}]\ntimeout = \"60s\"\n",
                 mock.program().display().to_string(),
                 args.join(", ")
             ),
