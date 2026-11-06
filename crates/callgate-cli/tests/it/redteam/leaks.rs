@@ -459,3 +459,96 @@ fn tru_002_credential_a_json_log_panic_is_one_json_line() {
         assert!(!contains(&output.stderr, &form), "holds `{form}`:\n{text}");
     }
 }
+
+/// The ruling on #174's follow-up, the parts the test above leaves open: the
+/// JSON panic line has the same `ts`, `level`, `target` and `message` as
+/// every log line, its `location` is `<file>:<line>:<column>`, and it has a
+/// `backtrace` only when `RUST_BACKTRACE` asks for one. The backtrace holds
+/// no form of the secret either.
+#[test]
+fn tru_002_credential_a_json_log_panic_has_a_backtrace_only_with_rust_backtrace() {
+    for (rust_backtrace, wanted) in [("1", true), ("0", false)] {
+        let mock = StdioMock::new(&scenario());
+        let project = Project::new();
+        project.config(
+            "code",
+            &format!(
+                "{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+                server("svc", &mock, "env = { ECHO_SECRET = \"secret:svc-token\" }")
+            ),
+        );
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--json", "--stdio"])
+            .current_dir(project.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", project.path())
+            .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+            .env(
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            )
+            .env("CALLGATE_TEST_PANIC", "after_secrets")
+            .env("RUST_BACKTRACE", rust_backtrace)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("serve");
+        drop(mock);
+        let text = String::from_utf8_lossy(&output.stderr);
+        let what = format!("RUST_BACKTRACE={rust_backtrace}");
+        assert!(
+            !output.status.success(),
+            "{what}: serve did not panic:\n{text}"
+        );
+        let panics: Vec<Value> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap_or_else(|error| {
+                    panic!("{what}: a line that is not JSON ({error}): {line}\n{text}")
+                })
+            })
+            .filter(|record| record.get("location").is_some())
+            .collect();
+        assert_eq!(panics.len(), 1, "{what}: not one panic line:\n{text}");
+        let panic = &panics[0];
+        for key in ["ts", "level", "target", "message", "thread"] {
+            assert!(panic[key].is_string(), "{what}: no `{key}`: {panic}");
+        }
+        let location = panic["location"].as_str().unwrap_or_default();
+        let mut parts = location.rsplitn(3, ':');
+        let (column, line, file) = (parts.next(), parts.next(), parts.next());
+        assert!(
+            column.is_some_and(|c| c.parse::<u32>().is_ok())
+                && line.is_some_and(|l| l.parse::<u32>().is_ok())
+                && file.is_some_and(|f| f.ends_with(".rs")),
+            "{what}: `location` is not <file>:<line>:<column>: {panic}"
+        );
+        if wanted {
+            assert!(
+                panic["backtrace"]
+                    .as_str()
+                    .is_some_and(|b| !b.trim().is_empty()),
+                "{what}: no `backtrace`: {panic}"
+            );
+        } else {
+            assert!(
+                panic.get("backtrace").is_none(),
+                "{what}: a `backtrace` nobody asked for: {panic}"
+            );
+        }
+        for form in [
+            TOKEN.to_owned(),
+            base64(TOKEN.as_bytes()),
+            base64(TOKEN.as_bytes()).trim_end_matches('=').to_owned(),
+            url_encoded(TOKEN),
+        ] {
+            assert!(
+                !contains(&output.stderr, &form),
+                "{what}: holds `{form}`:\n{text}"
+            );
+        }
+    }
+}
