@@ -209,7 +209,9 @@ fn line(check: &Check, output: Output) -> String {
     out
 }
 
-/// Claude Code and Cursor point at callgate (`callgate init` wires them).
+/// Claude Code and Cursor point at callgate (`callgate init` wires them),
+/// and each entry that names its config names one `serve` starts with
+/// (#189).
 fn wiring_check(cwd: &Path) -> Check {
     let Some(home) = init::home() else {
         return Check::new(
@@ -231,6 +233,24 @@ fn wiring_check(cwd: &Path) -> Check {
     let mut details = Vec::new();
     for client in &clients {
         let wired: Vec<String> = client.wired.iter().map(|p| shown(p)).collect();
+        // Each named config, and why its `serve` would not start, if so.
+        let named: Vec<(String, String, Option<String>)> = client
+            .named
+            .iter()
+            .map(|(file, config)| {
+                let path = Path::new(config);
+                (shown(file), shown(path), doctor::config_problem(path))
+            })
+            .collect();
+        let broken: Vec<String> = named
+            .iter()
+            .filter_map(|(file, config, problem)| {
+                let problem = problem.as_ref()?;
+                Some(format!(
+                    "its entry in {file} names {config}, which {problem}"
+                ))
+            })
+            .collect();
         let unwired: Vec<String> = client
             .unwired
             .iter()
@@ -244,9 +264,24 @@ fn wiring_check(cwd: &Path) -> Check {
         details.push(json!({
             "client": client.client, "wired": wired, "not_wired": unwired,
             "unreadable": unreadable,
+            "configs": named.iter().map(|(file, config, problem)| json!({
+                "file": file, "config": config, "problem": problem,
+            })).collect::<Vec<_>>(),
         }));
-        if !unwired.is_empty() {
-            status = Status::Warn;
+        if !broken.is_empty() {
+            status = Status::Fail;
+            parts.push(format!(
+                "{} cannot start callgate: {}",
+                client.client,
+                broken.join("; ")
+            ));
+            fixes.push(format!(
+                "restore the config, or wire {} to another: `callgate init --undo`, then \
+                 `callgate init --client {} --config <FILE>`",
+                client.client, client.flag
+            ));
+        } else if !unwired.is_empty() {
+            status = worse(status, Status::Warn);
             parts.push(format!(
                 "{} is not wired to callgate: it runs {} itself",
                 client.client,
@@ -257,7 +292,7 @@ fn wiring_check(cwd: &Path) -> Check {
                 client.flag, client.client
             ));
         } else if !unreadable.is_empty() {
-            status = Status::Warn;
+            status = worse(status, Status::Warn);
             parts.push(format!(
                 "{}'s config cannot be read: {}",
                 client.client,
@@ -283,6 +318,16 @@ fn wiring_check(cwd: &Path) -> Check {
         check = check.fix(fixes.join("; "));
     }
     check
+}
+
+/// The worse of two statuses for one check: `fail` over `warn` over `ok`.
+fn worse(a: Status, b: Status) -> Status {
+    let rank = |status: Status| match status {
+        Status::Ok | Status::Skip => 0,
+        Status::Warn => 1,
+        Status::Fail => 2,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 #[cfg(test)]
