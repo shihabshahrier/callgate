@@ -22,7 +22,7 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_label_warnings,
     assert_valid_with_warnings_saying, callgate, check_fixture, fixture_dir, names_position,
 };
 
@@ -47,10 +47,39 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
+    // So do `direct`, [approvals] and the label settings (the rulings on
+    // #177).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
-        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
+        &[
+            (
+                "full.toml",
+                16,
+                "`trust_annotations` in [server.shop] has no effect on decisions until GAT-003",
+            ),
+            (
+                "full.toml",
+                29,
+                "`[[label]]` has no effect on decisions until GAT-003",
+            ),
+            (
+                "full.toml",
+                20,
+                "`direct` in [expose] has no effect until EXP-004",
+            ),
+            ("full.toml", 50, "`no-trifecta` has no effect yet"),
+            (
+                "full.toml",
+                54,
+                "`channels` in [approvals] has no effect until APP-005",
+            ),
+            (
+                "full.toml",
+                55,
+                "`timeout` in [approvals] has no effect until APP-005",
+            ),
+        ],
     );
 }
 
@@ -73,14 +102,26 @@ fn dx_001_check_accepts_policy_example() {
             ("policy.toml", 17, "fail-closed"),
             ("policy.toml", 28, "fail-closed"),
             ("policy.toml", 35, "fail-closed"),
+            // Denial limits have no effect yet either (the ruling on #177).
+            (
+                "policy.toml",
+                40,
+                "`denials_per_run` in [limits] has no effect until APP-008",
+            ),
+            (
+                "policy.toml",
+                41,
+                "`denials_per_conversation` in [limits] has no effect until APP-008",
+            ),
         ],
     );
 }
 
 #[test]
 fn dx_001_check_accepts_labels() {
-    // [[label]] with and without `when`, and custom label names.
-    assert_valid(&check_fixture("valid", "labels.toml"), "labels.toml");
+    // [[label]] with and without `when`, and custom label names. Labels
+    // have no effect on decisions yet, which `check` warns about (#177).
+    assert_valid_with_label_warnings(&check_fixture("valid", "labels.toml"), "labels.toml");
 }
 
 #[test]
@@ -311,7 +352,7 @@ fn dx_001_check_label_empty_add_without_when_means_no_labels() {
         "[[label]]\ntools = [\"github.get_issue\"]\nadd   = []\n",
     ));
 
-    assert_valid(&result, "callgate.toml");
+    assert_valid_with_label_warnings(&result, "callgate.toml");
 }
 
 #[test]
@@ -493,13 +534,22 @@ fn dx_001_check_pattern_errors_name_the_empty_part() {
 #[test]
 fn dx_001_check_expose_direct_takes_tool_patterns() {
     let valid = check_text(&config_with(
-        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.get_issue\", \"github.list_*\"]\n",
+        "[expose]\nmode   = \"code\"\ndirect = [\"github.get_issue\", \"github.list_*\"]\n",
     ));
     let invalid = check_text(&config_with(
-        "[expose]\nmode   = \"hybrid\"\ndirect = [\"github.\"]\n",
+        "[expose]\nmode   = \"code\"\ndirect = [\"github.\"]\n",
     ));
 
-    assert_valid(&valid, "callgate.toml");
+    // Valid, with the warning that it has no effect yet (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &valid,
+        "callgate.toml",
+        &[(
+            "callgate.toml",
+            8,
+            "`direct` in [expose] has no effect until EXP-004",
+        )],
+    );
     assert_invalid(&invalid, "callgate.toml", Some(8));
     assert_mentions(&invalid.stderr, &["direct"]);
 }
@@ -515,6 +565,220 @@ fn dx_001_check_enum_fields_must_be_strings() {
 
         assert_invalid(&result, "callgate.toml", Some(7));
         assert_mentions(&result.stderr, &[key, "string"]);
+    }
+}
+
+/// #182: `tier` is `auto`, `0`, `1` or `2` and `language` is `python`
+/// (interface.md); any other value is refused at its line, naming the
+/// values there are. `auto` and `0`, and `python`, load as they are.
+#[test]
+fn dx_001_check_execute_tier_and_language_take_known_values() {
+    for body in [
+        "[execute]\ntier = \"auto\"\n",
+        "[execute]\ntier = \"0\"\n",
+        "[execute]\nlanguage = \"python\"\n",
+    ] {
+        assert_valid(&check_text(&config_with(body)), "callgate.toml");
+    }
+    for (body, key, values) in [
+        (
+            "[execute]\ntier = \"banana\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\ntier = \"3\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\ntier = \"\"\n",
+            "tier",
+            &["auto", "0", "1", "2"][..],
+        ),
+        (
+            "[execute]\nlanguage = \"javascript\"\n",
+            "language",
+            &["python"][..],
+        ),
+        (
+            "[execute]\nlanguage = \"Python\"\n",
+            "language",
+            &["python"][..],
+        ),
+    ] {
+        let result = check_text(&config_with(body));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &[key]);
+        for value in values {
+            assert!(
+                result.stderr.contains(&format!("`{value}`")),
+                "{body:?}: `{value}` is not named:\n{}",
+                result.stderr
+            );
+        }
+    }
+}
+
+/// The ruling on #177: each key `check` accepts that has no effect in this
+/// phase loads with one warning, at its line, naming the requirement and
+/// the phase it waits for.
+#[test]
+fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
+    let body = "[expose]\nmode   = \"code\"\ndirect = [\"github.get_issue\"]\n\n\
+                [taint]\nconversation_ttl = \"24h\"\n\n\
+                [limits]\ndenials_per_run = 3\ndenials_per_conversation = 5\n\n\
+                [approvals]\nchannels = [\"terminal\"]\ntimeout  = \"10m\"\n\n\
+                [telemetry]\notlp_endpoint = \"http://127.0.0.1:4317\"\n";
+
+    let result = check_text(&config_with(body));
+
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            (
+                "callgate.toml",
+                8,
+                "`direct` in [expose] has no effect until EXP-004 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                11,
+                "`conversation_ttl` in [taint] has no effect until GAT-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                14,
+                "`denials_per_run` in [limits] has no effect until APP-008 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                15,
+                "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                18,
+                "`channels` in [approvals] has no effect until APP-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                19,
+                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
+            ),
+            (
+                "callgate.toml",
+                22,
+                "`otlp_endpoint` in [telemetry] has no effect until JRN-006 (Phase 2)",
+            ),
+        ],
+    );
+    let said = "it is accepted so configs written for later phases still load";
+    assert_eq!(result.stderr.matches(said).count(), 7, "{}", result.stderr);
+}
+
+/// The ruling on #177 (the tester's question): `[[label]]`, `[label_kinds]`
+/// and `trust_annotations` shape only what `callgate tools` shows until
+/// GAT-003, so each warns that it has no effect on decisions yet, at its
+/// line, in the main file and in an included one.
+#[test]
+fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\ninclude = [\"labels.toml\"]\n\n[server.github]\ncommand = \"g\"\n\
+         trust_annotations = true\n\n[label_kinds]\nsinks = [\"webhook\"]\n\n[[label]]\n\
+         tools = [\"github.create_issue\"]\nadd = [\"webhook\"]\n",
+    );
+    write(
+        dir.path(),
+        "labels.toml",
+        "[[label]]\ntools = [\"github.list_issues\"]\nadd = [\"private\"]\n",
+    );
+
+    let result = callgate(dir.path(), &["check", "callgate.toml"]);
+
+    let said = "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the \
+                labels it would give";
+    let trust = format!("`trust_annotations` in [server.github] {said}");
+    let kinds = format!("`[label_kinds]` {said}");
+    let label = format!("`[[label]]` {said}");
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            ("callgate.toml", 6, &trust),
+            ("callgate.toml", 8, &kinds),
+            ("callgate.toml", 11, &label),
+            ("labels.toml", 1, &label),
+        ],
+    );
+}
+
+/// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
+/// has no effect yet; `auto` and `0` give none (above).
+#[test]
+fn dx_001_check_warns_that_tier_1_and_2_have_no_effect_yet() {
+    for (tier, requirement) in [("1", "EXE-008"), ("2", "EXE-011")] {
+        let said =
+            format!("`tier = \"{tier}\"` in [execute] has no effect until {requirement} (Phase 5)");
+
+        let result = check_text(&config_with(&format!("[execute]\ntier = \"{tier}\"\n")));
+
+        assert_valid_with_warnings_saying(&result, "callgate.toml", &[("callgate.toml", 7, &said)]);
+    }
+}
+
+/// The ruling on #177: an empty `otlp_endpoint` is off, so it is not a
+/// setting waiting for its feature, and gives no warning.
+#[test]
+fn dx_001_check_an_empty_otlp_endpoint_gives_no_warning() {
+    let result = check_text(&config_with("[telemetry]\notlp_endpoint = \"\"\n"));
+
+    assert_valid(&result, "callgate.toml");
+}
+
+/// The ruling on #177: `timeout` in [approvals] is a duration like every
+/// other, checked by the same parser: a positive whole number with a unit,
+/// no leading zero, within its bounds (1s to 30d, no `ms`).
+#[test]
+fn dx_001_check_approvals_timeout_is_a_bounded_duration() {
+    for bad in ["0s", "010m", "10", "1.5h", "500ms", "31d", "-1m"] {
+        let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["timeout"]);
+    }
+}
+
+/// The ruling on #177, review: `timeout` in [approvals] takes 1s to 30d,
+/// whatever unit names the bound. The test above refuses values far
+/// outside; this one holds both ends, so a narrower range fails too.
+#[test]
+fn dx_001_check_approvals_timeout_takes_1s_to_30d() {
+    for good in ["1s", "59s", "30d", "720h", "43200m", "2592000s"] {
+        let result = check_text(&config_with(&format!(
+            "[approvals]\ntimeout = \"{good}\"\n"
+        )));
+
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[(
+                "callgate.toml",
+                7,
+                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
+            )],
+        );
+    }
+    for bad in ["721h", "43201m", "2592001s"] {
+        let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
+
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["timeout"]);
     }
 }
 
@@ -546,7 +810,7 @@ fn dx_001_check_prints_at_most_50_errors() {
 
 #[test]
 fn dx_001_check_label_kinds_accepts_declared_custom_labels() {
-    assert_valid(
+    assert_valid_with_label_warnings(
         &check_fixture("valid", "label-kinds.toml"),
         "label-kinds.toml",
     );
@@ -822,7 +1086,24 @@ fn dx_001_check_include_accepts_a_split_config() {
 
     // `shop-reads` uses labels, so it loads with a fail-closed warning (#31),
     // reported in the included file.
-    assert_valid_with_warnings(&result, "callgate.toml", &[("policy/shop.toml", 4)]);
+    // Plus the label settings' warnings (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[
+            ("policy/shop.toml", 4, "fail-closed"),
+            (
+                "labels/shop.toml",
+                1,
+                "`[label_kinds]` has no effect on decisions",
+            ),
+            (
+                "labels/shop.toml",
+                4,
+                "`[[label]]` has no effect on decisions",
+            ),
+        ],
+    );
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
 }
@@ -841,7 +1122,24 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    assert_valid_with_warnings(&result, "conf/callgate.toml", &[("policy/shop.toml", 4)]);
+    // Plus the label settings' warnings (the ruling on #177).
+    assert_valid_with_warnings_saying(
+        &result,
+        "conf/callgate.toml",
+        &[
+            ("policy/shop.toml", 4, "fail-closed"),
+            (
+                "labels/shop.toml",
+                1,
+                "`[label_kinds]` has no effect on decisions",
+            ),
+            (
+                "labels/shop.toml",
+                4,
+                "`[[label]]` has no effect on decisions",
+            ),
+        ],
+    );
 }
 
 #[test]
@@ -995,7 +1293,7 @@ fn dx_001_check_include_conditional_labels_may_repeat_a_pattern() {
         "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\n\n[[label]]\ntools = [\"github.x\"]\nwhen  = 'args.private'\nadd   = [\"private\"]\n",
     ));
 
-    assert_valid(&result, "callgate.toml");
+    assert_valid_with_label_warnings(&result, "callgate.toml");
 }
 
 #[test]
@@ -1084,7 +1382,12 @@ fn config_with_limit(key: &str, value: &str) -> String {
 fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
     for value in ["1", "5", "1000"] {
         let result = check_text(&config_with_limit("denials_per_conversation", value));
-        assert_valid(&result, "callgate.toml");
+        // Valid, with the warning that it has no effect yet (the ruling on #177).
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[("callgate.toml", 7, "has no effect until APP-008")],
+        );
     }
 }
 
@@ -1127,7 +1430,12 @@ fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
 fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     for value in ["1", "3", "1000"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
-        assert_valid(&result, "callgate.toml");
+        // Valid, with the warning that it has no effect yet (the ruling on #177).
+        assert_valid_with_warnings_saying(
+            &result,
+            "callgate.toml",
+            &[("callgate.toml", 7, "has no effect until APP-008")],
+        );
     }
     for value in ["0", "-3", "1001"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
@@ -1656,6 +1964,44 @@ auth = "ghp_CANARYpastedtoken0123456789"
             result.stderr
         );
     }
+}
+
+/// #181: the dispatcher refuses every `auth` that is not `secret:<name>`
+/// until OAuth arrives with CRD-004, so a config with `auth = "oauth"`
+/// never starts. `check` refuses it, saying when it arrives and what to use
+/// meanwhile, as a config it accepts is one that loads.
+#[test]
+fn dx_001_check_refuses_oauth_until_crd_004() {
+    let result = check_text(
+        "version = 1\n\n[server.linear]\nurl  = \"https://mcp.linear.example/mcp\"\nauth = \"oauth\"\n",
+    );
+
+    assert_invalid(&result, "callgate.toml", Some(5));
+    assert!(
+        result.stderr.contains("CRD-004 (Phase 4)"),
+        "the requirement and its phase are not named: {}",
+        result.stderr
+    );
+    assert!(
+        result.stderr.contains("secret:<name>"),
+        "the message does not say what to use: {}",
+        result.stderr
+    );
+}
+
+/// #181 and the ruling on #177: `serve` refuses `hybrid` until EXP-004, so
+/// `check` refuses it too, naming the modes there are.
+#[test]
+fn dx_001_check_refuses_hybrid_until_exp_004() {
+    let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert_mentions(&result.stderr, &["code", "passthrough"]);
+    assert!(
+        result.stderr.contains("EXP-004 (Phase 2)"),
+        "the requirement and its phase are not named: {}",
+        result.stderr
+    );
 }
 
 #[test]
@@ -2479,4 +2825,33 @@ fn gat_002_check_warns_about_a_case_insensitive_pattern() {
         }),
         "--json has no warning about the pattern: {document}"
     );
+}
+
+/// #177: every TOML example in the README and in config.md passes
+/// `callgate check` (a fragment without `version` is checked with it), so
+/// what a reader copies from them loads.
+#[test]
+fn dx_001_the_readme_and_config_md_examples_check() {
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut wrong = Vec::new();
+    for doc in ["README.md", "docs/reference/config.md"] {
+        let text = std::fs::read_to_string(docs.join(doc)).expect(doc);
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("```toml\n") {
+            let block = &rest[start + "```toml\n".len()..];
+            let end = block.find("```").expect("the end of the block");
+            let example = &block[..end];
+            let config = if example.contains("version = ") {
+                example.to_owned()
+            } else {
+                format!("version = 1\n\n{example}")
+            };
+            let run = check_text(&config);
+            if run.code != Some(0) {
+                wrong.push(format!("{doc}:\n{example}\n{}", run.stderr));
+            }
+            rest = &block[end..];
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

@@ -28,6 +28,9 @@ use serde_json::{Value, json};
 use crate::support::{Run, callgate_with_env};
 
 const TOKEN: &str = "tok-CANARY-doctor-58a2";
+/// The journal MAC key, 32 bytes as base64, which `serve` needs with the
+/// `env` backend once a server refers to a secret (data.md, "Journal").
+const MAC_KEY: &str = "ZG9jdG9yLWpvdXJuYWwtbWFjLWtleS1keDAwNS0xNzk=";
 const CHECKS: [&str; 6] = [
     "config",
     "sandbox",
@@ -115,11 +118,15 @@ impl Setup {
         write_json(&self.home.path().join(".cursor/mcp.json"), &entry);
     }
 
-    /// `callgate doctor <args>` with the credential set, plus `env`.
+    /// `callgate doctor <args>` with the credential and the journal MAC key
+    /// set, plus `env`.
     fn doctor(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let mut all = vec!["doctor"];
         all.extend_from_slice(args);
-        let mut vars = vec![("CALLGATE_SECRET_SVC_TOKEN", TOKEN)];
+        let mut vars = vec![
+            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ];
         vars.extend_from_slice(env);
         callgate_with_env(self.project.path(), self.home.path(), &vars, &all)
     }
@@ -464,6 +471,213 @@ async fn dx_005_a_missing_secret_fails_by_name_only() {
     );
 }
 
+/// `doctor --json` with only `env` set (no credential, no key): its exit
+/// code and its `secrets` check.
+fn secrets_check_with(setup: &Setup, env: &[(&str, &str)]) -> (Option<i32>, Value) {
+    let run = callgate_with_env(
+        setup.project.path(),
+        setup.home.path(),
+        env,
+        &["doctor", "--json", "--timeout", "2s"],
+    );
+    assert_secret_never_printed(&run);
+    assert!(
+        !run.stdout.contains(MAC_KEY) && !run.stderr.contains(MAC_KEY),
+        "the journal MAC key was printed:\n{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    let secrets = document["checks"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["name"] == "secrets"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no secrets check: {document}"));
+    (run.code, secrets)
+}
+
+/// `callgate.toml` with `from` replaced by `to`.
+fn edit_config(setup: &Setup, from: &str, to: &str) {
+    let path = setup.project.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&path).expect("read config");
+    assert!(text.contains(from), "{from:?} is not in:\n{text}");
+    std::fs::write(&path, text.replacen(from, to, 1)).expect("write config");
+}
+
+fn says(check: &Value, field: &str, text: &str) -> bool {
+    check[field]
+        .as_str()
+        .is_some_and(|said| said.contains(text))
+}
+
+/// #179: with the `env` or `file` backend, `serve` cannot create the
+/// journal MAC key, and needs it once a server refers to a secret. A
+/// missing key fails the `secrets` check, by name, with how to create it
+/// for that backend (data.md, "Journal").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_missing_journal_key_fails_the_secrets_check() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+
+    // `env`: the server's secret is set, the key is not.
+    let (code, secrets) = secrets_check_with(&setup, &[("CALLGATE_SECRET_SVC_TOKEN", TOKEN)]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert!(
+        says(
+            &secrets,
+            "fix",
+            r#"export CALLGATE_SECRET_CALLGATE_JOURNAL_MAC="$(head -c 32 /dev/urandom | base64)""#
+        ),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // `file`: the server's secret is in the file, the key is not.
+    let file = setup.project.path().join("secrets.toml");
+    std::fs::write(&file, format!("svc-token = {TOKEN:?}\n")).expect("write secrets");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    edit_config(
+        &setup,
+        "backend = \"env\"",
+        &format!(
+            "backend = \"file\"\nfile = {:?}",
+            file.display().to_string()
+        ),
+    );
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert!(
+        says(&secrets, "fix", r#""callgate.journal-mac" = "<base64>""#),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // With the key in the file, the check passes.
+    let mut text = std::fs::read_to_string(&file).expect("read secrets");
+    text.push_str(&format!("\"callgate.journal-mac\" = {MAC_KEY:?}\n"));
+    std::fs::write(&file, text).expect("write secrets");
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert_eq!(code, Some(0));
+}
+
+/// #179: the key is needed wherever redaction can apply, as `serve`
+/// decides: `[journal] redact` needs it with no server secret too. A key
+/// that is not 32 bytes of base64 fails, as `serve` would. With the
+/// keychain, which `serve` can write, a missing key is `ok`: `serve`
+/// creates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_the_journal_key_is_checked_where_serve_needs_it() {
+    let setup = Setup::new().await;
+    setup.wired();
+    let rule = "[[rule]]\nid      = \"reads\"\ntools   = [\"web.fetch\"]\nverdict = \"allow\"\n";
+
+    // No server secret and nothing redacted: no key is needed.
+    setup.config(&setup.web(), rule);
+    let (_, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+
+    // `redact` makes it needed.
+    edit_config(
+        &setup,
+        "[journal]\n",
+        "[journal]\nredact = [\"args.password\"]\n",
+    );
+    let (code, secrets) = secrets_check_with(&setup, &[]);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    // A value that is not a key.
+    let (_, secrets) = secrets_check_with(
+        &setup,
+        &[("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", "not-a-journal-key")],
+    );
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(says(&secrets, "message", "32 bytes"), "{secrets}");
+
+    // A good key.
+    let (_, secrets) =
+        secrets_check_with(&setup, &[("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+
+    // The keychain (the mock, under this test's home) has no key yet.
+    edit_config(&setup, "backend = \"env\"", "backend = \"keychain\"");
+    let (_, secrets) = secrets_check_with(&setup, &[("CALLGATE_TEST_KEYCHAIN", "mock")]);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.journal-mac"),
+        "{secrets}"
+    );
+}
+
+/// Values a journal MAC key can hold that are not one: a 32-byte key
+/// written as 64 hex characters (valid base64 of 48 bytes), and base64 of
+/// 31 bytes. Either may still be a real key, so neither may be printed.
+pub(crate) const NOT_JOURNAL_KEYS: [&str; 2] = [
+    "JRNKEYCANARY0123456789abcdef0123456789abcdef0123456789abcdef0123",
+    "SlJOS0VZQ0FOQVJZLWpvdXJuYWwta2V5LTMxYnl0ZQ==",
+];
+
+/// #179, review: doctor says what is wrong with a journal MAC key that is
+/// not one, never what it holds, in text and in JSON.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_journal_key_that_is_not_a_key_is_never_printed() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    for wrong in NOT_JOURNAL_KEYS {
+        for json in [false, true] {
+            let mut args = vec!["doctor", "--timeout", "2s"];
+            if json {
+                args.push("--json");
+            }
+            let run = callgate_with_env(
+                setup.project.path(),
+                setup.home.path(),
+                &[
+                    ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+                    ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", wrong),
+                ],
+                &args,
+            );
+            let what = format!("{wrong} (--json: {json})");
+            assert_eq!(run.code, Some(1), "{what}:\n{}\n{}", run.stdout, run.stderr);
+            assert!(
+                run.stdout.contains("32 bytes"),
+                "{what}: does not say why:\n{}",
+                run.stdout
+            );
+            for shown in [wrong, &wrong[..12]] {
+                assert!(
+                    !run.stdout.contains(shown) && !run.stderr.contains(shown),
+                    "{what}: `{shown}` was printed:\n{}\n{}",
+                    run.stdout,
+                    run.stderr
+                );
+            }
+            assert_secret_never_printed(&run);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_policy_lint_warnings_warn_and_an_unknown_preset_fails() {
     let setup = Setup::new().await;
@@ -528,6 +742,31 @@ async fn dx_005_a_client_not_wired_to_callgate_warns_with_the_init_command() {
         wiring.to_string().contains("Claude Code"),
         "the client is not named: {wiring}"
     );
+}
+
+/// #178: `init` now wires a client to `serve --stdio --config <file>`. That
+/// entry counts as wired, as the one an earlier `init` wrote still does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_an_entry_that_names_its_config_is_wired() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let config = setup
+        .project
+        .path()
+        .join("callgate.toml")
+        .canonicalize()
+        .expect("the config exists");
+    let entry = json!({"mcpServers": {"callgate": {
+        "command": env!("CARGO_BIN_EXE_callgate"),
+        "args": ["serve", "--stdio", "--config", config.display().to_string()]}}});
+    write_json(&setup.home.path().join(".claude.json"), &entry);
+    write_json(&setup.home.path().join(".cursor/mcp.json"), &entry);
+
+    let (run, checks) = setup.report(&[]);
+
+    let wiring = check(&checks, "client_wiring");
+    assert_eq!(wiring["status"], "ok", "{wiring}");
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
 
 #[test]
@@ -1058,9 +1297,10 @@ async fn dx_005_each_keychain_secret_is_read_once() {
     // Re-verification on #133, item 4: on macOS each read of a keychain item
     // by a binary the item does not trust can prompt, so doctor reads each
     // secret once, however many servers name it and whichever checks need
-    // it. Two servers share `svc-token`, one also has `other-token`: two
-    // reads. The mock keychain reads its file on every read; here the file
-    // is a FIFO, and a writer counts how often it is opened.
+    // it. Two servers share `svc-token`, one also has `other-token`, and
+    // `serve` needs the journal MAC key, which doctor checks too (#179):
+    // three reads. The mock keychain reads its file on every read; here the
+    // file is a FIFO, and a writer counts how often it is opened.
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1170,8 +1410,8 @@ async fn dx_005_each_keychain_secret_is_read_once() {
     assert!(!run.stdout.contains(TOKEN) && !run.stdout.contains(OTHER));
     assert_eq!(
         reads.load(Ordering::SeqCst),
-        2,
-        "doctor read the keychain {} times for 2 secrets",
+        3,
+        "doctor read the keychain {} times for 2 secrets and the journal MAC key",
         reads.load(Ordering::SeqCst)
     );
 }

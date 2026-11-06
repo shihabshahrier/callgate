@@ -164,9 +164,10 @@ impl SecretStore for FileStore {
                 SecretError::new(
                     "secret_missing",
                     format!(
-                        "secret `{name}` is not in the `file` backend ({}); add a line \
-                         `{name} = \"…\"` to it",
-                        self.path.display()
+                        "secret `{name}` is not in the `file` backend ({}); add a line `{}` to \
+                         it",
+                        self.path.display(),
+                        Self::line(name)
                     ),
                 )
             })
@@ -191,6 +192,14 @@ impl SecretStore for FileStore {
 }
 
 impl FileStore {
+    /// The line that adds `name` to a secrets file, with `…` for its value:
+    /// `"<name>" = "…"`. The name is always quoted, because unquoted a name
+    /// with a `.` is a TOML dotted key, a table, and the file no longer opens
+    /// (#180). A name has nothing to escape (`a-z0-9_.-`).
+    pub fn line(name: &SecretName) -> String {
+        format!("\"{name}\" = \"…\"")
+    }
+
     fn read_only(&self) -> SecretError {
         SecretError::new(
             "read_only",
