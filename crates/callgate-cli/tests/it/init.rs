@@ -7,8 +7,17 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
+use tokio::process::{Child, Command};
 use toml::de::{DeTable, DeValue};
 
 use crate::support::{Run, assert_valid, callgate};
@@ -192,8 +201,9 @@ fn servers(path: &Path) -> BTreeMap<String, Value> {
     map.into_iter().collect()
 }
 
-/// The entry `init` puts in a client config.
-fn assert_callgate_entry(servers: &Value) {
+/// The entry `init` puts in a client config: this callgate, serving
+/// `config` by its canonical path (#178).
+fn assert_callgate_entry(servers: &Value, config: &Path) {
     let Value::Object(map) = servers else {
         panic!("mcpServers is not an object: {servers}");
     };
@@ -206,7 +216,12 @@ fn assert_callgate_entry(servers: &Value) {
         expected.canonicalize().expect("callgate exists"),
         "{entry}"
     );
-    assert_eq!(entry["args"], json!(["serve", "--stdio"]), "{entry}");
+    let config = config.canonicalize().expect("the config exists");
+    assert_eq!(
+        entry["args"],
+        json!(["serve", "--stdio", "--config", config.display().to_string()]),
+        "{entry}"
+    );
 }
 
 #[test]
@@ -328,11 +343,12 @@ fn con_002_rewires_each_client_to_a_single_callgate_entry_and_keeps_the_rest() {
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let user = read_json(&machine.claude_user());
     let project_key = machine.project_path().display().to_string();
-    assert_callgate_entry(&user["mcpServers"]);
-    assert_callgate_entry(&user["projects"][&project_key]["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.claude_project())["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.cursor_user())["mcpServers"]);
-    assert_callgate_entry(&read_json(&machine.cursor_project())["mcpServers"]);
+    let config = machine.callgate_toml();
+    assert_callgate_entry(&user["mcpServers"], &config);
+    assert_callgate_entry(&user["projects"][&project_key]["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.claude_project())["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.cursor_user())["mcpServers"], &config);
+    assert_callgate_entry(&read_json(&machine.cursor_project())["mcpServers"], &config);
     // Everything else in ~/.claude.json keeps its content.
     assert_eq!(user["numStartups"], user_before["numStartups"]);
     assert_eq!(user["theme"], user_before["theme"]);
@@ -344,6 +360,321 @@ fn con_002_rewires_each_client_to_a_single_callgate_entry_and_keeps_the_rest() {
         user["projects"]["/some/other/project"], user_before["projects"]["/some/other/project"],
         "another project was changed"
     );
+}
+
+/// #178: the entry holds the config's canonical path, however `--config`
+/// names it: here relative to the project, and on Unix through a symlinked
+/// directory.
+#[test]
+fn con_002_the_client_entry_names_the_config_by_its_canonical_path() {
+    let machine = Machine::new().with_claude_code();
+    let real = machine.project.path().join("conf");
+    std::fs::create_dir(&real).expect("mkdir");
+    #[cfg(unix)]
+    let given = {
+        std::os::unix::fs::symlink(&real, machine.project.path().join("link")).expect("symlink");
+        "link/gate.toml"
+    };
+    #[cfg(not(unix))]
+    let given = "conf/gate.toml";
+
+    let result = machine.init(&["--config", given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let written = real.join("gate.toml");
+    assert!(written.exists(), "no config at {}", written.display());
+    assert_callgate_entry(&read_json(&machine.claude_user())["mcpServers"], &written);
+    assert_callgate_entry(
+        &read_json(&machine.claude_project())["mcpServers"],
+        &written,
+    );
+}
+
+/// #178: a client starts the entry in whatever directory it runs in (a
+/// user-scope server, in any project). Started from another directory, it
+/// serves the config `init` wrote, with the default path and with
+/// `--config` outside the places `serve` looks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_002_the_client_entry_serves_its_config_from_any_directory() {
+    let repo = StdioMock::new(&Scenario::builtin("repo"));
+    for outside in [false, true] {
+        let machine = Machine::new();
+        write_json(
+            &machine.claude_user(),
+            &json!({"mcpServers": {"repo": {
+                "command": repo.program().display().to_string(), "args": repo.args()}}}),
+        );
+        let config = machine.home.path().join("gate").join("callgate.toml");
+        let given = config.display().to_string();
+        let args: &[&str] = if outside {
+            std::fs::create_dir(config.parent().expect("a parent")).expect("mkdir");
+            &["--config", &given]
+        } else {
+            &[]
+        };
+        let result = machine.init(args);
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+        let entry = read_json(&machine.claude_user())["mcpServers"]["callgate"].clone();
+
+        let elsewhere = tempfile::tempdir().expect("another directory");
+        let (_child, client) = start_entry(&entry, elsewhere.path(), machine.home.path()).await;
+        let mut query = serde_json::Map::new();
+        query.insert("query".into(), json!("issues"));
+        let found = tokio::time::timeout(
+            Duration::from_secs(30),
+            client.call_tool(CallToolRequestParams::new("search_tools").with_arguments(query)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("search_tools answers");
+
+        let text = serde_json::to_string(&found.content).expect("json");
+        assert!(
+            text.contains("repo.list_issues"),
+            "--config given: {outside}; the imported server is not served: {text}"
+        );
+    }
+}
+
+/// `entry` (a client's `mcpServers` entry) started as a client starts it:
+/// its `command` and `args`, in `cwd`, with `home` as the home directory;
+/// then an MCP handshake on its pipes.
+async fn start_entry(entry: &Value, cwd: &Path, home: &Path) -> (Child, Client) {
+    let command = entry["command"].as_str().expect("a command");
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|arg| arg.as_str().expect("a string"))
+        .collect();
+    let mut child = Command::new(command)
+        .args(&args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("CALLGATE_TEST_KEYCHAIN", "mock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the client entry");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        Duration::from_secs(30),
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .unwrap_or_else(|error| panic!("{args:?} from another directory does not serve: {error}"));
+    (child, client)
+}
+
+/// #183: `--config` into directories that do not exist yet (the user
+/// config directory on a new machine): `init` creates them, readable only
+/// by the user on Unix, and writes the config there.
+#[test]
+fn con_002_init_creates_the_config_directory() {
+    let machine = Machine::new().with_claude_code();
+    let config = machine
+        .home
+        .path()
+        .join(".config")
+        .join("callgate")
+        .join("callgate.toml");
+    let given = config.display().to_string();
+
+    let result = machine.init(&["--config", &given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_valid(
+        &callgate(machine.project.path(), &["check", &given]),
+        "callgate.toml",
+    );
+    assert_callgate_entry(&read_json(&machine.claude_user())["mcpServers"], &config);
+    #[cfg(unix)]
+    for created in [
+        machine.home.path().join(".config"),
+        machine.home.path().join(".config").join("callgate"),
+    ] {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&created)
+            .expect("created")
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            "{} is {:o}",
+            created.display(),
+            mode & 0o777
+        );
+    }
+}
+
+/// #183: `--dry-run` creates no directory; it says it would.
+#[test]
+fn con_002_dry_run_creates_no_config_directory() {
+    let machine = Machine::new().with_claude_code();
+    let dir = machine.home.path().join("new");
+    let given = dir.join("callgate.toml").display().to_string();
+
+    let result = machine.init(&["--dry-run", "--config", &given]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(!dir.exists(), "--dry-run created {}", dir.display());
+    assert!(
+        result
+            .stdout
+            .contains(&format!("would create: {}", dir.display())),
+        "{}",
+        result.stdout
+    );
+}
+
+/// #183: an `init` that stops changes nothing, so it leaves no directory
+/// behind: here the `env` store is missing its variables.
+#[test]
+fn con_002_a_failed_init_leaves_no_config_directory() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let dir = machine.home.path().join("new");
+    let given = dir
+        .join("deeper")
+        .join("callgate.toml")
+        .display()
+        .to_string();
+
+    let result = machine.init(&["--secrets", "env", "--config", &given]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(!dir.exists(), "a failed init created {}", dir.display());
+}
+
+/// #183: a directory that cannot be created (a file is in the way) stops
+/// `init` before the config is written, names the directory, and keeps no
+/// secret it stored.
+#[test]
+fn con_002_a_config_directory_that_cannot_be_created_stops_init() {
+    let machine = Machine::new();
+    with_literal_tokens(&machine);
+    let before = machine.client_files();
+    let file = machine.home.path().join("a-file");
+    std::fs::write(&file, "not a directory").expect("write");
+    let given = file.join("callgate.toml").display().to_string();
+
+    let result = machine.init(&["--config", &given]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains(&file.display().to_string()),
+        "the directory is not named: {}",
+        result.stderr
+    );
+    assert_eq!(machine.client_files(), before, "a client changed");
+    assert!(mock_keychain(&machine).is_empty(), "a secret was kept");
+}
+
+/// #183, the directories that were already there: `init` creates only the
+/// missing ones. One that existed keeps its mode when `init` succeeds, and
+/// stays, empty as it is, when `init` stops; only what `init` created is
+/// removed. Here `~/.config` exists (mode 755, empty) and
+/// `~/.config/callgate` does not.
+#[test]
+fn con_002_init_leaves_the_directories_that_were_there_as_they_were() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    for succeeds in [false, true] {
+        let machine = Machine::new();
+        with_literal_tokens(&machine);
+        let existing = machine.home.path().join(".config");
+        std::fs::create_dir(&existing).expect("mkdir ~/.config");
+        #[cfg(unix)]
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        let created = existing.join("callgate");
+        let given = created.join("callgate.toml").display().to_string();
+
+        // The `env` store without its variables stops `init` after the
+        // directory is made; the keychain lets it finish.
+        let store = if succeeds { "keychain" } else { "env" };
+        let result = machine.init(&["--secrets", store, "--config", &given]);
+
+        let what = format!("--secrets {store}");
+        assert_eq!(
+            result.code,
+            Some(if succeeds { 0 } else { 1 }),
+            "{what}: {}",
+            result.stderr
+        );
+        assert!(existing.is_dir(), "{what}: ~/.config was removed");
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&existing)
+                .expect("~/.config")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o755,
+                "{what}: ~/.config is now {:o}",
+                mode & 0o777
+            );
+        }
+        if succeeds {
+            assert!(created.is_dir(), "{what}: no {}", created.display());
+            assert!(
+                result
+                    .stdout
+                    .contains(&format!("created: {}", created.display())),
+                "{what}: {}",
+                result.stdout
+            );
+            assert!(
+                !result
+                    .stdout
+                    .contains(&format!("created: {}\n", existing.display())),
+                "{what}: names ~/.config as created: {}",
+                result.stdout
+            );
+        } else {
+            assert!(
+                !created.exists(),
+                "{what}: a failed init left {}",
+                created.display()
+            );
+        }
+    }
+}
+
+/// An entry an earlier `init` wrote, without `--config`, is still callgate's:
+/// it is not imported again.
+#[test]
+fn con_002_an_entry_from_an_earlier_init_is_not_imported() {
+    let machine = Machine::new();
+    write_json(
+        &machine.claude_user(),
+        &json!({"mcpServers": {"callgate": {
+            "command": env!("CARGO_BIN_EXE_callgate"), "args": ["serve", "--stdio"]}}}),
+    );
+    let before = machine.client_files();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    assert!(
+        result.stderr.contains("nothing to import"),
+        "{}",
+        result.stderr
+    );
+    assert_eq!(machine.client_files(), before);
 }
 
 #[test]
