@@ -1989,6 +1989,22 @@ fn dx_001_check_refuses_oauth_until_crd_004() {
     );
 }
 
+/// The fresh docs walk on #177: the hint for `hybrid` reads as a sentence,
+/// naming the modes there are with "or".
+#[test]
+fn dx_001_check_hybrid_hint_names_the_modes_there_are() {
+    let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
+
+    assert_invalid(&result, "callgate.toml", Some(7));
+    assert!(
+        result
+            .stderr
+            .contains("hint: use `code` or `passthrough` for now"),
+        "{}",
+        result.stderr
+    );
+}
+
 /// #181 and the ruling on #177: `serve` refuses `hybrid` until EXP-004, so
 /// `check` refuses it too, naming the modes there are.
 #[test]
