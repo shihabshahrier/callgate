@@ -10,9 +10,11 @@
 //! - `--json` writes one JSON object per line, with `ts`, `level`, `target`
 //!   and `message` at the top and the event's fields beside them; it is
 //!   never colored. Otherwise lines are text, colored per `--color`.
-//! - Every line is redacted, with every secret value `serve` has loaded,
-//!   before it is written. A line that cannot be written (stderr closed) is
-//!   dropped, and `serve` keeps serving.
+//! - Every message and field is redacted, with every secret value `serve`
+//!   has loaded, before it is escaped or serialized, so an escape cannot
+//!   hide a secret from the redactor (#187); and every line is redacted
+//!   again before it is written. A line that cannot be written (stderr
+//!   closed) is dropped, and `serve` keeps serving.
 //! - Control characters in messages and fields (a server's stderr line, a
 //!   name a model sent) are escaped, in text and JSON alike, so a line
 //!   cannot rewrite the terminal or forge another line's start (C0, DEL and
@@ -74,19 +76,23 @@ pub fn install(settings: &Settings, redaction: Redaction) -> Option<String> {
     let ceiling = Targets::new()
         .with_target("callgate", LevelFilter::TRACE)
         .with_default(LevelFilter::WARN);
+    let fields_redaction = redaction.clone();
     let writer = Redacting { redaction };
     let layer = if settings.json {
         tracing_subscriber::fmt::layer()
             .with_writer(writer)
             .with_ansi(false)
-            .event_format(Json)
+            .event_format(Json {
+                redaction: fields_redaction,
+            })
             .with_filter(filter)
             .with_filter(ceiling)
             .boxed()
     } else {
-        // Each field's text, escaped; the message without its name.
-        let fields = tracing_subscriber::fmt::format::debug_fn(|writer, field, value| {
-            let text = escape_controls(&format!("{value:?}"));
+        // Each field's text, redacted, then escaped; the message without
+        // its name.
+        let fields = tracing_subscriber::fmt::format::debug_fn(move |writer, field, value| {
+            let text = escape_controls(&fields_redaction.redact(&format!("{value:?}")));
             if field.name() == "message" {
                 write!(writer, "{text}")
             } else {
@@ -154,8 +160,11 @@ impl Drop for Line {
     }
 }
 
-/// `--json` lines: `{"ts", "level", "target", "message", <fields>…}`.
-struct Json;
+/// `--json` lines: `{"ts", "level", "target", "message", <fields>…}`, each
+/// value redacted before it is serialized.
+struct Json {
+    redaction: Redaction,
+}
 
 /// Keys a record sets itself; an event field with one of these names goes
 /// under `fields`.
@@ -172,7 +181,7 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut fields = Fields::default();
+        let mut fields = Fields::new(&self.redaction);
         event.record(&mut fields);
         let metadata = event.metadata();
         let mut record = Map::new();
@@ -231,14 +240,23 @@ fn escape_controls(text: &str) -> String {
     out
 }
 
-/// An event's message and fields, as JSON.
-#[derive(Default)]
-struct Fields {
+/// An event's message and fields, as JSON, each text redacted as it is
+/// recorded.
+struct Fields<'r> {
+    redaction: &'r Redaction,
     message: Option<String>,
     fields: Vec<(String, Value)>,
 }
 
-impl Fields {
+impl<'r> Fields<'r> {
+    fn new(redaction: &'r Redaction) -> Self {
+        Self {
+            redaction,
+            message: None,
+            fields: Vec::new(),
+        }
+    }
+
     fn put(&mut self, field: &Field, value: Value) {
         if field.name() == "message" {
             self.message = Some(match value {
@@ -251,9 +269,10 @@ impl Fields {
     }
 }
 
-impl Visit for Fields {
+impl Visit for Fields<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.put(field, Value::String(value.to_owned()));
+        let text = self.redaction.redact(value);
+        self.put(field, Value::String(text));
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
@@ -278,7 +297,7 @@ impl Visit for Fields {
     /// A value given with `?` or `%`. One that prints as a JSON array or
     /// object (a list of rule ids) is kept as JSON.
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        let text = format!("{value:?}");
+        let text = self.redaction.redact(&format!("{value:?}"));
         let json = (text.starts_with('[') || text.starts_with('{'))
             .then(|| serde_json::from_str::<Value>(&text).ok())
             .flatten();

@@ -98,7 +98,7 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
 - `--stdio` (the default) serves one client on stdin and stdout until the client closes stdin, or until SIGINT or SIGTERM.
 - `--http <ADDR>` serves Streamable HTTP at `/mcp` on a loopback address and port, `127.0.0.1:<port>` or `[::1]:<port>` (port 0 picks a free one) until SIGINT or SIGTERM. The first stdout line is `listening <url>`. Any other address is a usage error.
 - **Output.** Stdout carries only the protocol (`--stdio`) or the `listening` line (`--http`). Everything else goes to stderr.
-- **Logs** (#103) go to stderr and are redacted with every secret value `serve` has loaded, the same set as the answers and the journal.
+- **Logs** (#103) go to stderr and are redacted with every secret value `serve` has loaded, the same set as the answers and the journal. Each message and field is redacted before it is escaped or serialized, so no escape can hide a secret, and each line is redacted again before it is written (#187).
   - `--log-level <error|warn|info|debug|trace>` sets the level; the default is `info`, and `--quiet` means `error`. `CALLGATE_LOG` overrides both with `EnvFilter` directives, for example `CALLGATE_LOG=error,callgate=debug`.
   - Other crates log at most `warn`, whatever the level, because their more verbose lines can carry message bodies.
   - `--json` writes one JSON object per line: `ts` (RFC 3339, UTC), `level`, `target`, `message`, and the event's fields. Otherwise lines are text, colored per `--color`; JSON lines never are.
