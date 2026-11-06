@@ -271,7 +271,28 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
     }
 }
 
-/// A problem `callgate check` found, on one line: `<line>:<column>: <message>`.
+/// Why `serve --config <path>` would not start on `path`, if it would not
+/// (#189): the file does not exist or cannot be read, or the config does not
+/// load (its first problem, as `callgate check` reports it).
+pub fn config_problem(path: &Path) -> Option<String> {
+    let bytes = match config::read_config(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some("does not exist".to_owned());
+        }
+        Err(error) => return Some(format!("cannot be read: {error}")),
+    };
+    match config::load(path, &bytes) {
+        Ok(_) => None,
+        Err(diagnostics) => Some(format!(
+            "is refused by `callgate check`: {}",
+            diagnostics.first().map(problem).unwrap_or_default()
+        )),
+    }
+}
+
+/// A problem `callgate check` found, on one line: `line <l>, column <c>:
+/// <message>`.
 fn problem(diagnostic: &Diagnostic) -> String {
     match diagnostic.position {
         Some(at) => format!(

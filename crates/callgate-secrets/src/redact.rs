@@ -45,10 +45,11 @@ impl fmt::Debug for Redactor {
 
 impl Redactor {
     /// A redactor for `secrets`. Each value is matched as written,
-    /// JSON-escaped, base64-encoded (standard and URL-safe, padded and not,
-    /// and inside a longer base64 string at each of the three byte
-    /// alignments), and percent-encoded (upper- and lower-case hex, with `%20`
-    /// or `+` for a space). Where matches overlap, the longest wins.
+    /// JSON-escaped, Debug-escaped (as `{:?}` shows it), base64-encoded
+    /// (standard and URL-safe, padded and not, and inside a longer base64
+    /// string at each of the three byte alignments), and percent-encoded
+    /// (upper- and lower-case hex, with `%20` or `+` for a space). Where
+    /// matches overlap, the longest wins.
     pub fn new(secrets: impl IntoIterator<Item = (SecretName, SecretString)>) -> Redactor {
         // Pattern text to marker; for the same text, the first secret wins.
         let mut patterns: BTreeMap<String, String> = BTreeMap::new();
@@ -211,6 +212,11 @@ fn forms(value: &str) -> Vec<String> {
     if let Ok(quoted) = serde_json::to_string(value) {
         encoded.push(quoted[1..quoted.len() - 1].to_owned());
     }
+    // Debug-escaped, as `{:?}` shows it (a panic's message, a quoted key):
+    // unlike JSON for a control character other than `\n`, `\t` and `\r`,
+    // and for a character Debug writes as `\u{…}` (#43 follow-up).
+    let debug = format!("{value:?}");
+    encoded.push(debug[1..debug.len() - 1].to_owned());
     // base64, whole.
     for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
         encoded.push(engine.encode(value));
@@ -304,6 +310,31 @@ mod tests {
 
     fn entry(original: &str, shown: &str, value: &str) -> (String, String, Value) {
         (original.into(), shown.into(), json!(value))
+    }
+
+    /// #43 follow-up: a value shown with `{:?}` (a panic's message, a quoted
+    /// unknown key) is Debug-escaped, which differs from JSON for a control
+    /// character other than `\n`, `\t` and `\r` (`\u{1b}`, not `\u001b`) and
+    /// for a character Debug shows as `\u{…}`. That form is matched too.
+    #[test]
+    fn crd_003_a_debug_escaped_value_is_redacted() {
+        for value in [
+            "tok\u{1b}[31mpanic-canary",
+            "tok\u{200b}panic-canary",
+            "tok\0panic-canary",
+        ] {
+            let redactor = Redactor::new([(
+                SecretName::parse("tok").expect("name"),
+                SecretString::from(value.to_owned()),
+            )]);
+            let shown = format!("{value:?}");
+            let redacted = redactor.redact(&format!("panicked with {shown}"));
+            assert!(
+                !redacted.contains("panic-canary"),
+                "{value:?}: the Debug form {shown} is not redacted: {redacted}"
+            );
+            assert!(redacted.contains("[REDACTED:tok]"), "{redacted}");
+        }
     }
 
     #[test]

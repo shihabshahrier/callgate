@@ -769,6 +769,134 @@ async fn dx_005_an_entry_that_names_its_config_is_wired() {
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
 }
 
+/// #189: Claude Code's entry names `--config <file>` (as `init` writes it
+/// since #178), and Cursor's names the project's healthy config. Returns the
+/// `client_wiring` check and the run.
+fn wiring_with_claude_code_config(setup: &Setup, config: &Path) -> (Run, Value) {
+    let healthy = setup
+        .project
+        .path()
+        .join("callgate.toml")
+        .canonicalize()
+        .expect("the config exists");
+    let entry = |path: &Path| {
+        json!({"mcpServers": {"callgate": {
+            "command": env!("CARGO_BIN_EXE_callgate"),
+            "args": ["serve", "--stdio", "--config", path.display().to_string()]}}})
+    };
+    write_json(&setup.home.path().join(".claude.json"), &entry(config));
+    write_json(
+        &setup.home.path().join(".cursor/mcp.json"),
+        &entry(&healthy),
+    );
+    let (run, checks) = setup.report(&[]);
+    (run, check(&checks, "client_wiring").clone())
+}
+
+/// #189, criterion 1: the config Claude Code's entry names was moved or
+/// deleted, so the `serve` it starts fails at once. `client_wiring` fails,
+/// names the client and the path, and the fix is `callgate init` again or
+/// restoring the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_client_entry_naming_a_missing_config_fails_wiring() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let gone = setup
+        .project
+        .path()
+        .canonicalize()
+        .expect("project")
+        .join("moved-away.toml");
+
+    let (run, wiring) = wiring_with_claude_code_config(&setup, &gone);
+
+    assert_eq!(wiring["status"], "fail", "{wiring}");
+    let message = wiring["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Claude Code") && message.contains("moved-away.toml"),
+        "the message does not name the client and the missing file: {wiring}"
+    );
+    let fix = wiring["fix"].as_str().unwrap_or_default();
+    assert!(
+        fix.contains("callgate init") && fix.to_lowercase().contains("restore"),
+        "the fix is not `callgate init` again or restoring the file: {wiring}"
+    );
+    assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
+}
+
+/// #189, criterion 2: the file exists but `callgate check` refuses it, so
+/// the `serve` it starts fails at once too. `client_wiring` fails, naming
+/// the client, the path and the first error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_client_entry_naming_an_invalid_config_fails_wiring() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let broken = setup
+        .project
+        .path()
+        .canonicalize()
+        .expect("project")
+        .join("broken.toml");
+    std::fs::write(
+        &broken,
+        "version = 1\n\n[server.a]\ncommand = \"a\"\nfirst_bad_key = 1\n",
+    )
+    .expect("write the broken config");
+
+    let (run, wiring) = wiring_with_claude_code_config(&setup, &broken);
+
+    assert_eq!(wiring["status"], "fail", "{wiring}");
+    let message = wiring["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("Claude Code")
+            && message.contains("broken.toml")
+            && message.contains("first_bad_key"),
+        "the message does not name the client, the file and its first error: {wiring}"
+    );
+    assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
+}
+
+/// The review of #192: Claude Code, checked first, names a missing config
+/// (`fail`), and Cursor still runs a server itself (`warn`). The check is
+/// `fail`, the worse of the two, and it reports and fixes both clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_failing_client_is_not_hidden_by_a_warning_one() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let gone = setup
+        .project
+        .path()
+        .canonicalize()
+        .expect("project")
+        .join("moved-away.toml");
+    write_json(
+        &setup.home.path().join(".claude.json"),
+        &json!({"mcpServers": {"callgate": {
+            "command": env!("CARGO_BIN_EXE_callgate"),
+            "args": ["serve", "--stdio", "--config", gone.display().to_string()]}}}),
+    );
+    write_json(
+        &setup.home.path().join(".cursor/mcp.json"),
+        &json!({"mcpServers": {"notes": {"command": "notes-mcp"}}}),
+    );
+
+    let (run, checks) = setup.report(&[]);
+
+    let wiring = check(&checks, "client_wiring");
+    assert_eq!(wiring["status"], "fail", "{wiring}");
+    let message = wiring["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("moved-away.toml") && message.contains("notes"),
+        "the message does not report both clients: {wiring}"
+    );
+    let fix = wiring["fix"].as_str().unwrap_or_default();
+    assert!(
+        fix.contains("--client cursor"),
+        "the fix does not wire Cursor: {wiring}"
+    );
+    assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
+}
+
 #[test]
 fn dx_005_the_timeout_is_1s_to_60s() {
     let dir = tempfile::tempdir().expect("dir");
