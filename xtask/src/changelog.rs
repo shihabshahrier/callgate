@@ -359,8 +359,18 @@ fn parse_name_status(output: &[u8]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
+/// Whether the change touches what a crate ships: any path under
+/// `crates/` but a crate's `tests/` (integration tests, fixtures and
+/// snapshots), which needs no fragment (#193).
 fn touches_crates(changed: &[Change]) -> bool {
-    changed.iter().any(|(_, path)| path.starts_with("crates/"))
+    changed.iter().any(|(_, path)| {
+        let mut parts = path.split('/');
+        parts.next() == Some("crates")
+            && !matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(_), Some("tests"), Some(_))
+            )
+    })
 }
 
 /// Whether a fragment was added or edited (deleting one does not count).
