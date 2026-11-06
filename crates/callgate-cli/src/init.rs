@@ -396,6 +396,10 @@ pub(crate) struct Wiring {
     pub(crate) flag: &'static str,
     /// Its config files that point at callgate.
     pub(crate) wired: Vec<PathBuf>,
+    /// The callgate entries that name their config (#178), with their files:
+    /// `(client file, config)`. An entry without `--config` finds its config
+    /// by discovery, so it names none.
+    pub(crate) named: Vec<(PathBuf, String)>,
     /// Its servers that do not go through callgate, with their files.
     pub(crate) unwired: Vec<(PathBuf, String)>,
     /// Files it has that cannot be read, and why.
@@ -413,6 +417,7 @@ pub(crate) fn wiring(home: &Path, project: &Path) -> Vec<Wiring> {
                 client: client.label(),
                 flag: client.flag(),
                 wired: Vec::new(),
+                named: Vec::new(),
                 unwired: Vec::new(),
                 unreadable: Vec::new(),
             };
@@ -431,10 +436,14 @@ pub(crate) fn wiring(home: &Path, project: &Path) -> Vec<Wiring> {
                         continue;
                     };
                     for (name, entry) in map {
-                        if is_callgate_entry(entry) {
-                            points_at_callgate = true;
-                        } else {
-                            found.unwired.push((path.clone(), name.clone()));
+                        match callgate_entry(entry) {
+                            Some(config) => {
+                                points_at_callgate = true;
+                                if let Some(config) = config {
+                                    found.named.push((path.clone(), config.to_owned()));
+                                }
+                            }
+                            None => found.unwired.push((path.clone(), name.clone())),
                         }
                     }
                 }
@@ -455,22 +464,27 @@ pub(crate) fn home() -> Option<PathBuf> {
 /// Whether `entry` is one `init` writes: this callgate, `serve --stdio
 /// --config <file>` (#178), or `serve --stdio` as an earlier `init` wrote it.
 fn is_callgate_entry(entry: &Value) -> bool {
-    let Some(command) = entry.get("command").and_then(Value::as_str) else {
-        return false;
-    };
+    callgate_entry(entry).is_some()
+}
+
+/// `entry` as one `init` writes: `Some` with the config it names
+/// (`serve --stdio --config <file>`, #178), or `Some(None)` for one an
+/// earlier `init` wrote without `--config`; `None` for any other entry.
+fn callgate_entry(entry: &Value) -> Option<Option<&str>> {
+    let command = entry.get("command").and_then(Value::as_str)?;
     // The last part of the path, with `/` or `\` (a config written on Windows).
     let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
     if !(file == "callgate" || file.eq_ignore_ascii_case("callgate.exe")) {
-        return false;
+        return None;
     }
-    let args: Option<Vec<&str>> = entry
+    let args: Vec<&str> = entry
         .get("args")
         .and_then(Value::as_array)
-        .and_then(|args| args.iter().map(Value::as_str).collect());
-    match args.as_deref() {
-        Some(["serve", "--stdio"]) => true,
-        Some(["serve", "--stdio", "--config", config]) => !config.is_empty(),
-        _ => false,
+        .and_then(|args| args.iter().map(Value::as_str).collect())?;
+    match args.as_slice() {
+        ["serve", "--stdio"] => Some(None),
+        ["serve", "--stdio", "--config", config] if !config.is_empty() => Some(Some(config)),
+        _ => None,
     }
 }
 
