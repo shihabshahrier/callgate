@@ -182,6 +182,35 @@ What `callgate runs show` (JRN-002) reads, per record (all stored redacted, CRD-
 
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 
+### Phase 2 records
+
+The names the Phase 2 features add to the journal, in one place, so tests pin one set (ruling 3 on #206). Names are as stored: a call's position is `sequence`, and times are `at_ms`, as in Phase 1. `callgate runs show --json` shows them as docs/reference/cli.md says. **Ruled** means an acceptance criterion or an architect ruling names the record or field. **Provisional** means this table names it while the issue's question is open; a ruling may rename it here, never only in a test. A test that needs a name not in this table asks the architect before it is written.
+
+| Record | Field | Shape | From | Status |
+|---|---|---|---|---|
+| decision | `labels` | Array of `{"label", "kind": "source" \| "sink", "from": "operator" \| "annotations" \| "default" \| "when", "entry"}`, sorted by label. `entry` is the matching pattern of an operator entry or the condition of a `when` entry, and is absent otherwise | GAT-003 (#207) | Ruled: the labels used and where each came from. Provisional: the shape |
+| decision | `run_taint` | Sorted array of labels: the run taint the gate read | GAT-004 (#208) | Ruled: content. Provisional: name |
+| decision | `conversation_taint` | Sorted array of labels: the conversation taint the gate read | GAT-005 (#209) | Provisional |
+| decision | `allowed_by` | On an allow only: `"rule"`, `"plan"`, `"grant"` or `"approval"` | APP-002 (#214) | Ruled: plan, grant or approval is named. Provisional: name, and `"rule"` |
+| decision | `approval_id`, `grant_id` | The approval or grant that allowed the call, with `allowed_by` `"plan"` or `"approval"`, or `"grant"` | APP-002 (#214), APP-004 (#216) | Ruled |
+| decision | `budget` | `{"id", "limit", "count"}`, only when a budget applied | GAT-007 (#211) | Ruled: the budget, its limit and the count. Provisional: shape; `id` needs an `id` key on `[[budget]]` |
+| decision | `code` | New values: `budget_exceeded`, `taint_unavailable`, `too_many_denials`, `approval_expired`, `approval_unavailable` (now also when no channel is configured) | #211, #209, #219, #214, #217 | Ruled |
+| decision | `rules` | Also preset rule ids, such as `no-trifecta/exfiltration` | GAT-006 (#210) | Ruled |
+| call, `status: rejected` | `code` | New values: `tool_quarantined`, `not_callable_from_code`, `not_callable_directly`, and `server_unavailable` with `cause: "not_allowed"` | CON-004 (#224), EXP-004 (#227), CON-006 (#226) | Ruled: `tool_quarantined`, `not_callable_from_code`. Provisional: the others |
+| result | `labels_added` | Sorted array of the source labels the result added (empty in Phase 1) | GAT-004 (#208) | Ruled |
+| result | `truncated` | `{"handle", "total_bytes", "returned_bytes"}` (EXE-004's names), or absent. `handle` is `null` in passthrough. Never the cut content | DAT-002 (#231) | Ruled: sizes and handle. Provisional: names |
+| result | `status: unknown`, `error_code: "unknown_outcome"` | Written when a resume finds a call that was sent but has no result; no hash or size | JRN-004 (#221) | Ruled: the run stops with `unknown_outcome` and the call is marked. Provisional: the record |
+| `run_started` | `seed`, `clock_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `stubs_hash` | The seed and start clock the worker gets, the limits in effect beside `wall_ms`, and the SHA-256 of the stubs, so replay can run the script as it ran | JRN-005 (#222) | Ruled: what is recorded. Provisional: names and place |
+| `run_state` (new) | `state`, `at_ms` | One record per change of run state: `analyzing`, `awaiting_plan_approval`, `running`, `awaiting_call_approval`, `suspended` (runtime.md, "Run lifecycle"). A resume is the `run_state` that leaves `suspended`. The final state stays in `run_finished` | APP-001 (#213), APP-002 (#214), APP-006 (#218) | Ruled: the states shown. Provisional: the record |
+| `run_finished` | `code` | The code a run that did not end `done` ended with, such as `too_many_denials` (with `state: denied`), `unknown_outcome`, `journal_error` or `internal_error` | APP-008 (#219), JRN-004 (#221), APP-006 (#218) | Ruled: `too_many_denials` is recorded. Provisional: the field, and `denied` |
+| `replayed` (new) | `sequence`, `idempotency_key` or `idempotency_key_mac`, `result_hash` or `result_mac`, `at_ms` | One per call served from the recorded results, with no decision (invariant I1 counts sent requests) | JRN-004 (#221) | Ruled: the record. Provisional: fields |
+| `approval` (new) | `approval_id`, `kind: "plan" \| "call"`, `items`, `channel`, `approver`, `response`, `latency_ms`, `at_ms` | One per approval request. `items` is one entry per call site or call, each `{"sequence" or "site", "tool", "args_hash" or "args_mac", "verdict", "rules"}`. `channel` is `terminal`, `mcp` or `callback`; `response` is `approved`, `denied`, `granted` or `expired` | APP-001 (#213), APP-002 (#214), APP-003 (#215), APP-005 (#217) | Ruled: id, request, items, approver, response, latency, channel. Provisional: names |
+| `grant` (new) | `grant_id`, `tool`, `constraints`, `scope: "run" \| "conversation"`, `expires_at_ms`, `approver`, `channel`, `rules`, `at_ms` | One per grant. `rules` holds the ids of the rules whose ask it answered | APP-004 (#216) | Ruled: tool, constraints, scope, expiry, approver, channel. Provisional: names, `rules` |
+| `grant_revoked` (new) | `grant_id`, `revoker`, `at_ms` | A grant revoked before its expiry | APP-004 (#216) | Provisional |
+| `approval_delivery_failed` (new) | `approval_id`, `channel`, `error`, `at_ms` | A request the callback channel could not deliver | APP-005 (#217) | Provisional |
+
+Still open, so not in the table: per-label provenance of taint (#215; if ruled, a field of its own beside the sorted arrays), whether `run_started` names its worker (#213), and which id `callgate approvals approve` takes (#217).
+
 ### Canonical arguments
 
 One definition serves every hash of arguments: the `args_hash` bound into a `Permit` (gate.md; invariant I3) and the idempotency key below.

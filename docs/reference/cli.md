@@ -212,6 +212,27 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
 - `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
 
+**Phase 2 adds** these fields, named as data.md's "Phase 2 records" names them (the provisional ones may still change there):
+
+```json
+{"run": {"id": "run_01M6F82WVH4357MM8TFSW2CWXV", …, "status": "ok", "state": "done", "code": null,
+         "states": [{"state": "analyzing", "at": "2026-11-02T23:40:01.123Z"}, {"state": "running", "at": "2026-11-02T23:40:01.130Z"}]},
+ "calls": [{"seq": 1, "tool": "github.get_issue", …,
+            "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "policy_hash": "c0de…",
+                         "labels": [{"label": "untrusted", "kind": "source", "from": "operator", "entry": "github.get_issue"}],
+                         "run_taint": [], "conversation_taint": [], "allowed_by": "rule"},
+            "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null,
+                       "labels_added": ["untrusted"], "replayed": 0}}],
+ "approvals": [], "grants": [], "output": "Crash on start\n"}
+```
+
+- `run.state` is the run's current state (runtime.md, "Run lifecycle"), and `run.states` lists each `run_state` record in order, `at` in RFC 3339 UTC. `run.code` is `run_finished`'s `code`, or `null`.
+- `status` maps the states: `waiting` for `awaiting_plan_approval`, `awaiting_call_approval` and `suspended`; `running` for `analyzing` and `running`; `ok`, `error` and `denied` for `done`, `failed` and `denied`. `runs list --status waiting` finds runs waiting for an approval.
+- A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budget` when a budget applied.
+- A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`.
+- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC.
+- `runs list` gains no field.
+
 ### Failures
 
 | Code | Exit | Meaning |
