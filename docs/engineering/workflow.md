@@ -63,14 +63,14 @@ Watch them from the Mac with `ssh letx-devbox -t tmux attach -t cg-build` (detac
 
 - **Requirements:** [requirements.md](../product/requirements.md). Every feature has an ID such as `GAT-004`.
 - **Issues:** one GitHub issue per feature ID (or small group), titled `GAT-004: run taint`, with labels `area/gate`, `phase/2`, `P0`. The issue body copies the acceptance criteria and links the spec section.
-- **Branches:** `feat/<id>-<slug>`, for example `feat/gat-004-run-taint`.
+- **Branches:** a feature's branch is the tester's, `test/<id>-<slug>`, for example `test/gat-004-run-taint`: the tester pushes the failing tests there, and the builder implements on the same branch. Work that starts without the tester's tests (a fix found in review, tooling, docs) uses `feat/<slug>`, `fix/<slug>`, `docs/<slug>` or another conventional prefix.
 - **Decisions:** product decisions in [roadmap.md](../roadmap.md#decisions-log); architecture decisions in [decisions.md](../architecture/decisions.md).
 
 ## How a feature moves
 
 ```
  1 spec       architect   spec section + issue with acceptance criteria
- 2 red        tester      branch feat/<id>, commits failing tests only
+ 2 red        tester      branch test/<id>-<slug>, commits failing tests only
  3 green      builder     same branch, implements until tests pass
  4 refactor   builder     cleans up with tests green
  5 review     tester      reviews implementation against the requirement

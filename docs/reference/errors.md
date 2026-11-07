@@ -190,3 +190,20 @@ callgate failed in a way the call did not cause. The log has the details.
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.
 ```
+
+## Phase 2 (planned)
+
+Codes the Phase 2 rulings add. Each gets its section, its examples and its golden file with its feature, test-first; until then no build returns it.
+
+| Code | When | Feature |
+|---|---|---|
+| `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
+| `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
+| `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
+| `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
+| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
+| `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
+| `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
+| `tool_quarantined` | The tool changed and waits for the operator to accept it | CON-004 (#224) |
+| `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
+| `unknown_outcome` | A call was sent but its result was never recorded; the run stops and names it | JRN-004 (#221) |

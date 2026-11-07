@@ -71,7 +71,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 **Status:** Accepted
 
 - **Decision:** a suspended run is resumed by re-running its script with recorded results (idempotency keys); for Monty, a sealed snapshot can skip the re-run.
-- **Why:** replay works on every tier, survives restarts and needs only the journal; snapshots are faster but tier-specific and need authentication.
+- **Why:** replay works on every tier, survives restarts and needs only the store (the journal, and the sealed recorded results beside it: decision on #221); snapshots are faster but tier-specific and need authentication.
 - **Consequences:** engines must be deterministic given host-provided time, randomness and results; the replay-equivalence test suite enforces it.
 
 ## ADR-009: storage

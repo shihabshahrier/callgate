@@ -182,6 +182,40 @@ What `callgate runs show` (JRN-002) reads, per record (all stored redacted, CRD-
 
 Records are appended in order and hash-chained per run (each record includes the hash of the previous one), so tampering is detectable. Receipts (APP-007) sign decision and approval records with Ed25519.
 
+### Phase 2 records
+
+The names the Phase 2 features add to the journal, in one place, so tests pin one set (ruling 3 on #206). Names are as stored: a call's position is `sequence`, as in Phase 1. Times are `*_ms` fields, milliseconds since the Unix epoch from the host's clock (#206 ruling 1), as Phase 1's `at_ms` is (ruling on #238). `callgate runs show --json` shows them as docs/reference/cli.md says. **Ruled** means an acceptance criterion or an architect ruling names the record or field. **Provisional** means only this table names it; a ruling may rename it here, never only in a test. A test that needs a name not in this table asks the architect before it is written.
+
+| Record | Field | Shape | From | Status |
+|---|---|---|---|---|
+| decision | `labels` | Array of `{"label", "kind": "source" \| "sink", "from", "entry"}`, sorted by label, then `from`. `from` is `operator`, `annotations`, `default` or `when`. `entry` is the matching pattern of an operator entry, or the condition text of a `when` entry cut at 256 characters, and is absent otherwise | GAT-003 (#207 item 1) | Ruled |
+| decision | `run_taint` | Sorted array of labels: the run taint the gate read. Labels only | GAT-004 (#208 item 2) | Ruled |
+| decision | `conversation_taint` | Sorted array of labels: the conversation taint the gate read. Labels only | GAT-005 (#209 item 6) | Ruled |
+| decision | `allowed_by` | On an allow: `"rule"`, `"plan"`, `"grant"` or `"approval"` | APP-002 (#214 item 3) | Ruled |
+| decision | `approval_id`, `grant_id` | Beside `allowed_by` `"plan"` or `"approval"` (`approval_id`), or `"grant"` (`grant_id`) | APP-002 (#214 item 3), APP-004 (#216) | Ruled |
+| decision | `budgets` | Every budget that applied, sorted by id: `[{"id", "limit", "count"}]`, with `resets_at_ms` for a rate window. `count` is the count before this call, so a refusing decision shows `count == limit`. Absent when none applied | GAT-007 (#211 item 9; #238 item 7) | Ruled |
+| decision | (an answered ask) | Two decision records: first one with `verdict: "ask"`, then the answer's: `allow` with `allowed_by: "approval"` and `approval_id`, or a deny with `approval_denied` or `approval_expired`. Invariant I1 still counts one `allow` per sent call | APP-002 (#214; #238 item 2) | Ruled |
+| decision | `code` | New values: `budget_exceeded` (the reason names the first refusing budget's id), `taint_unavailable`, `too_many_denials`, `approval_denied` (the approver refused), `approval_expired`, and `approval_unavailable` also when no channel is configured | #211, #209, #219, #238 item 3, #214, #217 | Ruled |
+| decision | `rules` | Also preset rule ids, `<preset>/<name>`, such as `no-trifecta/exfiltration` | GAT-006 (#210) | Ruled |
+| call, `status: rejected` | `code` | New values: `tool_quarantined`, `not_callable_from_code`, `not_callable_directly`, and `server_unavailable` with `cause: "not_allowed"`. A script's call to an excluded server raises `NameError` and leaves no call record | CON-004 (#224), EXP-004 (#227), CON-006 (#226) | Ruled |
+| result | `labels_added` | Sorted array of the source labels the result added (empty in Phase 1) | GAT-004 (#208) | Ruled |
+| `read_output` | `labels_added` | The taint the source run had at its end, which the read added | GAT-004 (#208 item 4) | Ruled |
+| result | `truncated` | `{"handle", "total_bytes", "returned_bytes"}` (EXE-004's names), or absent. `handle` is `null` in passthrough. Never the cut content | DAT-002 (#231) | Ruled: sizes and handle. Provisional: names |
+| result | `status: unknown`, `error_code: "unknown_outcome"` | Written when a resume finds a call that was sent but has no recorded result; no hash or size | JRN-004 (#221) | Ruled: the run stops with `unknown_outcome` and `runs show` marks the call. Provisional: the record |
+| `run_started` | `seed`, `clock_ms`, `stubs_hash`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`, `calls_per_run` | The seed and clock the worker gets, the SHA-256 of the stubs (kept in the result store), and every limit in effect beside `wall_ms`: all of `[execute.limits]`, plus `calls_per_run` | JRN-005 (#222 item 1) | Ruled. Provisional: the name `stubs_hash` |
+| `run_started` | `conversation_id` | The conversation as the store keys it (#209 item 3): the client's id itself, `mac:<hex>` (its MAC under the journal MAC key) when redaction changed it, or a minted `conv_…` id as it is. `runs show`'s `conversation_id` shows the same | GAT-005 (#209) | Provisional |
+| `run_state` (new) | `state`, `at_ms` | One record per change of run state: `analyzing`, `awaiting_plan_approval`, `running`, `awaiting_call_approval`, `suspended` (runtime.md, "Run lifecycle"). A resume is the `run_state` that leaves `suspended`. The final state stays in `run_finished` | APP-001 (#213 item 7) | Ruled |
+| `run_finished` | `code` | The code of a run that did not end `done`: `too_many_denials` (with `state: denied` and no `limit`), `journal_error` (a recorded row that does not open, naming the run and sequence), `internal_error` with `cause: "replay_diverged"` and the sequence, `unknown_outcome` | APP-008 (#219 item 2), JRN-004 (#221 item 3), APP-006 (#218 item 2) | Ruled: the codes. Provisional: the field names `code` and `cause` |
+| `run_finished` | `limit` | New value `results`: the run's results passed `[limits] run_results_mb` | DAT-002 (#231) | Ruled |
+| `replayed` (new) | `sequence`, `idempotency_key` or `idempotency_key_mac`, `result_hash` or `result_mac`, `at_ms` | One per call served from the recorded results, with no decision (invariant I1 counts sent requests) | JRN-004 (#221 item 4) | Ruled: the record. Provisional: fields |
+| `approval` (new) | `approval_id`, `kind: "plan" \| "call"`, `text`, `items`, `expires_at_ms`, `channel`, `approver`, `response`, `latency_ms`, `at_ms` | One per approval request. `text` is the request as every channel shows it (redacted, escaped and cut as APP-003 says). `items` has one entry per call, or per site of a plan: `{"item", "tool", "arguments", "args_hash" or "args_mac", "verdict", "rules", "why"}`, where `arguments` are cut as in `text`, the hash is there when every argument is literal, and `why` names the first call that added each label of the taint (#215 item 5). A call's item adds `sequence`. A plan's item adds `"site": {"line", "column"}` and `context` (`once`, `in loop` or `conditional`), and a dynamic argument shows as `"dynamic(<expression text>)"`. A plan request also has `sites_total`, `sites_shown` (at most 100) and `unresolved`, the tool references the extractor could not follow (#213 items 1, 3). `channel` is `terminal`, `mcp` or `callback`; `response` is `approved`, `denied`, `granted` or `expired` | APP-001 (#213), APP-002 (#214), APP-003 (#215), APP-005 (#217) | Ruled: id, request, items, approver, response, latency, channel, `why`. Provisional: the other names, `text`, `expires_at_ms` and the plan fields |
+| `approval_invalid` (new) | `approval_id`, `reason`, `at_ms` | An answer whose token does not verify (unknown or expired key id, wrong binding, expired, already used). It authorizes nothing | APP-003 (#215 item 3) | Ruled: the record and reason. Provisional: fields |
+| `approval_delivery_failed` (new) | `approval_id`, `channel`, `error`, `at_ms` | Each failed delivery of a request to the callback; delivery is retried until the request's timeout | APP-005 (#217 item 5) | Ruled: each failure is journaled. Provisional: names |
+| `grant` (new) | `grant_id`, `tool`, `constraints`, `scope: "run" \| "conversation"`, `expires_at_ms`, `approver`, `channel`, `rules`, `at_ms` | One per grant. `tool` is one tool, never a pattern; `constraints` are equalities on top-level arguments; `rules` holds the ids of the rules whose ask it answered | APP-004 (#216 items 1, 4) | Ruled: tool, constraints, scope, expiry, approver, channel, rules. Provisional: names |
+| `grant_revoked` (new) | `grant_id`, `revoker`, `at_ms` | `callgate grants revoke` | APP-004 (#216 item 5) | Ruled: the revoker is journaled. Provisional: names |
+
+Not journal fields, by ruling: where each label of the taint came from stays out of the decision record and appears only as the approval items' `why` (#215 item 5, #208 item 2); the run's worker is not recorded (#213 item 6).
+
 ### Canonical arguments
 
 One definition serves every hash of arguments: the `args_hash` bound into a `Permit` (gate.md; invariant I3) and the idempotency key below.
@@ -202,17 +236,29 @@ order_id - 1       args_hash 866ac4ff5f17eece6c97b587197b13c031138fc8fabb95c6164
 
 ### Idempotency (JRN-004)
 
-`idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded, it is returned without contacting the server. This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. Calls whose results were never recorded (crash between dispatch and record) are reported to the operator as "unknown outcome" rather than silently retried.
+`idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded (see [Recorded results](#recorded-results-jrn-004)), it is returned without contacting the server. A call answered this way gets no new decision, because nothing is sent (invariant I1 counts only sent requests); it gets one `replayed` record, so the journal shows what was served (decision on #221). This makes replay-based resume safe: a resumed run repeats no call it already made. A call that was dispatched but whose result was never recorded (a crash in between) is never sent again: the run stops with `unknown_outcome`, the error names the call, and `callgate runs show` marks it.
+
+The key includes the run id, so only the same run reuses recorded results. `resume_run` continues a run suspended for approval (APP-006) and repeats none of its calls. Submitting a script again, including a script that failed, starts a new run with new keys, and that run repeats every call (decision on #220). A run that was `running` when callgate stopped is never resumed: it reads as `abandoned` (decision on #221).
 
 The dispatcher sends the key downstream on every call as `_meta["io.callgate/idempotency-key"]` (hex), so a server that honours it can deduplicate a call that callgate dispatched but never saw complete. The key identifies one call: it is the lowercase hex SHA-256 (64 characters) of the canonical JSON (see [Canonical arguments](#canonical-arguments)) of the array `[run_id, sequence, tool, args_hash]`, which makes field boundaries unambiguous (`sequence` is an integer, the others strings; `tool` is the namespaced name). The same call gets the same key on replay or resume, and every other call (later calls in the same run, or any call in another run) gets a different key.
 
+### Recorded results (JRN-004)
+
+The values that resume and replay serve are not in the journal, which keeps results only as hashes and MACs. They live in a `results` table beside the journal, in the same store, one row per call, keyed by run id and sequence (decisions on #221, #222, #215 and #218):
+- **When.** Results are recorded for a code-mode run when approvals are in use (the policy can ask and `[approvals] channels` is not empty), and for every code-mode run when `[journal] record_results = true` (default `false`, for JRN-005). Direct and passthrough calls record no results.
+- **What.** Each call's outcome as the script saw it, redacted and normalized, whether a value or an error, up to the 16 MiB message bound. A served result is byte for byte what the script saw the first time, and a recorded denial is served again, not decided again. Beside the results: the run's stubs, whose hash `run_started` holds, so a resume and a replay use the stubs the run started with; and a suspended run's state, bound to the run and its user.
+- **Sealing.** Each row is sealed with XChaCha20-Poly1305 under the result key, the secret `callgate.result-key` (32 random bytes, base64), which is never written to the store database or the journal. The associated data is the run id, the sequence and a domain tag for the kind of row, so a changed row, or a row moved to another call, does not open. A row that does not open stops the resume with `journal_error`, naming the run and the sequence, and nothing is sent.
+- **Writes.** Rows go through the journal's queue, so recording adds no wait to a call; a failed write fails the run with `journal_error`, as any failed journal write does. A run's suspension waits until its state and results are stored, so no approval request goes out for a run whose results are missing.
+- **The key.** `callgate.result-key` is needed exactly when results are recorded, so a config that records none starts with the secrets it needs today (#206 ruling 4). When it is needed, `callgate init` creates it, and a missing key is handled as the journal MAC key is (see [Redaction](#redaction-crd-003)): callgate generates it on first start if the secret store can write, and otherwise startup fails with an error that names the secret and how to create it for that backend.
+- **Readers.** Resume (APP-006) and `callgate replay` (JRN-005), which resolves `callgate.result-key` and no other secret. Deleting the key makes every stored row unreadable, which is how recorded results are erased; their retention is JRN-007's.
+
 ### Partial-failure report (JRN-003)
 
-When a script fails, the model receives the list of calls that completed (id, tool, short result summary) and the call that failed, plus the sentence "Re-running this script will not repeat completed calls" when resume is possible.
+When a script fails, the model's error lists the calls that completed (`ok` and `tool_error`), each with its `seq`, tool, status and result size, then every other call with its status and code, then the failing call or line (decisions on #220). A `timeout`, or a `server_unavailable` for a call that was sent, is listed as "outcome unknown". The text writes a call as `#<seq>`. `details.calls` holds the entries beside `details.run_id`, with `calls_total` and `calls_shown`; when they do not fit in 4,096 bytes, it keeps the first entries that fit plus the failing call, and stays valid JSON. `internal_error` carries the same `details.calls`. The report quotes no result content: the model gets only what the script printed (EXE-004). Every report that lists at least one completed call ends with "Submitting this script again starts a new run and repeats these calls." The word "resume" appears nowhere in a failure report, because a failed run cannot be resumed.
 
 ### Replay (JRN-005)
 
-`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the journal, and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
+`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the run's recorded results (the sealed result store, not the journal), and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
 
 ## Storage
 
@@ -260,10 +306,13 @@ Retention and export (JRN-007): configurable retention by age, export to JSON Li
 
 | Purpose | Algorithm | Crate |
 |---|---|---|
-| Resume tokens (`requestState`) | HMAC-SHA256 with key rotation | rmcp `RequestStateCodec` (`hmac` 0.13, `sha2` 0.11) |
-| Sealing snapshots and suspended state | ChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
-| Approval binding tokens | HMAC-SHA256 | `hmac`, `sha2` |
+| Resume tokens (`requestState`; `callgate.resume-key`, needed by the same rule as `callgate.approval-key`, #218) | HMAC-SHA256 with key rotation | rmcp `RequestStateCodec` (`hmac` 0.13, `sha2` 0.11) |
+| Sealing interpreter snapshots (a later phase: Phase 2 resumes by replay only, #218) | ChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
+| Sealing recorded results and a suspended run's state (`callgate.result-key`, needed only when results are recorded; see [Recorded results](#recorded-results-jrn-004)) | XChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
+| Approval binding tokens (`callgate.approval-key`, needed only when approvals are in use) | HMAC-SHA256, a ring of 1 to 8 keys | `hmac`, `sha2` |
 | Receipts | Ed25519 | `ed25519-dalek` 3.0 |
 | Hash chain, arguments hash | SHA-256 over canonical JSON (RFC 8785) | `sha2` |
 
 Keys live in the secret store, not in the config file. A deployment key ring supports rotation: new keys sign, old keys still verify until they expire.
+
+`callgate.approval-key` (decisions on #215) is needed when approvals are in use: the policy can produce `ask` and `[approvals] channels` is not empty. `init --secrets env|file` and `doctor` follow the same rule, and the keychain generates the key. Its value is 1 to 8 lines of `<base64 32 bytes> [<expires RFC 3339>]`: the first line signs, and the others only verify, until their expiry. A key's id is the first 16 hex characters of its SHA-256, so the operator never writes one, and a single line, as the keychain generates it, is a ring of one. The value is parsed strictly, and errors name the secret and the line, never the value. A token that does not verify (an unknown or expired key id, a wrong binding, an expired or used token) authorizes nothing: no call is made, the journal records `approval_invalid` with the reason, and the call waits for a valid answer or its own expiry.
