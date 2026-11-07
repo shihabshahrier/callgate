@@ -20,6 +20,8 @@ mod output;
 mod passthrough;
 mod progress;
 mod protocol_version;
+#[cfg(target_os = "linux")]
+mod readme;
 mod redteam;
 mod runs;
 mod schema;
