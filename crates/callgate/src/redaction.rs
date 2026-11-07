@@ -180,6 +180,31 @@ impl LoadedSecrets {
         }
     }
 
+    /// The test hook `CALLGATE_TEST_LOG=after_secrets` (#187), once `serve`
+    /// has loaded its secrets: one `warn` event that holds the first of them
+    /// in its message, in a `%` field and in a `?` field, which the log
+    /// writer must redact whatever it escapes.
+    pub(crate) fn test_log_after_loading(&self) {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("CALLGATE_TEST_LOG").is_some_and(|hook| hook == "after_secrets") {
+            let first = {
+                let inner = self.lock();
+                inner
+                    .secrets
+                    .values()
+                    .next()
+                    .map(|(_, value)| value.expose_secret().to_owned())
+            };
+            if let Some(value) = first {
+                tracing::warn!(
+                    shown = %value,
+                    debugged = ?value,
+                    "CALLGATE_TEST_LOG after_secrets: {value}"
+                );
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()

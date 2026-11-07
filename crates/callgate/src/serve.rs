@@ -100,7 +100,7 @@ impl Service {
         if expose == ExposeMode::Hybrid {
             return Err(ServeError(
                 "`mode = \"hybrid\"` in [expose] is not available yet (EXP-004); use \
-                 `passthrough` or `code`"
+                 `code` or `passthrough`"
                     .into(),
             ));
         }
@@ -231,6 +231,7 @@ async fn open_secrets(
     })?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
     seen.test_panic_after_loading();
+    seen.test_log_after_loading();
     Ok(Some(store))
 }
 
