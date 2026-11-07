@@ -26,9 +26,13 @@ use crate::calls::CROCKFORD;
 /// Most bytes of outputs one session keeps.
 pub(crate) const MAX_SESSION_BYTES: usize = 64 * 1024 * 1024;
 
-/// Most bytes of outputs all sessions keep together, unless
-/// `[execute] output_store_mb` says otherwise.
-pub(crate) const DEFAULT_STORE_BYTES: usize = 256 * 1024 * 1024;
+/// MiB of outputs all sessions keep together, unless `[execute]
+/// output_store_mb` says otherwise.
+pub(crate) const DEFAULT_STORE_MB: u64 = 256;
+
+/// [`DEFAULT_STORE_MB`] in bytes.
+#[allow(clippy::cast_possible_truncation)] // 256 MiB fits every usize callgate builds for.
+pub(crate) const DEFAULT_STORE_BYTES: usize = (DEFAULT_STORE_MB * 1024 * 1024) as usize;
 
 /// How long an output lives after it was stored or last read.
 pub(crate) const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -195,11 +199,10 @@ impl Outputs {
         Self::with_clock(budget, Instant::now)
     }
 
-    /// The store `[execute] output_store_mb` sets: `mb` MiB, or the default.
-    pub(crate) fn from_config(mb: Option<u64>) -> Self {
-        Self::new(mb.map_or(DEFAULT_STORE_BYTES, |mb| {
-            usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX)
-        }))
+    /// The store `[execute] output_store_mb` sets, as
+    /// [`config::resolve`](crate::config::resolve) gives it: `mb` MiB.
+    pub(crate) fn from_mb(mb: u64) -> Self {
+        Self::new(usize::try_from(mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX))
     }
 
     /// [`new`](Self::new), aged by `clock`.

@@ -7,7 +7,8 @@
 //! is limited to [`MAX_CONFIG_BYTES`], and every problem is reported with its
 //! position, the key it concerns and, where one exists, a hint.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::ops::Range;
@@ -86,8 +87,12 @@ const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
+/// `[execute] tier` when the config sets none.
+const DEFAULT_TIER: &str = "auto";
 /// `[execute] language`: Python is the only one (#182).
 const EXECUTE_LANGUAGES: &[&str] = &["python"];
+/// `[execute] language` when the config sets none.
+const DEFAULT_LANGUAGE: &str = "python";
 /// `output_store_mb` in [execute] (interface.md, "Kept outputs"; decision
 /// on #109): most MiB of outputs kept for all sessions together.
 const OUTPUT_STORE_MB_MAX: i64 = 4096;
@@ -741,6 +746,10 @@ pub struct Loaded {
     /// `output_store_mb` in `[execute]`: most MiB of outputs kept for all
     /// sessions together; `None` keeps the default, 256.
     pub output_store_mb: Option<u64>,
+    /// `[execute] language`, or `python`, the only one (#182).
+    pub language: String,
+    /// `[execute] tier`, or `auto`; Tier 0 is the only one in effect (#182).
+    pub tier: String,
     /// `calls_per_run` in `[limits]`: most tool calls one run may make.
     pub calls_per_run: Option<u64>,
     /// What one server's tool listing may hold: `listing_mb`,
@@ -761,6 +770,188 @@ impl Loaded {
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
     pub fn needs_journal_mac(&self) -> bool {
         !self.journal.redact.is_empty() || self.uses_secrets
+    }
+}
+
+/// The values `serve` applies for the settings that have a default in
+/// code, each default applied here once (#197): `serve` builds its script
+/// limits, its kept outputs and its journal from it, and [`effective`]
+/// shows it. A server's own defaults are applied as its [`ServerConfig`] is
+/// built, and read back from it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Resolved {
+    /// `[execute.limits]` and `[limits] calls_per_run`.
+    pub(crate) script: crate::script::ScriptLimits,
+    /// `[execute] output_store_mb`.
+    pub(crate) output_store_mb: u64,
+    /// `[journal] queue_capacity`.
+    pub(crate) queue_capacity: usize,
+    /// `[journal] write_timeout`.
+    pub(crate) write_timeout: Duration,
+}
+
+/// `loaded` with every default applied ([`Resolved`]).
+pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
+    Resolved {
+        script: crate::script::ScriptLimits::from_config(
+            &loaded.execute_limits,
+            loaded.calls_per_run,
+        ),
+        output_store_mb: loaded
+            .output_store_mb
+            .unwrap_or(crate::outputs::DEFAULT_STORE_MB),
+        queue_capacity: loaded
+            .journal
+            .queue_capacity
+            .unwrap_or(callgate_journal::DEFAULT_QUEUE_CAPACITY),
+        write_timeout: loaded
+            .journal
+            .write_timeout
+            .unwrap_or(callgate_journal::DEFAULT_WRITE_TIMEOUT),
+    }
+}
+
+/// The value in effect for every key that has a default in code (#197),
+/// keyed by its path in docs/reference/config.md (`execute.limits.wall_ms`,
+/// `server.<name>.timeout`), each as TOML text in config.md's notation
+/// (`30000`, `"60s"`, `"process"`, `[]`). What a config sets is shown as
+/// set, but an `env` or header value only by name: `secret:<name>`, or
+/// `set` for a literal (#199). It comes from [`resolve`] and each server's [`ServerConfig`], which
+/// `serve` builds from, so no default is copied here.
+pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
+    let resolved = resolve(loaded);
+    let mut map = BTreeMap::new();
+    for server in &loaded.servers {
+        let name = server.name();
+        let configured = server.configured();
+        let key = |key: &str| format!("server.{name}.{key}");
+        map.insert(key("args"), toml_array(configured.args));
+        map.insert(key("env"), toml_names(configured.env));
+        map.insert(key("env_inherit"), toml_array(configured.env_inherit));
+        map.insert(key("headers"), toml_names(configured.headers));
+        map.insert(
+            key("trust_annotations"),
+            loaded.trusted_servers.contains(name).to_string(),
+        );
+        map.insert(key("timeout"), toml_duration(configured.timeout));
+        map.insert(key("concurrency"), configured.concurrency.to_string());
+    }
+    map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("execute.language".into(), toml_text(&loaded.language));
+    map.insert("execute.tier".into(), toml_text(&loaded.tier));
+    map.insert(
+        "execute.output_store_mb".into(),
+        resolved.output_store_mb.to_string(),
+    );
+    let script = resolved.script;
+    for (key, value) in [
+        ("wall_ms", script.wall_ms),
+        ("cpu_ms", script.cpu_ms),
+        ("memory_mb", script.memory_mb),
+        ("output_kb", script.output_kb),
+        ("recursion", u64::from(script.recursion)),
+    ] {
+        map.insert(format!("execute.limits.{key}"), value.to_string());
+    }
+    map.insert(
+        "limits.calls_per_run".into(),
+        script.calls_per_run.to_string(),
+    );
+    let listing = &loaded.listing;
+    for (key, value) in [
+        ("listing_mb", listing.listing_bytes / 1_048_576),
+        ("listing_tools", listing.tools),
+        ("tool_description_kb", listing.description_bytes / 1_024),
+        ("tool_schema_kb", listing.schema_bytes / 1_024),
+    ] {
+        map.insert(format!("limits.{key}"), value.to_string());
+    }
+    if let Some(path) = &loaded.journal.path {
+        map.insert(
+            "journal.store".into(),
+            toml_text(&format!("sqlite:{}", path.display())),
+        );
+    }
+    let redact: Vec<String> = loaded.journal.redact.clone();
+    map.insert("journal.redact".into(), toml_array(&redact));
+    map.insert(
+        "journal.queue_capacity".into(),
+        resolved.queue_capacity.to_string(),
+    );
+    map.insert(
+        "journal.write_timeout".into(),
+        toml_duration(resolved.write_timeout),
+    );
+    map.insert(
+        "journal.durability".into(),
+        toml_text(loaded.journal.durability.as_str()),
+    );
+    map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
+    if let Some(file) = &loaded.secrets.file {
+        map.insert(
+            "secrets.file".into(),
+            toml_text(&file.display().to_string()),
+        );
+    }
+    map
+}
+
+/// `text` as a TOML basic string.
+fn toml_text(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `items` as a TOML array of strings.
+fn toml_array(items: &[String]) -> String {
+    let items: Vec<String> = items.iter().map(|item| toml_text(item)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// `pairs` (`env` or `headers`) as a TOML inline table, each key quoted,
+/// each value by name only (#199): a `secret:<name>` reference as it is,
+/// any other value as `set`, since it may be a credential written in the
+/// config.
+fn toml_names(pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return "{}".into();
+    }
+    let pairs: Vec<String> = pairs
+        .iter()
+        .map(|(key, value)| {
+            let shown = if value.starts_with("secret:") {
+                value.as_str()
+            } else {
+                "set"
+            };
+            format!("{} = {}", toml_text(key), toml_text(shown))
+        })
+        .collect();
+    format!("{{ {} }}", pairs.join(", "))
+}
+
+/// `duration` as a config duration: whole seconds when it is, else
+/// milliseconds.
+fn toml_duration(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    if ms.is_multiple_of(1000) {
+        toml_text(&format!("{}s", ms / 1000))
+    } else {
+        toml_text(&format!("{ms}ms"))
     }
 }
 
@@ -941,6 +1132,12 @@ pub fn load_with(
         journal,
         execute_limits,
         output_store_mb,
+        language: table(root, "execute")
+            .and_then(|t| text(t, "language"))
+            .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
+        tier: table(root, "execute")
+            .and_then(|t| text(t, "tier"))
+            .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
         secrets: secrets_settings(bytes),
@@ -2814,6 +3011,38 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ruling on #199: `effective` shows an `env` or header value by
+    /// name only: a `secret:<name>` reference as it is, any other value as
+    /// `set`, never the value itself, which may be a credential written in
+    /// the config.
+    #[test]
+    fn dx_001_effective_shows_env_and_header_values_by_name_only() {
+        let loaded = loaded(
+            "version = 1\n\n[server.svc]\ncommand = \"svc\"\n\
+             env = { LITERAL = \"tok-CANARY-effective\", TOKEN = \"secret:svc-token\" }\n\n\
+             [server.web]\nurl = \"https://web.example/mcp\"\n\
+             headers = { \"X-Api-Key\" = \"secret:web-key\" }\n",
+        );
+
+        let effective = effective(&loaded);
+
+        let env = &effective["server.svc.env"];
+        assert!(!env.contains("CANARY"), "a literal value is shown: {env}");
+        assert!(env.contains(r#""LITERAL" = "set""#), "{env}");
+        assert!(env.contains(r#""TOKEN" = "secret:svc-token""#), "{env}");
+        let headers = &effective["server.web.headers"];
+        assert!(
+            headers.contains(r#""X-Api-Key" = "secret:web-key""#),
+            "{headers}"
+        );
+        for (key, value) in &effective {
+            assert!(
+                !value.contains("CANARY"),
+                "{key} shows a literal value: {value}"
+            );
+        }
+    }
 
     /// The ruling on #177: one table, [`NOT_IN_EFFECT`], drives both the
     /// warnings and config.md's "Not in effect yet" rows, so they cannot

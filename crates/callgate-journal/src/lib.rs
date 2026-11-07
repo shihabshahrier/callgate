@@ -52,12 +52,14 @@ use chain::{entry_hash, hex, hex_sha256};
 /// What redaction leaves in place of a value.
 const REDACTED: &str = "[redacted]";
 
-/// Default and bounds of [`JournalConfig::queue_capacity`].
-const DEFAULT_QUEUE_CAPACITY: usize = 10_000;
+/// Default of [`JournalConfig::queue_capacity`] (`[journal] queue_capacity`).
+pub const DEFAULT_QUEUE_CAPACITY: usize = 10_000;
+/// Bounds of [`JournalConfig::queue_capacity`].
 const QUEUE_CAPACITY_RANGE: (usize, usize) = (100, 1_000_000);
 
-/// Default and bounds of [`JournalConfig::write_timeout`].
-const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default of [`JournalConfig::write_timeout`] (`[journal] write_timeout`).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds of [`JournalConfig::write_timeout`].
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
 

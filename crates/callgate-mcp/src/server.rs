@@ -24,6 +24,23 @@ pub struct ServerConfig {
     pub(crate) misplaced_setting: Option<&'static str>,
 }
 
+/// What a [`ServerConfig`] holds, for showing it ([`ServerConfig::configured`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Configured<'a> {
+    /// `args`, as given.
+    pub args: &'a [String],
+    /// `env`: each name and its value or `secret:<name>` reference.
+    pub env: &'a [(String, String)],
+    /// `env_inherit`.
+    pub env_inherit: &'a [String],
+    /// `headers`: each name and its `secret:<name>` reference.
+    pub headers: &'a [(String, String)],
+    /// `timeout`.
+    pub timeout: Duration,
+    /// `concurrency`.
+    pub concurrency: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum Transport {
     Stdio {
@@ -152,6 +169,27 @@ impl ServerConfig {
     /// The server's name, the `<server>` in `<server>.<tool>`.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// What the server was configured with, defaults applied: what
+    /// `callgate::config::effective` shows (#197). The transport's other
+    /// settings are empty: a stdio server has no headers, an HTTP server no
+    /// arguments.
+    pub fn configured(&self) -> Configured<'_> {
+        let (args, env, env_inherit, headers): (&[_], &[_], &[_], &[_]) = match &self.transport {
+            Transport::Stdio {
+                args, env, inherit, ..
+            } => (args, env, inherit, &[]),
+            Transport::Http { headers, .. } => (&[], &[], &[], headers),
+        };
+        Configured {
+            args,
+            env,
+            env_inherit,
+            headers,
+            timeout: self.timeout,
+            concurrency: self.concurrency,
+        }
     }
 
     /// The name of every secret the server's settings refer to, in the

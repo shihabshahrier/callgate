@@ -147,9 +147,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     let (check, config) = config_check(flag, cwd);
     let mut checks = vec![check];
     let limits = match &config {
-        Config::Loaded { loaded, .. } => {
-            ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
-        }
+        Config::Loaded { loaded, .. } => config::resolve(loaded).script,
         Config::Missing(_) => ScriptLimits::default(),
     };
     let backend = match &config {
