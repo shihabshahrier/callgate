@@ -20,6 +20,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
 
 use crate::{ExecError, WorkerChannel};
 
@@ -116,9 +117,10 @@ impl Sandbox {
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
         let stderr = Arc::new(Mutex::new(Tail::default()));
-        if let Some(pipe) = child.stderr.take() {
-            tokio::spawn(keep_tail(pipe, stderr.clone()));
-        }
+        let mut drain = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
         let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
             return Err(start_error("the worker's pipes were not set up"));
         };
@@ -130,6 +132,7 @@ impl Sandbox {
                 channel,
                 _scratch: scratch,
                 stderr,
+                drain,
                 redact: self.redact.clone(),
                 runs: 0,
             }),
@@ -137,7 +140,7 @@ impl Sandbox {
             Ok(Err(ExecError::Closed | ExecError::Truncated { .. })) => {
                 // It exited before `ready`: most likely confinement failed.
                 let status = child.wait().await.ok();
-                let tail = tail_text(&stderr, self.redact.as_deref());
+                let tail = drained_tail(&stderr, &mut drain, self.redact.as_deref()).await;
                 Err(start_error(&match status {
                     Some(status) => format!("it exited ({status}) before it was ready: {tail}"),
                     None => format!("it exited before it was ready: {tail}"),
@@ -370,6 +373,26 @@ async fn keep_tail(mut pipe: impl AsyncRead + Unpin, tail: Arc<Mutex<Tail>>) {
     }
 }
 
+/// The longest the host waits, once a worker has exited, for the drain of
+/// its stderr to reach the end (#201): what it wrote just before it exited
+/// may still be in the pipe. Past it, something else holds the pipe open,
+/// and the tail is quoted as it is.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// The tail of a worker that has exited, as [`tail_text`] gives it, once
+/// `drain` (the task reading its stderr) has ended or [`DRAIN_LIMIT`] has
+/// passed. The drain is awaited once; later calls quote the tail at once.
+async fn drained_tail(
+    tail: &Mutex<Tail>,
+    drain: &mut Option<JoinHandle<()>>,
+    redact: Option<&dyn Redact>,
+) -> String {
+    if let Some(drain) = drain.take() {
+        let _ = tokio::time::timeout(DRAIN_LIMIT, drain).await;
+    }
+    tail_text(tail, redact)
+}
+
 /// The tail as text, redacted with `redact`. When its front was cut, a
 /// character the cut split goes, and so does the end of a secret the cut
 /// left (a front cut, which redaction cannot match whole, #147 review).
@@ -412,6 +435,8 @@ pub(crate) struct Worker {
     pub(crate) channel: WorkerChannel<ChildStdout, ChildStdin>,
     _scratch: TempDir,
     stderr: Arc<Mutex<Tail>>,
+    /// The task reading `stderr`, until it has been waited for.
+    drain: Option<JoinHandle<()>>,
     redact: Option<Arc<dyn Redact>>,
     /// Scripts it has run.
     pub(crate) runs: u32,
@@ -441,9 +466,11 @@ impl Worker {
             .and_then(Result::ok)
     }
 
-    /// The end of what the worker wrote on stderr, redacted.
-    pub(crate) fn stderr(&self) -> String {
-        tail_text(&self.stderr, self.redact.as_deref())
+    /// The end of what the worker wrote on stderr, redacted. Call it once
+    /// the worker has exited: it first waits, briefly, for the rest of its
+    /// stderr to be read ([`DRAIN_LIMIT`]).
+    pub(crate) async fn stderr(&mut self) -> String {
+        drained_tail(&self.stderr, &mut self.drain, self.redact.as_deref()).await
     }
 
     /// Lets the worker use `budget` more CPU time, from now: its
@@ -684,6 +711,102 @@ mod tests {
             bytes: bytes.to_vec(),
             cut,
         })
+    }
+
+    /// #201, group 5: the tail quoted once a worker has exited waits for
+    /// the drain of its stderr to end, so a line written just before the
+    /// exit is in it. A drain that does not end (something else holds the
+    /// pipe) is given up on after [`DRAIN_LIMIT`].
+    #[tokio::test]
+    async fn exe_001_the_tail_after_an_exit_waits_for_the_drain() {
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let late = tail.clone();
+        let mut drain = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late.lock()
+                .expect("tail")
+                .bytes
+                .extend_from_slice(b"why the worker stopped");
+        }));
+
+        let shown = drained_tail(&tail, &mut drain, None).await;
+
+        assert!(shown.contains("why the worker stopped"), "{shown:?}");
+        assert!(drain.is_none(), "the drain is awaited once");
+
+        let mut stuck = Some(tokio::spawn(std::future::pending::<()>()));
+        let started = std::time::Instant::now();
+        let shown = drained_tail(&tail, &mut stuck, None).await;
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_LIMIT && took < DRAIN_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(shown.contains("why the worker stopped"), "{shown:?}");
+    }
+
+    /// #201, group 5: a worker that writes a line on stderr and exits at
+    /// once, before it is ready, is reported with that line, every time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_001_a_worker_that_writes_and_exits_is_reported_with_its_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("callgate-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nprintf 'worker said: early failure\\n' >&2\nexit 3\n",
+        )
+        .expect("worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let sandbox = Sandbox::new(worker);
+        let mut missing = 0;
+        for _ in 0..200 {
+            match sandbox.spawn().await {
+                Ok(_) => panic!("a worker that exits at once started"),
+                Err(error) => {
+                    if !error.to_string().contains("worker said: early failure") {
+                        missing += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(missing, 0, "{missing} of 200 starts lost the worker's line");
+    }
+
+    /// The review of #205: the same, deterministically. The worker exits at
+    /// once, while a child it leaves behind holds only its stderr (not its
+    /// stdout, so the host sees the exit at once) and writes the line
+    /// 200 ms later. Only waiting for the drain to reach the end (the
+    /// child's exit) quotes it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_001_a_line_written_after_the_workers_exit_is_quoted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("callgate-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh
+(exec </dev/null >/dev/null; sleep 0.2; \
+             printf 'worker said: late line\\n' >&2) &
+exit 3
+",
+        )
+        .expect("worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let sandbox = Sandbox::new(worker);
+        for attempt in 0..3 {
+            match sandbox.spawn().await {
+                Ok(_) => panic!("a worker that exits at once started"),
+                Err(error) => assert!(
+                    error.to_string().contains("worker said: late line"),
+                    "start {attempt}: {error}"
+                ),
+            }
+        }
     }
 
     /// #147 review: a worker's stderr is redacted before an error quotes

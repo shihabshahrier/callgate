@@ -722,7 +722,7 @@ impl Run<'_> {
                     FailureKind::Internal,
                     format!(
                         "the worker stopped ({status}): {reason}; {}",
-                        worker.stderr()
+                        worker.stderr().await
                     ),
                 ),
                 None => (
