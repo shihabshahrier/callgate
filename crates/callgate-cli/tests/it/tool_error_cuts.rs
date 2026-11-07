@@ -534,18 +534,33 @@ struct Project {
     _echo: StdioMock,
     /// What the running `serve` has logged so far.
     seen: std::sync::Arc<std::sync::Mutex<String>>,
+    /// Where the secrets are.
+    secrets: Secrets,
+}
+
+/// The secrets backend a [`Project`] uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Secrets {
+    /// `env`: `serve` gets them as `CALLGATE_SECRET_*` variables.
+    Env,
+    /// `file`: a mode-600 `secrets.toml` in the project. For secrets over
+    /// macOS's 16 KiB limit on `env` values, which `serve` hands to itself
+    /// over a pipe when it re-execs (#111, #201).
+    File,
 }
 
 impl Project {
     fn new(mode: &str, long_len: usize, extra: &str) -> Project {
-        Project::with_scenario(mode, long_len, extra, |_| {})
+        Project::with_scenario(mode, long_len, extra, Secrets::Env, |_| {})
     }
 
-    /// [`Project::new`], with `edit` changing the echo server's scenario.
+    /// [`Project::new`], with the secrets in `secrets` and `edit` changing
+    /// the echo server's scenario.
     fn with_scenario(
         mode: &str,
         long_len: usize,
         extra: &str,
+        secrets: Secrets,
         edit: impl FnOnce(&mut Scenario),
     ) -> Project {
         let dir = tempfile::tempdir().expect("dir");
@@ -558,8 +573,15 @@ impl Project {
         edit(&mut scenario);
         let echo = StdioMock::new(&scenario);
         let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
+        let backend = match secrets {
+            Secrets::Env => "backend = \"env\"".to_owned(),
+            Secrets::File => format!(
+                "backend = \"file\"\nfile = {:?}",
+                dir.path().join("secrets.toml").display().to_string()
+            ),
+        };
         let config = format!(
-            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n\
+            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[secrets]\n{backend}\n\n\
              [server.echo]\ncommand = {:?}\nargs = [{}]\nenv = {{ L = \"secret:long-token\", S = \"secret:short-token\" }}\n\n{extra}\n\
              [[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -567,11 +589,27 @@ impl Project {
             args.join(", "),
         );
         std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
+        let long = long_secret(long_len);
+        if secrets == Secrets::File {
+            let file = dir.path().join("secrets.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "\"long-token\" = \"{long}\"\n\"short-token\" = \"{TOKEN}\"\n\
+                     \"callgate.journal-mac\" = \"{MAC_KEY}\"\n"
+                ),
+            )
+            .expect("secrets.toml");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+        }
         Project {
             dir,
-            long: long_secret(long_len),
+            long,
             _echo: echo,
             seen: std::sync::Arc::default(),
+            secrets,
         }
     }
 
@@ -587,17 +625,22 @@ impl Project {
         JoinHandle<String>,
     ) {
         let dir = self.dir.path();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        // First, so nothing set below is cleared.
+        command.env_clear();
+        if self.secrets == Secrets::Env {
+            command
+                .env("CALLGATE_SECRET_LONG_TOKEN", &self.long)
+                .env("CALLGATE_SECRET_SHORT_TOKEN", TOKEN)
+                .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY);
+        }
+        let mut child = command
             .args(["serve", "--stdio", "--log-level", "debug"])
             .current_dir(dir)
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
-            .env("CALLGATE_SECRET_LONG_TOKEN", &self.long)
-            .env("CALLGATE_SECRET_SHORT_TOKEN", TOKEN)
-            .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -727,7 +770,9 @@ async fn crd_003_a_stderr_line_the_read_cut_splits_loses_no_secret() {
     let lines: Vec<serde_json::Value> = (3_490..=3_540)
         .map(|n| json!({"text": format!("{long}{}{TOKEN}", "x".repeat(n))}))
         .collect();
-    let project = Project::with_scenario("passthrough", 62_000, "", |scenario| {
+    // The long secret is in the `file` backend: 62,000 characters are over
+    // macOS's 16 KiB limit on `env` values (#111, #201).
+    let project = Project::with_scenario("passthrough", 62_000, "", Secrets::File, |scenario| {
         scenario.tools.push(json!({
             "name": "noisy",
             "description": "Writes on its stderr.",
