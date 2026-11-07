@@ -233,18 +233,41 @@ fn wiring_check(cwd: &Path) -> Check {
     let mut details = Vec::new();
     for client in &clients {
         let wired: Vec<String> = client.wired.iter().map(|p| shown(p)).collect();
-        // Each named config, and why its `serve` would not start, if so.
-        let named: Vec<(String, String, Option<String>)> = client
+        // Each named config, and why its `serve` would not start, if so. A
+        // relative path is not judged: the client resolves it from the
+        // directory it starts `serve` in, which doctor cannot know (#194).
+        let named: Vec<(String, String, Option<String>, bool)> = client
             .named
             .iter()
             .map(|(file, config)| {
                 let path = Path::new(config);
-                (shown(file), shown(path), doctor::config_problem(path))
+                if path.is_relative() {
+                    (shown(file), config.clone(), None, true)
+                } else {
+                    (
+                        shown(file),
+                        shown(path),
+                        doctor::config_problem(path),
+                        false,
+                    )
+                }
+            })
+            .collect();
+        let relative: Vec<String> = client
+            .named
+            .iter()
+            .filter(|(_, config)| Path::new(config).is_relative())
+            .map(|(file, config)| {
+                format!(
+                    "its entry in {} names {config}, a relative path, which depends on the \
+                     directory the client starts `serve` in",
+                    shown(file)
+                )
             })
             .collect();
         let broken: Vec<String> = named
             .iter()
-            .filter_map(|(file, config, problem)| {
+            .filter_map(|(file, config, problem, _)| {
                 let problem = problem.as_ref()?;
                 Some(format!(
                     "its entry in {file} names {config}, which {problem}"
@@ -264,11 +287,16 @@ fn wiring_check(cwd: &Path) -> Check {
         details.push(json!({
             "client": client.client, "wired": wired, "not_wired": unwired,
             "unreadable": unreadable,
-            "configs": named.iter().map(|(file, config, problem)| json!({
-                "file": file, "config": config, "problem": problem,
+            "configs": named.iter().map(|(file, config, problem, relative)| json!({
+                "file": file, "config": config, "problem": problem, "relative": relative,
             })).collect::<Vec<_>>(),
         }));
+        // Each problem of the client is reported, with its fix, whatever
+        // else is wrong with it (#195): a config its entry names, servers it
+        // runs itself, files that cannot be read.
+        let mut problems = false;
         if !broken.is_empty() {
+            problems = true;
             status = Status::Fail;
             parts.push(format!(
                 "{} cannot start callgate: {}",
@@ -280,7 +308,23 @@ fn wiring_check(cwd: &Path) -> Check {
                  `callgate init --client {} --config <FILE>`",
                 client.client, client.flag
             ));
-        } else if !unwired.is_empty() {
+        }
+        if !relative.is_empty() {
+            problems = true;
+            status = worse(status, Status::Warn);
+            parts.push(format!(
+                "{} may not start callgate: {}",
+                client.client,
+                relative.join("; ")
+            ));
+            fixes.push(format!(
+                "give the entry an absolute path: `callgate init --undo`, then `callgate init \
+                 --client {} --config <absolute path>`",
+                client.flag
+            ));
+        }
+        if !unwired.is_empty() {
+            problems = true;
             status = worse(status, Status::Warn);
             parts.push(format!(
                 "{} is not wired to callgate: it runs {} itself",
@@ -291,7 +335,9 @@ fn wiring_check(cwd: &Path) -> Check {
                 "run `callgate init --client {}` to import them and point {} at callgate",
                 client.flag, client.client
             ));
-        } else if !unreadable.is_empty() {
+        }
+        if !unreadable.is_empty() {
+            problems = true;
             status = worse(status, Status::Warn);
             parts.push(format!(
                 "{}'s config cannot be read: {}",
@@ -302,14 +348,17 @@ fn wiring_check(cwd: &Path) -> Check {
                 "fix the file, then run `callgate init --client {}`",
                 client.flag
             ));
-        } else if wired.is_empty() {
-            parts.push(format!("{}: no MCP config found", client.client));
-        } else {
-            parts.push(format!(
-                "{} points at callgate ({})",
-                client.client,
-                wired.join(", ")
-            ));
+        }
+        if !problems {
+            if wired.is_empty() {
+                parts.push(format!("{}: no MCP config found", client.client));
+            } else {
+                parts.push(format!(
+                    "{} points at callgate ({})",
+                    client.client,
+                    wired.join(", ")
+                ));
+            }
         }
     }
     let mut check = Check::new("client_wiring", status, parts.join("; "))

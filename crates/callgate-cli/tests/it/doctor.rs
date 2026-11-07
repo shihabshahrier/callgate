@@ -897,6 +897,189 @@ async fn dx_005_a_failing_client_is_not_hidden_by_a_warning_one() {
     assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
 }
 
+/// Claude Code's and Cursor's callgate entries, each naming `--config`
+/// with the text given, as written; then `doctor --json`.
+fn wiring_with_config_args(setup: &Setup, claude_code: &str, cursor: &str) -> (Run, Value) {
+    let entry = |config: &str| {
+        json!({"mcpServers": {"callgate": {
+            "command": env!("CARGO_BIN_EXE_callgate"),
+            "args": ["serve", "--stdio", "--config", config]}}})
+    };
+    write_json(&setup.home.path().join(".claude.json"), &entry(claude_code));
+    write_json(&setup.home.path().join(".cursor/mcp.json"), &entry(cursor));
+    let (run, checks) = setup.report(&[]);
+    (run, check(&checks, "client_wiring").clone())
+}
+
+/// #194, criteria 1 to 3: a hand-edited entry whose `--config` is relative
+/// depends on the directory the client starts `serve` in, which `doctor`
+/// cannot know. `client_wiring` warns, naming the client, its file and the
+/// path, and says the path is relative; the fix is `init --undo`, then
+/// `init --client <c> --config <absolute path>`. `doctor` does not load the
+/// file: whether it exists under `doctor`'s own working directory, and
+/// whether it loads, makes no difference. `~` counts as relative: no shell
+/// expands a client's arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_relative_config_in_a_client_entry_warns() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let project = setup.project.path().canonicalize().expect("project");
+    // Under doctor's working directory (the project): one that loads, and
+    // one that `callgate check` refuses.
+    std::fs::write(
+        project.join("broken.toml"),
+        "version = 1\n\n[server.a]\ncommand = \"a\"\nfirst_bad_key = 1\n",
+    )
+    .expect("write the broken config");
+    let healthy = project.join("callgate.toml");
+    let mut wrong = Vec::new();
+    for (what, relative) in [
+        ("a file that loads", "callgate.toml"),
+        ("the same, with `./`", "./callgate.toml"),
+        ("a file `check` refuses", "broken.toml"),
+        ("no file", "nowhere/callgate.toml"),
+        ("a path up the tree", "../callgate.toml"),
+        ("a path with `~`", "~/callgate.toml"),
+    ] {
+        let (run, wiring) =
+            wiring_with_config_args(&setup, relative, &healthy.display().to_string());
+        let message = wiring["message"].as_str().unwrap_or_default();
+        let fix = wiring["fix"].as_str().unwrap_or_default();
+        if wiring["status"] != "warn" {
+            wrong.push(format!("{what} ({relative}): not `warn`: {wiring}"));
+        }
+        if !(message.contains("Claude Code")
+            && message.contains(".claude.json")
+            && message.contains(relative)
+            && message.contains("relative"))
+        {
+            wrong.push(format!(
+                "{what} ({relative}): the message does not name the client, its file and \
+                 the path, and say the path is relative: {wiring}"
+            ));
+        }
+        // Criterion 2: nothing about the file itself.
+        if message.contains("first_bad_key") || message.contains("does not exist") {
+            wrong.push(format!(
+                "{what} ({relative}): the file was judged from doctor's directory: {wiring}"
+            ));
+        }
+        if !(fix.contains("callgate init --undo")
+            && fix.contains("callgate init --client claude-code --config"))
+        {
+            wrong.push(format!(
+                "{what} ({relative}): the fix is not `callgate init --undo`, then \
+                 `callgate init --client claude-code --config <absolute path>`: {wiring}"
+            ));
+        }
+        if run.code != Some(0) {
+            wrong.push(format!(
+                "{what} ({relative}): a warning exits {:?}, not 0: {}",
+                run.code, run.stdout
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #194, criterion 4: Claude Code, checked first, names a missing absolute
+/// config (`fail`, as #189), and Cursor a relative one (`warn`). The check
+/// is `fail`, and it reports both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_failing_client_is_not_hidden_by_a_relative_config_warning() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let gone = setup
+        .project
+        .path()
+        .canonicalize()
+        .expect("project")
+        .join("moved-away.toml");
+
+    let (run, wiring) =
+        wiring_with_config_args(&setup, &gone.display().to_string(), "callgate.toml");
+
+    assert_eq!(wiring["status"], "fail", "{wiring}");
+    let message = wiring["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("moved-away.toml") && message.contains("Cursor"),
+        "the message does not report both clients: {wiring}"
+    );
+    assert!(
+        wiring["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("--client cursor")),
+        "the fix does not rewire Cursor: {wiring}"
+    );
+    assert_eq!(run.code, Some(1), "a failing check exits 1: {}", run.stderr);
+}
+
+/// The review of #195: Claude Code's file holds a callgate entry whose
+/// `--config` is relative (`warn`) or missing (`fail`), and a server it
+/// still runs itself (`warn`). One problem does not hide the other: the
+/// check reports both, with both fixes, at the worse status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_client_reports_its_config_and_its_own_servers_together() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    let project = setup.project.path().canonicalize().expect("project");
+    let healthy = project.join("callgate.toml").display().to_string();
+    let missing = project.join("moved-away.toml").display().to_string();
+    let mut wrong = Vec::new();
+    // `(case, --config, what the message shows of it, status, exit)`.
+    for (what, config, shown, status, exit) in [
+        (
+            "a relative config",
+            "callgate.toml",
+            "callgate.toml",
+            "warn",
+            0,
+        ),
+        (
+            "a missing config",
+            missing.as_str(),
+            "moved-away.toml",
+            "fail",
+            1,
+        ),
+    ] {
+        let entry = |config: &str| {
+            json!({"command": env!("CARGO_BIN_EXE_callgate"),
+                   "args": ["serve", "--stdio", "--config", config]})
+        };
+        write_json(
+            &setup.home.path().join(".claude.json"),
+            &json!({"mcpServers": {"callgate": entry(config),
+                                   "notes": {"command": "notes-mcp"}}}),
+        );
+        write_json(
+            &setup.home.path().join(".cursor/mcp.json"),
+            &json!({"mcpServers": {"callgate": entry(&healthy)}}),
+        );
+        let (run, checks) = setup.report(&[]);
+        let wiring = check(&checks, "client_wiring");
+        let message = wiring["message"].as_str().unwrap_or_default();
+        let fix = wiring["fix"].as_str().unwrap_or_default();
+        if wiring["status"] != status {
+            wrong.push(format!("{what}: not `{status}`: {wiring}"));
+        }
+        if !(message.contains(shown) && message.contains("notes")) {
+            wrong.push(format!(
+                "{what}: the message does not report both the config and `notes`: {wiring}"
+            ));
+        }
+        if !(fix.contains("callgate init --undo") && fix.contains("to import them")) {
+            wrong.push(format!(
+                "{what}: the fix does not give both the config's fix and the import: {wiring}"
+            ));
+        }
+        if run.code != Some(exit) {
+            wrong.push(format!("{what}: exit {:?}, not {exit}", run.code));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn dx_005_the_timeout_is_1s_to_60s() {
     let dir = tempfile::tempdir().expect("dir");
