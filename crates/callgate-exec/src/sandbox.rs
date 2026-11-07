@@ -686,6 +686,68 @@ mod tests {
         })
     }
 
+    /// #201, group 5: the tail quoted once a worker has exited waits for
+    /// the drain of its stderr to end, so a line written just before the
+    /// exit is in it. A drain that does not end (something else holds the
+    /// pipe) is given up on after [`DRAIN_LIMIT`].
+    #[tokio::test]
+    async fn exe_001_the_tail_after_an_exit_waits_for_the_drain() {
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let late = tail.clone();
+        let mut drain = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            late.lock()
+                .expect("tail")
+                .bytes
+                .extend_from_slice(b"why the worker stopped");
+        }));
+
+        let shown = drained_tail(&tail, &mut drain, None).await;
+
+        assert!(shown.contains("why the worker stopped"), "{shown:?}");
+        assert!(drain.is_none(), "the drain is awaited once");
+
+        let mut stuck = Some(tokio::spawn(std::future::pending::<()>()));
+        let started = std::time::Instant::now();
+        let shown = drained_tail(&tail, &mut stuck, None).await;
+        let took = started.elapsed();
+        assert!(
+            took >= DRAIN_LIMIT && took < DRAIN_LIMIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(shown.contains("why the worker stopped"), "{shown:?}");
+    }
+
+    /// #201, group 5: a worker that writes a line on stderr and exits at
+    /// once, before it is ready, is reported with that line, every time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_001_a_worker_that_writes_and_exits_is_reported_with_its_line() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("callgate-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\nprintf 'worker said: early failure\\n' >&2\nexit 3\n",
+        )
+        .expect("worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let sandbox = Sandbox::new(worker);
+        let mut missing = 0;
+        for _ in 0..200 {
+            match sandbox.spawn().await {
+                Ok(_) => panic!("a worker that exits at once started"),
+                Err(error) => {
+                    if !error.to_string().contains("worker said: early failure") {
+                        missing += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(missing, 0, "{missing} of 200 starts lost the worker's line");
+    }
+
     /// #147 review: a worker's stderr is redacted before an error quotes
     /// it, and the end of a secret its front cut left is dropped, at every
     /// offset of the cut.
