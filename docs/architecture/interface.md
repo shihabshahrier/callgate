@@ -350,9 +350,18 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 
 **Signature.** Both directions carry `Callgate-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`. The HMAC is computed under `[approvals.callback] secret` (a `secret:<name>` reference, never logged) over `"<direction>.<t>.<raw body>"`, where `<direction>` is `request` or `answer`, so a signed request cannot be replayed as an answer. A missing or bad signature, or a `t` more than 5 minutes from callgate's clock, gets `invalid_answer`.
 
-**Listener.** `listen` is a loopback `<address>:<port>`, separate from the `/mcp` listener, in every transport. It is required when `channels` includes `callback`. It refuses a request whose `Host` is not loopback, and any request with an `Origin` header. An answer is written to the store, so any replica acts on it.
+**Listener.** `listen` is a loopback `<address>:<port>`, separate from the `/mcp` listener, in every transport. It is required when `channels` includes `callback`. It refuses a request whose `Host` is not loopback, and any request with an `Origin` header. An answer is written to the store, so any replica acts on it. Every response but 204 has the body `{"code", "message"}` (#238 item 6):
 
-**Delivery.** A request that cannot be delivered is retried with backoff, from 1 s doubling to 60 s, until the request expires. Each failure is journaled (data.md, "Phase 2 records").
+| Outcome | Status | `code` |
+|---|---|---|
+| Answer accepted | 204 | (no body) |
+| A bad or missing signature, a `t` more than 5 minutes off, an `id` that differs from the path's, or a constraint or value not offered | 400 | `invalid_answer` |
+| A `Host` that is not loopback, or an `Origin` header | 403 | `forbidden` |
+| No pending approval with that id | 404 | `unknown_approval` |
+| The approval is already decided | 409 | `approval_decided` |
+| A body over 64 KiB | 413 | `answer_too_large` |
+
+**Delivery.** Any 2xx from the callback URL counts as delivered. A request that cannot be delivered is retried with backoff, from 1 s doubling to 60 s, until the request expires. Each failure is journaled (data.md, "Phase 2 records").
 
 ## Library API (sketch)
 

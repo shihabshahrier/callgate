@@ -228,6 +228,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 - `run.state` is the run's current state (runtime.md, "Run lifecycle"), and `run.states` lists each `run_state` record in order, its `at_ms` shown as `at` in RFC 3339 UTC, as `started_at` is (#213). `run.code` is `run_finished`'s `code`, or `null`; a run that `too_many_denials` ended has status `denied` (#219).
 - `status` maps the states: `waiting` for `awaiting_plan_approval`, `awaiting_call_approval` and `suspended`; `running` for `analyzing` and `running`; `ok`, `error` and `denied` for `done`, `failed` and `denied`. `runs list --status waiting` finds runs waiting for an approval.
+- `decision` is the call's last decision. When the call asked first, it also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own decision record (#238 item 2).
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`.
 - `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC.

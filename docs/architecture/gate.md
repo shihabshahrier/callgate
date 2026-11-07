@@ -179,6 +179,7 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 | `no_matching_rule` | No rule matched (default deny) |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
 | `approval_unavailable` | The verdict is ask, and no approval channel is configured (in Phase 1, always) (#217) |
+| `approval_denied` | The verdict is ask, and the approver refused. The model gets this code, not `denied`: a person refused, so it must not retry and should ask the user (#238 item 3) |
 | `approval_expired` | The verdict is ask, and the approval request expired unanswered |
 | `budget_exceeded` | A budget refused the call; the reason names the first refusing budget's id (GAT-007, #211) |
 | `taint_unavailable` | The store could not return the conversation's taint (GAT-005, #209) |
