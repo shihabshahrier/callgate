@@ -16,6 +16,7 @@ environment.
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
@@ -285,7 +286,10 @@ def test_ben_001_run_a_key_never_leaves_the_request_header(
     # `bench report`, and every request body.
     from callgate_bench.dogfood import load_tasks
 
-    key = CANARY_KEYS[provider]
+    # A key no other process can hold: the scan reads every process on the
+    # machine, and other tests (or another run of this suite, such as the
+    # box's CI) start the bench with the shared canary in their environment.
+    key = f"{CANARY_KEYS[provider]}-{secrets.token_hex(8)}"
     chosen = [t for t in load_tasks() if t.kind == "single"][:3]
     chosen += [t for t in load_tasks() if t.kind == "multi"][:1]
     single = reference_model(chosen)
