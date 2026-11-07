@@ -231,6 +231,7 @@ async fn open_secrets(
     })?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
     seen.test_panic_after_loading();
+    seen.test_log_after_loading();
     Ok(Some(store))
 }
 
