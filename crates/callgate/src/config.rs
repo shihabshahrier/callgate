@@ -3001,6 +3001,38 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// The ruling on #199: `effective` shows an `env` or header value by
+    /// name only: a `secret:<name>` reference as it is, any other value as
+    /// `set`, never the value itself, which may be a credential written in
+    /// the config.
+    #[test]
+    fn dx_001_effective_shows_env_and_header_values_by_name_only() {
+        let loaded = loaded(
+            "version = 1\n\n[server.svc]\ncommand = \"svc\"\n\
+             env = { LITERAL = \"tok-CANARY-effective\", TOKEN = \"secret:svc-token\" }\n\n\
+             [server.web]\nurl = \"https://web.example/mcp\"\n\
+             headers = { \"X-Api-Key\" = \"secret:web-key\" }\n",
+        );
+
+        let effective = effective(&loaded);
+
+        let env = &effective["server.svc.env"];
+        assert!(!env.contains("CANARY"), "a literal value is shown: {env}");
+        assert!(env.contains(r#""LITERAL" = "set""#), "{env}");
+        assert!(env.contains(r#""TOKEN" = "secret:svc-token""#), "{env}");
+        let headers = &effective["server.web.headers"];
+        assert!(
+            headers.contains(r#""X-Api-Key" = "secret:web-key""#),
+            "{headers}"
+        );
+        for (key, value) in &effective {
+            assert!(
+                !value.contains("CANARY"),
+                "{key} shows a literal value: {value}"
+            );
+        }
+    }
+
     /// The ruling on #177: one table, [`NOT_IN_EFFECT`], drives both the
     /// warnings and config.md's "Not in effect yet" rows, so they cannot
     /// drift. Each marked row is a key of the table, under its table's
