@@ -30,6 +30,8 @@ The real `callgate` binary in `crates/callgate-cli/tests/it/`, with the test kit
 
 Tests already open as drafts feed this suite: #62, #63 (connections), #64, #74 (front end), #65 (normalization), #66 (test kit), #71, #72 (CLI).
 
+- The README's quickstart, run as written (#196, Linux): `dx_001_readme_quickstart_runs_as_written` reads the commands from README.md and runs them in order on a scratch HOME: `init --dry-run`, `init --secrets file` (both runs), `check`, `doctor`, the README's rule, one call through the client entry `init` wrote, `runs list` and `runs show`. Each step's exit code and output are checked, and the token `init` moves appears in no output, log or journal file of the run.
+
 ### S2. BikroyBuddy through callgate (CG-02; nightly once both sides build, and the gate run)
 
 BikroyBuddy's scenario runner with `CALLGATE_BIN` set to a callgate build at a pinned commit. It runs on the dev box, which has both repositories, driven by the tester through `scripts/phase1-gate.sh` in this repository and a nightly run on the box schedule (#83), until the repositories are public; no token is added to either repository:
