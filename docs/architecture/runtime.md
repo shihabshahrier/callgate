@@ -132,7 +132,7 @@ created → analyzing → (awaiting_plan_approval) → running ⇄ (awaiting_cal
 
 | State | Meaning |
 |---|---|
-| `analyzing` | Parse, type-check, extract plan, evaluate plan |
+| `analyzing` | Parse, extract and evaluate the plan (a certain deny rejects the script here, with no worker used), then type-check in a worker (#228) |
 | `awaiting_plan_approval` | One approval request for the whole plan |
 | `running` | A worker is executing the script |
 | `awaiting_call_approval` | A runtime call needs a decision |
@@ -146,7 +146,7 @@ A run waiting for approval releases its worker after a short wait (default 30 s)
 Two mechanisms, chosen per tier:
 
 1. **Replay (default, every tier).** Nothing but the store is needed: the journal and the run's sealed recorded results beside it (data.md, "Recorded results"). On resume, the script runs again from the start in a fresh worker with the same seed; for every call whose idempotency key is already recorded, the host returns the recorded result instead of calling the server (JRN-004). Execution reaches the pending call, which now has its approval. This works for any deterministic engine, and Monty is deterministic once time, randomness and tool results come from the host.
-2. **Snapshot (fast path, Monty).** The worker serializes the suspended interpreter (`RunProgress` and session state implement serde; `monty` provides dump and load). The host **seals** the bytes with an AEAD (ChaCha20-Poly1305, key from the deployment's key ring) bound to the run id and user, stores them, and on resume verifies the seal before sending the bytes to a fresh sandboxed worker. Monty's snapshots are not authenticated and invalid ones may panic or hang, so unsealed bytes are never loaded, and loading happens only inside a sandboxed worker with limits. A snapshot is restored at most once (invariant I7).
+2. **Snapshot (fast path, Monty; a later phase: Phase 2 resumes by replay only, #218).** The worker serializes the suspended interpreter (`RunProgress` and session state implement serde; `monty` provides dump and load). The host **seals** the bytes with an AEAD (ChaCha20-Poly1305, key from the deployment's key ring) bound to the run id and user, stores them, and on resume verifies the seal before sending the bytes to a fresh sandboxed worker. Monty's snapshots are not authenticated and invalid ones may panic or hang, so unsealed bytes are never loaded, and loading happens only inside a sandboxed worker with limits. A snapshot is restored at most once (invariant I7).
 
 The resume token handed to clients (MRTR `requestState`, or the `run_id` used with `resume_run`) is an authenticated pointer to the stored run, sealed with rmcp's `RequestStateCodec` (HMAC-SHA256 with key rotation).
 

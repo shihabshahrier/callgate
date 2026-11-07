@@ -156,7 +156,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | APP-005 | Channels: terminal prompt, MCP elicitation / `input_required` to the client, a local signed HTTP callback, library callback, webhook (Slack and others), web inbox | P0 terminal, MCP, HTTP callback (2) · P0 library callback (4) · P1 webhook (4) · P2 web (5) |
 | APP-006 | Durable suspend and resume: a run waiting for approval survives process restarts and resumes on any replica, with no time limit on our executors | P0 | 2 |
 | APP-007 | Signed receipts: each decision and approval written as an Ed25519-signed record | P1 | 4 |
-| APP-008 | Escalation: the Nth denial in a run ends it (for direct calls, after N denials in a conversation its further calls are refused), and the model is told why | P1 | 2 |
+| APP-008 | Escalation: the Nth denial in a run ends it, and after N denials in a conversation its later direct calls and scripts are refused; the model is told why | P1 | 2 |
 | APP-009 | Fatigue metrics: approvals per task, approve rate, time to decide | P1 | 3 |
 
 **Acceptance criteria**
@@ -167,7 +167,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - APP-005: Each channel has an end-to-end test that approves, denies and times out.
 - APP-006: Kill the callgate process while a run waits for approval, restart, approve: the run completes with the same result as an uninterrupted run, and no side-effecting call is executed twice (journal check).
 - APP-007: Receipts verify with the public key; altering any byte fails verification.
-- APP-008: With N=3, the 3rd denied call returns `too_many_denials` with a message for the model, and the run ends; with `denials_per_conversation = 5`, the 6th denied direct call in one conversation is refused with `too_many_denials`, and a different conversation is unaffected.
+- APP-008: With N=3, the 3rd denied call returns `too_many_denials` with a message for the model, and the run ends; with `denials_per_conversation = 5`, after the 5th denial in one conversation (from scripts or direct calls) every later direct call and new script in it is refused with `too_many_denials`, and a different conversation is unaffected.
 
 ## CRD: credentials
 
@@ -221,7 +221,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 
 - TYP-001/002: Snapshot tests of generated stubs for 30 real-world tool schemas (GitHub, Linear, Slack, filesystem, BikroyBuddy).
 - TYP-003: A text result containing JSON is returned to the script as a parsed object; an `isError` result raises `ToolError` with the server's message.
-- TYP-004: After three differently shaped results, the observed type marks fields present in all samples as required and others optional; benchmark shows first-try script success improves over untyped stubs.
+- TYP-004: After three differently shaped results, the observed type makes a field present in all three samples required, one present in two `NotRequired`, and leaves out one present in only one; benchmark shows first-try script success improves over untyped stubs.
 
 ## DAT: sensitive data
 

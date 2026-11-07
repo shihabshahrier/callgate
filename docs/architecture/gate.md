@@ -178,7 +178,11 @@ Matching rules are sorted by id. For an ask or a deny, the **deciding rule** is 
 |---|---|
 | `no_matching_rule` | No rule matched (default deny) |
 | `denied_by_rule` | The most restrictive matching rule is a `deny` |
-| `approval_unavailable` | The verdict is ask, and approvals do not exist yet (Phase 1) |
+| `approval_unavailable` | The verdict is ask, and no approval channel is configured (in Phase 1, always) (#217) |
+| `approval_expired` | The verdict is ask, and the approval request expired unanswered |
+| `budget_exceeded` | A budget refused the call; the reason names the first refusing budget's id (GAT-007, #211) |
+| `taint_unavailable` | The store could not return the conversation's taint (GAT-005, #209) |
+| `too_many_denials` | The conversation's denial counter is spent (APP-008, #219) |
 | `decision_log_unavailable` | The decision record could not be written, so the call is refused |
 
 A **deny** returns an error to the script or model that says which rule denied the call and, when the rule provides one, a reason written for the model. An **ask** follows the approval flow below.
@@ -272,7 +276,8 @@ verdict = "deny"
 - **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server), because error text can carry untrusted content. Errors produced by callgate itself (denials, limits, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
 - The conversation id comes from the client, never from tool arguments: `_meta["io.callgate/conversation"]` on each request, which the client application sets and the model cannot write, or the `Callgate-Conversation` HTTP header. `execute_code` takes no conversation id, so a model cannot pick a fresh conversation to shed its taint (decision on #209). Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
-- Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`). If the store cannot return a conversation's taint, the call is denied with `taint_unavailable` before dispatch: it fails closed (decision on #209).
+- A client's id is 1 to 256 characters from `A–Z a–z 0–9 . _ : -`. Any other id is refused before any work is done: a JSON-RPC `-32602` error naming the `_meta` key, or HTTP 400 for the header. It is never cut, so two different ids never share a conversation, its grants or its denial counter. The store key is the id itself, or its MAC under the journal MAC key when redaction changed the id. A minted id is `conv_` and 128 random bits in Crockford base32, like an output handle (decisions on #209).
+- Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`). Any MCP request that carries the id is activity, `tools/list` and refused calls included. If the store cannot return a conversation's taint, the call is denied with `taint_unavailable` before dispatch: it fails closed (decision on #209).
 - Taint is coarse on purpose for v0.1. Finer options are later features: opaque handles that keep untrusted values on the host (GAT-010) and value-level provenance inside the interpreter (GAT-011).
 
 ## Plan preview
@@ -313,24 +318,25 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 | Channel | When | How |
 |---|---|---|
 | MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
-| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
+| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <approval id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
-| Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url` (https, or http to a loopback address), signed with HMAC-SHA256 under a secret from the secret store. The approver answers by POSTing a signed decision to callgate's approve endpoint, or with `callgate approvals approve <id>`. Requests and answers are parsed strictly and bounded |
+| Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url`: `http` or `https` to a literal loopback address (`127.0.0.0/8` or `[::1]`). A host name is refused, `localhost` included, with a hint to write `127.0.0.1`, so nothing is resolved; redirects are not followed. The approver answers with a POST to `/approvals/<id>` on `[approvals.callback] listen`, a loopback listener of its own, or with `callgate approvals approve <id>`. Both directions are signed with `Callgate-Signature` under `[approvals.callback] secret`, bounded and parsed strictly (interface.md, "Approval callback"; decisions on #217). A URL on another host is Phase 4's webhook |
 | Library callback | Embedded use (Phase 4) | `gate.on_approval(fn)` in Rust, Python or TypeScript |
 | Webhook | Team mode (Phase 4) | Signed POST to a public URL; answer through a signed callback with replay protection |
 | Web inbox | Phase 5 | Approvals page in the web UI |
 
-`[approvals] channels` names the channels in use: `terminal`, `mcp` and `callback` from Phase 2; `check` refuses `webhook` and `web` until their phases. With no channel, an ask gets `approval_unavailable` at once; otherwise the request waits until `[approvals] timeout`, 10 minutes by default (decision on #217).
+`[approvals] channels` names the channels in use: `terminal`, `mcp` and `callback` from Phase 2; `check` refuses `webhook` and `web` until their phases. With no channel, an ask gets `approval_unavailable` at once, which is the default, so a config without `[approvals]` keeps Phase 1's behaviour; otherwise the request waits until `[approvals] timeout`, 10 minutes by default. `callgate init` writes `channels = ["mcp", "terminal"]` into the configs it creates, and `check` warns when the policy can ask and no channel is listed. `callgate approvals approve` takes an approval id: a run id is refused, with a hint naming that run's pending approval id (decisions on #217).
 
 Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
 
 ### Suspension
 
-Waiting for a person must not hold resources or break on restarts (APP-006). A short wait (default up to 30 s) keeps the worker blocked on its read. A longer wait stores the run (see [runtime.md](runtime.md#suspend-and-resume)) and releases the worker; resuming restores it on any replica.
+Waiting for a person must not hold resources or break on restarts (APP-006). The run's state and its results so far are in the store before any approval request goes out. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read, and an answer within it continues the live run. A longer wait releases the worker (see [runtime.md](runtime.md#suspend-and-resume)); resuming replays the run on any replica (decisions on #214 and #218).
 
 ### Escalation and fatigue
 
-- The run ends at its `denials_per_run`th denial: that denied call returns `too_many_denials`, with a message telling the model what was refused, and the run stops (APP-008; decision on #219). With `denials_per_run = 3`, the 3rd denial ends the run. Direct calls are one-call runs, so for them the counter is per conversation: after `denials_per_conversation` denials (default 5) within the conversation TTL, further direct calls in that conversation are denied with `too_many_denials`. Any approved request in that conversation resets its counter, and a new conversation starts at zero.
+- **In a run,** the `denials_per_run`th denied call returns `too_many_denials`, with JRN-003's report, and the run ends with status `denied`: the worker is stopped, and `try`/`except` cannot save the run (APP-008; decisions on #219). With `denials_per_run = 3`, the 3rd denial ends the run.
+- **In a conversation,** every gate denial counts toward `denials_per_conversation` (default 5), whether a script or a direct call caused it; a script that a certain deny rejects counts once. The Nth denial keeps its own code. After it, every direct call and every new `execute_code` run in that conversation is refused with `too_many_denials`, whatever the policy would say, and such a script is refused before any worker is used. The counter lives as long as the conversation's taint, in the same store row, and any approved request in the conversation resets it to 0.
 - A denial is every refusal of a call by the gate: a deny by rule, `no_matching_rule`, `budget_exceeded`, and an approval denied or expired. A call refused before the gate (an unknown tool, invalid arguments) never counts.
 - The journal records each approval's latency and outcome; `callgate runs stats` (planned, APP-009) will report approvals per task and approve rate.
 

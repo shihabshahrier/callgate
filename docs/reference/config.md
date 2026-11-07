@@ -50,12 +50,18 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
+**Planned:** a `[servers]` table in the main file, with `allow` and `deny` lists of servers by name (glob), command (resolved path) or URL (origin, with an optional path prefix); included files cannot hold it (CON-006, Phase 2; #226). `check` refuses it until then.
+
+
 ## `[expose]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004 (Phase 2); until then `check` refuses it (#181). |
 | `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
+
+**Planned:** `code_only` and `direct_only`, lists of tool patterns that may be called only from scripts or only directly; `check` refuses a tool that both match (EXP-004, Phase 2; #227). `check` refuses both keys until then.
+
 
 ## `[execute]`
 
@@ -65,6 +71,9 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `tier` | string | `"auto"` | `"auto"`, `"0"`, `"1"`, `"2"` | Tier 0 is the only tier in Phase 1, and `auto` and `"0"` choose it. `"1"` and `"2"` are **Not in effect yet**: EXE-008 and EXE-011 (Phase 5). Any other value is refused (#182). |
 | `limits` | table | | | `[execute.limits]`, below. |
 | `output_store_mb` | integer | `256` | 1 to 4096 | MiB of script outputs kept for `callgate.read_output`, for all sessions together ([interface.md](../architecture/interface.md#meta-tools)). |
+
+**Planned:** `pool_size`, the number of warm workers, 1 to 256, by default the number of CPUs (APP-006, Phase 2; #218). `check` refuses it until then.
+
 
 ## `[execute.limits]`
 
@@ -133,7 +142,10 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
 
-**Planned:** `[[budget]]`, budgets and rate limits per run, per user or per tool, separate from `calls_per_run` (GAT-007, Phase 2; gate.md, "How a decision is made"). `check` refuses it until GAT-007 lands with its rows (#211).
+**Planned**, each refused by `check` until its feature lands with its row:
+- `listing_ttl_max`, a duration from `1m` to `7d`, default `"24h"`: the longest a server's listing is cached (CON-005, Phase 2; #225).
+- `result_kb` and `run_results_mb` (DAT-002, Phase 2; #231). `result_kb` is the most of one direct or passthrough result the client gets; where `execute_code` is offered, the rest is kept behind a handle. `run_results_mb` is the most all of a script's results may add up to; past it, the run ends with `limit_exceeded`.
+- `[[budget]]`, budgets and rate limits per run, per user or per tool, separate from `calls_per_run` (GAT-007, Phase 2; gate.md, "How a decision is made"; #211).
 
 ## `[approvals]`
 
@@ -142,7 +154,9 @@ A server over a listing limit is left out: its tools are not offered, and a call
 | `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
 | `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
 
-**Planned:** `[approvals.callback]`, the URL and signing secret of the local signed HTTP callback (APP-005, Phase 2; gate.md, "Channels"). `check` refuses it until APP-005 lands with its rows (#217).
+**Planned**, each refused by `check` until its feature lands with its row:
+- `short_wait`, a duration from `0s` to `5m`, default `"30s"`: how long a run waiting for approval keeps its worker (APP-006, Phase 2; #214).
+- `[approvals.callback]`, the local signed HTTP callback: `url`, `listen` and `secret` (APP-005, Phase 2; gate.md, "Channels"; interface.md, "Approval callback"; #217).
 
 ## `[journal]`
 
@@ -158,11 +172,17 @@ The record of every run and call (data.md, "Journal").
 
 When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
 
+**Planned:** `record_results`, a boolean, default `false`: record every code-mode run's results for `callgate replay`, not only when approvals are in use (JRN-005, Phase 2; data.md, "Recorded results"; #221). `check` refuses it until then.
+
+
 ## `[telemetry]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
+
+**Planned:** `headers`, a table of headers sent with each export, each value literal or `secret:<name>` (JRN-006, Phase 2; #223). `check` refuses it until then.
+
 
 ## `[secrets]`
 

@@ -91,8 +91,8 @@ Errors returned to the model say what failed, why, and what to try next (DX-002)
 
 ```
 denied: github.delete_repo is not allowed (rule never-delete, policy 3f2a…). Do not retry; ask the user.
-type error, line 4: github.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body.
-failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. Submitting the script again starts a new run, which repeats them.
+type_error: Line 4: github.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body. The script was checked against the tool stubs and did not run. Fix the call and submit the script again.
+script_error: The script failed at line 12: #7 linear.create_issue raised ToolError("rate limited"). Completed: #1 to #6, each ok (sizes in details.calls). Submitting this script again starts a new run and repeats these calls.
 ```
 
 ## Catalog and types
@@ -308,12 +308,50 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | `callgate tools list \| search <q> \| show <tool>` | Inspect the catalog. `tools diff` and `tools accept <tool>` (pinning, CON-004) are planned |
 | `callgate runs list \| show <id>` | Inspect the journal. `runs stats` (APP-009) is planned for Phase 2 |
 | `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
-| `callgate policy check \| test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |
+| `callgate policy test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |
 | `callgate approvals watch \| list \| approve <id> \| deny <id>` | Planned for Phase 2: handle approvals from a terminal |
 | `callgate replay <run-id>` | Planned: re-run a recorded script against recorded results (JRN-005) |
 | `callgate bench run \| report` | Planned: the benchmark harness wrapper |
 
 Every command supports `--json` for scripting (for `serve`, JSON log lines).
+
+## Approval callback (APP-005)
+
+The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215 and #216). Both bodies are JSON, parsed strictly and fuzzed.
+
+**Request:** callgate POSTs it to `[approvals.callback] url`. It is at most 1 MiB.
+
+```json
+{"id": "<approval id>", "run_id": "run_01M6F82WVH4357MM8TFSW2CWXV", "expires_at": "2026-11-07T16:40:00Z",
+ "items": [{"item": 1, "tool": "github.create_pull_request", "arguments": {"owner": "acme", "repo": "public-docs", "title": "Sync notes"},
+            "args_hash": "5b1e…", "labels": ["write", "public"], "rule": "no-public-after-untrusted", "reason": "…",
+            "why": "this run read untrusted content (github.get_issue) and private content (github.get_file)",
+            "offer": {"owner": "acme", "repo": "public-docs"}}],
+ "text": "Approval needed · run r_8f2c · …"}
+```
+
+- Each value in `arguments` is redacted, escaped and cut at 200 characters (APP-003). `args_hash` is always there.
+- `why` names the call that first added each label of the taint (#215 item 5).
+- `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values (APP-004).
+- `text` is the request as APP-003 renders it, the same text every channel shows.
+
+**Answer:** the approver POSTs it to `/approvals/<id>` on `[approvals.callback] listen`. It is at most 64 KiB, and its `id` must match the path.
+
+```json
+{"id": "<approval id>", "answer": "approve"}
+{"id": "<approval id>", "answer": "deny"}
+{"id": "<approval id>", "answer": "grant", "item": 1, "scope": "run", "constraints": {"owner": "acme"}, "expires": "1h"}
+```
+
+- A grant names the request item it answers, because a plan request has several. It may keep any subset of the offered constraints, none included ("any arguments").
+- A constraint or value callgate did not offer is refused with `invalid_answer`, and so is an `expires` past the cap: the run's end for `run`, and for `conversation` `1h` by default and at most `[taint] conversation_ttl`. The request then stays pending.
+- The terminal (`approvals watch --json`) and the MCP elicitation schema carry the same answer form.
+
+**Signature.** Both directions carry `Callgate-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`. The HMAC is computed under `[approvals.callback] secret` (a `secret:<name>` reference, never logged) over `"<direction>.<t>.<raw body>"`, where `<direction>` is `request` or `answer`, so a signed request cannot be replayed as an answer. A missing or bad signature, or a `t` more than 5 minutes from callgate's clock, gets `invalid_answer`.
+
+**Listener.** `listen` is a loopback `<address>:<port>`, separate from the `/mcp` listener, in every transport. It is required when `channels` includes `callback`. It refuses a request whose `Host` is not loopback, and any request with an `Origin` header. An answer is written to the store, so any replica acts on it.
+
+**Delivery.** A request that cannot be delivered is retried with backoff, from 1 s doubling to 60 s, until the request expires. Each failure is journaled (data.md, "Phase 2 records").
 
 ## Library API (sketch)
 
