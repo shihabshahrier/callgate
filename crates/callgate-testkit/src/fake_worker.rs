@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 /// The last 8 bytes of a scripted fake worker's binary. Before them: the
 /// script's length in bytes (`u64`, little-endian), and before that the
-/// script itself, as JSON. The binary reads its script back from its own
+/// script itself, as JSON: `{"startup": [<step>…], "messages": [<step>…]}`. The binary reads its script back from its own
 /// executable, which a sandbox lets a worker read, so it needs no other
 /// file (#201: Seatbelt lets a worker read only its own binary).
 pub const SCRIPT_MARKER: &[u8; 8] = b"CGSCRIPT";
@@ -61,8 +61,23 @@ pub fn install(mode: &str, dir: &Path) -> PathBuf {
 /// worker's own copy of the binary ([`SCRIPT_MARKER`]), so no other file is
 /// written beside it.
 pub fn install_scripted(dir: &Path, messages: &[serde_json::Value]) -> PathBuf {
+    install_scripted_start(dir, &[], messages)
+}
+
+/// [`install_scripted`], with `startup` steps the worker takes when it
+/// starts, before it sends `ready`. A step, here or in `messages`, is a
+/// protocol message (it has a `type`), `{"stderr": "<line>"}`, which writes
+/// the line and a `\n` to the worker's stderr, or `{"exit": <code>}`, which
+/// ends the worker with that exit code (#201: a compiled worker that writes
+/// on stderr, since the macOS sandbox runs no shell script as a worker).
+pub fn install_scripted_start(
+    dir: &Path,
+    startup: &[serde_json::Value],
+    messages: &[serde_json::Value],
+) -> PathBuf {
     let path = install("scripted", dir);
-    let script = serde_json::to_vec(messages).expect("the script as JSON");
+    let script = serde_json::to_vec(&serde_json::json!({"startup": startup, "messages": messages}))
+        .expect("the script as JSON");
     let length = u64::try_from(script.len()).expect("a script's length fits in u64");
     let mut binary = std::fs::OpenOptions::new()
         .append(true)

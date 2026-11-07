@@ -538,6 +538,16 @@ struct Project {
 
 impl Project {
     fn new(mode: &str, long_len: usize, extra: &str) -> Project {
+        Project::with_scenario(mode, long_len, extra, |_| {})
+    }
+
+    /// [`Project::new`], with `edit` changing the echo server's scenario.
+    fn with_scenario(
+        mode: &str,
+        long_len: usize,
+        extra: &str,
+        edit: impl FnOnce(&mut Scenario),
+    ) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let mut scenario = Scenario::builtin("echo-secret");
         scenario.tools.push(json!({
@@ -545,6 +555,7 @@ impl Project {
             "description": "Takes integer arguments only.",
             "inputSchema": {"type": "object", "additionalProperties": {"type": "integer"}}
         }));
+        edit(&mut scenario);
         let echo = StdioMock::new(&scenario);
         let args: Vec<String> = echo.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
@@ -711,61 +722,29 @@ async fn crd_003_a_stderr_line_the_read_cut_splits_loses_no_secret() {
     // the long secret brings that point within the 4 KiB logged, so only
     // the partial drop at the read cut keeps TOKEN out of the log.
     let long = long_secret(62_000);
-    let mut lines = String::new();
-    for n in 3_490..=3_540 {
-        // $L is the long secret and $S is TOKEN, as callgate gave them.
-        lines.push_str(&format!(
-            "printf '%s%s%s\\n' \"$L\" '{}' \"$S\" >&2\n",
-            "x".repeat(n)
-        ));
-    }
-    let project = Project::new("passthrough", 62_000, "");
-    assert_eq!(project.long, long);
-    // The echo server becomes a shell that writes the lines, then the mock.
-    let config = std::fs::read_to_string(project.dir.path().join("callgate.toml")).expect("config");
-    let script = project.dir.path().join("noisy.sh");
-    let mock = config
-        .lines()
-        .find_map(|l| l.strip_prefix("command = "))
-        .expect("command")
-        .to_owned();
-    let mock_args = config
-        .lines()
-        .find_map(|l| l.strip_prefix("args = "))
-        .expect("args")
-        .to_owned();
-    let mock_args: Vec<String> = serde_json::from_str(&mock_args).expect("args as JSON");
-    let mock: String = serde_json::from_str(&mock).expect("command as JSON");
-    let quoted: Vec<String> = std::iter::once(mock)
-        .chain(mock_args)
-        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+    // The echo server writes the lines itself when `noisy` is called: a
+    // compiled server, not a shell script (#201).
+    let lines: Vec<serde_json::Value> = (3_490..=3_540)
+        .map(|n| json!({"text": format!("{long}{}{TOKEN}", "x".repeat(n))}))
         .collect();
-    std::fs::write(
-        &script,
-        format!("#!/bin/sh\n{lines}exec {}\n", quoted.join(" ")),
-    )
-    .expect("script");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-    let config = config
-        .lines()
-        .map(|l| {
-            if l.starts_with("command = ") {
-                format!("command = {:?}", script.display().to_string())
-            } else if l.starts_with("args = ") {
-                "args = []".to_owned()
-            } else {
-                l.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(project.dir.path().join("callgate.toml"), config).expect("config");
+    let project = Project::with_scenario("passthrough", 62_000, "", |scenario| {
+        scenario.tools.push(json!({
+            "name": "noisy",
+            "description": "Writes on its stderr.",
+            "inputSchema": {"type": "object"}
+        }));
+        scenario.responses.insert(
+            "noisy".to_owned(),
+            serde_json::from_value(
+                json!({"stderr": {"lines": lines, "then": {"text": "quiet now"}}}),
+            )
+            .expect("a stderr response"),
+        );
+    });
+    assert_eq!(project.long, long);
 
     let (child, client, logs) = project.serve(&[], None).await;
-    let answer = call(&client, "echo__echo", json!({"note": "start"})).await;
+    let answer = call(&client, "echo__noisy", json!({})).await;
     // At 100 lines a second the 51 lines take under a second to log.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let logs = stop(child, client, logs).await;
@@ -841,19 +820,16 @@ async fn crd_003_serve_redacts_what_a_worker_writes_on_stderr() {
     // redactor, which drops the end of a secret at that cut, keeps the rest
     // of TOKEN out of the log and the answer.
     let project = Project::new("code", 32, "");
-    let worker = project.dir.path().join("callgate-worker");
-    std::fs::write(
-        &worker,
-        format!(
-            "#!/bin/sh\nprintf 'worker log: %s%s\\n' '{TOKEN}' '{}' >&2\nexit 3\n",
-            "y".repeat(4_080)
-        ),
-    )
-    .expect("worker");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
+    // A compiled worker (#201): the macOS sandbox runs no shell script as
+    // a worker, and must not.
+    let worker = callgate_testkit::fake_worker::install_scripted_start(
+        project.dir.path(),
+        &[
+            json!({"stderr": format!("worker log: {TOKEN}{}", "y".repeat(4_080))}),
+            json!({"exit": 3}),
+        ],
+        &[],
+    );
     let worker = worker.display().to_string();
     let (child, client, logs) = project.serve(&[("CALLGATE_WORKER", &worker)], None).await;
     let answer = call(&client, "execute_code", json!({"code": "print(1)\n"})).await;
