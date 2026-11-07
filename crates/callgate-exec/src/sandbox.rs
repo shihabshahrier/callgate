@@ -775,6 +775,40 @@ mod tests {
         assert_eq!(missing, 0, "{missing} of 200 starts lost the worker's line");
     }
 
+    /// The review of #205: the same, deterministically. The worker exits at
+    /// once, while a child it leaves behind holds only its stderr (not its
+    /// stdout, so the host sees the exit at once) and writes the line
+    /// 200 ms later. Only waiting for the drain to reach the end (the
+    /// child's exit) quotes it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_001_a_line_written_after_the_workers_exit_is_quoted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("callgate-worker");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh
+(exec </dev/null >/dev/null; sleep 0.2; \
+             printf 'worker said: late line\\n' >&2) &
+exit 3
+",
+        )
+        .expect("worker");
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let sandbox = Sandbox::new(worker);
+        for attempt in 0..3 {
+            match sandbox.spawn().await {
+                Ok(_) => panic!("a worker that exits at once started"),
+                Err(error) => assert!(
+                    error.to_string().contains("worker said: late line"),
+                    "start {attempt}: {error}"
+                ),
+            }
+        }
+    }
+
     /// #147 review: a worker's stderr is redacted before an error quotes
     /// it, and the end of a secret its front cut left is dropped, at every
     /// offset of the cut.
