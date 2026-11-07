@@ -43,16 +43,15 @@ async fn exe_002_serve_started_through_a_symlinked_directory_runs_a_script() {
         .expect("svc"),
     );
     let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
-    std::fs::write(
-        dir.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &dir.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {:?}\n\n[server.svc]\ncommand = {:?}\nargs = [{}]\n\n[[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.path().join("journal.db").display()),
             svc.program().display().to_string(),
             args.join(", ")
         ),
-    )
-    .expect("config");
+    );
 
     let mut child = tokio::process::Command::new(bin.join("callgate"))
         .args(["serve", "--stdio"])

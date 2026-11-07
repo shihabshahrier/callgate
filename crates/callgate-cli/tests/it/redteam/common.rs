@@ -49,7 +49,7 @@ impl Project {
             "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n{rest}",
             format!("sqlite:{}", self.path().join("journal.db").display())
         );
-        std::fs::write(self.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&self.path().join("callgate.toml"), &config);
     }
 
     /// `callgate serve --stdio <args>`, its stderr in `stderr`, with the

@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 axum.workspace = true
 base64.workspace = true
+# The canonical JSON of a lock's pins (`home`), the same function callgate uses.
+callgate-gate.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = [
@@ -29,6 +31,8 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
+# Reading the `[server.*]` entries of a config a test writes (`home`).
+toml.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

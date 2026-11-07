@@ -84,7 +84,7 @@ reason  = "Pull requests need a person."
             crm_cmd = program(&crm),
             crm_args = toml_list(&crm.args()),
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         Setup { dir, repo, crm }
     }
 

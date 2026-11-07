@@ -96,15 +96,14 @@ impl Project {
     fn new(mode: &str, limits: &str, servers: &[String]) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
-        std::fs::write(
-            dir.path().join("callgate.toml"),
-            format!(
+        callgate_testkit::home::write_config(
+            &dir.path().join("callgate.toml"),
+            &format!(
                 "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[limits]\n{limits}\n\n{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
                 format!("sqlite:{}", dir.path().join("journal.db").display()),
                 servers.join("\n")
             ),
-        )
-        .expect("config");
+        );
         Project { dir, home }
     }
 
@@ -197,11 +196,10 @@ fn listings(mock: &StdioMock) -> usize {
 fn con_003_check_bounds_the_listing_limits() {
     let dir = tempfile::tempdir().expect("dir");
     let check = |key: &str, value: &str| {
-        std::fs::write(
-            dir.path().join("callgate.toml"),
-            format!("version = 1\n\n[limits]\n{key} = {value}\n"),
-        )
-        .expect("config");
+        callgate_testkit::home::write_config(
+            &dir.path().join("callgate.toml"),
+            &format!("version = 1\n\n[limits]\n{key} = {value}\n"),
+        );
         crate::support::callgate(dir.path(), &["check", "callgate.toml"])
     };
     let mut wrong = Vec::new();

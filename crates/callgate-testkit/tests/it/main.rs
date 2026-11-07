@@ -2,6 +2,7 @@
 
 mod balancer;
 mod fake_worker;
+mod home;
 mod legacy;
 mod mock_server;
 mod model;

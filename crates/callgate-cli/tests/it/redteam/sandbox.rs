@@ -100,7 +100,7 @@ async fn tru_002_sandbox_a_script_cannot_read_the_hosts_config() {
     let config = project.path().join("callgate.toml");
     let marker = "tru002-config-marker-4f2a";
     let text = std::fs::read_to_string(&config).expect("config");
-    std::fs::write(&config, format!("# {marker}\n{text}")).expect("config");
+    callgate_testkit::home::write_config(&config, &format!("# {marker}\n{text}"));
     let path = config.display().to_string();
     let answer = run(&serve, &format!("print(open({path:?}).read())")).await;
     assert_refused(

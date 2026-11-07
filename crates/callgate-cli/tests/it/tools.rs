@@ -136,7 +136,7 @@ impl Setup {
             server_entry("raw", &raw, ""),
             extra.join("\n")
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         Setup {
             dir,
             home,
