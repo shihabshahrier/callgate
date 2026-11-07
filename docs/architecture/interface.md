@@ -335,7 +335,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 - `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values (APP-004).
 - `text` is the request as APP-003 renders it, the same text every channel shows.
 
-**Answer:** the approver POSTs it to `/approvals/<id>` on `[approvals.callback] listen`. It is at most 64 KiB, and its `id` must match the path.
+**Answer:** the approver POSTs it to `/approvals/<id>` on `[approvals.callback] listen`. It is at most 64 KiB. Its `id` is required and equals the path's id, because the signature does not cover the path: an answer without it, or with another id, gets `invalid_answer` (ruling on #238).
 
 ```json
 {"id": "<approval id>", "answer": "approve"}
