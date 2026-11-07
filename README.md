@@ -27,14 +27,14 @@ cargo install --locked --path crates/callgate-cli
 
 This installs `callgate` and `callgate-worker` side by side; `serve` runs scripts in the worker it finds next to it.
 
-**1. Import your servers.** `callgate init` reads Claude Code's and Cursor's MCP configs, moves each literal token into your secret store, writes a config, and points each client at callgate, keeping a backup of every file it changes. Write the config to your user config directory (`~/.config/callgate/` on Linux, `~/Library/Application Support/callgate/` on macOS). `init` creates the directory if it is missing. The client entry it writes names the config by its path, so the client finds it from every project it opens, and `check` and `doctor` find it there without `--config`:
+**1. Import your servers.** `callgate init` reads Claude Code's and Cursor's MCP configs, moves each literal token into your secret store, writes a config, and points each client at callgate, keeping a backup of every file it changes. Write the config to your user config directory (`~/.config/callgate/` on Linux, `~/Library/Application Support/callgate/` on macOS). `init` creates the directory if it is missing. The client entry it writes names the config by its path, so the client finds it from every project it opens, and `check` and `doctor` find it there without `--config`. The commands below use the Linux directory; on macOS, write `"$HOME/Library/Application Support/callgate"` (quoted, for the space) where they say `~/.config/callgate`:
 
 ```sh
 callgate init --dry-run --config ~/.config/callgate/callgate.toml   # what it would do
 callgate init --config ~/.config/callgate/callgate.toml
 ```
 
-The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `~/.config/callgate/secrets.toml` (mode 600), the journal's key among them, and stops; add them and run it again. The journal's key is 32 random bytes; this adds one:
+The tokens go to the OS keychain (on Linux, the Secret Service). Where there is none, use `--secrets file`. `init` then lists the lines to add to `secrets.toml` in the same directory (`~/.config/callgate/secrets.toml` on Linux, `~/Library/Application Support/callgate/secrets.toml` on macOS; mode 600), the journal's key among them, and stops; add them and run it again. The journal's key is 32 random bytes; this adds one:
 
 ```sh
 printf '"callgate.journal-mac" = "%s"\n' "$(head -c 32 /dev/urandom | base64)" >> ~/.config/callgate/secrets.toml

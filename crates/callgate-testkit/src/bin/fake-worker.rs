@@ -15,8 +15,14 @@
 //!   it: a `call` for a name no stub offers (`evil`, an ESC sequence and 300
 //!   `x`), a `call` numbered 7 first, a frame header over the protocol's
 //!   limit, or a frame that is not JSON (threat model A3).
-//! - `scripted`: for each script, sends the messages in `script.json` next
-//!   to the binary, in order, whatever the script's code says. After each
+//! - `scripted`: takes the steps appended to its own binary
+//!   (`install_scripted`, `install_scripted_start`, `SCRIPT_MARKER`), read
+//!   from its own executable, which a sandbox lets a worker read; it opens
+//!   no other file. A step is a protocol message, sent; `{"stderr": line}`,
+//!   written to stderr with a `\n`; or `{"exit": code}`, which ends the
+//!   process. The `startup` steps run before `ready`. Then, for each
+//!   script, it takes the `messages` steps in order, whatever the script's
+//!   code says. After each
 //!   `call` it waits for the host's `result` (or a closed pipe), then goes
 //!   on. Last comes `done`, whose output is the results it received, one
 //!   JSON line each.
@@ -26,7 +32,8 @@
 //!   (runtime.md's probe report). As a worker, each script gets `done` with
 //!   its own code as the output.
 
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -76,6 +83,11 @@ const MODES: [&str; 7] = [
 fn serve(mode: &str) -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
+    if mode == "scripted" {
+        for step in &script()?.startup {
+            take(step, &mut stdout)?;
+        }
+    }
     send(
         &mut stdout,
         &json!({"type": "ready", "protocol": 1, "engines": ["python"]}),
@@ -86,7 +98,7 @@ fn serve(mode: &str) -> io::Result<()> {
         }
         let code = message["code"].as_str().unwrap_or_default().to_owned();
         if mode == "scripted" {
-            play(&script()?, &mut stdin, &mut stdout)?;
+            play(&script()?.messages, &mut stdin, &mut stdout)?;
             continue;
         }
         if mode != "log-flood" && mode != "allowed-probes" {
@@ -117,21 +129,64 @@ fn serve(mode: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The messages of `script.json` next to the binary.
-fn script() -> io::Result<Vec<Value>> {
-    let path = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| io::Error::other("the binary has no directory"))?
-        .join("script.json");
-    serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)
+/// The trailer `callgate_testkit::fake_worker::install_scripted` appends
+/// (`SCRIPT_MARKER` there): the script as JSON, its length as a
+/// little-endian `u64`, then this marker.
+const SCRIPT_MARKER: &[u8; 8] = b"CGSCRIPT";
+
+/// A scripted worker's steps: before `ready`, and for each script.
+#[derive(serde::Deserialize)]
+struct Script {
+    startup: Vec<Value>,
+    messages: Vec<Value>,
 }
 
-/// Sends `script`'s messages, waiting for the `result` of each `call`, then
-/// `done` with the results as its output.
+/// One step that is not a `call`: a protocol message is sent, a `stderr`
+/// line written, an `exit` taken.
+fn take(step: &Value, out: &mut impl Write) -> io::Result<()> {
+    if let Some(line) = step.get("stderr").and_then(Value::as_str) {
+        let mut err = io::stderr().lock();
+        err.write_all(line.as_bytes())?;
+        err.write_all(b"\n")?;
+        return err.flush();
+    }
+    if let Some(code) = step.get("exit").and_then(Value::as_i64) {
+        out.flush()?;
+        std::process::exit(i32::try_from(code).unwrap_or(1));
+    }
+    send(out, step)
+}
+
+/// The steps appended to this binary, read from its own executable.
+fn script() -> io::Result<Script> {
+    let mut binary = File::open(std::env::current_exe()?)?;
+    let end = binary.seek(SeekFrom::End(0))?;
+    let mut trailer = [0u8; 16];
+    if end < 16 {
+        return Err(io::Error::other("no script appended to this binary"));
+    }
+    binary.seek(SeekFrom::Start(end - 16))?;
+    binary.read_exact(&mut trailer)?;
+    let (length, marker) = trailer.split_at(8);
+    if marker != SCRIPT_MARKER {
+        return Err(io::Error::other("no script appended to this binary"));
+    }
+    let length = u64::from_le_bytes(length.try_into().map_err(io::Error::other)?);
+    let start = (end - 16)
+        .checked_sub(length)
+        .ok_or_else(|| io::Error::other("the script's length is past the binary's start"))?;
+    binary.seek(SeekFrom::Start(start))?;
+    let mut script = vec![0u8; usize::try_from(length).map_err(io::Error::other)?];
+    binary.read_exact(&mut script)?;
+    serde_json::from_slice(&script).map_err(io::Error::other)
+}
+
+/// Takes `script`'s steps, waiting for the `result` of each `call`, then
+/// sends `done` with the results as its output.
 fn play(script: &[Value], input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
     let mut results = Vec::new();
     for message in script {
-        send(out, message)?;
+        take(message, out)?;
         if message["type"] == "call" {
             loop {
                 match receive(input)? {

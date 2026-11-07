@@ -3,8 +3,16 @@
 //! treats a compromised worker. `callgate serve` takes it through
 //! `CALLGATE_WORKER`.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// The last 8 bytes of a scripted fake worker's binary. Before them: the
+/// script's length in bytes (`u64`, little-endian), and before that the
+/// script itself, as JSON: `{"startup": [<step>…], "messages": [<step>…]}`. The binary reads its script back from its own
+/// executable, which a sandbox lets a worker read, so it needs no other
+/// file (#201: Seatbelt lets a worker read only its own binary).
+pub const SCRIPT_MARKER: &[u8; 8] = b"CGSCRIPT";
 
 /// The `fake-worker` binary cargo built next to the test executable (the
 /// nextest setup script `mock-server` builds it), or `CALLGATE_FAKE_WORKER`.
@@ -38,7 +46,7 @@ pub fn fake_worker_path() -> PathBuf {
 /// directory's name is the mode, and the file's name is the real worker's,
 /// so process listings find it as one. Modes: `log-flood`, `unknown-name`,
 /// `bad-seq`, `oversized`, `malformed`, `scripted` and `allowed-probes` (see the binary;
-/// [`install_scripted`] writes the script).
+/// [`install_scripted`] adds the script).
 pub fn install(mode: &str, dir: &Path) -> PathBuf {
     let home = dir.join(mode);
     std::fs::create_dir_all(&home).expect("the fake worker's directory");
@@ -49,16 +57,37 @@ pub fn install(mode: &str, dir: &Path) -> PathBuf {
 
 /// Installs the fake worker in mode `scripted`, sending `messages` for every
 /// script the host starts (worker protocol messages as JSON; `call`s with
-/// `seq`, `tool`, `arguments` and `position`).
+/// `seq`, `tool`, `arguments` and `position`). The script is appended to the
+/// worker's own copy of the binary ([`SCRIPT_MARKER`]), so no other file is
+/// written beside it.
 pub fn install_scripted(dir: &Path, messages: &[serde_json::Value]) -> PathBuf {
+    install_scripted_start(dir, &[], messages)
+}
+
+/// [`install_scripted`], with `startup` steps the worker takes when it
+/// starts, before it sends `ready`. A step, here or in `messages`, is a
+/// protocol message (it has a `type`), `{"stderr": "<line>"}`, which writes
+/// the line and a `\n` to the worker's stderr, or `{"exit": <code>}`, which
+/// ends the worker with that exit code (#201: a compiled worker that writes
+/// on stderr, since the macOS sandbox runs no shell script as a worker).
+pub fn install_scripted_start(
+    dir: &Path,
+    startup: &[serde_json::Value],
+    messages: &[serde_json::Value],
+) -> PathBuf {
     let path = install("scripted", dir);
-    let script = serde_json::to_vec(messages).expect("the script as JSON");
-    std::fs::write(
-        path.parent()
-            .expect("the mode's directory")
-            .join("script.json"),
-        script,
-    )
-    .expect("write script.json");
+    let script = serde_json::to_vec(&serde_json::json!({"startup": startup, "messages": messages}))
+        .expect("the script as JSON");
+    let length = u64::try_from(script.len()).expect("a script's length fits in u64");
+    let mut binary = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open the fake worker's copy");
+    binary
+        .write_all(&script)
+        .and_then(|()| binary.write_all(&length.to_le_bytes()))
+        .and_then(|()| binary.write_all(SCRIPT_MARKER))
+        .and_then(|()| binary.sync_all())
+        .expect("append the script to the fake worker's copy");
     path
 }

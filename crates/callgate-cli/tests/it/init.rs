@@ -114,6 +114,17 @@ impl Machine {
         self.init_with_env(&[], args)
     }
 
+    /// The `file` store's path, as `init --secrets file` names it when it
+    /// stops for lines the store lacks (#201): callgate's own resolution of
+    /// the user config directory, which is `~/.config` on Linux and
+    /// `~/Library/Application Support` on macOS. The machine needs a secret
+    /// to move; the run changes nothing.
+    fn file_store(&self) -> PathBuf {
+        let run = self.init(&["--secrets", "file"]);
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        file_store_named(&run.stderr)
+    }
+
     /// `callgate init` with extra environment variables. The mock keychain
     /// (#32: `CALLGATE_TEST_KEYCHAIN=mock`, builds with `test-hooks` only)
     /// keeps secrets out of the machine's real keychain.
@@ -475,6 +486,17 @@ async fn start_entry(entry: &Value, cwd: &Path, home: &Path) -> (Child, Client) 
     .expect("handshake in time")
     .unwrap_or_else(|error| panic!("{args:?} from another directory does not serve: {error}"));
     (child, client)
+}
+
+/// The `file` store's path in `init --secrets file`'s message: "the `file`
+/// store needs these lines in <path> (...".
+fn file_store_named(stderr: &str) -> PathBuf {
+    stderr
+        .split("needs these lines in ")
+        .nth(1)
+        .and_then(|rest| rest.split(" (").next())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("init names no `file` store:\n{stderr}"))
 }
 
 /// #183: `--config` into directories that do not exist yet (the user
@@ -1301,7 +1323,7 @@ fn con_002_the_env_and_file_stores_list_the_journal_key() {
     assert_eq!(machine.client_files(), before);
 
     // `file`: the server secrets are in the file, the key is not.
-    let file = machine.home.path().join(".config/callgate/secrets.toml");
+    let file = machine.file_store();
     std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
     let mut text = "github-github-personal-access-token = \"ghp_CANARYfile0123456789\"\n\
                     linear-authorization = \"lin_CANARYfile987\"\n"
@@ -1391,7 +1413,7 @@ fn con_002_a_journal_key_that_is_not_a_key_is_never_printed() {
         // `file`.
         let machine = Machine::new();
         with_literal_tokens(&machine);
-        let file = machine.home.path().join(".config/callgate/secrets.toml");
+        let file = machine.file_store();
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
         std::fs::write(
             &file,
@@ -1517,7 +1539,7 @@ fn crd_001_the_file_stores_lines_filled_in_let_init_succeed() {
             format!("{line}\n")
         })
         .collect();
-    let file = machine.home.path().join(".config/callgate/secrets.toml");
+    let file = file_store_named(&first.stderr);
     std::fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
     std::fs::write(&file, filled).expect("write secrets");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");

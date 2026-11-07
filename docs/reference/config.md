@@ -166,5 +166,5 @@ Where `secret:<name>` references are resolved (CRD-001; data.md, "Secrets").
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `backend` | string | `"keychain"` | `keychain`, `env`, `file` | `keychain` is the OS keychain (Secret Service on Linux). `env` reads `CALLGATE_SECRET_<NAME>` (the name in upper case, `-` and `.` as `_`). `file` reads a TOML file of `"<name>" = "<value>"` lines that only you can read (mode 600). `env` and `file` are read-only to callgate. |
+| `backend` | string | `"keychain"` | `keychain`, `env`, `file` | `keychain` is the OS keychain (Secret Service on Linux). `env` reads `CALLGATE_SECRET_<NAME>` (the name in upper case, `-` and `.` as `_`). `file` reads a TOML file of `"<name>" = "<value>"` lines that only you can read (mode 600). `env` and `file` are read-only to callgate. On macOS, `env` values together may take at most 16 KiB (`serve` hands them to itself over a pipe; [cli.md](cli.md)); keep larger secrets in `keychain` or `file`. |
 | `file` | string | `callgate/secrets.toml` in the user config directory | non-empty | The `file` backend's file; a leading `~/` is the home directory. The user config directory is `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, and `%APPDATA%` on Windows. |
