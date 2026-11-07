@@ -313,9 +313,9 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 | Channel | When | How |
 |---|---|---|
 | MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
-| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approve r_8f2c`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
+| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
-| Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url` (https, or http to a loopback address), signed with HMAC-SHA256 under a secret from the secret store. The approver answers by POSTing a signed decision to callgate's approve endpoint, or with `callgate approve`. Requests and answers are parsed strictly and bounded |
+| Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url` (https, or http to a loopback address), signed with HMAC-SHA256 under a secret from the secret store. The approver answers by POSTing a signed decision to callgate's approve endpoint, or with `callgate approvals approve <id>`. Requests and answers are parsed strictly and bounded |
 | Library callback | Embedded use (Phase 4) | `gate.on_approval(fn)` in Rust, Python or TypeScript |
 | Webhook | Team mode (Phase 4) | Signed POST to a public URL; answer through a signed callback with replay protection |
 | Web inbox | Phase 5 | Approvals page in the web UI |

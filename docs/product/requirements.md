@@ -203,7 +203,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 
 - JRN-001: Every end-to-end test asserts its journal against a snapshot; journal writes never block the call path for more than 1 ms p99.
 - JRN-003: A script that makes 6 successful calls then raises receives an error message listing the 6 call ids, each with its tool, status and result size, and no result content.
-- JRN-004: Resuming a run after a crash between call 3 and call 4 sends exactly calls 4 onward to the downstream server. Every downstream call carries `_meta["io.callgate/idempotency-key"]`, identical on replay or resume of the same call, and different across calls and across runs (64 lowercase hex characters).
+- JRN-004: A run suspended for approval after calls 1 to 3, with callgate killed and restarted before the approval, sends exactly calls 4 onward to the downstream server once approved. Every downstream call carries `_meta["io.callgate/idempotency-key"]`, identical on replay or resume of the same call, and different across calls and across runs (64 lowercase hex characters).
 - JRN-005: `callgate replay <run>` reproduces the original output byte for byte with no downstream calls.
 - JRN-006: An OTLP test collector receives the expected span tree.
 

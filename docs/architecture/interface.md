@@ -61,7 +61,7 @@ Until EXP-004 (Phase 2), `callgate check` refuses `hybrid` mode, so no config wi
 | `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
 | `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status |
 
-No meta-tool takes a conversation id: the conversation comes from the client, through the MCP session or the request's `_meta["io.callgate/conversation"]`, never from arguments the model writes (gate.md, "Taint tracking"; decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
+No meta-tool takes a conversation id: the conversation comes from the client, never from arguments the model writes. gate.md ("Taint tracking") lists where callgate reads it (decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 

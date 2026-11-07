@@ -133,12 +133,16 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
 
+**Planned:** `[[budget]]`, budgets and rate limits per run, per user or per tool, separate from `calls_per_run` (GAT-007, Phase 2; gate.md, "How a decision is made"). `check` refuses it until GAT-007 lands with its rows (#211).
+
 ## `[approvals]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
 | `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
+
+**Planned:** `[approvals.callback]`, the URL and signing secret of the local signed HTTP callback (APP-005, Phase 2; gate.md, "Channels"). `check` refuses it until APP-005 lands with its rows (#217).
 
 ## `[journal]`
 
