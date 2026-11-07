@@ -15,8 +15,10 @@
 //!   it: a `call` for a name no stub offers (`evil`, an ESC sequence and 300
 //!   `x`), a `call` numbered 7 first, a frame header over the protocol's
 //!   limit, or a frame that is not JSON (threat model A3).
-//! - `scripted`: for each script, sends the messages in `script.json` next
-//!   to the binary, in order, whatever the script's code says. After each
+//! - `scripted`: for each script, sends the messages appended to its own
+//!   binary (`install_scripted`, `SCRIPT_MARKER`), in order, whatever the
+//!   script's code says. It reads them from its own executable, which a
+//!   sandbox lets a worker read, and opens no other file. After each
 //!   `call` it waits for the host's `result` (or a closed pipe), then goes
 //!   on. Last comes `done`, whose output is the results it received, one
 //!   JSON line each.
@@ -26,7 +28,8 @@
 //!   (runtime.md's probe report). As a worker, each script gets `done` with
 //!   its own code as the output.
 
-use std::io::{self, Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -117,13 +120,33 @@ fn serve(mode: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The messages of `script.json` next to the binary.
+/// The trailer `callgate_testkit::fake_worker::install_scripted` appends
+/// (`SCRIPT_MARKER` there): the script as JSON, its length as a
+/// little-endian `u64`, then this marker.
+const SCRIPT_MARKER: &[u8; 8] = b"CGSCRIPT";
+
+/// The messages appended to this binary, read from its own executable.
 fn script() -> io::Result<Vec<Value>> {
-    let path = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| io::Error::other("the binary has no directory"))?
-        .join("script.json");
-    serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)
+    let mut binary = File::open(std::env::current_exe()?)?;
+    let end = binary.seek(SeekFrom::End(0))?;
+    let mut trailer = [0u8; 16];
+    if end < 16 {
+        return Err(io::Error::other("no script appended to this binary"));
+    }
+    binary.seek(SeekFrom::Start(end - 16))?;
+    binary.read_exact(&mut trailer)?;
+    let (length, marker) = trailer.split_at(8);
+    if marker != SCRIPT_MARKER {
+        return Err(io::Error::other("no script appended to this binary"));
+    }
+    let length = u64::from_le_bytes(length.try_into().map_err(io::Error::other)?);
+    let start = (end - 16)
+        .checked_sub(length)
+        .ok_or_else(|| io::Error::other("the script's length is past the binary's start"))?;
+    binary.seek(SeekFrom::Start(start))?;
+    let mut script = vec![0u8; usize::try_from(length).map_err(io::Error::other)?];
+    binary.read_exact(&mut script)?;
+    serde_json::from_slice(&script).map_err(io::Error::other)
 }
 
 /// Sends `script`'s messages, waiting for the `result` of each `call`, then

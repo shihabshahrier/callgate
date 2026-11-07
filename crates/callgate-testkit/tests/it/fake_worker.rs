@@ -106,3 +106,49 @@ fn the_allowed_probes_fake_worker_reports_every_probe_allowed() {
         );
     }
 }
+
+/// #201, group 3: on macOS the worker runs under Seatbelt, whose profile
+/// lets it read only its own binary (and the system's libraries), so a
+/// script in a file beside the binary cannot be read. The scripted fake
+/// worker carries its script in its own copy of the binary: its directory
+/// holds that binary and nothing else, and it still plays the script.
+#[test]
+fn exe_002_the_scripted_fake_worker_reads_no_file_beside_its_binary() {
+    let dir = tempfile::tempdir().expect("dir");
+    let call = json!({"type": "call", "seq": 1, "tool": "svc.ping",
+                      "arguments": {}, "position": {"line": 1, "column": 1}});
+    let worker = install_scripted(dir.path(), std::slice::from_ref(&call));
+
+    let home = worker.parent().expect("the mode's directory");
+    let mut beside: Vec<String> = std::fs::read_dir(home)
+        .expect("the mode's directory")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    beside.sort();
+    let binary = worker
+        .file_name()
+        .expect("a file name")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(beside, [binary], "files beside the scripted worker");
+
+    let mut child = Command::new(&worker)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the fake worker");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = child.stdout.take().expect("stdout");
+    assert_eq!(receive(&mut output)["type"], "ready");
+    send(&mut input, &start("anything"));
+    assert_eq!(receive(&mut output), call, "the script's first message");
+    drop(input);
+    let _ = child.wait();
+}
