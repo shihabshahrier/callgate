@@ -322,8 +322,8 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 **Request:** callgate POSTs it to `[approvals.callback] url`. It is at most 1 MiB.
 
 ```json
-{"id": "<approval id>", "run_id": "run_01M6F82WVH4357MM8TFSW2CWXV", "expires_at": "2026-11-07T16:40:00Z",
- "items": [{"item": 1, "tool": "github.create_pull_request", "arguments": {"owner": "acme", "repo": "public-docs", "title": "Sync notes"},
+{"id": "<approval id>", "kind": "call", "run_id": "run_01M6F82WVH4357MM8TFSW2CWXV", "expires_at": "2026-11-07T16:40:00Z",
+ "items": [{"item": 1, "seq": 3, "tool": "github.create_pull_request", "arguments": {"owner": "acme", "repo": "public-docs", "title": "Sync notes"},
             "args_hash": "5b1e…", "labels": ["write", "public"], "rule": "no-public-after-untrusted", "reason": "…",
             "why": "this run read untrusted content (github.get_issue) and private content (github.get_file)",
             "offer": {"owner": "acme", "repo": "public-docs"}}],
@@ -334,6 +334,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 - `why` names the call that first added each label of the taint (#215 item 5).
 - `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values (APP-004).
 - `text` is the request as APP-003 renders it, the same text every channel shows.
+- A plan request (APP-001) has `"kind": "plan"` and an item per site, not only the asking ones. Each item adds `"site": {"line", "column"}`, `context` (`once`, `in loop` or `conditional`) and its `verdict`, and a dynamic argument shows as `"dynamic(<expression text>)"`, with no `args_hash`. The request adds `sites_total`, `sites_shown` (at most 100) and `unresolved`, the count of tool references the extractor could not follow (#213). A call's request has `"kind": "call"` and an item's `seq`. These item fields match the journal's `approval` record (data.md, "Phase 2 records").
 
 **Answer:** the approver POSTs it to `/approvals/<id>` on `[approvals.callback] listen`. It is at most 64 KiB. Its `id` is required and equals the path's id, because the signature does not cover the path: an answer without it, or with another id, gets `invalid_answer` (ruling on #238).
 
