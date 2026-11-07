@@ -658,11 +658,11 @@ mod count {
             // SAFETY: `pids` is a live, writable allocation of `bytes`
             // bytes for the whole call, and its length in bytes is what is
             // passed; libproc writes at most that many bytes of pids into
-            // it and returns how many it wrote.
-            let written = unsafe { libc::proc_listpgrppids(id, pids.as_mut_ptr().cast(), bytes) };
-            let written = usize::try_from(written).ok()?;
-            if written < pids.len() * size_of::<libc::pid_t>() {
-                break written / size_of::<libc::pid_t>();
+            // it and returns how many pids it wrote.
+            let returned = unsafe { libc::proc_listpgrppids(id, pids.as_mut_ptr().cast(), bytes) };
+            let (listed, full) = pids_listed(i64::from(returned), pids.len())?;
+            if !full {
+                break listed;
             }
             // Full: the group may have more; ask again with room.
             if pids.len() >= 1 << 16 {
@@ -718,6 +718,17 @@ mod count {
             // An error.
             assert_eq!(pids_listed(-1, 64), None);
         }
+    }
+
+    /// What `proc_listpgrppids` returned, against a buffer with room for
+    /// `room` pids: how many it listed, and whether it filled the buffer, in
+    /// which case the group may have more. Apple's libproc returns a count of
+    /// pids (`proc_listpids(...) / sizeof(int)`), not of bytes (#201); a
+    /// negative value is an error. Pure, so every OS tests it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn pids_listed(returned: i64, room: usize) -> Option<(usize, bool)> {
+        let returned = usize::try_from(returned).ok()?;
+        Some((returned.min(room), returned >= room))
     }
 
     /// Elsewhere the members are not counted.
