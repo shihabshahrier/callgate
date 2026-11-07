@@ -100,15 +100,14 @@ fn problems(what: &str, text: &str) -> Vec<String> {
 }
 
 fn config(dir: &Path, server: &Path) {
-    std::fs::write(
-        dir.join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &dir.join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[server.svc]\ncommand = {:?}\ntimeout = \"5s\"\n\n[[rule]]\nid = \"svc\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.join("journal.db").display()),
             server.display().to_string()
         ),
-    )
-    .expect("config");
+    );
 }
 
 /// `svc__ping` through `serve --stdio`, as the model sees the answer.
@@ -250,15 +249,14 @@ async fn con_001_a_secret_in_a_refused_protocol_version_is_never_shown() {
         ));
         rules.push(format!("\"v{n}.ping\""));
     }
-    std::fs::write(
-        dir.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &dir.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n{servers}[[rule]]\nid = \"all\"\ntools = [{}]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.path().join("journal.db").display()),
             rules.join(", ")
         ),
-    )
-    .expect("config");
+    );
     let secrets = [
         ("CALLGATE_SECRET_SVC_TOKEN", VERSION_SECRET),
         (

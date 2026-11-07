@@ -103,7 +103,7 @@ verdict = "allow"
             command = echo.program().display().to_string(),
             args = args.join(", "),
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         Setup { dir, _echo: echo }
     }
 
@@ -410,14 +410,13 @@ async fn crd_003_an_http_error_body_is_cut_in_doctor_and_the_logs() {
     // shown. The body quotes the credential callgate sent.
     let url = bad_request_server().await;
     let dir = tempfile::tempdir().expect("dir");
-    std::fs::write(
-        dir.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &dir.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n[server.web]\nurl = {url:?}\nheaders = {{ Authorization = \"secret:web-token\" }}\n",
             format!("sqlite:{}", dir.path().join("journal.db").display())
         ),
-    )
-    .expect("config");
+    );
     let mut problems = Vec::new();
 
     for json in [false, true] {
@@ -588,7 +587,7 @@ impl Project {
             echo.program().display().to_string(),
             args.join(", "),
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("config");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         let long = long_secret(long_len);
         if secrets == Secrets::File {
             let file = dir.path().join("secrets.toml");

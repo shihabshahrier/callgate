@@ -46,7 +46,7 @@ fn setup(dir: &Path, durability: &str) -> StdioMock {
         command = svc.program().display().to_string(),
         args = args.join(", "),
     );
-    std::fs::write(dir.join("callgate.toml"), config).expect("write config");
+    callgate_testkit::home::write_config(&dir.join("callgate.toml"), &config);
     svc
 }
 

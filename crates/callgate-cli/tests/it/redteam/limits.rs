@@ -78,7 +78,7 @@ verdict = "allow"
             command = svc.program().display().to_string(),
             args = args.join(", "),
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         Setup { dir, svc }
     }
 

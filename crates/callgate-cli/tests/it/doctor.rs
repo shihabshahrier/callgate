@@ -45,6 +45,8 @@ struct Setup {
     project: tempfile::TempDir,
     home: tempfile::TempDir,
     stdio: StdioMock,
+    /// The mock behind `http`, for the lock (`callgate_testkit::home`).
+    web: MockServer,
     http: HttpServer,
 }
 
@@ -60,16 +62,15 @@ impl Setup {
             )
             .expect("svc"),
         );
-        let http = MockServer::builder("web")
+        let web = MockServer::builder("web")
             .tool(MockTool::new("fetch").respond(Response::text("page")))
-            .build()
-            .serve_http()
-            .await
-            .expect("serve the HTTP mock");
+            .build();
+        let http = web.serve_http().await.expect("serve the HTTP mock");
         Setup {
             project: tempfile::tempdir().expect("project"),
             home: tempfile::tempdir().expect("home"),
             stdio,
+            web,
             http,
         }
     }
@@ -98,7 +99,11 @@ impl Setup {
                 self.project.path().join("journal.db").display()
             )
         );
-        std::fs::write(self.project.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config_with(
+            &self.project.path().join("callgate.toml"),
+            &config,
+            &[("web", &self.web)],
+        );
     }
 
     /// A healthy config: both servers, and a rule for each.
@@ -342,11 +347,10 @@ async fn dx_005_a_missing_or_invalid_config_fails() {
     assert_skipped_without_a_config(&checks);
 
     // A config `callgate check` refuses: the check names the problem.
-    std::fs::write(
-        setup.project.path().join("callgate.toml"),
+    callgate_testkit::home::write_config(
+        &setup.project.path().join("callgate.toml"),
         "version = 1\n\n[server.a]\ncommand = \"a\"\narg = 1\n",
-    )
-    .expect("write");
+    );
     let (run, checks) = setup.report(&[]);
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     let config = check(&checks, "config");
@@ -502,7 +506,7 @@ fn edit_config(setup: &Setup, from: &str, to: &str) {
     let path = setup.project.path().join("callgate.toml");
     let text = std::fs::read_to_string(&path).expect("read config");
     assert!(text.contains(from), "{from:?} is not in:\n{text}");
-    std::fs::write(&path, text.replacen(from, to, 1)).expect("write config");
+    callgate_testkit::home::write_config(&path, &text.replacen(from, to, 1));
 }
 
 fn says(check: &Value, field: &str, text: &str) -> bool {
@@ -837,11 +841,10 @@ async fn dx_005_a_client_entry_naming_an_invalid_config_fails_wiring() {
         .canonicalize()
         .expect("project")
         .join("broken.toml");
-    std::fs::write(
+    callgate_testkit::home::write_config(
         &broken,
         "version = 1\n\n[server.a]\ncommand = \"a\"\nfirst_bad_key = 1\n",
-    )
-    .expect("write the broken config");
+    );
 
     let (run, wiring) = wiring_with_claude_code_config(&setup, &broken);
 
@@ -926,11 +929,10 @@ async fn dx_005_a_relative_config_in_a_client_entry_warns() {
     let project = setup.project.path().canonicalize().expect("project");
     // Under doctor's working directory (the project): one that loads, and
     // one that `callgate check` refuses.
-    std::fs::write(
-        project.join("broken.toml"),
+    callgate_testkit::home::write_config(
+        &project.join("broken.toml"),
         "version = 1\n\n[server.a]\ncommand = \"a\"\nfirst_bad_key = 1\n",
-    )
-    .expect("write the broken config");
+    );
     let healthy = project.join("callgate.toml");
     let mut wrong = Vec::new();
     for (what, relative) in [
@@ -1307,11 +1309,10 @@ async fn dx_005_client_server_names_and_config_diagnostics_are_escaped() {
         &json!({"mcpServers": {format!("evil{HOSTILE}"): {"command": "x"}}}),
     );
     let key = toml_basic(&format!("k{HOSTILE}"));
-    std::fs::write(
-        setup.project.path().join("callgate.toml"),
-        format!("version = 1\n\n[server.a]\ncommand = \"a\"\n{key} = 1\n"),
-    )
-    .expect("write");
+    callgate_testkit::home::write_config(
+        &setup.project.path().join("callgate.toml"),
+        &format!("version = 1\n\n[server.a]\ncommand = \"a\"\n{key} = 1\n"),
+    );
     let mut problems = Vec::new();
     for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
         let run = setup.doctor(&args, &[]);
@@ -1372,11 +1373,10 @@ async fn dx_005_macos_does_not_recommend_the_keychain_when_it_is_in_use() {
     // Design review on #133: the macOS warning recommends moving secrets to
     // the keychain; a config already on the keychain gets no such fix.
     let setup = Setup::new().await;
-    std::fs::write(
-        setup.project.path().join("callgate.toml"),
+    callgate_testkit::home::write_config(
+        &setup.project.path().join("callgate.toml"),
         "version = 1\n\n[secrets]\nbackend = \"keychain\"\n",
-    )
-    .expect("write");
+    );
     setup.wired();
     let (_, checks) = setup.report(&[("CALLGATE_TEST_KEYCHAIN", "mock")]);
     let sandbox = check(&checks, "sandbox");
@@ -1517,14 +1517,13 @@ async fn dx_005_a_secrets_backend_that_hangs_stops_at_the_timeout() {
         "sqlite:{}",
         setup.project.path().join("journal.db").display()
     );
-    std::fs::write(
-        setup.project.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &setup.project.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n{}",
             setup.svc()
         ),
-    )
-    .expect("config");
+    );
     // The mock keychain's file in the user data directory: XDG's on Linux,
     // Application Support on macOS.
     for data in [".local/share", "Library/Application Support"] {
@@ -1629,16 +1628,15 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         .map(|a| format!("{a:?}"))
         .collect();
     let program = setup.stdio.program().display().to_string();
-    std::fs::write(
-        setup.project.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &setup.project.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[secrets]\nbackend = \"keychain\"\n\n[journal]\nstore = {journal:?}\n\n\
              [server.svc]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\", OTHER = \"secret:other-token\" }}\n\n\
              [server.svc2]\ncommand = {program:?}\nargs = [{args}]\nenv = {{ SVC_TOKEN = \"secret:svc-token\" }}\n",
             args = args.join(", ")
         ),
-    )
-    .expect("config");
+    );
     let hex = |value: &str| {
         value
             .bytes()

@@ -812,6 +812,7 @@ version = "0.0.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "callgate-gate",
  "futures-util",
  "insta",
  "proptest",
@@ -824,6 +825,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
 ]
 
 [[package]]

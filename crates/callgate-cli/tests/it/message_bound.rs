@@ -315,17 +315,16 @@ impl Project {
     fn new(mode: &str, servers: &str) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
-        std::fs::write(
-            dir.path().join("callgate.toml"),
-            format!(
+        callgate_testkit::home::write_config(
+            &dir.path().join("callgate.toml"),
+            &format!(
                 "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n\
                  [limits]\nlisting_mb = 256\nlisting_tools = 10000\ntool_description_kb = 1024\n\
                  tool_schema_kb = 1024\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
                  verdict = \"allow\"\n",
                 format!("sqlite:{}", dir.path().join("journal.db").display()),
             ),
-        )
-        .expect("config");
+        );
         Project { dir, home }
     }
 

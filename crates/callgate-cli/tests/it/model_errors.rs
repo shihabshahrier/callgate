@@ -159,7 +159,7 @@ reason  = "Refunds need a person."
             slow = server("slow", &self.slow, "timeout = \"1s\""),
             crashy = server("crashy", &self.crashy, ""),
         );
-        std::fs::write(self.dir.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&self.dir.path().join("callgate.toml"), &config);
     }
 
     /// `callgate serve --stdio`, with `env` on top of the usual variables.

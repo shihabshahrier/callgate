@@ -52,7 +52,7 @@ fn serve_command(dir: &Path, args: &[&str]) -> Command {
 /// A directory holding `callgate.toml` with `config`.
 fn config_dir(config: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("temporary directory");
-    std::fs::write(dir.path().join("callgate.toml"), config).expect("write callgate.toml");
+    callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), config);
     dir
 }
 
