@@ -815,7 +815,8 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
 /// keyed by its path in docs/reference/config.md (`execute.limits.wall_ms`,
 /// `server.<name>.timeout`), each as TOML text in config.md's notation
 /// (`30000`, `"60s"`, `"process"`, `[]`). What a config sets is shown as
-/// set. It comes from [`resolve`] and each server's [`ServerConfig`], which
+/// set, but an `env` or header value only by name: `secret:<name>`, or
+/// `set` for a literal (#199). It comes from [`resolve`] and each server's [`ServerConfig`], which
 /// `serve` builds from, so no default is copied here.
 pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     let resolved = resolve(loaded);
@@ -825,9 +826,9 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         let configured = server.configured();
         let key = |key: &str| format!("server.{name}.{key}");
         map.insert(key("args"), toml_array(configured.args));
-        map.insert(key("env"), toml_table(configured.env));
+        map.insert(key("env"), toml_names(configured.env));
         map.insert(key("env_inherit"), toml_array(configured.env_inherit));
-        map.insert(key("headers"), toml_table(configured.headers));
+        map.insert(key("headers"), toml_names(configured.headers));
         map.insert(
             key("trust_annotations"),
             loaded.trusted_servers.contains(name).to_string(),
@@ -921,14 +922,24 @@ fn toml_array(items: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// `pairs` as a TOML inline table of strings, each key quoted.
-fn toml_table(pairs: &[(String, String)]) -> String {
+/// `pairs` (`env` or `headers`) as a TOML inline table, each key quoted,
+/// each value by name only (#199): a `secret:<name>` reference as it is,
+/// any other value as `set`, since it may be a credential written in the
+/// config.
+fn toml_names(pairs: &[(String, String)]) -> String {
     if pairs.is_empty() {
         return "{}".into();
     }
     let pairs: Vec<String> = pairs
         .iter()
-        .map(|(key, value)| format!("{} = {}", toml_text(key), toml_text(value)))
+        .map(|(key, value)| {
+            let shown = if value.starts_with("secret:") {
+                value.as_str()
+            } else {
+                "set"
+            };
+            format!("{} = {}", toml_text(key), toml_text(shown))
+        })
         .collect();
     format!("{{ {} }}", pairs.join(", "))
 }
