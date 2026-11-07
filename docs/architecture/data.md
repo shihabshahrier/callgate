@@ -202,17 +202,23 @@ order_id - 1       args_hash 866ac4ff5f17eece6c97b587197b13c031138fc8fabb95c6164
 
 ### Idempotency (JRN-004)
 
-`idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded, it is returned without contacting the server. This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. Calls whose results were never recorded (crash between dispatch and record) are reported to the operator as "unknown outcome" rather than silently retried.
+`idempotency_key = H(run_id, sequence, tool, args_hash)`. Before dispatching, the run manager looks the key up: if a result is recorded (see [Recorded results](#recorded-results-jrn-004)), it is returned without contacting the server. A call answered this way gets no new decision, because nothing is sent (invariant I1 counts only sent requests); it gets one `replayed` record, so the journal shows what was served (decision on #221). This makes replay-based resume safe and makes a crashed run resumable without duplicate side effects. A call that was dispatched but whose result was never recorded (a crash in between) is never sent again: the run stops with `unknown_outcome`, the error names the call, and `callgate runs show` marks it.
+
+The key includes the run id, so only the same run reuses recorded results. `resume_run` continues a run suspended for approval (APP-006) and repeats none of its calls. Submitting a script again, including a script that failed, starts a new run with new keys, and that run repeats every call (decision on #220).
 
 The dispatcher sends the key downstream on every call as `_meta["io.callgate/idempotency-key"]` (hex), so a server that honours it can deduplicate a call that callgate dispatched but never saw complete. The key identifies one call: it is the lowercase hex SHA-256 (64 characters) of the canonical JSON (see [Canonical arguments](#canonical-arguments)) of the array `[run_id, sequence, tool, args_hash]`, which makes field boundaries unambiguous (`sequence` is an integer, the others strings; `tool` is the namespaced name). The same call gets the same key on replay or resume, and every other call (later calls in the same run, or any call in another run) gets a different key.
 
+### Recorded results (JRN-004)
+
+The values that resume, idempotent retry and replay serve are not in the journal, which keeps results only as hashes and MACs. They live in a `results` table beside the journal, in the same store, one row per call, keyed by run id and sequence. Each value is the result as the caller saw it, redacted and normalized, so a served result is byte for byte what the caller saw the first time. Each is sealed with XChaCha20-Poly1305 under the result key, the secret `callgate.result-key` (32 random bytes, base64). `callgate init` creates it in the configured secret store, as it does the journal MAC key, and it is never written to the store database or the journal. Resume (APP-006), idempotent retry and `callgate replay` (JRN-005) read the sealed store. Deleting the result key makes every stored result unreadable, which is how recorded results are erased; their retention is JRN-007's (decision on #221).
+
 ### Partial-failure report (JRN-003)
 
-When a script fails, the model receives the list of calls that completed (id, tool, short result summary) and the call that failed, plus the sentence "Re-running this script will not repeat completed calls" when resume is possible.
+When a script fails, the model receives the list of calls that completed, each with its id (run id and sequence), tool, status and result size, and the call that failed, with its id, tool and error code. The report quotes no result content: the model gets only what the script printed (EXE-004; decision on #220). A failed run cannot be resumed, so the report does not offer to continue it: it says that submitting the script again starts a new run, which repeats the completed calls.
 
 ### Replay (JRN-005)
 
-`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the journal, and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
+`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the run's recorded results (the sealed result store, not the journal), and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
 
 ## Storage
 
@@ -262,6 +268,7 @@ Retention and export (JRN-007): configurable retention by age, export to JSON Li
 |---|---|---|
 | Resume tokens (`requestState`) | HMAC-SHA256 with key rotation | rmcp `RequestStateCodec` (`hmac` 0.13, `sha2` 0.11) |
 | Sealing snapshots and suspended state | ChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
+| Sealing recorded results (`callgate.result-key`) | XChaCha20-Poly1305 | `chacha20poly1305` 0.11 |
 | Approval binding tokens | HMAC-SHA256 | `hmac`, `sha2` |
 | Receipts | Ed25519 | `ed25519-dalek` 3.0 |
 | Hash chain, arguments hash | SHA-256 over canonical JSON (RFC 8785) | `sha2` |

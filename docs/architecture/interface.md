@@ -58,8 +58,10 @@ Until EXP-004 (Phase 2), `callgate check` refuses `hybrid` mode, so no config wi
 | `search_tools` | `query` (string), `servers` (optional list), `detail` (`name` \| `signature` \| `full`, default `signature`), `limit` (default 10) | Ranked tools at the requested detail |
 | `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
 | `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
-| `execute_code` | `code` (string), `language` (default `python`), `conversation_id` (optional) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
-| `resume_run` | `run_id` | Same as `execute_code`, or the current wait status |
+| `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
+| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status |
+
+No meta-tool takes a conversation id: the conversation comes from the client, through the MCP session or the request's `_meta["io.callgate/conversation"]`, never from arguments the model writes (gate.md, "Taint tracking"; decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 
@@ -90,7 +92,7 @@ Errors returned to the model say what failed, why, and what to try next (DX-002)
 ```
 denied: github.delete_repo is not allowed (rule never-delete, policy 3f2a…). Do not retry; ask the user.
 type error, line 4: github.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body.
-failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. resume_run(run_id) continues without repeating them; submitting the script again starts a new run and would repeat them.
+failed after 6 calls: call 7 (linear.create_issue) raised ToolError("rate limited"). Calls 1–6 completed: c1…c6. Submitting the script again starts a new run, which repeats them.
 ```
 
 ## Catalog and types

@@ -39,7 +39,7 @@ Out of scope: an attacker who already controls the host operating system or the 
                           ▼    │
                   downstream MCP servers (results and descriptions untrusted)
 
-   B5: store (journal, suspended runs)   B6: callgate's own clients (team mode)
+   B5: store (journal, recorded results, suspended runs)   B6: callgate's own clients (team mode)
    B7: our build and release pipeline → users
 ```
 
@@ -103,6 +103,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 | Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |
 | The journal shows what tools returned, or a secret, to whoever can read it | The journal keeps arguments and a script's text and shown output (which carries what its tools returned), all redacted of loaded secrets, and results only as hashes or MACs. `callgate serve` creates its missing directories readable only by the user. `callgate runs` opens it read-only, resolves no secret, and escapes control characters in what it prints | JRN-001, JRN-002, CRD-003 |
+| Recorded results read or changed by whoever can read or write the store | The values that resume, idempotent retry and replay serve are kept apart from the journal, in the store's `results` table, each sealed with XChaCha20-Poly1305 under `callgate.result-key` from the secret store, which is never written to the store or the journal. A changed value fails authentication, so it is never served. Deleting the key makes every stored result unreadable, which erases them (data.md, "Recorded results"; decision on #221) | JRN-004, JRN-005, JRN-007 |
 
 ### B6: team mode
 

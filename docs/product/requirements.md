@@ -153,10 +153,10 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | APP-002 | Runtime ask: a call not covered by an approved plan, or whose arguments differ, asks again | P0 | 2 |
 | APP-003 | Binding: an approval is valid only for the exact tool, arguments hash, run, user and a time limit; its text is rendered by callgate from the real call | P0 | 2 |
 | APP-004 | Scoped grants: "allow this tool with these argument constraints for this run or session" (narrowing only) | P1 | 2 |
-| APP-005 | Channels: terminal prompt, MCP elicitation / `input_required` to the client, library callback, webhook (Slack and others), web inbox | P0 terminal, MCP, callback (2) · P1 webhook (4) · P2 web (5) |
+| APP-005 | Channels: terminal prompt, MCP elicitation / `input_required` to the client, a local signed HTTP callback, library callback, webhook (Slack and others), web inbox | P0 terminal, MCP, HTTP callback (2) · P0 library callback (4) · P1 webhook (4) · P2 web (5) |
 | APP-006 | Durable suspend and resume: a run waiting for approval survives process restarts and resumes on any replica, with no time limit on our executors | P0 | 2 |
 | APP-007 | Signed receipts: each decision and approval written as an Ed25519-signed record | P1 | 4 |
-| APP-008 | Escalation: after N denials in a run (or, for direct calls, in a conversation), stop and tell the model why | P1 | 2 |
+| APP-008 | Escalation: the Nth denial in a run ends it (for direct calls, after N denials in a conversation its further calls are refused), and the model is told why | P1 | 2 |
 | APP-009 | Fatigue metrics: approvals per task, approve rate, time to decide | P1 | 3 |
 
 **Acceptance criteria**
@@ -167,7 +167,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 - APP-005: Each channel has an end-to-end test that approves, denies and times out.
 - APP-006: Kill the callgate process while a run waits for approval, restart, approve: the run completes with the same result as an uninterrupted run, and no side-effecting call is executed twice (journal check).
 - APP-007: Receipts verify with the public key; altering any byte fails verification.
-- APP-008: With N=3, the 4th denied call ends the run with `too_many_denials` and a message for the model; with `denials_per_conversation = 5`, the 6th denied direct call in one conversation is refused with `too_many_denials`, and a different conversation is unaffected.
+- APP-008: With N=3, the 3rd denied call returns `too_many_denials` with a message for the model, and the run ends; with `denials_per_conversation = 5`, the 6th denied direct call in one conversation is refused with `too_many_denials`, and a different conversation is unaffected.
 
 ## CRD: credentials
 
@@ -194,7 +194,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | JRN-001 | Append-only journal of runs and calls: ids, tool, arguments (redacted) and their hash, result hash and size, decision, labels, timings | P0 | 1 |
 | JRN-002 | `callgate runs list` and `callgate runs show <id>` | P0 | 1 |
 | JRN-003 | Partial-failure report: when a script fails, the model is told which calls completed (with ids) and which failed | P0 | 2 |
-| JRN-004 | Idempotency: each call has a deterministic key (run, call sequence, arguments hash); a resumed or retried run gets recorded results for calls already made instead of repeating them | P0 | 2 |
+| JRN-004 | Idempotency: each call has a deterministic key (run, call sequence, arguments hash); a resumed run gets recorded results for calls already made instead of repeating them, while submitting a script again starts a new run | P0 | 2 |
 | JRN-005 | Replay: re-run a recorded script against recorded results, for debugging and regression tests | P1 | 2 |
 | JRN-006 | OpenTelemetry: one span per run and per call with the decision attached; `traceparent` passed to downstream servers in `_meta` | P1 | 2 |
 | JRN-007 | Retention, export and redaction policies for the journal | P1 | 4 |
@@ -202,7 +202,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 **Acceptance criteria**
 
 - JRN-001: Every end-to-end test asserts its journal against a snapshot; journal writes never block the call path for more than 1 ms p99.
-- JRN-003: A script that makes 6 successful calls then raises receives an error message listing the 6 call ids and results summaries.
+- JRN-003: A script that makes 6 successful calls then raises receives an error message listing the 6 call ids, each with its tool, status and result size, and no result content.
 - JRN-004: Resuming a run after a crash between call 3 and call 4 sends exactly calls 4 onward to the downstream server. Every downstream call carries `_meta["io.callgate/idempotency-key"]`, identical on replay or resume of the same call, and different across calls and across runs (64 lowercase hex characters).
 - JRN-005: `callgate replay <run>` reproduces the original output byte for byte with no downstream calls.
 - JRN-006: An OTLP test collector receives the expected span tree.

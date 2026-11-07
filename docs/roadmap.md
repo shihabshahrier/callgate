@@ -58,7 +58,7 @@ Phase 5  Depth and 1.0                week 25 onward
 
 **Goal:** the governance layer that nobody else offers: labels, run taint, plan preview, durable approvals, idempotent replay.
 
-**Features:** CON-004, CON-005, CON-006, EXP-004, EXE-005, EXE-006, GAT-003, GAT-004, GAT-005, GAT-006, GAT-007, GAT-008, APP-001, APP-002, APP-003, APP-004, APP-005 (terminal, MCP, callback), APP-006, APP-008, JRN-003, JRN-004, JRN-005, JRN-006, TYP-004, DAT-002, TRU-003, BEN-002, BEN-003, BEN-004.
+**Features:** CON-004, CON-005, CON-006, EXP-002 (`resume_run`), EXP-004, EXE-005, EXE-006, GAT-003, GAT-004, GAT-005, GAT-006, GAT-007, GAT-008, APP-001, APP-002, APP-003, APP-004, APP-005 (terminal, MCP, and a local signed HTTP callback: the narrow channel BikroyBuddy's approval screen needs, decision on #217), APP-006, APP-008, JRN-003, JRN-004, JRN-005, JRN-006, TYP-004, DAT-002, TRU-003, BEN-002, BEN-003, BEN-004, BEN-005 (runs against callgate).
 
 **Gate**
 
@@ -73,7 +73,7 @@ Phase 5  Depth and 1.0                week 25 onward
 
 **Goal:** a public, signed, documented release with a benchmark report people can reproduce.
 
-**Features:** CON-002 (remaining clients), DIS-005, GAT-009, APP-009, OPS-004, DX-001 (`policy`, `replay`, `bench`), DX-003, DX-004, TRU-004, TRU-006, BEN-005, BEN-006.
+**Features:** CON-002 (remaining clients), DIS-005, GAT-009, APP-009, OPS-004, DX-001 (`policy`, `replay`, `bench`), DX-003, DX-004, TRU-004, TRU-006, BEN-005 (third-party harnesses, publication), BEN-006.
 
 **Work**
 
@@ -94,7 +94,7 @@ Phase 5  Depth and 1.0                week 25 onward
 
 **Goal:** callgate inside other people's agent loops and in shared deployments.
 
-**Features:** EXP-005, EXP-006, EXP-007 (Anthropic and OpenAI programmatic tool calling first), APP-005 (webhook), APP-007, CRD-001 (Vault, AWS), CRD-004, CRD-005, JRN-007, OPS-001, OPS-002, OPS-003.
+**Features:** EXP-005, EXP-006, EXP-007 (Anthropic and OpenAI programmatic tool calling first), APP-005 (library callback, public webhooks), APP-007, CRD-001 (Vault, AWS), CRD-004, CRD-005, JRN-007, OPS-001, OPS-002, OPS-003.
 
 **Gate**
 

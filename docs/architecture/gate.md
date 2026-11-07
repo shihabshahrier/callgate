@@ -164,7 +164,9 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
    policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.
-5. Apply limits (calls per run, budgets). Exceeding a limit → deny (`budget_exceeded`).
+5. Apply budgets (`[[budget]]`, GAT-007). The host works out, outside evaluation and with its own clock, whether this
+   call is over a budget, and the gate reads that fact. Over a budget → deny (`budget_exceeded`). `calls_per_run` is
+   not a budget: the executor enforces it as a hard limit (`limit_exceeded`).
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
 
@@ -269,8 +271,8 @@ verdict = "deny"
 - **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
 - **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server), because error text can carry untrusted content. Errors produced by callgate itself (denials, limits, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
-- The conversation id comes from the client: `_meta["io.callgate/conversation"]` on each request, or the `Callgate-Conversation` HTTP header. Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
-- Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`).
+- The conversation id comes from the client, never from tool arguments: `_meta["io.callgate/conversation"]` on each request, which the client application sets and the model cannot write, or the `Callgate-Conversation` HTTP header. `execute_code` takes no conversation id, so a model cannot pick a fresh conversation to shed its taint (decision on #209). Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
+- Conversation taint is **persisted** in the store (it survives restarts and is shared across replicas) and expires after `[taint] conversation_ttl` of inactivity (default `24h`). If the store cannot return a conversation's taint, the call is denied with `taint_unavailable` before dispatch: it fails closed (decision on #209).
 - Taint is coarse on purpose for v0.1. Finer options are later features: opaque handles that keep untrusted values on the host (GAT-010) and value-level provenance inside the interpreter (GAT-011).
 
 ## Plan preview
@@ -311,11 +313,14 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 | Channel | When | How |
 |---|---|---|
 | MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
-| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approve r_8f2c`, webhook, or web inbox); after approval the model calls `resume_run(run_id)` |
+| Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approve r_8f2c`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
-| Library callback | Embedded use | `gate.on_approval(fn)` in Rust, Python or TypeScript |
-| Webhook | Team mode | Signed POST to a configured URL; answer through a signed callback with replay protection |
+| Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url` (https, or http to a loopback address), signed with HMAC-SHA256 under a secret from the secret store. The approver answers by POSTing a signed decision to callgate's approve endpoint, or with `callgate approve`. Requests and answers are parsed strictly and bounded |
+| Library callback | Embedded use (Phase 4) | `gate.on_approval(fn)` in Rust, Python or TypeScript |
+| Webhook | Team mode (Phase 4) | Signed POST to a public URL; answer through a signed callback with replay protection |
 | Web inbox | Phase 5 | Approvals page in the web UI |
+
+`[approvals] channels` names the channels in use: `terminal`, `mcp` and `callback` from Phase 2; `check` refuses `webhook` and `web` until their phases. With no channel, an ask gets `approval_unavailable` at once; otherwise the request waits until `[approvals] timeout`, 10 minutes by default (decision on #217).
 
 Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
 
@@ -325,7 +330,8 @@ Waiting for a person must not hold resources or break on restarts (APP-006). A s
 
 ### Escalation and fatigue
 
-- After `denials_per_run` denials the run stops with `too_many_denials` and a message telling the model what was refused (APP-008). Direct calls are one-call runs, so for them the counter is per conversation: after `denials_per_conversation` denials (default 5) within the conversation TTL, further direct calls in that conversation are denied with `too_many_denials` until an approval or a new conversation.
+- The run ends at its `denials_per_run`th denial: that denied call returns `too_many_denials`, with a message telling the model what was refused, and the run stops (APP-008; decision on #219). With `denials_per_run = 3`, the 3rd denial ends the run. Direct calls are one-call runs, so for them the counter is per conversation: after `denials_per_conversation` denials (default 5) within the conversation TTL, further direct calls in that conversation are denied with `too_many_denials`. Any approved request in that conversation resets its counter, and a new conversation starts at zero.
+- A denial is every refusal of a call by the gate: a deny by rule, `no_matching_rule`, `budget_exceeded`, and an approval denied or expired. A call refused before the gate (an unknown tool, invalid arguments) never counts.
 - The journal records each approval's latency and outcome; `callgate runs stats` (planned, APP-009) will report approvals per task and approve rate.
 
 ### Receipts

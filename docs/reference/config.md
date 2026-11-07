@@ -124,7 +124,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `calls_per_run` | integer | `100` | 0 or more | Most tool calls one script may make; `0` lets a script call none. |
-| `denials_per_run` | integer | none | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). Denials after which a run stops. |
+| `denials_per_run` | integer | none | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The denial that ends a run: the Nth denied call returns `too_many_denials`. |
 | `denials_per_conversation` | integer | `5` | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The same for direct calls, per conversation. |
 | `listing_mb` | integer | `16` | 1 to 256 | MiB of one server's tool listing, each tool counted as its compact JSON once decoded (#162; data.md, "Listing limits"). |
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
@@ -137,8 +137,8 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go. Any strings are accepted today. |
-| `timeout` | duration | none | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits. |
+| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
 
 ## `[journal]`
 
