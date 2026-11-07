@@ -476,11 +476,10 @@ fn tru_002_credential_a_secrets_set_panic_message_holds_no_secret() {
     ] {
         let project = tempfile::tempdir().expect("project");
         let home = tempfile::tempdir().expect("home");
-        std::fs::write(
-            project.path().join("callgate.toml"),
+        callgate_testkit::home::write_config(
+            &project.path().join("callgate.toml"),
             "version = 1\n\n[secrets]\nbackend = \"keychain\"\n",
-        )
-        .expect("config");
+        );
         let run = crate::support::callgate_with_stdin(
             project.path(),
             home.path(),

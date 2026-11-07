@@ -647,6 +647,16 @@ impl MockServer {
         &self.inner.recorder
     }
 
+    /// Every tool a `tools/list` gives now, in listing order: the server's
+    /// own, then its generated ones.
+    pub fn listed_tools(&self) -> Vec<Tool> {
+        let mut tools = self.state().tools.clone();
+        if let Some(generated) = self.inner.generated {
+            tools.extend((0..generated.count).map(|index| generated.tool(index)));
+        }
+        tools
+    }
+
     /// Adds `tool`, or replaces the tool with the same name (definition and
     /// response; a sequence starts again from its first item). A tool keeps
     /// its place in the listing when replaced.

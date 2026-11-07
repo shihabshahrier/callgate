@@ -661,6 +661,11 @@ impl StdioMock {
         }
     }
 
+    /// The scenario file.
+    pub fn scenario_path(&self) -> &Path {
+        &self.scenario
+    }
+
     /// The record file.
     pub fn record_path(&self) -> &Path {
         &self.record

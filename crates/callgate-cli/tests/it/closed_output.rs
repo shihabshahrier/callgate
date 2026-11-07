@@ -94,14 +94,13 @@ impl Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
         let journal = dir.path().join("journal.db");
-        std::fs::write(
-            dir.path().join("callgate.toml"),
-            format!(
+        callgate_testkit::home::write_config(
+            &dir.path().join("callgate.toml"),
+            &format!(
                 "version = 1\n\n[journal]\nstore = {:?}\n",
                 format!("sqlite:{}", journal.display())
             ),
-        )
-        .expect("config");
+        );
         one_run(&journal).await;
         Project { dir, home }
     }
@@ -150,11 +149,10 @@ async fn dx_001_check_with_a_closed_stdout_exits_quietly() {
 async fn dx_001_check_with_a_closed_stderr_exits_quietly() {
     // An invalid config: `check` reports it on stderr, which is closed.
     let project = Project::new().await;
-    std::fs::write(
-        project.dir.path().join("callgate.toml"),
+    callgate_testkit::home::write_config(
+        &project.dir.path().join("callgate.toml"),
         "version = 1\n\n[[rule]]\nid = \"r\"\nverdict = \"perhaps\"\n",
-    )
-    .expect("config");
+    );
     let result = project.run(Closed::Stderr, &["check"]);
     assert_quiet_exit("check (invalid config)", &result);
 }
@@ -236,11 +234,10 @@ async fn dx_001_the_commands_write_to_the_output_the_tests_close() {
         !output.stderr.is_empty(),
         "runs show: no stderr: {output:?}"
     );
-    std::fs::write(
-        project.dir.path().join("callgate.toml"),
+    callgate_testkit::home::write_config(
+        &project.dir.path().join("callgate.toml"),
         "version = 1\n\n[[rule]]\nid = \"r\"\nverdict = \"perhaps\"\n",
-    )
-    .expect("config");
+    );
     let output = read_both(&project, &["check"]);
     assert!(
         !output.stderr.is_empty(),
@@ -313,14 +310,13 @@ async fn dx_001_tools_list_with_a_closed_stdout_exits_quietly_and_stops_its_serv
         .expect("server");
         std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
-        std::fs::write(
+        callgate_testkit::home::write_config(
             &config,
-            format!(
+            &format!(
                 "{base}\n[server.svc]\ncommand = {:?}\n",
                 server.display().to_string()
             ),
-        )
-        .expect("config");
+        );
         let what = args.join(" ");
         // With both outputs read, it lists the tool and leaves nothing.
         let read = read_both(&project, args);
@@ -622,15 +618,14 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
         .expect("chmod");
     let config = project.dir.path().join("callgate.toml");
     let base = std::fs::read_to_string(&config).expect("config");
-    std::fs::write(
+    callgate_testkit::home::write_config(
         &config,
-        format!(
+        &format!(
             "{base}\n[expose]\nmode = \"passthrough\"\n\n[server.svc]\ncommand = {:?}\n\n\
              [[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             server.display().to_string()
         ),
-    )
-    .expect("config");
+    );
 
     let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["serve", "--stdio"])

@@ -13,6 +13,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use callgate_testkit::home::Listing;
 use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{ResponseSpec, Scenario, StdioMock, env_digest};
 use callgate_testkit::{Client, Revision};
@@ -131,6 +132,18 @@ struct Setup {
 
 impl Setup {
     fn new(store: Store, servers: &str, tools: &[&str], secrets: &[(&'static str, &str)]) -> Setup {
+        Setup::with_mocks(store, servers, tools, secrets, &[])
+    }
+
+    /// [`Setup::new`], where `mocks` gives the test-kit mock behind each
+    /// server that `servers` reaches by URL, for the lock.
+    fn with_mocks(
+        store: Store,
+        servers: &str,
+        tools: &[&str],
+        secrets: &[(&'static str, &str)],
+        mocks: &[(&str, &dyn Listing)],
+    ) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let mut secrets: Vec<(&'static str, String)> =
             secrets.iter().map(|(n, v)| (*n, (*v).to_owned())).collect();
@@ -140,17 +153,11 @@ impl Setup {
             Store::Env => "backend = \"env\"\n".to_owned(),
             Store::File => {
                 let file = dir.path().join("secrets.toml");
-                let body: String = secrets
+                let entries: Vec<(&str, &str)> = secrets
                     .iter()
-                    .map(|(name, value)| format!("{name:?} = {value:?}\n"))
+                    .map(|(name, value)| (*name, value.as_str()))
                     .collect();
-                std::fs::write(&file, body).expect("write the secrets file");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-                        .expect("mode 600");
-                }
+                callgate_testkit::home::write_secrets_file(&file, &entries);
                 format!(
                     "backend = \"file\"\nfile = {:?}\n",
                     file.display().to_string()
@@ -165,7 +172,11 @@ impl Setup {
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             tools = tools.join(", "),
         );
-        std::fs::write(dir.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config_with(
+            &dir.path().join("callgate.toml"),
+            &config,
+            mocks,
+        );
         let setup = Setup {
             dir,
             store,
@@ -603,11 +614,12 @@ async fn crd_002_a_servers_secret_reaches_only_that_server() {
          [server.d]\nurl = {d_url:?}\nheaders = {{ \"X-Token\" = \"secret:d-token\" }}\n\n",
         stdio_server("b", &b, "B_TOKEN = \"secret:b-token\""),
     );
-    let setup = Setup::new(
+    let setup = Setup::with_mocks(
         Store::Env,
         &servers,
         &["a.ping", "b.ping", "c.ping", "d.ping"],
         &tokens,
+        &[("c", &c), ("d", &d)],
     );
     // serve's environment: every base variable, and unrelated ones that no
     // server may get unless it names them in `env_inherit`.

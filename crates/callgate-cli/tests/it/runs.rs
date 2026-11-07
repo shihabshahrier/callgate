@@ -93,7 +93,7 @@ verdict = "allow"
             command = self.svc.program().display().to_string(),
             args = args.join(", "),
         );
-        std::fs::write(self.project.path().join("callgate.toml"), config).expect("write config");
+        callgate_testkit::home::write_config(&self.project.path().join("callgate.toml"), &config);
     }
 
     /// `callgate serve --stdio` with the secret and the journal's MAC key.

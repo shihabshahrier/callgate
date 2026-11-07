@@ -114,14 +114,13 @@ fn svc() -> (StdioMock, String) {
 }
 
 fn config(dir: &Path, mode: &str, servers: &str) {
-    std::fs::write(
-        dir.join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &dir.join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.join("journal.db").display())
         ),
-    )
-    .expect("config");
+    );
 }
 
 #[test]
@@ -495,9 +494,9 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
             path.display().to_string()
         ));
     }
-    std::fs::write(
-        project.path().join("callgate.toml"),
-        format!(
+    callgate_testkit::home::write_config(
+        &project.path().join("callgate.toml"),
+        &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n{servers}[[rule]]\nid = \"all\"\ntools = [{}]\nverdict = \"allow\"\n",
             format!("sqlite:{}", project.path().join("journal.db").display()),
             names
@@ -506,8 +505,7 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-    )
-    .expect("config");
+    );
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["serve", "--stdio", "--log-level", "debug"])
         .current_dir(project.path())
