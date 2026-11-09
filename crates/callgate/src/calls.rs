@@ -34,6 +34,11 @@ use crate::redaction::LoadedSecrets;
 const SEQUENCE: u64 = 1;
 
 /// The downstream servers' tools, and the calls to them.
+/// The user every run acts for until callers authenticate (Phase 4): the
+/// one local principal, a constant, never the operating system's user
+/// name (ruling 4 on #215). Runs and approval bindings name it.
+pub(crate) const LOCAL_USER: &str = "local";
+
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
     gate: Gate,
@@ -125,7 +130,9 @@ impl Calls {
         wall: Option<Duration>,
     ) -> String {
         let run_id = self.run_ids.next();
-        let mut run = RunRecord::without_script(&run_id).mode(mode);
+        let mut run = RunRecord::without_script(&run_id)
+            .mode(mode)
+            .user(LOCAL_USER);
         if let Some(wall) = wall {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
@@ -148,6 +155,7 @@ impl Calls {
     ) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::new(&run_id, "python")
+            .user(LOCAL_USER)
             .mode("code")
             .script(code)
             .tier(0)

@@ -369,6 +369,14 @@ impl Policy {
             .map(|rule| rule.needs)
     }
 
+    /// Whether a decision can be an ask: some rule's verdict is `ask`. It
+    /// is static, read from the rules alone and never from a tool, so
+    /// every command that asks it of one config gets the same answer
+    /// (ruling 3 on #221).
+    pub fn can_ask(&self) -> bool {
+        self.rules.iter().any(|rule| rule.verdict == Verdict::Ask)
+    }
+
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {

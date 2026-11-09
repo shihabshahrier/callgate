@@ -8,3 +8,12 @@
   escaped and kept on its item's line, and a value over 200 characters is cut with a pointer
   to `callgate approvals show`.
 - The model-facing code `approval_expired`.
+- `callgate serve` and `callgate doctor` need `callgate.approval-key` exactly when approvals
+  are in use: the policy can ask and `[approvals] channels` names a channel. `serve` creates
+  the key in the keychain. It names the key, with how to create it, where the `env` and `file`
+  backends lack it, and stops on a ring that does not parse or whose signing key has expired.
+
+### Changed
+
+- Every run's `run_started` names its user, `local`, the one local principal until callers
+  authenticate.

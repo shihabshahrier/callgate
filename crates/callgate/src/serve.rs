@@ -13,6 +13,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
+use callgate_gate::approvals::{KeyRing, KeyRingError};
 use callgate_journal::{Journal, JournalConfig, SqliteStore};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
@@ -32,6 +33,74 @@ use crate::script::Scripts;
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
+
+/// The secret that holds the approval binding key ring: 1 to 8 lines of a
+/// base64 key and an optional expiry (data.md, "Keys and cryptography";
+/// APP-003).
+pub const APPROVAL_KEY_SECRET: &str = "callgate.approval-key";
+/// [`APPROVAL_KEY_SECRET`] as the `env` backend's variable.
+pub const APPROVAL_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY";
+
+/// A key `serve` needs and generates itself where the secrets backend can
+/// store it, or names, with how to create it, where it cannot: the journal
+/// MAC key and the approval key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostKey {
+    /// The secret's name.
+    pub secret: &'static str,
+    /// The `env` backend's variable for it.
+    pub variable: &'static str,
+    /// What it is, as messages name it: `journal MAC key`.
+    pub noun: &'static str,
+}
+
+/// The journal MAC key.
+pub const JOURNAL_MAC: HostKey = HostKey {
+    secret: JOURNAL_MAC_SECRET,
+    variable: JOURNAL_MAC_VARIABLE,
+    noun: "journal MAC key",
+};
+
+/// The approval binding key.
+pub const APPROVAL_KEY: HostKey = HostKey {
+    secret: APPROVAL_KEY_SECRET,
+    variable: APPROVAL_KEY_VARIABLE,
+    noun: "approval key",
+};
+
+impl HostKey {
+    /// How to create it in `backend`: what `serve` says when it is missing
+    /// from a backend that cannot store it, and what `doctor` and `init`
+    /// say too (#179). A new key is 32 random bytes as base64, which is a
+    /// valid value of each.
+    pub fn how_to(&self, backend: &str) -> String {
+        match backend {
+            "env" => format!(
+                "export {}=\"$(head -c 32 /dev/urandom | base64)\"",
+                self.variable
+            ),
+            "file" => format!(
+                "add `\"{}\" = \"<base64>\"` to secrets.toml (mode 600), with 32 random bytes \
+                 as base64",
+                self.secret
+            ),
+            _ => format!(
+                "head -c 32 /dev/urandom | base64 | callgate secrets set {}",
+                self.secret
+            ),
+        }
+    }
+
+    /// Why `text` is not a value `serve` can use, if it is not one: the
+    /// message `serve` would stop with, naming the secret, never the value.
+    pub fn problem(&self, text: &str) -> Option<String> {
+        if *self == APPROVAL_KEY {
+            approval_key_problem(text)
+        } else {
+            journal_mac_problem(text)
+        }
+    }
+}
 
 /// What `callgate serve` runs for a loaded config: the front end, and what
 /// has to stop with it.
@@ -155,17 +224,24 @@ pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
-    // data.md: the MAC key is needed only when redaction can apply.
+    // data.md: the MAC key is needed only when redaction can apply, and
+    // the approval key only when approvals are in use (#206 ruling 4).
     let redaction = loaded.needs_journal_mac();
+    let approvals = loaded.needs_approval_key();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(&loaded, &secrets_loaded, redaction).await?;
+    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals).await?;
+    // The ring is read and checked now, so a missing, malformed or expired
+    // key stops `serve` before it answers anything.
+    if let (Some(store), true) = (&secrets, approvals) {
+        approval_key_ring(store.as_ref(), now_ms()).await?;
+    }
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
         .redact(loaded.journal.redact.iter().cloned())
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout);
-    if let Some(store) = &secrets {
+    if let (Some(store), true) = (&secrets, redaction) {
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)
             .secret_values(secrets_loaded.clone());
@@ -340,53 +416,105 @@ async fn load_secrets(
     Ok(())
 }
 
-async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError> {
-    let name = SecretName::parse(JOURNAL_MAC_SECRET)
-        .map_err(|error| ServeError(format!("secret `{JOURNAL_MAC_SECRET}`: {error}")))?;
+/// `key`'s value from `store`: read, or, when missing, generated as 32
+/// random bytes in base64 where the store can write; where it cannot, an
+/// error naming the secret and how to create it.
+async fn host_key_value(store: &dyn SecretStore, key: HostKey) -> Result<SecretString, ServeError> {
+    let HostKey { secret, noun, .. } = key;
+    let name = SecretName::parse(secret)
+        .map_err(|error| ServeError(format!("secret `{secret}`: {error}")))?;
     let missing = match store.get(&name, None).await {
-        Ok(value) => return decode_mac_key(value.expose_secret()),
+        Ok(value) => return Ok(value),
         Err(error) if error.code() == "secret_missing" => error,
         Err(error) => {
             return Err(ServeError(format!(
-                "cannot read the journal MAC key, secret `{JOURNAL_MAC_SECRET}`: {error}"
+                "cannot read the {noun}, secret `{secret}`: {error}"
             )));
         }
     };
-    let mut key = [0u8; 32];
-    getrandom::fill(&mut key).map_err(|error| {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| {
         ServeError(format!(
-            "no operating-system randomness for the journal MAC key: {error}"
+            "no operating-system randomness for the {noun}: {error}"
         ))
     })?;
-    let encoded = SecretString::from(STANDARD.encode(key));
-    match store.put(&name, None, encoded).await {
-        Ok(()) => Ok(key),
+    let encoded = STANDARD.encode(bytes);
+    match store
+        .put(&name, None, SecretString::from(encoded.clone()))
+        .await
+    {
+        Ok(()) => Ok(SecretString::from(encoded)),
         Err(error) if error.code() == "read_only" => Err(ServeError(format!(
-            "the journal MAC key, secret `{JOURNAL_MAC_SECRET}`, is missing ({missing}), and \
-             the `{}` backend cannot store it; create it: {}",
+            "the {noun}, secret `{secret}`, is missing ({missing}), and the `{}` backend cannot \
+             store it; create it: {}",
             store.backend(),
-            journal_mac_how_to(store.backend())
+            key.how_to(store.backend())
         ))),
         Err(error) => Err(ServeError(format!(
-            "cannot store a new journal MAC key as secret `{JOURNAL_MAC_SECRET}`: {error}"
+            "cannot store a new {noun} as secret `{secret}`: {error}"
         ))),
     }
+}
+
+async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError> {
+    let value = host_key_value(store, JOURNAL_MAC).await?;
+    decode_mac_key(value.expose_secret())
+}
+
+/// The approval key ring from `store`, checked at `now_ms` (ruling 3 on
+/// #215): a signing key that has expired stops `serve`, and each
+/// verify-only key that has gets one `warn`, by its id.
+async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRing, ServeError> {
+    let value = host_key_value(store, APPROVAL_KEY).await?;
+    let ring = parse_approval_key(value.expose_secret())?;
+    let expired = ring
+        .check(now_ms)
+        .map_err(|error| ServeError(approval_key_message(&error)))?;
+    if !expired.is_empty() {
+        tracing::warn!(
+            secret = APPROVAL_KEY_SECRET,
+            key_ids = ?expired,
+            "approval keys past their expiry verify nothing; remove their lines"
+        );
+    }
+    Ok(ring)
+}
+
+fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {
+    KeyRing::parse(text).map_err(|error| ServeError(approval_key_message(&error)))
+}
+
+/// A key ring error, naming the secret and the line, never the value.
+fn approval_key_message(error: &KeyRingError) -> String {
+    format!("secret `{APPROVAL_KEY_SECRET}` is not an approval key ring: {error}")
+}
+
+/// Why `text` is not an approval key ring `serve` can start with now, if it
+/// is not one: the message naming the secret and the line, never the value.
+pub fn approval_key_problem(text: &str) -> Option<String> {
+    match KeyRing::parse(text) {
+        Err(error) => Some(approval_key_message(&error)),
+        Ok(ring) => ring
+            .check(now_ms())
+            .err()
+            .map(|error| approval_key_message(&error)),
+    }
+}
+
+/// Milliseconds since 1970, from the host's clock.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// How to create the journal MAC key in `backend` (data.md, "Journal"):
 /// what `serve` says when the key is missing from a backend that cannot
 /// store it, and what `doctor` and `init` say too (#179).
 pub fn journal_mac_how_to(backend: &str) -> String {
-    match backend {
-        "env" => format!("export {JOURNAL_MAC_VARIABLE}=\"$(head -c 32 /dev/urandom | base64)\""),
-        "file" => format!(
-            "add `\"{JOURNAL_MAC_SECRET}\" = \"<base64>\"` to secrets.toml (mode 600), with \
-             32 random bytes as base64"
-        ),
-        _ => {
-            format!("head -c 32 /dev/urandom | base64 | callgate secrets set {JOURNAL_MAC_SECRET}")
-        }
-    }
+    JOURNAL_MAC.how_to(backend)
 }
 
 /// Why `text` is not a journal MAC key, if it is not one: the message

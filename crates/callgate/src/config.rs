@@ -760,11 +760,28 @@ pub struct Loaded {
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[approvals] channels`, as written.
+    pub approval_channels: Vec<String>,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
 
 impl Loaded {
+    /// Whether approvals are in use: the policy can ask and `[approvals]
+    /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
+    /// `doctor` and `check` agree without a listing (ruling 3 on #221).
+    pub fn approvals_in_use(&self) -> bool {
+        self.policy.can_ask() && !self.approval_channels.is_empty()
+    }
+
+    /// Whether `serve` needs the approval binding key,
+    /// `callgate.approval-key`: exactly when approvals are in use, so a
+    /// config without them starts with the secrets it has today (#206
+    /// ruling 4). `doctor` checks the key by the same rule.
+    pub fn needs_approval_key(&self) -> bool {
+        self.approvals_in_use()
+    }
+
     /// Whether `serve` needs the journal MAC key: when redaction can apply,
     /// that is, `[journal] redact` is set or a server refers to a secret
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
@@ -1142,6 +1159,9 @@ pub fn load_with(
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
+        approval_channels: table(root, "approvals")
+            .map(|t| strings(t, "channels"))
+            .unwrap_or_default(),
         warnings: summary.warnings,
     })
 }
