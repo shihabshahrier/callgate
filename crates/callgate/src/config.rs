@@ -2387,6 +2387,8 @@ impl Checker {
             let when = self.optional_string(table, "when", &ctx);
             // `matches()` patterns that set the `i` flag (#150).
             let mut case_insensitive = Vec::new();
+            // Labels the condition tests the absence of (R2 on #207).
+            let mut absent: Vec<String> = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -2410,6 +2412,7 @@ impl Checker {
                                 self.fail_closed_warning(span.clone(), &ctx);
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
+                            absent = policy.labels_tested_absent("check").to_vec();
                         }
                     }
                 }
@@ -2434,6 +2437,16 @@ impl Checker {
                             );
                         }
                     }
+                }
+            }
+            // R2 on #207: no default gives a custom label, so an allow rule
+            // on its absence allows every tool the entries miss.
+            if let (Some(Verdict::Allow), Some((_, span))) = (verdict, &when) {
+                for label in absent
+                    .iter()
+                    .filter(|label| !BUILT_IN_LABELS.contains(&label.as_str()))
+                {
+                    self.custom_label_absent_warning(span.clone(), &ctx, label);
                 }
             }
             // Any verdict: under a negation, a deny rule bounds an allowed
@@ -2531,6 +2544,24 @@ impl Checker {
 
     /// Warns that the condition at `span` reads what callgate does not track
     /// yet, so the gate evaluates it fail-closed (#31).
+    /// An allow rule that reads a custom label negated (R2 on #207).
+    fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} allows a call when the custom label `{label}` is absent, but no default \
+                 gives a custom label: every tool your `[[label]]` entries do not label \
+                 `{label}` is allowed"
+            ),
+            hint: Some(format!(
+                "label every tool that has `{label}` with an entry, or deny on \
+                 `\"{label}\" in tool.sources` (or `tool.sinks`) instead"
+            )),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
@@ -3460,6 +3491,44 @@ mod tests {
                 "{when}: {:?}",
                 summary.warnings
             );
+        }
+    }
+
+    /// R2 on #207: no default gives a custom label, so `check` warns when an
+    /// allow rule reads one negated. A built-in label (which the pessimistic
+    /// default covers), a deny rule, or a label read as present gives no
+    /// warning, and two negations cancel.
+    #[test]
+    fn gat_003_check_warns_for_an_allow_on_a_custom_labels_absence() {
+        let config = |verdict: &str, when: &str| {
+            format!(
+                "version = 1\n\n[label_kinds]\nsources = [\"finance\"]\n\n\
+                 [[rule]]\nid = \"r\"\nwhen = '{when}'\nverdict = \"{verdict}\"\n"
+            )
+        };
+        let warnings = |verdict: &str, when: &str| {
+            let text = config(verdict, when);
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for when in [
+            r#"!("finance" in tool.sources)"#,
+            r#"args.x == 1 && !("finance" in tool.sources)"#,
+            r#"!("finance" in tool["sources"])"#,
+        ] {
+            let found = warnings("allow", when);
+            assert_eq!(found.len(), 1, "{when}: {found:?}");
+            assert!(found[0].message.contains("`finance`"), "{found:?}");
+        }
+        for (verdict, when) in [
+            ("deny", r#"!("finance" in tool.sources)"#),
+            ("allow", r#""finance" in tool.sources"#),
+            ("allow", r#"!!("finance" in tool.sources)"#),
+            ("allow", r#"!("private" in tool.sources)"#),
+        ] {
+            let found = warnings(verdict, when);
+            assert!(found.is_empty(), "{verdict} {when}: {found:?}");
         }
     }
 

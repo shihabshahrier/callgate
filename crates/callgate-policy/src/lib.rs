@@ -238,6 +238,8 @@ struct Compiled {
     /// Empty: every tool.
     tools: Vec<ToolPattern>,
     when: Option<Arc<Condition>>,
+    /// The labels the condition tests the absence of (R2 on #207).
+    absent: Vec<String>,
     /// What the condition reads that may not be known yet.
     needs: Needs,
     /// The condition's `matches()` patterns that set the `i` flag.
@@ -292,7 +294,7 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let (when, needs, case_insensitive) = match rule.when.as_deref() {
+            let (when, needs, case_insensitive, absent) = match rule.when.as_deref() {
                 Some(source) => {
                     let (program, patterns) = compile_condition(source).map_err(error)?;
                     let case_insensitive = patterns
@@ -302,15 +304,17 @@ impl Policy {
                         .collect();
                     regexes.extend(patterns);
                     let needs = condition_needs(program.expression());
-                    (Some(Arc::new(program)), needs, case_insensitive)
+                    let absent = labels_tested_absent(program.expression());
+                    (Some(Arc::new(program)), needs, case_insensitive, absent)
                 }
-                None => (None, Needs::default(), Vec::new()),
+                None => (None, Needs::default(), Vec::new(), Vec::new()),
             };
             compiled.push(Compiled {
                 id: rule.id.clone(),
                 verdict: rule.verdict,
                 tools,
                 when,
+                absent,
                 needs,
                 case_insensitive,
                 reason: rule.reason.clone(),
@@ -362,6 +366,17 @@ impl Policy {
             .iter()
             .find(|rule| rule.id == id)
             .map_or(&[], |rule| &rule.case_insensitive)
+    }
+
+    /// The labels rule `id`'s condition tests the absence of, sorted: each
+    /// string literal `x` of an `x in tool.sources` or `x in tool.sinks`
+    /// under an odd number of `!` (for `callgate check`'s warning on an
+    /// allow rule that reads a custom label negated, R2 on #207).
+    pub fn labels_tested_absent(&self, id: &str) -> &[String] {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map_or(&[], |rule| &rule.absent)
     }
 
     /// What rule `id`'s condition reads beyond the call; [`Needs::any`] says
@@ -1125,6 +1140,66 @@ impl fmt::Debug for Base {
 fn environment() -> &'static Arc<Env> {
     static ENVIRONMENT: OnceLock<Arc<Env>> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| Arc::new(Env::stdlib()))
+}
+
+/// The labels `expr` tests the absence of: a string literal `x` in
+/// `x in tool.sources` or `x in tool.sinks` (`tool["sources"]` too) under
+/// an odd number of `!`. Sorted, one of each.
+fn labels_tested_absent(expr: &cel::IdedExpr) -> Vec<String> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    fn is_labels(expr: &cel::IdedExpr) -> bool {
+        let is_tool =
+            |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "tool");
+        match &expr.expr {
+            Expr::Select(select) => {
+                !select.test
+                    && matches!(select.field.as_str(), "sources" | "sinks")
+                    && is_tool(&select.operand)
+            }
+            Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
+                is_tool(&call.args[0])
+                    && matches!(
+                        &call.args[1].expr,
+                        Expr::Literal(LiteralValue::String(field))
+                            if matches!(field.inner(), "sources" | "sinks")
+                    )
+            }
+            _ => false,
+        }
+    }
+    fn walk(expr: &cel::IdedExpr, negated: bool, found: &mut Vec<String>) {
+        let Expr::Call(call) = &expr.expr else {
+            match &expr.expr {
+                Expr::Select(select) => walk(&select.operand, negated, found),
+                Expr::List(list) => list.elements.iter().for_each(|e| walk(e, negated, found)),
+                _ => {}
+            }
+            return;
+        };
+        if call.func_name == operators::LOGICAL_NOT && call.args.len() == 1 {
+            walk(&call.args[0], !negated, found);
+            return;
+        }
+        if negated
+            && call.func_name == operators::IN
+            && call.args.len() == 2
+            && is_labels(&call.args[1])
+            && let Expr::Literal(LiteralValue::String(label)) = &call.args[0].expr
+        {
+            found.push(label.inner().to_owned());
+        }
+        if let Some(target) = &call.target {
+            walk(target, negated, found);
+        }
+        for arg in &call.args {
+            walk(arg, negated, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(expr, false, &mut found);
+    found.sort();
+    found.dedup();
+    found
 }
 
 // --- typed comparisons (R1 on #207) ----------------------------------------------
