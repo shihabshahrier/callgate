@@ -177,7 +177,7 @@ All workflow actions are pinned by commit SHA, workflows default to `permissions
 ```sh
 cargo xtask ci                                # every check ci.yml runs on a pull request (base origin/main)
 cargo nextest run --workspace                 # all layers except fuzz, mutation, perf
-cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
+cargo nextest run --workspace -E 'test(/(^|::)gat_004/)' # one requirement
 cargo nextest run --profile redteam           # red-team tests only: test(/(^|::)redteam::/)
 cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
