@@ -14,8 +14,11 @@
 //!    world, so it is `untrusted`, read or write; a tool that is not
 //!    read-only is `write`, and `destructive` unless it says otherwise, and
 //!    `egress` when it is open-world.
-//! 3. **The pessimistic default:** `untrusted`, `write`, `egress` and
-//!    `destructive`, the same four as a trusted tool with no hints.
+//! 3. **The pessimistic default:** the worst case for every built-in
+//!    source and sink a tool can have without saying so: sources
+//!    `untrusted` and `private`, sinks `write`, `egress` and `destructive`
+//!    (R2 on #207). A trusted tool with no hints keeps the hint table's
+//!    four, since MCP has no privacy hint.
 //!
 //! Entries with `when` add their labels to a call whose arguments make the
 //! condition true. A condition that cannot be evaluated adds them too (fail
@@ -38,8 +41,9 @@ use crate::{
     condition_needs,
 };
 
-/// The labels of a tool that nothing says anything about.
-pub const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
+/// The labels of a tool that nothing says anything about: every built-in
+/// source, and every built-in sink but `public` (R2 on #207).
+pub const PESSIMISTIC: [&str; 5] = ["destructive", "egress", "private", "untrusted", "write"];
 
 /// The built-in labels that are sources: data a tool returns (gate.md,
 /// "Concepts").
@@ -872,7 +876,7 @@ mod tests {
         assert_eq!(
             split(&pessimistic()),
             (
-                vec!["untrusted".to_owned()],
+                vec!["private".to_owned(), "untrusted".to_owned()],
                 vec![
                     "destructive".to_owned(),
                     "egress".to_owned(),
