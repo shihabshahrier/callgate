@@ -183,11 +183,6 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
-        if calls.mode(name) == CallingMode::CodeOnly {
-            // EXP-004: `call_tool` is a direct call; refused before the gate.
-            let error = not_callable_directly(name);
-            return calls.reject(MODE, name, call_arguments, &error, from).await;
-        }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -199,6 +194,13 @@ impl CodeMode {
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
         };
+        // EXP-004: `call_tool` is a direct call; refused before the gate. Only
+        // a tool the server lists is, so a name made up under a code-only
+        // pattern stays `unknown_tool`.
+        if calls.mode(name) == CallingMode::CodeOnly {
+            let error = not_callable_directly(name);
+            return calls.reject(MODE, name, call_arguments, &error, from).await;
+        }
         let output_schema = found
             .output_schema
             .as_ref()

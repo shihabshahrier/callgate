@@ -122,13 +122,6 @@ impl Passthrough {
             let error = unknown_tool(name, &reason, NEXT);
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
-        let full = format!("{server}.{tool}");
-        if calls.mode(&full) == CallingMode::CodeOnly {
-            // EXP-004: refused before the gate, nothing sent; journaled
-            // under the tool's own name.
-            let error = not_callable_directly(&full);
-            return calls.reject(MODE, &full, arguments, &error, from).await;
-        }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -141,6 +134,14 @@ impl Passthrough {
                 return calls.reject(MODE, name, arguments, &error, from).await;
             }
         };
+        // EXP-004: a tool the server lists, so a name made up under a
+        // code-only pattern stays `unknown_tool`. Refused before the gate,
+        // nothing sent; journaled under the tool's own name.
+        let full = format!("{server}.{tool}");
+        if calls.mode(&full) == CallingMode::CodeOnly {
+            let error = not_callable_directly(&full);
+            return calls.reject(MODE, &full, arguments, &error, from).await;
+        }
         // The result goes back unchanged, and so does the server's progress,
         // when the client asked for it (decision on #19).
         calls
