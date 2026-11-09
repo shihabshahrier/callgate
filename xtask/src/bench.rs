@@ -24,7 +24,8 @@
 //! {"schema": 1, "commit": "<40 hex>", "dirty": <bool>, "at": "<YYYY-mm-ddTHH:MM:SSZ>",
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
-//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check",
+//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
+//!               | "label_resolution",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -107,6 +108,17 @@ pub const BUDGETS: &[Budget] = &[
         limits: Some(Limits {
             p50_ms: 0.1,
             p99_ms: Some(0.1),
+        }),
+    },
+    // A call's labels, resolved before the gate decides (proposed on #240).
+    Budget {
+        name: "label_resolution",
+        group: "gate_check",
+        measured: "labels",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 0.05,
+            p99_ms: Some(0.05),
         }),
     },
 ];

@@ -92,11 +92,12 @@ Direct `call_tool` and passthrough calls skip steps 2–4 and 6's worker handlin
 
 ## Performance budgets
 
-The three rows that name a benchmark are measured on the dev box by criterion, which `cargo xtask bench-check` runs against these budgets every night (testing.md, "Box nightly"); a miss fails the night. CI does not run them, because shared-runner timing is noise. The other rows have no benchmark yet.
+The rows that name a benchmark are measured on the dev box by criterion, which `cargo xtask bench-check` runs against these budgets every night (testing.md, "Box nightly"); a miss fails the night. CI does not run them, because shared-runner timing is noise. The other rows have no benchmark yet.
 
 | Path | Budget |
 |---|---|
-| `Gate::check`, 200-rule policy, with the call's labels and an in-memory log, [`gate_check`](../../crates/callgate/benches/gate_check.rs) (GAT-003) | p99 < 100 µs |
+| `Gate::check`, 200-rule policy, every rule applying to the tool and reading its arguments and labels, with an in-memory log, [`gate_check`](../../crates/callgate/benches/gate_check.rs) (GAT-003) | p99 < 100 µs |
+| A call's labels resolved, 100 operator entries and 10 `when` entries, [`gate_check`](../../crates/callgate/benches/gate_check.rs)'s `labels` (`label_resolution`) | p99 < 50 µs |
 | Gate overhead per call end to end (excluding downstream time; journal `durability = "process"`, the default), [`gate_overhead`](../../crates/callgate/benches/gate_overhead.rs) | p50 < 1 ms, p99 < 5 ms; with `fsync`, reported only |
 | `search_tools` over 5,000 tools | p99 < 5 ms |
 | Worker checkout from a warm pool | p50 < 5 ms |

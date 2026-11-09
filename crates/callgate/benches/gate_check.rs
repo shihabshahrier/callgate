@@ -1,18 +1,22 @@
 //! `Gate::check` with a 200-rule policy (overview.md, "Performance
 //! budgets"; gate.md, design goal 5; GAT-003 criterion 11): one decision on
-//! a call that carries its labels, against 200 rules that read its
-//! arguments and labels, recorded to a log that keeps nothing, so only the
-//! gate's own work is timed. `noop` times an empty future the same way, so
-//! `check` minus `noop` is the gate's time. Budget: p99 under 100 µs
-//! (`cargo xtask bench-check`).
+//! a call that carries its labels, against 200 rules that all apply to its
+//! tool and read its arguments and labels, recorded to a log that keeps
+//! nothing, so only the gate's own work is timed. `noop` times an empty
+//! future the same way, so `check` minus `noop` is the gate's time. Budget:
+//! p99 under 100 µs (`cargo xtask bench-check`).
+//!
+//! `labels` times what the host does before the gate decides, a call's
+//! labels resolved (`Resolved::uses`) from 100 operator entries and 10
+//! `when` entries for its tool. Budget (proposed on #240): p99 under 50 µs.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use callgate_gate::{Call, Decision, DecisionLog, Gate, LogError, Outcome, RunState};
-use callgate_policy::labels::{Kind, LabelUse, Origin};
-use callgate_policy::{Policy, Rule, Verdict};
+use callgate_policy::labels::{Kind, LabelRule, LabelUse, Labels, Origin};
+use callgate_policy::{Caller, Policy, Rule, Verdict};
 use criterion::{Criterion, criterion_group, criterion_main};
 use serde_json::json;
 
@@ -32,26 +36,26 @@ impl DecisionLog for Discard {
     }
 }
 
-/// 200 rules. 180 are scoped to one server each and read arguments and
-/// sinks; 20 apply to every tool and read sources, sinks and arguments, so
-/// a call is checked against those 20 and its own server's rule.
+/// 200 rules that all apply to the tool, the worst case (the review of
+/// #240, finding 2): every condition runs, and each reads arguments and
+/// labels, as written policies do. None of the deny or ask rules holds for
+/// the call, so it is allowed.
 fn policy() -> Policy {
-    let scoped = (0..180).map(|i| {
-        Rule::new(format!("s{i:03}"), Verdict::Allow)
-            .tools([format!("server{i}.*")])
-            .when(r#"args.owner == "acme" && tool.sinks.size() == 0"#)
-    });
-    let global = (0..20).map(|i| {
-        let (verdict, when) = match i % 4 {
+    let rules = (0..200).map(|i| {
+        let (verdict, when) = match i % 5 {
             0 => (
+                Verdict::Allow,
+                r#"args.owner == "acme" && "write" in tool.sinks"#,
+            ),
+            1 => (
                 Verdict::Deny,
                 r#""destructive" in tool.sinks && args.database == "prod""#,
             ),
-            1 => (
+            2 => (
                 Verdict::Ask,
                 r#""untrusted" in tool.sources && "egress" in tool.sinks"#,
             ),
-            2 => (
+            3 => (
                 Verdict::Allow,
                 r#"!("private" in tool.sources) && args.repo.startsWith("docs")"#,
             ),
@@ -60,9 +64,9 @@ fn policy() -> Policy {
                 r#"args.owner.matches("^evil-") || "public" in tool.sinks"#,
             ),
         };
-        Rule::new(format!("g{i:03}"), verdict).when(when)
+        Rule::new(format!("r{i:03}"), verdict).when(when)
     });
-    Policy::new(scoped.chain(global).collect()).expect("the bench policy loads")
+    Policy::new(rules.collect()).expect("the bench policy loads")
 }
 
 fn labels() -> Vec<LabelUse> {
@@ -80,6 +84,16 @@ fn labels() -> Vec<LabelUse> {
             entry: Some(r#"args.repo == "docs""#.to_owned()),
         },
     ]
+}
+
+/// 100 operator entries, one per server, and 10 `when` entries for the
+/// call's server, none of which holds for its arguments.
+fn label_entries() -> Labels {
+    let operator = (0..100).map(|i| LabelRule::new([format!("server{i}.*")], ["untrusted"]));
+    let conditional = (0..10).map(|i| {
+        LabelRule::new(["server7.*"], ["private"]).when(format!(r#"args.repo == "secret{i}""#))
+    });
+    Labels::new(operator.chain(conditional).collect()).expect("the bench labels load")
 }
 
 fn gate_check(c: &mut Criterion) {
@@ -101,6 +115,17 @@ fn gate_check(c: &mut Criterion) {
             matches!(outcome, Outcome::Allowed(_)),
             "the call is allowed"
         );
+        took
+    };
+    let entries = label_entries();
+    let arguments = json!({"owner": "acme", "repo": "docs", "database": "dev"});
+    let labels_once = || {
+        let begun = Instant::now();
+        let uses = entries
+            .resolve("server7.get_issue", false, None)
+            .uses(&arguments, Caller::Direct);
+        let took = begun.elapsed();
+        std::hint::black_box(uses);
         took
     };
     let noop_once = || async {
@@ -128,6 +153,9 @@ fn gate_check(c: &mut Criterion) {
             total
         });
     });
+    group.bench_function("labels", |b| {
+        b.iter_custom(|iters| (0..iters).map(|_| labels_once()).sum());
+    });
     group.finish();
 
     if let Some(dir) = support::samples_dir() {
@@ -138,6 +166,8 @@ fn gate_check(c: &mut Criterion) {
             }
         });
         support::write_samples(&dir, "gate_check.check", &checks);
+        let resolved: Vec<Duration> = (0..SAMPLES).map(|_| labels_once()).collect();
+        support::write_samples(&dir, "gate_check.labels", &resolved);
     }
 }
 
