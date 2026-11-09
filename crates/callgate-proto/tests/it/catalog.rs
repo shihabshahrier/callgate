@@ -88,3 +88,23 @@ fn dx_002_every_catalog_example_is_a_rendering_of_its_code() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// EXP-004 criterion 7 (#227): a caller a tool's calling mode refuses gets
+/// `not_callable_from_code` (in a script, as `PermissionError`) or
+/// `not_callable_directly`, model-facing codes with catalog entries and
+/// examples (errors.md gains both).
+#[test]
+fn exp_004_calling_mode_refusals_are_model_facing_codes() {
+    for wanted in ["not_callable_from_code", "not_callable_directly"] {
+        assert!(
+            ErrorCode::ALL.iter().any(|code| code.as_str() == wanted),
+            "no `{wanted}` in ErrorCode"
+        );
+        assert!(
+            catalog()
+                .iter()
+                .any(|(code, examples)| code == wanted && !examples.is_empty()),
+            "errors.md has no `### {wanted}` section with an example"
+        );
+    }
+}

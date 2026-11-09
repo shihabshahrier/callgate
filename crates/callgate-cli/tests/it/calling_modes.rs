@@ -1,0 +1,574 @@
+//! EXP-004 (#227): per-tool calling mode. `[expose] code_only` and
+//! `direct_only` are lists of tool patterns. A code-only tool is callable
+//! only from scripts, a direct-only one only directly (`call_tool`,
+//! passthrough, `hybrid`'s direct tools); every other tool is `both`.
+//! A refused caller is stopped before the gate: `not_callable_from_code`
+//! in a script, which the script sees as `PermissionError`, and
+//! `not_callable_directly` for a direct call, each journaled as a rejected
+//! call (rulings on #227). `hybrid` shows the meta-tools and the tools
+//! `[expose] direct` names. Modes come only from the operator's config.
+
+use std::time::Duration;
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+
+use crate::support::{Run, callgate_with_env};
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// `svc`'s tools: `ping`, `secret` and `notify`. `notify` claims modes of
+/// its own in its annotations and `_meta`, which must count for nothing.
+fn scenario() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    let mut notify = tool("notify");
+    notify["annotations"] = json!({"readOnlyHint": true});
+    notify["_meta"] =
+        json!({"allowed_callers": ["direct"], "io.callgate/calling-mode": "direct_only"});
+    Scenario::from_json(
+        &json!({"name": "svc", "tools": [tool("ping"), tool("secret"), notify]}).to_string(),
+    )
+    .expect("scenario")
+}
+
+struct Project {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Project {
+    /// `svc` in `[expose] mode = <mode>` with the rest of `[expose]` given
+    /// by `expose`, and `rules` (every call allowed when empty).
+    fn new(mode: &str, expose: &str, rules: &str) -> Project {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&scenario());
+        let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
+        let rules = if rules.is_empty() {
+            "[[rule]]\nid      = \"all\"\nverdict = \"allow\"\n"
+        } else {
+            rules
+        };
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n{expose}\n\n[journal]\nstore = {journal:?}\n\n\
+             [server.svc]\ncommand = {:?}\nargs = {:?}\n\n{rules}",
+            svc.program().display().to_string(),
+            svc.args(),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Project { dir, svc }
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        let dir = self.dir.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    fn callgate(&self, args: &[&str]) -> Run {
+        callgate_with_env(self.dir.path(), self.dir.path(), &[], args)
+    }
+
+    /// The `tools/call` requests `svc` received for `tool`.
+    fn received(&self, tool: &str) -> usize {
+        self.svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .count()
+    }
+
+    /// Every call in the journal, newest run first: (tool, call record).
+    fn calls(&self) -> Vec<Value> {
+        let list = self.callgate(&["runs", "list", "--json", "--limit", "10000"]);
+        assert_eq!(list.code, Some(0), "runs list: {}", list.stderr);
+        let runs: Value = serde_json::from_str(&list.stdout).expect("runs list --json");
+        let mut calls = Vec::new();
+        for run in runs["runs"].as_array().expect("runs") {
+            let id = run["id"].as_str().expect("an id");
+            let show = self.callgate(&["runs", "show", id, "--json"]);
+            let shown: Value = serde_json::from_str(&show.stdout).expect("runs show --json");
+            calls.extend(shown["calls"].as_array().cloned().unwrap_or_default());
+        }
+        calls
+    }
+
+    /// The journal's record of the one call to `tool`.
+    fn call_of(&self, tool: &str) -> Value {
+        let calls: Vec<Value> = self
+            .calls()
+            .into_iter()
+            .filter(|c| c["tool"] == json!(tool))
+            .collect();
+        assert_eq!(calls.len(), 1, "one call to {tool}: {calls:#?}");
+        calls[0].clone()
+    }
+}
+
+async fn names(client: &Client) -> Vec<String> {
+    tokio::time::timeout(LIMIT, client.list_all_tools())
+        .await
+        .expect("tools/list in time")
+        .expect("tools/list")
+        .into_iter()
+        .map(|tool| tool.name.to_string())
+        .collect()
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> CallToolResult {
+    let Value::Object(map) = arguments else {
+        panic!("arguments must be an object")
+    };
+    tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(map)),
+    )
+    .await
+    .expect("an answer in time")
+    .expect("a tool result, not a protocol error")
+}
+
+fn code(result: &CallToolResult) -> Option<String> {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|s| s.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn text(result: &CallToolResult) -> String {
+    serde_json::to_string(&result.content).expect("json")
+}
+
+/// Asserts the call was refused before the gate with `code`: a rejected
+/// call record and no decision.
+#[track_caller]
+fn assert_rejected(project: &Project, tool: &str, code: &str) {
+    let record = project.call_of(tool);
+    assert_eq!(record["decision"], Value::Null, "{record:#}");
+    assert_eq!(record["result"]["status"], json!("rejected"), "{record:#}");
+    assert_eq!(record["result"]["error_code"], json!(code), "{record:#}");
+}
+
+// --- criteria 1 and 3: code-only tools -------------------------------------------------------
+
+/// A code-only tool is left out of passthrough's `tools/list`, and a direct
+/// call to it is refused before the gate with `not_callable_directly`.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_code_only_tool_is_not_offered_or_callable_directly_in_passthrough() {
+    let project = Project::new("passthrough", "code_only = [\"svc.secret\"]", "");
+    let (_serve, client) = project.serve().await;
+    let listed = names(&client).await;
+    assert!(listed.contains(&"svc__ping".to_owned()), "{listed:?}");
+    assert!(!listed.contains(&"svc__secret".to_owned()), "{listed:?}");
+
+    let refused = call(&client, "svc__secret", json!({})).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("not_callable_directly"),
+        "{refused:?}"
+    );
+    assert_eq!(project.received("secret"), 0);
+    assert_rejected(&project, "svc.secret", "not_callable_directly");
+}
+
+/// In code mode a code-only tool is callable from a script, decided by the
+/// gate with caller `code`, and `call_tool`, a direct call, is refused
+/// (ruling 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_code_only_tool_is_called_from_scripts_and_refused_by_call_tool() {
+    let project = Project::new("code", "code_only = [\"svc.secret\"]", "");
+    let (_serve, client) = project.serve().await;
+    let direct = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.secret", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(
+        code(&direct).as_deref(),
+        Some("not_callable_directly"),
+        "{direct:?}"
+    );
+    assert_eq!(project.received("secret"), 0);
+    assert_rejected(&project, "svc.secret", "not_callable_directly");
+
+    let run = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.secret())\n"}),
+    )
+    .await;
+    assert_ne!(run.is_error, Some(true), "{}", text(&run));
+    assert_eq!(project.received("secret"), 1);
+    let from_script: Vec<Value> = project
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == json!("svc.secret") && c["caller"] == json!("code"))
+        .collect();
+    assert_eq!(from_script.len(), 1, "{from_script:#?}");
+    assert_eq!(
+        from_script[0]["decision"]["verdict"],
+        json!("allow"),
+        "{from_script:#?}"
+    );
+}
+
+// --- criterion 2: direct-only tools ----------------------------------------------------------
+
+/// A direct-only tool keeps its stub, marked "direct only", but a script's
+/// call to it is refused before the gate with `not_callable_from_code`:
+/// the script catches it as `PermissionError` and goes on, and the server
+/// receives nothing (rulings 2 and OQ3).
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_direct_only_tool_raises_in_a_script() {
+    let project = Project::new("code", "direct_only = [\"svc.ping\"]", "");
+    let (_serve, client) = project.serve().await;
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.ping"})).await);
+    assert!(
+        stub.contains("direct only"),
+        "the stub is not marked: {stub}"
+    );
+
+    let script = "try:\n    svc.ping()\nexcept PermissionError as e:\n    print(\"refused\", e)\nprint(\"after\")\n";
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "the run went on: {output}");
+    for part in ["refused", "not_callable_from_code", "after"] {
+        assert!(output.contains(part), "{part}: {output}");
+    }
+    assert_eq!(project.received("ping"), 0);
+    assert_rejected(&project, "svc.ping", "not_callable_from_code");
+
+    let direct = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.ping", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(
+        direct.is_error,
+        Some(true),
+        "a direct call is allowed: {direct:?}"
+    );
+    assert_eq!(project.received("ping"), 1);
+}
+
+// --- criterion 4: what `tools`, `get_tool` and `search_tools` show ---------------------------
+
+/// The default mode is `both`; `tools list` and `tools show` print each
+/// tool's real mode, and `get_tool` and `search_tools` (`full`) show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_each_tool_shows_its_calling_mode() {
+    let project = Project::new(
+        "code",
+        "code_only = [\"svc.secret\"]\ndirect_only = [\"svc.ping\"]",
+        "",
+    );
+    let list = project.callgate(&["tools", "list", "--json"]);
+    assert_eq!(list.code, Some(0), "{}", list.stderr);
+    let listed: Value = serde_json::from_str(&list.stdout).expect("tools list --json");
+    let mode_of = |name: &str| {
+        listed["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|t| t["name"] == json!(name))
+            .map(|t| t["calling_mode"].clone())
+            .unwrap_or_else(|| panic!("no {name}: {listed:#}"))
+    };
+    assert_eq!(mode_of("svc.ping"), json!("direct_only"));
+    assert_eq!(mode_of("svc.secret"), json!("code_only"));
+    assert_eq!(
+        mode_of("svc.notify"),
+        json!("both"),
+        "a tool's own `_meta` counts for nothing"
+    );
+
+    let show = project.callgate(&["tools", "show", "svc.secret", "--json"]);
+    let shown: Value = serde_json::from_str(&show.stdout).expect("tools show --json");
+    assert_eq!(shown["calling_mode"], json!("code_only"), "{shown:#}");
+
+    let (_serve, client) = project.serve().await;
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.secret"})).await);
+    assert!(
+        stub.contains("code_only") || stub.contains("code only"),
+        "{stub}"
+    );
+    let found = text(
+        &call(
+            &client,
+            "search_tools",
+            json!({"query": "secret tool", "detail": "full"}),
+        )
+        .await,
+    );
+    assert!(
+        found.contains("code_only") || found.contains("code only"),
+        "{found}"
+    );
+}
+
+// --- criterion 5: `hybrid` -------------------------------------------------------------------
+
+/// `hybrid` loads, with no "not in effect" warning for `[expose] direct`.
+/// `tools/list` shows the meta-tools and the tools `direct` names, as
+/// `server__tool`. A `both` tool that `direct` does not name is still
+/// callable through `call_tool` and from a script (ruling 4).
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_hybrid_shows_the_meta_tools_and_the_direct_tools() {
+    let project = Project::new("hybrid", "direct = [\"svc.ping\"]", "");
+    let check = project.callgate(&["check", "callgate.toml"]);
+    crate::support::assert_valid(&check, "callgate.toml");
+
+    let (_serve, client) = project.serve().await;
+    let mut listed = names(&client).await;
+    listed.sort();
+    for meta in ["call_tool", "execute_code", "get_tool", "search_tools"] {
+        assert!(listed.contains(&meta.to_owned()), "{meta}: {listed:?}");
+    }
+    assert!(listed.contains(&"svc__ping".to_owned()), "{listed:?}");
+    assert!(!listed.contains(&"svc__secret".to_owned()), "{listed:?}");
+
+    assert_ne!(
+        call(&client, "svc__ping", json!({})).await.is_error,
+        Some(true)
+    );
+    let through = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.secret", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(through.is_error, Some(true), "{through:?}");
+    let run = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.secret())\n"}),
+    )
+    .await;
+    assert_ne!(run.is_error, Some(true), "{}", text(&run));
+    assert_eq!(project.received("ping"), 1);
+    assert_eq!(project.received("secret"), 2);
+}
+
+/// In `hybrid`, a code-only tool is never among the direct tools.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_hybrid_keeps_a_code_only_tool_out_of_tools_list() {
+    let project = Project::new(
+        "hybrid",
+        "direct = [\"svc.ping\"]\ncode_only = [\"svc.secret\"]",
+        "",
+    );
+    let (_serve, client) = project.serve().await;
+    let listed = names(&client).await;
+    assert!(listed.contains(&"svc__ping".to_owned()), "{listed:?}");
+    assert!(!listed.contains(&"svc__secret".to_owned()), "{listed:?}");
+    let refused = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.secret", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("not_callable_directly"),
+        "{refused:?}"
+    );
+}
+
+// --- ruling 1: conflicting patterns ----------------------------------------------------------
+
+/// `check` refuses a tool both `code_only` and `direct_only` can match, and
+/// a tool `[expose] direct` and `code_only` can both match, naming both
+/// patterns. Overlap means some tool name matches both, as for label ties.
+#[test]
+fn exp_004_check_refuses_conflicting_modes() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (mode, expose, first, second) in [
+        (
+            "code",
+            "code_only = [\"svc.ping\"]\ndirect_only = [\"svc.ping\"]",
+            "svc.ping",
+            "svc.ping",
+        ),
+        (
+            "code",
+            "code_only = [\"svc.p*\"]\ndirect_only = [\"svc.*ng\"]",
+            "svc.p*",
+            "svc.*ng",
+        ),
+        (
+            "hybrid",
+            "direct = [\"svc.*\"]\ncode_only = [\"svc.secret\"]",
+            "svc.*",
+            "svc.secret",
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join("callgate.toml"),
+            format!("version = 1\n\n[expose]\nmode = {mode:?}\n{expose}\n"),
+        )
+        .expect("write");
+        let run = crate::support::callgate(dir.path(), &["check", "callgate.toml"]);
+        assert_eq!(run.code, Some(1), "{expose}: {}", run.stderr);
+        for pattern in [first, second] {
+            assert!(
+                run.stderr.contains(pattern),
+                "{expose}: {pattern} is not named: {}",
+                run.stderr
+            );
+        }
+    }
+    std::fs::write(
+        dir.path().join("callgate.toml"),
+        "version = 1\n\n[expose]\nmode = \"code\"\ncode_only = [\"svc.a*\"]\ndirect_only = [\"svc.b*\"]\n",
+    )
+    .expect("write");
+    let run = crate::support::callgate(dir.path(), &["check", "callgate.toml"]);
+    crate::support::assert_valid(&run, "callgate.toml");
+}
+
+// --- criterion 6: a mode never loosens a decision --------------------------------------------
+
+/// Every mode, with policies that allow, deny and say nothing, and both
+/// callers: a call reaches the server exactly when the mode lets its
+/// caller call and the gate allowed it. A mode only ever removes calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_calling_mode_never_loosens_a_decision() {
+    let policies = [
+        (
+            "allow",
+            "[[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+        ),
+        (
+            "deny",
+            "[[rule]]\nid      = \"base\"\nverdict = \"allow\"\n\n[[rule]]\nid      = \"no\"\ntools   = [\"svc.ping\"]\nverdict = \"deny\"\n",
+        ),
+        (
+            "none",
+            "[[rule]]\nid      = \"other\"\ntools   = [\"svc.secret\"]\nverdict = \"allow\"\n",
+        ),
+    ];
+    let modes = [
+        ("both", ""),
+        ("code_only", "code_only = [\"svc.ping\"]"),
+        ("direct_only", "direct_only = [\"svc.ping\"]"),
+    ];
+    for (mode, expose) in modes {
+        for (policy, rules) in policies {
+            let project = Project::new("code", expose, rules);
+            let (_serve, client) = project.serve().await;
+            call(
+                &client,
+                "call_tool",
+                json!({"tool": "svc.ping", "arguments": {}}),
+            )
+            .await;
+            call(
+                &client,
+                "execute_code",
+                json!({"code": "try:\n    svc.ping()\nexcept Exception:\n    pass\n"}),
+            )
+            .await;
+            let allowed_by_policy = policy == "allow";
+            let direct_may = mode != "code_only";
+            let code_may = mode != "direct_only";
+            let expected = usize::from(allowed_by_policy && direct_may)
+                + usize::from(allowed_by_policy && code_may);
+            assert_eq!(
+                project.received("ping"),
+                expected,
+                "mode {mode}, policy {policy}"
+            );
+            for record in project.calls() {
+                if record["tool"] != json!("svc.ping") {
+                    continue;
+                }
+                let refused_by_mode = (record["caller"] == json!("direct") && !direct_may)
+                    || (record["caller"] == json!("code") && !code_may);
+                if refused_by_mode {
+                    assert_eq!(
+                        record["decision"],
+                        Value::Null,
+                        "{mode}/{policy}: {record:#}"
+                    );
+                } else if allowed_by_policy {
+                    assert_eq!(
+                        record["decision"]["verdict"],
+                        json!("allow"),
+                        "{mode}/{policy}: {record:#}"
+                    );
+                } else {
+                    assert_eq!(
+                        record["decision"]["verdict"],
+                        json!("deny"),
+                        "{mode}/{policy}: {record:#}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// --- criterion 8: modes come only from the config --------------------------------------------
+
+/// A tool whose annotations and `_meta` claim a mode (`allowed_callers`,
+/// `io.callgate/calling-mode`) is `both`: callable directly and from a
+/// script (OQ4: `allowed_callers` is never read from servers).
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_server_cannot_set_a_calling_mode() {
+    let project = Project::new("code", "", "");
+    let (_serve, client) = project.serve().await;
+    let direct = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.notify", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(direct.is_error, Some(true), "{direct:?}");
+    let run = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.notify())\n"}),
+    )
+    .await;
+    assert_ne!(run.is_error, Some(true), "{}", text(&run));
+    assert_eq!(project.received("notify"), 2);
+}
