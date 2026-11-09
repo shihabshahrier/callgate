@@ -286,7 +286,7 @@ fn dx_001_tools_list_text_has_a_line_per_tool() {
 }
 
 #[test]
-fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
+fn dx_001_tools_give_conditional_labels_and_say_labels_are_in_effect() {
     // Answers 2 and 3 on #40: `labels` holds what applies to every call and
     // `conditional_labels` the entries with `when`; `labels_in_effect` is
     // false until the gate uses labels (GAT-003, Phase 2). Text views show
@@ -303,14 +303,15 @@ fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
             json!([])
         };
         assert_eq!(tool["conditional_labels"], expected, "{tool}");
-        assert_eq!(tool["labels_in_effect"], false, "{tool}");
+        // GAT-003 criterion 9: labels decide calls.
+        assert_eq!(tool["labels_in_effect"], true, "{tool}");
     }
     let shown = document(
         "tools show svc.write_doc --json",
         &setup.tools(&["show", "svc.write_doc", "--json"]),
     );
     assert_eq!(shown["conditional_labels"], conditional, "{shown}");
-    assert_eq!(shown["labels_in_effect"], false, "{shown}");
+    assert_eq!(shown["labels_in_effect"], true, "{shown}");
     // `private` is added per call, so it is not one of the tool's labels.
     assert_eq!(strings(&shown["labels"]), ["write"], "{shown}");
 
