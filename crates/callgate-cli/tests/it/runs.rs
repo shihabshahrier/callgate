@@ -1737,12 +1737,14 @@ const FIELDS: &[Field] = &[
         listed: false,
         value: |f| json!(forged(f)),
     },
+    // A decision's labels are records since GAT-003 (data.md, "Phase 2
+    // records"): the label and the entry that gave it carry the value.
     Field {
         name: "labels",
         kind: "decision",
         key: "labels",
         listed: false,
-        value: |f| json!([forged(f)]),
+        value: |f| json!([{"label": forged(f), "kind": "source", "from": "operator", "entry": forged(f)}]),
     },
     Field {
         name: "result_status",
