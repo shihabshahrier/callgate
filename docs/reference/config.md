@@ -50,7 +50,27 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
-**Planned:** a `[servers]` table in the main file, with `allow` and `deny` lists of servers by name (glob), command (resolved path) or URL (origin, with an optional path prefix); included files cannot hold it (CON-006, Phase 2; #226). `check` refuses it until then.
+## `[servers]`
+
+Which configured servers may start (CON-006; rulings on #226). Use it to exclude servers that `init` imported or that a shared config names, without deleting them. Only the main file may hold it.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `allow` | array of entries | none | each `{ name = "<glob>" }`, `{ command = "<absolute path>" }` or `{ url = "<url>" }` | With an allow list, a server no entry matches is excluded. Without one, every server not denied is allowed. |
+| `deny` | array of entries | `[]` | the same | A server any entry matches is excluded, even when an allow entry matches too. |
+
+```toml
+[servers]
+allow = [{ name = "github*" }, { command = "/usr/bin/npx" }, { url = "https://mcp.linear.app/mcp" }]
+deny  = [{ name = "scratch-*" }]
+```
+
+- **One kind per entry.** An entry has exactly one of `name`, `command` and `url`; `check` refuses one with two, or none, at its line.
+- **`name`** is a glob over server names: `*` matches any run of characters, `?` one.
+- **`command`** must be an absolute path. It matches a stdio server whose command, found on the `PATH` that server gets (its own `env`'s `PATH`, else `serve`'s), is the same program: both are canonicalized, so a relative name, `./`, `..` or a symlink cannot dodge a `deny` entry. Arguments are not matched: an entry for `npx` covers every package it runs. When the lists have a `command` entry, a stdio server that is allowed starts as the canonical program it was matched as, so a later change to `PATH` or a symlink cannot swap it. A command that cannot be found matches no entry, so it is excluded.
+- **`url`** must be `http://` or `https://` with a host. It matches an HTTP server by origin (scheme, host and port, with the default port filled in) and by the entry's path as a prefix on segment boundaries: `/mcp` matches `/mcp` and `/mcp/x`, not `/mcpx`. The query and fragment are ignored. A redirect is followed only to a URL that passes both lists for the same server. Otherwise the request fails with `not_allowed`, and the target receives nothing.
+- **An excluded server is never started:** no process, no request. Its tools are not offered, and a call to one is refused before anything is sent, with `server_unavailable` and `details.cause: "not_allowed"`, journaled as a rejected call. A script has no module for it: its name raises `NameError`. `check` warns for each excluded server, naming it and why. `doctor` and `callgate tools` report it with why ([cli.md](cli.md)).
+- Nothing a model, a script or a tool sends can change the lists (invariant I4).
 
 
 ## `[expose]`
