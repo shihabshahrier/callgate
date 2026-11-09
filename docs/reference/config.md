@@ -18,6 +18,7 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `version` | integer | required | `1` | The format version. |
 | `include` | array of strings | none | at most 32 files | Paths relative to the main file's directory, each at most 1 MiB. An included file may hold only `[[label]]`, `[label_kinds]` and `[[rule]]`. No file twice, and not the main file. Only the main file may include. ([interface.md](../architecture/interface.md#included-files)) |
 | `server` | table of tables | none | | `[server.<name>]`, below. |
+| `servers` | table | none | | `[servers]`: which servers may start (CON-006), below. |
 | `expose` | table | | | `[expose]`, below. |
 | `execute` | table | | | `[execute]`, below. |
 | `label` | array of tables | none | | `[[label]]`, below. **Not in effect yet**: GAT-003 (Phase 2). Labels shape what `callgate tools` shows, not decisions. |

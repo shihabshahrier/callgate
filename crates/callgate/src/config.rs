@@ -893,6 +893,18 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "journal.durability".into(),
         toml_text(loaded.journal.durability.as_str()),
     );
+    // `[servers]` (CON-006): each entry as an inline table.
+    let entries = |list: &[callgate_mcp::ServerEntry]| {
+        let shown: Vec<String> = list
+            .iter()
+            .map(|entry| format!("{{ {} = {} }}", entry.kind(), toml_text(&entry.value())))
+            .collect();
+        format!("[{}]", shown.join(", "))
+    };
+    if let Some(allow) = loaded.server_lists.allow() {
+        map.insert("servers.allow".into(), entries(allow));
+    }
+    map.insert("servers.deny".into(), entries(loaded.server_lists.deny()));
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(
@@ -1607,7 +1619,25 @@ impl Checker {
             && let Some(table) = self.table(value, "`servers`")
         {
             let errors = self.diagnostics.len();
-            self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            // `[servers.<name>]` is a server written in the wrong table.
+            let mut misplaced = false;
+            for (key, value) in table.iter() {
+                let name = key.get_ref();
+                if !SERVERS_KEYS.contains(&name.as_ref()) && value.get_ref().as_table().is_some() {
+                    misplaced = true;
+                    self.error(
+                        Some(key.span()),
+                        format!(
+                            "`[servers.{name}]` is not a server: [servers] holds only `allow` \
+                             and `deny`, and each server is `[server.<name>]`"
+                        ),
+                        Some(format!("did you mean `[server.{name}]`?")),
+                    );
+                }
+            }
+            if !misplaced {
+                self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            }
             let allow = table
                 .get("allow")
                 .map(|list| self.server_entries(list, "allow"));

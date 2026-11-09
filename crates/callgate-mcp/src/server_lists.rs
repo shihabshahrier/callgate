@@ -100,6 +100,26 @@ impl Entry {
     }
 }
 
+impl Entry {
+    /// The entry's kind: `name`, `command` or `url`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Entry::Name(_) => "name",
+            Entry::Command(_) => "command",
+            Entry::Url(_) => "url",
+        }
+    }
+
+    /// The entry's value, as the config gives it.
+    pub fn value(&self) -> String {
+        match self {
+            Entry::Name(glob) => glob.clone(),
+            Entry::Command(path) => path.display().to_string(),
+            Entry::Url(url) => url.text.clone(),
+        }
+    }
+}
+
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -195,6 +215,16 @@ impl ServerLists {
     /// denied is allowed), and `deny`.
     pub fn new(allow: Option<Vec<Entry>>, deny: Vec<Entry>) -> Self {
         Self { allow, deny }
+    }
+
+    /// The allow list, when there is one.
+    pub fn allow(&self) -> Option<&[Entry]> {
+        self.allow.as_deref()
+    }
+
+    /// The deny list.
+    pub fn deny(&self) -> &[Entry] {
+        &self.deny
     }
 
     /// Whether there are no lists at all: every server is allowed as it is.
