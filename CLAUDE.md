@@ -29,7 +29,7 @@ Status: pre-alpha, Phase 0 (see `docs/roadmap.md`).
 
 ```sh
 cargo nextest run --workspace                         # tests (not doctests)
-cargo nextest run --workspace -E 'test(/^gat_004/)'   # one requirement
+cargo nextest run --workspace -E 'test(/(^|::)gat_004/)' # one requirement
 cargo test --doc --workspace                          # doctests
 cargo insta review                                    # snapshot changes
 cargo clippy --workspace --all-targets -- -D warnings
