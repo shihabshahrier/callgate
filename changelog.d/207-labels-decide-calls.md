@@ -12,11 +12,13 @@
 
 - **From Phase 1:** a condition that reads labels is no longer evaluated fail-closed: it
   evaluates with the call's labels. A tool nothing labels, on a server without
-  `trust_annotations`, carries the pessimistic labels: sources `untrusted` and `private`,
-  sinks `write`, `egress` and `destructive`. A Phase 1 rule on `"private" in tool.sources`
-  so still treats it as private.
+  `trust_annotations`, carries the pessimistic labels, all six built-in ones: sources
+  `untrusted` and `private`, sinks `write`, `egress`, `public` and `destructive`. A Phase 1
+  rule on `"private" in tool.sources` or `"public" in tool.sinks` so still treats it as
+  private and as publishing.
 - Comparisons in policy conditions are typed: `==`, `!=`, `in` and orderings across types
   are an evaluation error, which never loosens a decision, except `== null` and `!= null`.
+  Equality and `in` check the types of list and map elements at every depth too.
 - `[[label]]`, `[label_kinds]` and `trust_annotations` no longer warn in `callgate check`.
 
 ### Security

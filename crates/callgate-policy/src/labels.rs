@@ -15,10 +15,11 @@
 //!    read-only is `write`, and `destructive` unless it says otherwise, and
 //!    `egress` when it is open-world.
 //! 3. **The pessimistic default:** the worst case for every built-in
-//!    source and sink a tool can have without saying so: sources
-//!    `untrusted` and `private`, sinks `write`, `egress` and `destructive`
-//!    (R2 on #207). A trusted tool with no hints keeps the hint table's
-//!    four, since MCP has no privacy hint.
+//!    source and sink a tool can have without saying so, all six: sources
+//!    `untrusted` and `private`, sinks `write`, `egress`, `public` and
+//!    `destructive` (R2 and R2.1 on #207). A trusted tool with no hints
+//!    keeps the hint table's four, since MCP has no privacy or publishing
+//!    hint.
 //!
 //! Entries with `when` add their labels to a call whose arguments make the
 //! condition true. A condition that cannot be evaluated adds them too (fail
@@ -41,9 +42,16 @@ use crate::{
     condition_needs,
 };
 
-/// The labels of a tool that nothing says anything about: every built-in
-/// source, and every built-in sink but `public` (R2 on #207).
-pub const PESSIMISTIC: [&str; 5] = ["destructive", "egress", "private", "untrusted", "write"];
+/// The labels of a tool that nothing says anything about: all six built-in
+/// labels, every source and every sink (R2 and R2.1 on #207).
+pub const PESSIMISTIC: [&str; 6] = [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write",
+];
 
 /// The built-in labels that are sources: data a tool returns (gate.md,
 /// "Concepts").

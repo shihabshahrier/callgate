@@ -55,7 +55,7 @@ For each tool, in this order:
    | `readOnlyHint` true | no sink labels; `destructiveHint` does not count |
 
    So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`, and a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted`.
-3. **Pessimistic default.** Otherwise the tool gets sources `untrusted` and `private`, and sinks `write`, `egress` and `destructive` (R2 on #207): the worst case for every built-in label, since nothing says what the tool does. A Phase 1 rule that denies on `"private" in tool.sources`, or allows on `!("private" in tool.sources)`, so still treats an unlabeled tool as private. A trusted server's tool keeps the hint table above: MCP has no privacy hint, so mark a trusted server's private reads with an operator entry.
+3. **Pessimistic default.** Otherwise the tool gets all six built-in labels: sources `untrusted` and `private`, and sinks `write`, `egress`, `public` and `destructive` (R2 and R2.1 on #207). That is the worst case, since nothing says what the tool does. A Phase 1 rule that denies on `"private" in tool.sources` or `"public" in tool.sinks`, or allows on their absence, so still treats an unlabeled tool as private and as publishing. A trusted server's tool keeps the hint table above: MCP has no privacy or publishing hint, so mark a trusted server's private reads and public writes with an operator entry.
 
 A custom label is only as good as the operator's entries: no default gives it, so a tool no entry labels never has it. `check` warns when an `allow` rule's condition reads a custom label negated (`!("finance" in tool.sources)`), since that allows every tool the entries miss.
 
