@@ -6,9 +6,12 @@
 //! them at a [`Detail`] and gives one tool's stub; and result normalization (TYP-003):
 //! [`normalize`] turns a downstream tool's result into what a script gets;
 //! and argument checks (#113): [`InputSchemas`] checks a call's arguments
-//! against its tool's input schema before the gate.
+//! against its tool's input schema before the gate; and tool pinning
+//! (CON-004): [`lock::Lock`] reads and writes `callgate.lock` and checks each
+//! listed tool against its pin.
 
 mod arguments;
+pub mod lock;
 mod normalize;
 mod search;
 mod stubs;
