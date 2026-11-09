@@ -495,7 +495,19 @@ mod tests {
         assert_eq!(reported.pass, None);
         assert!((reported.p50_ms - 10.0).abs() < 1e-9 && reported.p99_ms.is_some());
         assert!(line(&fsync, &reported).starts_with("info gate_overhead_fsync: p50 10.000 ms"));
-        assert_eq!(groups(), ["gate_overhead", "tier0_latency"]);
+        // `Gate::check` with 200 rules: p99, and p50 with it, under 100 µs;
+        // `noop` takes nanoseconds.
+        let check = BUDGETS[3];
+        let decided = |median_ms: f64, p99_ms: f64| Measured {
+            median_ms,
+            baseline_median_ms: 0.000_02,
+            p99_ms,
+            samples: 20_000,
+        };
+        assert_eq!(check.judge(&decided(0.016, 0.026)).pass, Some(true));
+        assert_eq!(check.judge(&decided(0.016, 0.12)).pass, Some(false));
+        assert_eq!(check.judge(&decided(0.11, 0.09)).pass, Some(false));
+        assert_eq!(groups(), ["gate_overhead", "tier0_latency", "gate_check"]);
     }
 
     #[test]
