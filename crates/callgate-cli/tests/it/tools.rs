@@ -22,7 +22,8 @@
 //!   "servers": [{"name", "status", "tools"}]}`, tools sorted by name,
 //!   `labels` a sorted list of label names. `conditional_labels` lists the
 //!   entries with `when` as `[{"labels", "when"}]`, and `labels_in_effect`
-//!   is false until the gate uses labels (answers 2 and 3 on #40). A server
+//!   is true, since the gate decides with labels (GAT-003; answers 2 and 3
+//!   on #40). A server
 //!   that cannot be listed: its entry has `status: "fail"` and `error`, the
 //!   other servers' tools are listed, and the command exits 1 with an error
 //!   document.
@@ -293,9 +294,9 @@ fn dx_001_tools_list_text_has_a_line_per_tool() {
 fn dx_001_tools_give_conditional_labels_and_say_labels_are_in_effect() {
     // Answers 2 and 3 on #40: `labels` holds what applies to every call and
     // `conditional_labels` the entries with `when`; `labels_in_effect` is
-    // false until the gate uses labels (GAT-003, Phase 2). Text views show
-    // `private (when …)`, escaped on one line, and say that labels have no
-    // effect on decisions yet.
+    // true, since the gate decides with labels (GAT-003). Text views show
+    // `private (when …)`, escaped on one line, and no longer say that
+    // labels have no effect on decisions.
     assert!(LABELS.contains(&format!("when = '''{WHEN}'''")), "{LABELS}");
     let setup = Setup::new();
     let conditional = json!([{"labels": ["private"], "when": WHEN}]);
@@ -347,9 +348,10 @@ fn dx_001_tools_give_conditional_labels_and_say_labels_are_in_effect() {
                 lines[0]
             );
         }
+        // GAT-003 criterion 9: labels decide calls, so no line says otherwise.
         assert!(
-            run.stdout.contains("no effect on decisions") && run.stdout.contains("GAT-003"),
-            "{what}: no line says that labels have no effect yet:\n{}",
+            !run.stdout.contains("no effect on decisions"),
+            "{what}: a line still says that labels have no effect:\n{}",
             run.stdout
         );
     }
