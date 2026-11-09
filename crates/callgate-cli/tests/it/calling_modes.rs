@@ -572,3 +572,40 @@ async fn exp_004_a_server_cannot_set_a_calling_mode() {
     assert_ne!(run.is_error, Some(true), "{}", text(&run));
     assert_eq!(project.received("notify"), 2);
 }
+
+/// A name the model makes up is no tool, even when a `code_only` glob
+/// matches it: `unknown_tool`, as for any name no server lists, not
+/// `not_callable_directly`, which would say a script can call it. And a name
+/// over 256 bytes is described by its length, never quoted (#146, #147).
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_made_up_name_under_a_code_only_glob_is_unknown() {
+    for mode in ["code", "passthrough"] {
+        let project = Project::new(mode, "code_only = [\"svc.s*\"]", "");
+        let (_serve, client) = project.serve().await;
+        let long = format!("s{}", "x".repeat(600));
+        for tool in ["sneaky", long.as_str()] {
+            let answer = if mode == "code" {
+                call(
+                    &client,
+                    "call_tool",
+                    json!({"tool": format!("svc.{tool}"), "arguments": {}}),
+                )
+                .await
+            } else {
+                call(&client, &format!("svc__{tool}"), json!({})).await
+            };
+            let what = format!("{mode}, a name of {} bytes", tool.len() + 4);
+            assert_eq!(
+                code(&answer).as_deref(),
+                Some("unknown_tool"),
+                "{what}: {answer:?}"
+            );
+            assert_eq!(
+                text(&answer).contains(tool),
+                tool.len() < 256,
+                "{what}: quoted only when it is at most 256 bytes: {answer:?}"
+            );
+        }
+        assert_eq!(project.received("sneaky"), 0);
+    }
+}
