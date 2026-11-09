@@ -129,9 +129,11 @@ impl Bench {
         answered("execute_code", &answer)
     }
 
-    /// Stops the downstream servers and waits for the journal.
+    /// Stops the downstream servers, sends the spans queued (with
+    /// telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
         self.parts.dispatcher.shutdown().await;
+        self.parts.telemetry.stop().await;
         self.parts
             .journal
             .flush()

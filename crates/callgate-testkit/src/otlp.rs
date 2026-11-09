@@ -6,7 +6,8 @@
 //!
 //! [`Collector::hanging`] accepts each request and never answers: a
 //! collector that is up but stuck, for tests that export must never block a
-//! call.
+//! call. [`Collector::discarding`] answers every export and keeps nothing
+//! but a count, for a long run such as a benchmark (criterion 6).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -57,10 +58,14 @@ pub struct Export {
 struct Received {
     exports: Vec<Export>,
     spans: Vec<Span>,
+    /// Exports answered and not kept ([`Collector::discarding`]).
+    discarded: usize,
 }
 
 struct Shared {
     hang: bool,
+    /// Whether exports are kept; otherwise only counted.
+    keep: bool,
     received: Mutex<Received>,
 }
 
@@ -74,17 +79,24 @@ pub struct Collector {
 impl Collector {
     /// A collector that answers every export with success.
     pub async fn start() -> Collector {
-        Collector::serve(false).await
+        Collector::serve(false, true).await
     }
 
     /// A collector that reads each export and never answers.
     pub async fn hanging() -> Collector {
-        Collector::serve(true).await
+        Collector::serve(true, true).await
     }
 
-    async fn serve(hang: bool) -> Collector {
+    /// A collector that answers every export with success, and keeps only
+    /// how many it received ([`Collector::export_count`]).
+    pub async fn discarding() -> Collector {
+        Collector::serve(false, false).await
+    }
+
+    async fn serve(hang: bool, keep: bool) -> Collector {
         let shared = Arc::new(Shared {
             hang,
+            keep,
             received: Mutex::new(Received::default()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -122,6 +134,12 @@ impl Collector {
     /// Every export request received so far.
     pub fn exports(&self) -> Vec<Export> {
         self.lock().exports.clone()
+    }
+
+    /// How many export requests were received so far, kept or not.
+    pub fn export_count(&self) -> usize {
+        let received = self.lock();
+        received.exports.len() + received.discarded
     }
 
     /// Waits until `done` holds for the spans received, up to `limit`, and
@@ -170,6 +188,14 @@ async fn receive(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     let Ok(body) = to_bytes(request.into_body(), 64 * 1024 * 1024).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    if !shared.keep {
+        shared
+            .received
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .discarded += 1;
+        return answer();
+    }
     let spans = if path == "/v1/traces" {
         decode(&body)
     } else {
@@ -186,6 +212,11 @@ async fn receive(State(shared): State<Arc<Shared>>, request: Request) -> Respons
     if shared.hang {
         std::future::pending::<()>().await;
     }
+    answer()
+}
+
+/// A successful export's answer.
+fn answer() -> Response {
     let answer = ExportTraceServiceResponse::default().encode_to_vec();
     (
         [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],

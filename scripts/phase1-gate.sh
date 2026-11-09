@@ -109,8 +109,11 @@ record G4 "not run" "BikroyBuddy's phase1 workload with the I1 reconciliation; $
 record G6-macos "not run" "cargo nextest run --profile redteam on the owner's or architect's Mac at $commit (S4)"
 # G7 (S5): the box's `cargo xtask bench-check` writes target/bench/phase1.json
 # (schema 1, xtask/src/bench.rs). It counts only when it is of this commit,
-# from a clean tree, and a whole report: both budgeted entries with their
-# numbers. Anything else leaves G7 not run, and never stops the gate.
+# from a clean tree, and a whole report: both of G7's budgeted entries with
+# their numbers. Another entry with a budget (a later phase's, such as
+# gate_overhead_telemetry) is judged the same way when present, since the
+# report's pass covers it. Anything else leaves G7 not run, and never stops
+# the gate.
 bench=${PHASE1_GATE_BENCH:-$root/target/bench/phase1.json}
 g7=$(python3 -I -c '
 import json, math, sys
@@ -125,7 +128,7 @@ def invalid(why):
     print("invalid\t" + why)
     sys.exit()
 
-# Budgeted entries, and whether each has a p99 budget.
+# The budgeted entries of G7, and whether each has a p99 budget.
 BUDGETED = {"gate_overhead": True, "tier0_latency": False}
 try:
     try:
@@ -148,13 +151,17 @@ try:
     by_name = {b.get("name"): b for b in benches}
     within_all = True
     parts = []
+    judged = dict(BUDGETED)
     for bench in benches:
         name = bench.get("name")
-        if name in BUDGETED:
+        if name in BUDGETED or not isinstance(name, str):
             continue
-        if isinstance(name, str) and number(bench.get("p50_ms")):
+        budget = bench.get("budget")
+        if isinstance(budget, dict):
+            judged[name] = budget.get("p99_ms") is not None
+        elif number(bench.get("p50_ms")):
             parts.append("%s p50 %.3f ms (reported, no budget)" % (name, bench["p50_ms"]))
-    for name, has_p99 in BUDGETED.items():
+    for name, has_p99 in judged.items():
         bench = by_name.get(name)
         budget = bench.get("budget") if bench else None
         if not isinstance(budget, dict) or not number(bench.get("p50_ms")) or not number(budget.get("p50_ms")):
