@@ -431,7 +431,7 @@ impl Listings {
 /// The tools of `server` that can be used: each name 1 to 128
 /// characters of letters, digits, `_`, `-` and `.`, and the first of any
 /// duplicates. Tool names come from the server, so they are checked.
-fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
+pub(crate) fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
     let mut seen = HashSet::new();
     tools
         .into_iter()

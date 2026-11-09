@@ -72,6 +72,12 @@ fn read(path: &Path) -> Result<Read, String> {
     })
 }
 
+/// The lock at `path`, read strictly: no file is a lock that pins nothing
+/// (for `callgate doctor`, which reports, and pins nothing itself).
+pub(crate) fn read_lock(path: &Path) -> Result<Arc<Lock>, String> {
+    read(path).map(|read| read.lock)
+}
+
 /// The lock's stamp now: `None` when there is no file, `Err` when its
 /// metadata cannot be read.
 fn stamp(path: &Path) -> Result<Option<Stamp>, ()> {

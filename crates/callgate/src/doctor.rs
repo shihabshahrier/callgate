@@ -230,6 +230,16 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // `serve` refuses to start on a lock that does not parse (CON-004).
+            if let Err(error) = crate::pins::read_lock(&loaded.lock_path) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
+                check.status = Status::Fail;
+                check = check.fix(format!(
+                    "restore {} from version control, or fix what is named; `callgate tools \
+                     accept` writes it, and `serve` refuses to start until it parses",
+                    callgate_catalog::lock::LOCK_FILE
+                ));
+            }
             check.message = message;
             let check = check.details(json!({
                 "file": name, "servers": servers, "rules": rules, "warnings": warnings,
@@ -717,9 +727,13 @@ async fn servers_check(
         }
     }
     dispatcher.shutdown().await;
+    // CON-004: each tool listed is checked against `callgate.lock` as `serve`
+    // checks it. A lock that does not read is the config check's to report.
+    let lock = crate::pins::read_lock(&loaded.lock_path).ok();
     let mut reports = Vec::new();
     let mut lines = Vec::new();
     let mut failed = Vec::new();
+    let mut quarantined = Vec::new();
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -730,9 +744,24 @@ async fn servers_check(
                     count(answer.tools, "tool"),
                     took(answer.round_trip)
                 ));
+                let held: Vec<Value> = lock
+                    .as_ref()
+                    .map(|lock| {
+                        crate::listing::usable(name, answer.listed.clone())
+                            .iter()
+                            .filter_map(|tool| {
+                                let changed = lock.check(name, tool).summary()?;
+                                let tool = said(&format!("{name}.{}", tool.name));
+                                quarantined.push(format!("{tool} ({changed})"));
+                                Some(json!({"tool": tool, "changed": changed}))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
+                    "quarantined": held,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -748,7 +777,7 @@ async fn servers_check(
         }
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    if failed.is_empty() {
+    if failed.is_empty() && quarantined.is_empty() {
         return Check::new(
             "servers",
             Status::Ok,
@@ -757,6 +786,25 @@ async fn servers_check(
                 count(names.len(), "server"),
                 lines.join(", ")
             ),
+        )
+        .details(details);
+    }
+    if failed.is_empty() {
+        return Check::new(
+            "servers",
+            Status::Warn,
+            format!(
+                "{} answered: {}; {} quarantined until an operator accepts {}: {}",
+                count(names.len(), "server"),
+                lines.join(", "),
+                count(quarantined.len(), "tool"),
+                if quarantined.len() == 1 { "it" } else { "them" },
+                quarantined.join(", ")
+            ),
+        )
+        .fix(
+            "run `callgate tools list` to record the changes, review them with `callgate tools \
+             diff`, and pin what you trust with `callgate tools accept`",
         )
         .details(details);
     }
