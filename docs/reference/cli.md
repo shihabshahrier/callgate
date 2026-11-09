@@ -261,7 +261,7 @@ Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool
 
 Lists every tool, sorted by name. All servers are asked at once. A server that cannot list its tools (it does not start, does not answer within its timeout, or breaks the protocol) does not stop the others: their tools are listed, the failing server is named on stderr with its error, and the command exits 1 with `listing_failed`. A server whose listing is over one of the listing limits in `[limits]` (`listing_mb`, `listing_tools`, `tool_description_kb`, `tool_schema_kb`), or has a message over the MCP transport's 16 MiB bound, fails the same way with `listing_too_large`, its error naming the limit (#162; data.md, "Listing limits"). When every failing server failed so, the command's code is `listing_too_large`.
 
-Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). A last line says that labels have no effect on decisions until GAT-003 (Phase 2).
+Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). The gate decides each call with these labels (GAT-003).
 
 ```json
 {"tools": [{"name": "github.get_issue", "server": "github", "description": "Get an issue by its number.", "labels": ["untrusted"],
@@ -291,7 +291,7 @@ Without `--json`, a header and one line per tool: its name and the start of its 
 
 Shows one tool in full: its Python stub, exactly as `get_tool` gives it (TYP-001), its input and output schemas as the server gave them (redacted), and its labels.
 
-Without `--json`: the tool's name, server, labels (with the line that they have no effect on decisions yet), calling mode and description, one per line, then the stub, then each schema as indented JSON (`output schema: none` when the server gave none).
+Without `--json`: the tool's name, server, labels, calling mode and description, one per line, then the stub, then each schema as indented JSON (`output schema: none` when the server gave none).
 
 ```json
 {"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": true, "calling_mode": "both",
