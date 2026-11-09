@@ -10,8 +10,9 @@
 //! #215 makes `Binding`, `sign` and `verify` public; the rest is proposed
 //! in the pull request):
 //!
-//! - `Binding { approval_id, tool, args_hash, run_id, user, expires_at_ms }`
-//!   (`Clone`, `Debug`, `PartialEq`)
+//! - `Binding { approval_id, item, tool, args_hash, run_id, user,
+//!   expires_at_ms }` (`Clone`, `Debug`, `PartialEq`); `item` is the request
+//!   item it approves, from 1 (ruling 2 on #215)
 //! - `KeyRing::parse(&str) -> Result<KeyRing, KeyRingError>`,
 //!   `KeyRing::key_ids(&self) -> Vec<String>` (the first signs);
 //!   `KeyRingError { line, message }` (`Display`)
@@ -52,6 +53,7 @@ fn ring(text: &str) -> KeyRing {
 fn binding() -> Binding {
     Binding {
         approval_id: "apr_01".to_owned(),
+        item: 1,
         tool: "github.create_pull_request".to_owned(),
         args_hash: args_hash(&json!({"owner": "acme", "repo": "public-docs"})),
         run_id: "run_01JBX7Q2W9".to_owned(),
@@ -133,14 +135,16 @@ fn app_003_a_malformed_token_is_refused() {
 fn arb_binding() -> impl Strategy<Value = Binding> {
     (
         "apr_[A-Z0-9]{4}",
+        1u32..100,
         "[a-z]{1,8}\\.[a-z_]{1,12}",
         any::<u32>(),
         "run_[A-Z0-9]{6}",
         "[a-z]{1,8}",
         1u64..1_000_000,
     )
-        .prop_map(|(approval_id, tool, n, run_id, user, life)| Binding {
+        .prop_map(|(approval_id, item, tool, n, run_id, user, life)| Binding {
             approval_id,
+            item,
             tool,
             args_hash: args_hash(&json!({"n": n})),
             run_id,
@@ -150,7 +154,7 @@ fn arb_binding() -> impl Strategy<Value = Binding> {
 }
 
 /// One field of `binding` changed: the tool, the arguments, the run, the
-/// user, the approval or the expiry.
+/// user, the approval, the expiry or the item.
 fn changed(binding: &Binding, field: usize) -> Binding {
     let mut other = binding.clone();
     match field {
@@ -159,19 +163,20 @@ fn changed(binding: &Binding, field: usize) -> Binding {
         2 => other.run_id.push('x'),
         3 => other.user.push('x'),
         4 => other.approval_id.push('x'),
-        _ => other.expires_at_ms += 1,
+        5 => other.expires_at_ms += 1,
+        _ => other.item += 1,
     }
     other
 }
 
 proptest! {
     /// I3: a token verifies only for its exact (tool, arguments hash, run,
-    /// user), its approval and its expiry. Changing any one is refused as
-    /// a wrong binding, which nothing can loosen.
+    /// user), its approval, its item and its expiry. Changing any one is
+    /// refused as a wrong binding, which nothing can loosen.
     #[test]
     fn app_003_a_token_verifies_only_for_its_exact_binding(
         binding in arb_binding(),
-        field in 0usize..6,
+        field in 0usize..7,
     ) {
         let ring = ring(&key(7));
         let token = sign(&ring, &binding);
