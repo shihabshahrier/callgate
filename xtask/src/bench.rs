@@ -519,6 +519,11 @@ mod tests {
         assert_eq!(check.judge(&decided(0.016, 0.026)).pass, Some(true));
         assert_eq!(check.judge(&decided(0.016, 0.12)).pass, Some(false));
         assert_eq!(check.judge(&decided(0.11, 0.09)).pass, Some(false));
+        // Label resolution: p99, and p50 with it, under 50 µs.
+        let labels = BUDGETS[4];
+        assert_eq!(labels.name, "label_resolution");
+        assert_eq!(labels.judge(&decided(0.01, 0.02)).pass, Some(true));
+        assert_eq!(labels.judge(&decided(0.01, 0.06)).pass, Some(false));
         assert_eq!(groups(), ["gate_overhead", "tier0_latency", "gate_check"]);
     }
 
