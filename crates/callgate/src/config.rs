@@ -760,6 +760,9 @@ pub struct Loaded {
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
     pub uses_secrets: bool,
+    /// `callgate.lock`, next to the main config file: the pins of the
+    /// servers' tools (CON-004).
+    pub lock_path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -1142,6 +1145,10 @@ pub fn load_with(
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
+        lock_path: main
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(callgate_catalog::lock::LOCK_FILE),
         warnings: summary.warnings,
     })
 }

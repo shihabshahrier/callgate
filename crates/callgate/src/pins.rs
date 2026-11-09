@@ -1,0 +1,241 @@
+//! `callgate.lock` as `serve` and `callgate tools` hold it (CON-004;
+//! interface.md, "Pinning"; rulings on #224). The lock is read at start: a
+//! lock that does not parse stops the command, naming the file and the
+//! place. After that, each request that reads the tools compares the file's
+//! (inode, size, modification time) with what was read, and reads it again
+//! when they changed. A lock that no longer reads, or is gone, leaves the
+//! pins read before in force and is logged at `error`: no tool leaves
+//! quarantine, and none enters it, through an unreadable lock. Nothing here
+//! writes the lock: only `callgate tools accept` and `callgate init` do.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
+
+use callgate_catalog::lock::{Lock, file_hash};
+use callgate_journal::PendingTools;
+
+/// What a file's metadata says about its content: when it differs, the file
+/// was replaced or written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    inode: u64,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(metadata: &std::fs::Metadata) -> Stamp {
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        Stamp {
+            inode,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
+/// A lock as read: what it pins, its file's hash (`None` when there is no
+/// file), and the stamp it was read at.
+struct Read {
+    lock: Arc<Lock>,
+    hash: Option<String>,
+    stamp: Option<Stamp>,
+}
+
+/// The lock at `path`: an empty one when there is no file. A file that
+/// cannot be read or parsed is an error naming it and, for a parse error,
+/// the place.
+fn read(path: &Path) -> Result<Read, String> {
+    let shown = path.display();
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Read {
+                lock: Arc::new(Lock::new()),
+                hash: None,
+                stamp: None,
+            });
+        }
+        Err(error) => return Err(format!("cannot read {shown}: {error}")),
+    };
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {shown}: {error}"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not UTF-8 text"))?;
+    let lock = Lock::parse(text).map_err(|error| format!("{shown}: {error}"))?;
+    Ok(Read {
+        lock: Arc::new(lock),
+        hash: Some(file_hash(&bytes)),
+        stamp: Some(Stamp::of(&metadata)),
+    })
+}
+
+/// The lock's stamp now: `None` when there is no file, `Err` when its
+/// metadata cannot be read.
+fn stamp(path: &Path) -> Result<Option<Stamp>, ()> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(Stamp::of(&metadata))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// The lock a command holds, and the store its listings record pending
+/// tools in.
+pub(crate) struct Pins {
+    path: PathBuf,
+    state: Mutex<State>,
+    pending: Arc<PendingTools>,
+}
+
+struct State {
+    read: Read,
+    /// The stamp of the last file that could not be read, so its error is
+    /// logged once.
+    refused: Option<Option<Stamp>>,
+}
+
+impl std::fmt::Debug for Pins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pins")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pins {
+    /// Reads the lock at `path` (no file: a lock that pins nothing). Listings
+    /// record their pending tools in `pending`.
+    pub(crate) fn load(path: PathBuf, pending: Arc<PendingTools>) -> Result<Pins, String> {
+        let read = read(&path)?;
+        Ok(Pins {
+            path,
+            state: Mutex::new(State {
+                read,
+                refused: None,
+            }),
+            pending,
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reads the lock again if its file changed since it was read; whether
+    /// the pins changed (module docs).
+    pub(crate) fn refresh(&self) -> bool {
+        let now = stamp(&self.path);
+        let mut state = self.state();
+        if now == Ok(state.read.stamp) {
+            return false;
+        }
+        let attempt = now.ok();
+        let failure = match now {
+            Ok(None) => Err(format!(
+                "{} is gone; the pins read before stay in force until it is back",
+                self.path.display()
+            )),
+            Ok(Some(_)) => read(&self.path),
+            Err(()) => Err(format!("cannot read {}", self.path.display())),
+        };
+        match failure {
+            Ok(read) => {
+                let changed = read.hash != state.read.hash;
+                state.read = read;
+                state.refused = None;
+                changed
+            }
+            Err(error) => {
+                if state.refused != attempt {
+                    tracing::error!(
+                        lock = %self.path.display(),
+                        error = %error,
+                        "the tool lock does not read; the pins read before stay in force",
+                    );
+                    state.refused = attempt;
+                }
+                false
+            }
+        }
+    }
+
+    /// The pins in force.
+    pub(crate) fn lock(&self) -> Arc<Lock> {
+        self.state().read.lock.clone()
+    }
+
+    /// The hash of the lock file in force, as stub headers carry it; `None`
+    /// when there is no lock file.
+    pub(crate) fn hash(&self) -> Option<String> {
+        self.state().read.hash.clone()
+    }
+
+    /// Where pending tools are recorded.
+    pub(crate) fn pending(&self) -> &PendingTools {
+        &self.pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pins(dir: &Path) -> Pins {
+        Pins::load(dir.join("callgate.lock"), Arc::new(PendingTools::memory())).expect("loads")
+    }
+
+    #[test]
+    fn con_004_no_lock_file_pins_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let pins = pins(dir.path());
+        assert_eq!(*pins.lock(), Lock::new());
+        assert_eq!(pins.hash(), None);
+        assert!(!pins.refresh());
+    }
+
+    #[test]
+    fn con_004_a_malformed_lock_at_start_names_the_file_and_line() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("callgate.lock"), "{\n oops").expect("write");
+        let error = Pins::load(
+            dir.path().join("callgate.lock"),
+            Arc::new(PendingTools::memory()),
+        )
+        .expect_err("refused");
+        assert!(error.contains("callgate.lock: line 2"), "{error}");
+    }
+
+    #[test]
+    fn con_004_a_changed_lock_is_read_again_and_a_broken_one_kept_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("callgate.lock");
+        let pins = pins(dir.path());
+        let mut lock = Lock::new();
+        let tool: rmcp::model::Tool =
+            serde_json::from_value(serde_json::json!({"name": "t", "inputSchema": {}}))
+                .expect("tool");
+        lock.insert("svc.t", callgate_catalog::lock::definition(&tool));
+        std::fs::write(&path, lock.text()).expect("write");
+        assert!(pins.refresh(), "a new lock file is read");
+        assert_eq!(*pins.lock(), lock);
+        let hash = pins.hash().expect("a hash");
+        assert!(!pins.refresh(), "nothing changed");
+
+        std::fs::write(&path, "{ not json").expect("write");
+        assert!(!pins.refresh(), "a broken lock changes no pin");
+        assert_eq!(*pins.lock(), lock);
+        assert_eq!(pins.hash().as_deref(), Some(hash.as_str()));
+        std::fs::remove_file(&path).expect("remove");
+        assert!(!pins.refresh(), "a removed lock changes no pin");
+        assert_eq!(*pins.lock(), lock);
+
+        std::fs::write(&path, Lock::new().text()).expect("write");
+        assert!(pins.refresh(), "a lock that reads again is in force");
+        assert_eq!(*pins.lock(), Lock::new());
+    }
+}

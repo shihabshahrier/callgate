@@ -23,6 +23,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod review;
+
 pub mod runs;
 
 pub mod serve;
@@ -41,6 +43,7 @@ mod code;
 mod listing;
 mod outputs;
 mod passthrough;
+mod pins;
 mod redaction;
 mod script;
 
