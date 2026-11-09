@@ -1,8 +1,8 @@
 # GAT-003 criterion 11 (ruling 3 on #207): the crates that decide calls read
-# no clock and do no I/O, so a decision depends only on the policy and the
-# call. The gate gets time only from the host's `Clock` (#206 ruling 1), as
-# precomputed facts, and does I/O only through `Store`. CI's clippy job
-# refuses any use of these.
+# no clock, do no I/O and start no process, so a decision depends only on the
+# policy and the call. The gate gets time only from the host's `Clock` (#206
+# ruling 1), as precomputed facts, and does I/O only through `Store`. CI's
+# clippy job refuses any use of these.
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "decisions read no clock: the host passes precomputed facts" },
     { path = "std::time::Instant::now", reason = "decisions read no clock: the host passes precomputed facts" },
@@ -25,4 +25,5 @@ disallowed-types = [
     { path = "std::net::TcpStream", reason = "decisions do no I/O" },
     { path = "std::net::TcpListener", reason = "decisions do no I/O" },
     { path = "std::net::UdpSocket", reason = "decisions do no I/O" },
+    { path = "std::process::Command", reason = "decisions start no process" },
 ]
