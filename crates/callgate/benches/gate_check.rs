@@ -1,7 +1,8 @@
 //! `Gate::check` with a 200-rule policy (overview.md, "Performance
 //! budgets"; gate.md, design goal 5; GAT-003 criterion 11): one decision on
 //! a call that carries its labels, against 200 rules that all apply to its
-//! tool and read its arguments and labels, recorded to a log that keeps
+//! tool and read its arguments, 120 of them its labels too, recorded to a
+//! log that keeps
 //! nothing, so only the gate's own work is timed. `noop` times an empty
 //! future the same way, so `check` minus `noop` is the gate's time. Budget:
 //! p99 under 100 µs (`cargo xtask bench-check`).
@@ -37,12 +38,14 @@ impl DecisionLog for Discard {
 }
 
 /// 200 rules that all apply to the tool, the worst case (the review of
-/// #240, finding 2): every condition runs, and each reads arguments and
-/// labels, as written policies do. None of the deny or ask rules holds for
+/// #240, finding 2, and fix 5 of its re-review): every condition runs. 80
+/// of them (40%) read only arguments, so no label test can decide them;
+/// the other 120 read arguments and labels, as written policies do, and
+/// label tests decide 40 of those. None of the deny or ask rules holds for
 /// the call, so it is allowed.
 fn policy() -> Policy {
     let rules = (0..200).map(|i| {
-        let (verdict, when) = match i % 5 {
+        let (verdict, when) = match i % 10 {
             0 => (
                 Verdict::Allow,
                 r#"args.owner == "acme" && "write" in tool.sinks"#,
@@ -59,10 +62,28 @@ fn policy() -> Policy {
                 Verdict::Allow,
                 r#"!("private" in tool.sources) && args.repo.startsWith("docs")"#,
             ),
-            _ => (
+            4 => (
                 Verdict::Deny,
                 r#"args.owner.matches("^evil-") || "public" in tool.sinks"#,
             ),
+            5 => (
+                Verdict::Deny,
+                r#""write" in tool.sinks && args.database in ["prod", "staging"]"#,
+            ),
+            // Arguments only.
+            6 => (
+                Verdict::Deny,
+                r#"args.repo in ["secrets", "infra", "billing"]"#,
+            ),
+            7 => (
+                Verdict::Ask,
+                r#"args.database == "prod" || args.owner.startsWith("ext-")"#,
+            ),
+            8 => (
+                Verdict::Allow,
+                r#"args.owner == "acme" && args.repo.matches("^[a-z][a-z0-9-]*$")"#,
+            ),
+            _ => (Verdict::Deny, "has(args.force) && args.force == true"),
         };
         Rule::new(format!("r{i:03}"), verdict).when(when)
     });
