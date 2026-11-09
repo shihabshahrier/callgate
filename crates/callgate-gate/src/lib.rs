@@ -429,4 +429,36 @@ mod tests {
         assert_eq!(permit.args_hash(), &args_hash(call.args()));
         assert_eq!(permit.run_id(), "run_1");
     }
+
+    /// GAT-003: the gate decides with the labels the call carries and
+    /// records them; a call given none is decided, and recorded, with the
+    /// pessimistic default.
+    #[tokio::test]
+    async fn gat_003_the_decision_records_the_labels_it_decided_with() {
+        use callgate_policy::labels::{Kind, Origin};
+
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).when("tool.sinks.size() == 0"),
+        ])
+        .expect("policy");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone());
+        let read = LabelUse {
+            label: "private".to_owned(),
+            kind: Kind::Source,
+            from: Origin::Operator,
+            entry: Some("docs.*".to_owned()),
+        };
+        let labelled = Call::new("docs.read", json!({})).labels(vec![read.clone()]);
+        let unlabelled = Call::new("docs.read", json!({}));
+
+        let allowed = gate.check(&labelled, &RunState::new("run_1")).await;
+        let denied = gate.check(&unlabelled, &RunState::new("run_1")).await;
+
+        assert!(matches!(allowed, Outcome::Allowed(_)));
+        assert!(matches!(denied, Outcome::Denied(_)));
+        let records = log.records();
+        assert_eq!(records[0].labels, [read]);
+        assert_eq!(records[1].labels, labels::pessimistic());
+    }
 }

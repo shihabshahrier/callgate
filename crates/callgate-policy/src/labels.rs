@@ -815,4 +815,135 @@ mod tests {
             assert!(error.message.contains(needle), "{when}: {error}");
         }
     }
+
+    fn used(label: &str, kind: Kind, from: Origin, entry: Option<&str>) -> LabelUse {
+        LabelUse {
+            label: label.to_owned(),
+            kind,
+            from,
+            entry: entry.map(str::to_owned),
+        }
+    }
+
+    /// GAT-003 (#207, ruling 1): each of a call's labels with its kind and
+    /// where it came from, sorted by label, then by where it came from. A
+    /// label that an operator entry and a `when` entry both give is listed
+    /// for each, and the operator entry is named by the pattern that
+    /// matched.
+    #[test]
+    fn gat_003_a_calls_labels_say_where_each_came_from() {
+        let when = r#"args.repo == "secrets""#;
+        let labels = Labels::new(vec![
+            LabelRule::new(["svc.*", "other.*"], ["private", "write"]),
+            LabelRule::new(["svc.get_*"], ["write"]).when(when),
+        ])
+        .expect("loads");
+        let resolved = labels.resolve("svc.get_file", false, None);
+        assert_eq!(
+            resolved.uses(&json!({"repo": "secrets"}), Caller::Direct),
+            [
+                used("private", Kind::Source, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::When, Some(when)),
+            ]
+        );
+        assert_eq!(
+            resolved.uses(&json!({"repo": "docs"}), Caller::Direct),
+            [
+                used("private", Kind::Source, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::Operator, Some("svc.*")),
+            ]
+        );
+        // Annotations and the default name no entry.
+        let trusted = labels.resolve("x.y", true, Some(hints(Some(true), None, None)));
+        assert_eq!(
+            trusted.uses(&json!({}), Caller::Direct),
+            [used("untrusted", Kind::Source, Origin::Annotations, None)]
+        );
+        assert_eq!(
+            labels
+                .resolve("x.y", false, None)
+                .uses(&json!({}), Caller::Direct),
+            pessimistic()
+        );
+        assert_eq!(
+            split(&pessimistic()),
+            (
+                vec!["untrusted".to_owned()],
+                vec![
+                    "destructive".to_owned(),
+                    "egress".to_owned(),
+                    "write".to_owned()
+                ]
+            )
+        );
+    }
+
+    /// The record quotes a `when` condition cut at 256 characters, on a
+    /// character boundary.
+    #[test]
+    fn gat_003_a_long_condition_is_cut_in_the_record() {
+        let when = format!(r#"args.repo == "{}""#, "é".repeat(300));
+        let labels =
+            Labels::new(vec![LabelRule::new(["a.b"], ["private"]).when(&when)]).expect("loads");
+        let uses = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({}), Caller::Direct);
+        let entry = uses
+            .iter()
+            .find(|u| u.from == Origin::When)
+            .and_then(|u| u.entry.clone())
+            .expect("the when entry");
+        assert_eq!(entry.chars().count(), MAX_ENTRY_CHARS);
+        assert!(when.starts_with(&entry));
+    }
+
+    /// Arguments too deep for a condition to see make every `when` entry
+    /// add its labels: a label never loosens a decision.
+    #[test]
+    fn gat_003_arguments_too_deep_for_a_condition_add_its_labels() {
+        let labels = Labels::new(vec![
+            LabelRule::new(["a.b"], Vec::<String>::new()),
+            LabelRule::new(["a.b"], ["private"]).when(r#"args.repo == "secrets""#),
+        ])
+        .expect("loads");
+        let mut deep = json!("leaf");
+        for _ in 0..200 {
+            deep = json!({"x": deep});
+        }
+        let uses = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({"repo": "docs", "deep": deep}), Caller::Direct);
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0].label, "private");
+        assert_eq!(uses[0].from, Origin::When);
+    }
+
+    /// Custom labels take the kind `[label_kinds]` declares; one declared
+    /// nowhere counts as a sink.
+    #[test]
+    fn gat_003_custom_labels_take_their_declared_kind() {
+        let labels = Labels::new(vec![LabelRule::new(
+            ["a.b"],
+            ["finance", "notify", "stray"],
+        )])
+        .expect("loads")
+        .with_kinds(["finance"], ["notify"]);
+        assert_eq!(labels.declared(Kind::Source), ["finance"]);
+        assert_eq!(labels.declared(Kind::Sink), ["notify"]);
+        let kinds: Vec<(String, Kind)> = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({}), Caller::Direct)
+            .into_iter()
+            .map(|u| (u.label, u.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("finance".to_owned(), Kind::Source),
+                ("notify".to_owned(), Kind::Sink),
+                ("stray".to_owned(), Kind::Sink),
+            ]
+        );
+    }
 }
