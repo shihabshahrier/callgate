@@ -897,6 +897,18 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "journal.durability".into(),
         toml_text(loaded.journal.durability.as_str()),
     );
+    // `[telemetry]` (JRN-006): the endpoint when set; header names, and a
+    // secret's reference, never a literal value.
+    if let Some(telemetry) = &loaded.telemetry {
+        map.insert(
+            "telemetry.otlp_endpoint".into(),
+            toml_text(&telemetry.endpoint),
+        );
+    }
+    map.insert(
+        "telemetry.headers".into(),
+        toml_names(loaded.telemetry.as_ref().map_or(&[][..], |t| &t.headers)),
+    );
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(

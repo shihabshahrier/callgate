@@ -179,9 +179,8 @@ When redaction can apply (a `redact` path, or any secret loaded), the journal ne
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
-
-**Planned:** `headers`, a table of headers sent with each export, each value literal or `secret:<name>` (JRN-006, Phase 2; #223). `check` refuses it until then.
+| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused. A build without the `telemetry` feature refuses a set endpoint. |
+| `headers` | table of strings | `{}` | names are HTTP tokens; each value literal, with no control character, or `secret:<name>` | Sent with every export, such as a collector's API key. A secret is resolved when `serve` starts, redacted from logs and never exported. |
 
 
 ## `[secrets]`

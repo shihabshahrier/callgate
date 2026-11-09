@@ -412,6 +412,7 @@ dependencies = [
  "callgate-secrets",
  "futures-util",
  "http",
+ "libc",
  "reqwest",
  "rmcp",
  "rustix",

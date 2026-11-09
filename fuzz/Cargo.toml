@@ -48,3 +48,10 @@ path = "fuzz_targets/sse_events.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "traceparent"
+path = "fuzz_targets/traceparent.rs"
+test = false
+doc = false
+bench = false
