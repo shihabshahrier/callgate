@@ -894,9 +894,27 @@ async fn jrn_006_tool_names_in_attributes_are_redacted_and_escaped() {
     );
     let bytes = received(&collector);
     assert!(!contains(&bytes, TOKEN), "the secret was exported");
+    // The body is binary protobuf, where a lone 0x1b byte is ordinary (a
+    // length of 27, a byte of a random span id): what must never be
+    // exported is the escape sequence itself, or a raw control or invisible
+    // character in any attribute's text.
     assert!(
-        !contains(&bytes, "\u{1b}") && !contains(&bytes, "\u{200b}"),
-        "a raw escape or zero-width space was exported: {names:?}"
+        !contains(&bytes, "\u{1b}[2J"),
+        "a raw escape sequence was exported: {names:?}"
+    );
+    let raw: Vec<String> = spans
+        .iter()
+        .flat_map(|span| span.attributes.values())
+        .flat_map(|value| match value {
+            Value::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        })
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .filter(|text| text.chars().any(|c| c == '\u{1b}' || c == '\u{200b}'))
+        .collect();
+    assert!(
+        raw.is_empty(),
+        "a raw escape or zero-width space was exported: {raw:?}"
     );
 }
 
