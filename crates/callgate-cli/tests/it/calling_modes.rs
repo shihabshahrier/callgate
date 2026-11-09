@@ -630,3 +630,112 @@ async fn exp_004_a_marked_tool_keeps_its_summary_in_search_results() {
         );
     }
 }
+
+/// A tool's calling mode is its real name's, even when that name holds a
+/// loaded secret and is shown redacted (#248 review): an exact `code_only`
+/// pattern for it makes `callgate tools list` say `code_only`, and its stub
+/// in `search_tools` carries the code-only note. Nothing shows the secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_tool_named_with_a_secret_keeps_its_mode() {
+    const TOKEN: &str = "tok-CANARY-modes-3e9d";
+    const MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let who = format!("who-{TOKEN}");
+    let scenario = Scenario::from_json(
+        &json!({"name": "svc", "tools": [
+            {"name": who, "description": "The who tool.", "inputSchema": {"type": "object"}},
+            {"name": "ping", "description": "The ping tool.", "inputSchema": {"type": "object"}}
+        ]})
+        .to_string(),
+    )
+    .expect("scenario");
+    let svc = StdioMock::new(&scenario);
+    let dir = tempfile::tempdir().expect("dir");
+    let config = format!(
+        "version = 1\n\n[expose]\nmode = \"code\"\ncode_only = [\"svc.{who}\"]\n\n\
+         [journal]\nstore = {:?}\n\n[secrets]\nbackend = \"env\"\n\n\
+         [server.svc]\ncommand = {:?}\nargs = {:?}\nenv = {{ ECHO_SECRET = \"secret:svc-token\" }}\n\n\
+         [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+        format!("sqlite:{}", dir.path().join("journal.db").display()),
+        svc.program().display().to_string(),
+        svc.args(),
+    );
+    callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    let env = [
+        ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+        ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC),
+    ];
+
+    let list = callgate_with_env(dir.path(), dir.path(), &env, &["tools", "list", "--json"]);
+    assert_eq!(list.code, Some(0), "{}", list.stderr);
+    assert!(!list.stdout.contains(TOKEN), "the secret was shown");
+    let listed: Value = serde_json::from_str(&list.stdout).expect("tools list --json");
+    let modes: Vec<(String, Value)> = listed["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|t| {
+            (
+                t["name"].as_str().unwrap_or("").to_owned(),
+                t["calling_mode"].clone(),
+            )
+        })
+        .collect();
+    assert!(
+        modes.contains(&(
+            "svc.who-[REDACTED:svc-token]".to_owned(),
+            json!("code_only")
+        )),
+        "{modes:?}"
+    );
+    assert!(
+        modes.contains(&("svc.ping".to_owned(), json!("both"))),
+        "{modes:?}"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+        .args(["serve", "--stdio"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    let found = text(
+        &call(
+            &client,
+            "search_tools",
+            json!({"query": "who tool", "detail": "full"}),
+        )
+        .await,
+    );
+    assert!(!found.contains(TOKEN), "the secret was shown: {found}");
+    assert!(
+        found.contains("who_") || found.contains("REDACTED"),
+        "the tool was not found: {found}"
+    );
+    assert!(
+        found.contains("code only"),
+        "the stub has no code-only note: {found}"
+    );
+    drop(client);
+    let _ = child.wait().await;
+}
