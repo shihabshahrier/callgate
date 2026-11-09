@@ -93,19 +93,22 @@ fn answering_wrapper(dir: &Path, marker: &str) -> (StdioMock, std::path::PathBuf
     (mock, path)
 }
 
+/// The testkit server `svc`'s scenario: its tool `ping` answers `pong`.
+fn svc_scenario() -> Scenario {
+    Scenario::from_json(
+        &json!({"name": "svc",
+                "tools": [{"name": "ping", "description": "Answers pong.",
+                           "inputSchema": {"type": "object"}}],
+                "responses": {"ping": {"text": "pong"}}})
+        .to_string(),
+    )
+    .expect("svc")
+}
+
 /// The testkit server `svc` (its tool `ping` answers `pong`) and its
 /// command line, quoted for `sh`.
 fn svc() -> (StdioMock, String) {
-    let mock = StdioMock::new(
-        &Scenario::from_json(
-            &json!({"name": "svc",
-                    "tools": [{"name": "ping", "description": "Answers pong.",
-                               "inputSchema": {"type": "object"}}],
-                    "responses": {"ping": {"text": "pong"}}})
-            .to_string(),
-        )
-        .expect("svc"),
-    );
+    let mock = StdioMock::new(&svc_scenario());
     let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
         .chain(mock.args().iter().cloned())
         .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
@@ -113,13 +116,25 @@ fn svc() -> (StdioMock, String) {
     (mock, quoted.join(" "))
 }
 
+/// The config, and the lock that pins `svc`'s tool (CON-004). When `svc`
+/// runs behind a wrapper, the test kit cannot find its scenario in the
+/// config's `args`, so it is given; a server the config runs directly is
+/// found as usual.
 fn config(dir: &Path, mode: &str, servers: &str) {
-    callgate_testkit::home::write_config(
+    let scenario = svc_scenario();
+    let wrapped: &[(&str, &dyn callgate_testkit::home::Listing)] = if servers.contains("--scenario")
+    {
+        &[]
+    } else {
+        &[("svc", &scenario)]
+    };
+    callgate_testkit::home::write_config_with(
         &dir.join("callgate.toml"),
         &format!(
             "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.join("journal.db").display())
         ),
+        wrapped,
     );
 }
 
@@ -494,7 +509,11 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
             path.display().to_string()
         ));
     }
-    callgate_testkit::home::write_config(
+    // Each runs `svc` behind a script: the lock pins its tool under each name.
+    let scenario = svc_scenario();
+    let listings: Vec<(&str, &dyn callgate_testkit::home::Listing)> =
+        names.iter().map(|name| (*name, &scenario as _)).collect();
+    callgate_testkit::home::write_config_with(
         &project.path().join("callgate.toml"),
         &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n{servers}[[rule]]\nid = \"all\"\ntools = [{}]\nverdict = \"allow\"\n",
@@ -505,6 +524,7 @@ async fn con_003_serve_logs_what_its_servers_write_as_they_exit() {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        &listings,
     );
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["serve", "--stdio", "--log-level", "debug"])
