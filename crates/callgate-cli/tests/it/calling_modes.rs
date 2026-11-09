@@ -609,3 +609,24 @@ async fn exp_004_a_made_up_name_under_a_code_only_glob_is_unknown() {
         assert_eq!(project.received("sneaky"), 0);
     }
 }
+
+/// `search_tools` at its default detail, `signature`, gives each tool's
+/// first sentence (EXP-002). A calling mode's marker must not take its
+/// place: the model still reads what a code-only or direct-only tool does.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_a_marked_tool_keeps_its_summary_in_search_results() {
+    let project = Project::new(
+        "code",
+        "code_only = [\"svc.secret\"]\ndirect_only = [\"svc.notify\"]",
+        "",
+    );
+    let (_serve, client) = project.serve().await;
+    for tool in ["secret", "notify", "ping"] {
+        let answer = call(&client, "search_tools", json!({"query": tool})).await;
+        let line = text(&answer);
+        assert!(
+            line.contains(&format!("The {tool} tool.")),
+            "svc.{tool}'s summary is not in its signature line: {line}"
+        );
+    }
+}
