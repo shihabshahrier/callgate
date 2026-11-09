@@ -13,8 +13,8 @@
 //! on #40): the most specific `when`-less `[[label]]` entry, then the
 //! annotations of a server with `trust_annotations = true` (a missing hint
 //! takes the MCP spec's default, and an open-world tool is `untrusted`, read
-//! or write), then the pessimistic default (`untrusted`, `write`, `egress`,
-//! `destructive`).
+//! or write), then the pessimistic default (all six built-in labels, R2.1
+//! on #207).
 //!
 //! Interfaces these tests expect (proposed on #40):
 //! - `tools list --json`: `{"tools": [{"name", "server", "description",
@@ -47,10 +47,17 @@ use serde_json::{Value, json};
 use crate::support::{Run, callgate_with_env};
 
 const LIMIT: Duration = Duration::from_secs(30);
-/// The pessimistic default (R2 on #207): every built-in source, and every
-/// built-in sink but `public`.
-const PESSIMISTIC: [&str; 5] = ["destructive", "egress", "private", "untrusted", "write"];
-/// A trusted tool with no hints: the MCP defaults' four, without `private`.
+/// The pessimistic default (R2 and R2.1 on #207): all six built-in labels.
+const PESSIMISTIC: [&str; 6] = [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write",
+];
+/// A trusted tool with no hints: the MCP defaults' four, without `private`
+/// or `public`.
 const NO_HINTS: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
 
 /// A project with three servers:

@@ -741,7 +741,8 @@ mod tests {
             Vec::<String>::new()
         );
         // No hints at all: the MCP defaults' four. The pessimistic default
-        // adds `private` (R2 on #207), which no hint can say.
+        // adds `private` and `public` (R2 and R2.1 on #207), which no hint
+        // can say.
         let no_hints = ["destructive", "egress", "untrusted", "write"];
         assert_eq!(of(None), no_hints);
         assert_eq!(of(Some(Hints::default())), no_hints);
@@ -882,6 +883,7 @@ mod tests {
                 vec![
                     "destructive".to_owned(),
                     "egress".to_owned(),
+                    "public".to_owned(),
                     "write".to_owned()
                 ]
             )

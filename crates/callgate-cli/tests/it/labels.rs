@@ -351,6 +351,7 @@ async fn gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels() {
             used("private", "source", "default", None),
             used("write", "sink", "default", None),
             used("egress", "sink", "default", None),
+            used("public", "sink", "default", None),
             used("destructive", "sink", "default", None),
         ]),
         "{peek:#}"

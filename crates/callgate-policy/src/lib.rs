@@ -1676,8 +1676,8 @@ mod tests {
     }
 
     /// GAT-003 criterion 7: a condition on labels evaluates normally. A call
-    /// given no labels has the pessimistic default (`untrusted`; `write`,
-    /// `egress`, `destructive`), where Phase 1 evaluated it fail-closed.
+    /// given no labels has the pessimistic default, all six built-in labels
+    /// (R2.1 on #207), where Phase 1 evaluated it fail-closed.
     #[test]
     fn gat_003_label_conditions_see_the_default_labels() {
         let unlabelled = CallFacts::new("github.get_issue", serde_json::json!({}));
@@ -1687,7 +1687,7 @@ mod tests {
         assert_eq!(verdict_of(Verdict::Allow, when, &unlabelled), Verdict::Deny);
         // Fail-closed, these would not match: the default labels make them hold.
         assert_eq!(
-            verdict_of(Verdict::Allow, "tool.sinks.size() == 3", &unlabelled),
+            verdict_of(Verdict::Allow, "tool.sinks.size() == 4", &unlabelled),
             Verdict::Allow
         );
         assert_eq!(
