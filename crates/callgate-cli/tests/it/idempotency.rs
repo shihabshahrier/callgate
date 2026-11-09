@@ -31,6 +31,8 @@ const LIMIT: Duration = Duration::from_secs(30);
 const KEY_FIELD: &str = "io.callgate/idempotency-key";
 const TOKEN: &str = "tok-CANARY-jrn004-5d1e";
 const MAC_KEY: &str = "anJuLTAwNC1qb3VybmFsLW1hYy1rZXktZm9yLXRlc3Q=";
+/// 32 bytes, base64: `callgate.result-key`.
+const RESULT_KEY: &str = "anJuLTAwNC1yZXN1bHQta2V5LWZvci10aGUtdGVzdHM=";
 
 struct Project {
     dir: tempfile::TempDir,
@@ -43,8 +45,30 @@ impl Project {
     /// gives the server a credential from the `env` store, so its value is
     /// loaded and redacted.
     fn new(mode: &str, secret: bool) -> Project {
+        Project::build(mode, secret, "", &Scenario::builtin("repo"))
+    }
+
+    /// `repo`, whose tools answer `answer`, with `[journal] record_results
+    /// = true` and the keys recording needs: `callgate.result-key`, and the
+    /// journal MAC key in case a loaded key makes redaction apply.
+    fn recording(mode: &str, answer: &str) -> Project {
+        let mut repo = serde_json::to_value(Scenario::builtin("repo")).expect("scenario");
+        repo["responses"] = json!({
+            "list_issues": {"text": answer},
+            "read_file": {"text": answer},
+        });
+        let scenario = Scenario::from_json(&repo.to_string()).expect("scenario");
+        let mut project = Project::build(mode, false, "record_results = true\n", &scenario);
+        project.env = vec![
+            ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ];
+        project
+    }
+
+    fn build(mode: &str, secret: bool, journal_extra: &str, scenario: &Scenario) -> Project {
         let dir = tempfile::tempdir().expect("dir");
-        let repo = StdioMock::new(&Scenario::builtin("repo"));
+        let repo = StdioMock::new(scenario);
         let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
         let env_line = if secret {
             "env = { REPO_TOKEN = \"secret:repo-token\" }\n"
@@ -52,7 +76,7 @@ impl Project {
             ""
         };
         let config = format!(
-            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n{journal_extra}\n\
              [secrets]\nbackend = \"env\"\n\n\
              [server.repo]\ncommand = {:?}\nargs = {:?}\n{env_line}\n\
              [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
@@ -291,5 +315,177 @@ async fn jrn_004_a_redacted_call_sends_the_plain_key() {
             !bytes.windows(plain.len()).any(|w| w == plain.as_bytes()),
             "{file} holds the plain key of a redacted call"
         );
+    }
+}
+
+// --- the sealed result store (ruling 1 on #221, data.md "Recorded results") ---------------------
+
+/// The rows of the `results` table, read after `serve` has ended.
+async fn result_rows(dir: &std::path::Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM results")
+        .fetch_one(&pool)
+        .await
+        .expect("the `results` table");
+    pool.close().await;
+    rows
+}
+
+/// Whether `needle` is in the store's file or its WAL.
+fn at_rest(dir: &std::path::Path, needle: &str) -> bool {
+    ["journal.db", "journal.db-wal"].iter().any(|file| {
+        std::fs::read(dir.join(file))
+            .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+    })
+}
+
+/// Ends `serve`: the client goes, `serve` reads the end of its input and
+/// exits, so every queued write is in the store.
+async fn stop(mut serve: Child, client: Client) {
+    drop(client);
+    let _ = tokio::time::timeout(LIMIT, serve.wait()).await;
+}
+
+/// With `record_results = true`, a script's calls each get one row in
+/// `results`, and the values are sealed: a canary in the tool's answer is
+/// nowhere in the store's file or WAL.
+#[tokio::test(flavor = "multi_thread")]
+async fn jrn_004_a_scripts_results_are_recorded_sealed() {
+    let canary = "RESULT-CANARY-jrn004-77ab";
+    let project = Project::recording("code", canary);
+    let (serve, client) = project.serve().await;
+    let script = "a = repo.list_issues(owner=\"acme\", repo=\"docs\")\n\
+                  b = repo.read_file(owner=\"acme\", repo=\"docs\", path=\"README.md\")\n\
+                  print(\"done\")\n";
+    let result = call(&client, "execute_code", json!({"code": script})).await;
+    assert_ne!(result.is_error, Some(true), "the script ran: {result:?}");
+    stop(serve, client).await;
+
+    assert_eq!(result_rows(project.dir.path()).await, 2, "one row per call");
+    assert!(
+        !at_rest(project.dir.path(), canary),
+        "a tool's answer is in the store unsealed"
+    );
+}
+
+/// Direct calls record no results: passthrough calls and `call_tool` runs
+/// are never resumed, so nothing of theirs is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn jrn_004_direct_calls_record_no_results() {
+    let canary = "RESULT-CANARY-jrn004-direct";
+    let args = json!({"owner": "acme", "repo": "docs"});
+
+    let passthrough = Project::recording("passthrough", canary);
+    let (serve, client) = passthrough.serve().await;
+    call(&client, "repo__list_issues", args.clone()).await;
+    stop(serve, client).await;
+    assert_eq!(result_rows(passthrough.dir.path()).await, 0, "passthrough");
+
+    let code = Project::recording("code", canary);
+    let (serve, client) = code.serve().await;
+    call(
+        &client,
+        "call_tool",
+        json!({"tool": "repo.list_issues", "arguments": args}),
+    )
+    .await;
+    stop(serve, client).await;
+    assert_eq!(result_rows(code.dir.path()).await, 0, "call_tool");
+    for project in [&passthrough, &code] {
+        assert!(!at_rest(project.dir.path(), canary));
+    }
+}
+
+/// `callgate.result-key` is needed exactly when results are recorded: with
+/// `record_results`, or with approvals in use (the policy can ask and a
+/// channel is set; ruling 3 on #221). Missing from the `env` or `file`
+/// backend, it stops `serve` with the journal MAC key's error, naming the
+/// secret and how to create it. Without recording, nothing new is needed.
+#[test]
+fn jrn_004_the_result_key_is_needed_exactly_when_results_are_recorded() {
+    let dir = tempfile::tempdir().expect("dir");
+    let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
+    let write = |backend: &str, journal_extra: &str, rest: &str| {
+        let config = format!(
+            "version = 1\n\n[journal]\nstore = {journal:?}\n{journal_extra}\n\
+             [secrets]\n{backend}\n\n{rest}"
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    };
+    let serve = |env: &[(&str, &str)]| {
+        callgate_with_env(dir.path(), dir.path(), env, &["serve", "--stdio"])
+    };
+    let allow = "[[rule]]\nid      = \"all\"\nverdict = \"allow\"\n";
+    let asks = "[approvals]\nchannels = [\"terminal\"]\n\n[[rule]]\nid      = \"ask\"\nverdict = \"ask\"\n";
+    let mac = ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY);
+    let fails_naming = |run: &crate::support::Run, needle: &str| {
+        assert_ne!(run.code, Some(0), "serve started without the result key");
+        for part in ["callgate.result-key", needle] {
+            assert!(
+                run.stderr.contains(part),
+                "the error does not say {part:?}:\n{}",
+                run.stderr
+            );
+        }
+        assert!(!run.stderr.contains(RESULT_KEY));
+    };
+
+    write("backend = \"env\"", "record_results = true\n", allow);
+    fails_naming(
+        &serve(&[mac]),
+        "export CALLGATE_SECRET_CALLGATE_RESULT_KEY=",
+    );
+    let started = serve(&[mac, ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)]);
+    assert_eq!(started.code, Some(0), "with the key: {}", started.stderr);
+    assert!(!started.stderr.contains(RESULT_KEY), "the key was printed");
+
+    // Approvals in use record results too.
+    let approval_key = ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", RESULT_KEY);
+    write("backend = \"env\"", "", asks);
+    fails_naming(
+        &serve(&[mac, approval_key]),
+        "export CALLGATE_SECRET_CALLGATE_RESULT_KEY=",
+    );
+
+    // The `file` backend.
+    let file = dir.path().join("secrets.toml");
+    callgate_testkit::home::write_secrets_file(&file, &[("callgate.journal-mac", MAC_KEY)]);
+    let backend = format!(
+        "backend = \"file\"\nfile = {:?}",
+        file.display().to_string()
+    );
+    write(&backend, "record_results = true\n", allow);
+    fails_naming(&serve(&[]), r#""callgate.result-key" = "<base64>""#);
+
+    // Nothing recorded, nothing new needed.
+    write("backend = \"env\"", "", allow);
+    let plain = serve(&[]);
+    assert_eq!(
+        plain.code,
+        Some(0),
+        "a config that records nothing: {}",
+        plain.stderr
+    );
+}
+
+/// `[journal] record_results` is a key `check` accepts, `false` by default.
+#[test]
+fn jrn_004_check_accepts_record_results() {
+    let dir = tempfile::tempdir().expect("dir");
+    for value in ["true", "false"] {
+        std::fs::write(
+            dir.path().join("callgate.toml"),
+            format!("version = 1\n\n[journal]\nrecord_results = {value}\n"),
+        )
+        .expect("write");
+        let check = crate::support::callgate(dir.path(), &["check", "callgate.toml"]);
+        crate::support::assert_valid(&check, "callgate.toml");
     }
 }
