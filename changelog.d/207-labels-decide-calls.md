@@ -5,6 +5,8 @@
   default, plus the `when` entries that hold. `tool.sources` and `tool.sinks` evaluate
   normally, and each decision record lists the labels with their kind and where each came
   from. `callgate runs show` shows them, and `callgate tools` says `labels_in_effect: true`.
+- `cargo xtask bench-check` times `Gate::check` with a 200-rule policy (`gate_check`)
+  against overview.md's budget, p99 under 100 µs.
 
 ### Changed
 

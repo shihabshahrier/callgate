@@ -1,14 +1,16 @@
 //! `cargo xtask bench-check` (Phase 1 gate G7, #119): runs the criterion
-//! benches `gate_overhead` and `tier0_latency` of the `callgate` crate in
-//! release mode, compares them with overview.md's budgets, and writes
-//! `target/bench/phase1.json` for the gate script (`scripts/phase1-gate.sh`).
+//! benches `gate_overhead`, `tier0_latency` and `gate_check` (GAT-003) of
+//! the `callgate` crate in release mode, compares them with overview.md's
+//! budgets, and writes `target/bench/phase1.json` for the gate script
+//! (`scripts/phase1-gate.sh`).
 //!
 //! - p50 is criterion's median estimate (`estimates.json`). Criterion
 //!   reports no percentiles, so p99 comes from the calls each bench times one
 //!   by one after criterion's run (`CALLGATE_BENCH_OUT`).
 //! - The downstream server's own time is subtracted: gate overhead is
-//!   `calls_call` minus `mock_alone` (the median, for p50 and p99 alike), and
-//!   Tier 0 latency is `execute_code` minus `passthrough`.
+//!   `calls_call` minus `mock_alone` (the median, for p50 and p99 alike),
+//!   Tier 0 latency is `execute_code` minus `passthrough`, and `Gate::check`
+//!   with a 200-rule policy is `check` minus `noop`, the timing itself.
 //! - The gate's budget holds for the default `[journal] durability =
 //!   "process"`. `gate_overhead_fsync`, the same with `durability = "fsync"`,
 //!   is reported with no budget, so a disk sync's price stays visible
@@ -22,7 +24,7 @@
 //! {"schema": 1, "commit": "<40 hex>", "dirty": <bool>, "at": "<YYYY-mm-ddTHH:MM:SSZ>",
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
-//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency",
+//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -94,6 +96,17 @@ pub const BUDGETS: &[Budget] = &[
         limits: Some(Limits {
             p50_ms: 50.0,
             p99_ms: None,
+        }),
+    },
+    // overview.md budgets only p99 (100 µs); p50 is held to the same.
+    Budget {
+        name: "gate_check",
+        group: "gate_check",
+        measured: "check",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 0.1,
+            p99_ms: Some(0.1),
         }),
     },
 ];
