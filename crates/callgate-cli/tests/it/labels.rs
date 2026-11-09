@@ -106,10 +106,15 @@ impl Lab {
     /// `servers` are (name, tools, extra lines of the server's table, such
     /// as `trust_annotations = true`).
     fn new(servers: &[(&str, Vec<Value>, &str)], policy: &str) -> Lab {
+        Lab::in_mode("passthrough", servers, policy)
+    }
+
+    /// [`Lab::new`] in `[expose] mode`.
+    fn in_mode(mode: &str, servers: &[(&str, Vec<Value>, &str)], policy: &str) -> Lab {
         let dir = tempfile::tempdir().expect("dir");
         let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
         let mut config = format!(
-            "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n"
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n"
         );
         let mut mocks = Vec::new();
         for (name, tools, extra) in servers {
@@ -642,6 +647,73 @@ async fn gat_003_tools_say_labels_are_in_effect() {
     assert!(!tools.is_empty(), "{listed:#}");
     for tool in tools {
         assert_eq!(tool["labels_in_effect"], json!(true), "{tool:#}");
+    }
+}
+
+// --- every call path -------------------------------------------------------------------------
+
+/// Code mode decides with labels too: `call_tool` and a script's calls go
+/// through the same resolution as passthrough. A trusted closed-world read
+/// is allowed and records no labels; a tool with no hints gets the four
+/// labels from its annotations and is denied, in both paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn gat_003_labels_decide_code_mode_calls_too() {
+    let lab = Lab::in_mode(
+        "code",
+        &[(
+            "svc",
+            vec![
+                tool(
+                    "peek",
+                    json!({"readOnlyHint": true, "openWorldHint": false}),
+                ),
+                tool("store", Value::Null),
+            ],
+            "trust_annotations = true",
+        )],
+        BY_SINKS,
+    );
+    let (_serve, client) = lab.serve().await;
+    let direct = json!({"repo": "direct"});
+    let in_script = json!({"repo": "script"});
+    for name in ["svc.peek", "svc.store"] {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("tool".to_owned(), json!(name));
+        arguments.insert("arguments".to_owned(), direct.clone());
+        tokio::time::timeout(
+            LIMIT,
+            client.call_tool(CallToolRequestParams::new("call_tool").with_arguments(arguments)),
+        )
+        .await
+        .expect("an answer in time")
+        .expect("a tool result");
+    }
+    let script = "print(svc.peek(repo=\"script\"))\n\
+                  try:\n    svc.store(repo=\"script\")\nexcept Exception as e:\n    print(\"denied\")\n";
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("code".to_owned(), json!(script));
+    let run = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+    )
+    .await
+    .expect("an answer in time")
+    .expect("a tool result");
+    assert_ne!(run.is_error, Some(true), "the script ran: {run:?}");
+
+    let store_labels = sorted(vec![
+        used("untrusted", "source", "annotations", None),
+        used("write", "sink", "annotations", None),
+        used("egress", "sink", "annotations", None),
+        used("destructive", "sink", "annotations", None),
+    ]);
+    for arguments in [&direct, &in_script] {
+        let peek = lab.decision("svc.peek", arguments);
+        assert_eq!(peek["verdict"], json!("allow"), "{arguments}: {peek:#}");
+        assert_eq!(peek["labels"], json!([]), "{arguments}: {peek:#}");
+        let store = lab.decision("svc.store", arguments);
+        assert_eq!(store["verdict"], json!("deny"), "{arguments}: {store:#}");
+        assert_eq!(store["labels"], store_labels, "{arguments}: {store:#}");
     }
 }
 
