@@ -196,7 +196,7 @@ impl CallRecord {
 }
 
 /// Longest tool name a [`RejectedCall`] keeps, in characters.
-const MAX_REJECTED_TOOL_CHARS: usize = 256;
+pub const MAX_REJECTED_TOOL_CHARS: usize = 256;
 
 /// A tool call refused before the gate, because it names no tool that is
 /// offered (`unknown_tool`) or the tool could not be looked up (#74). It

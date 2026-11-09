@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use callgate_journal::MAX_REJECTED_TOOL_CHARS;
+use callgate_proto::text::redact_and_cut_chars;
 use callgate_proto::trace::SpanContext;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
@@ -30,6 +32,11 @@ const FLUSH_EVERY: Duration = Duration::from_secs(1);
 const DROP_WARNING_EVERY: Duration = Duration::from_secs(60);
 /// How long `serve`'s stop waits to send what is queued.
 pub(crate) const STOP_FLUSH: Duration = Duration::from_secs(5);
+/// Longest tool name a span keeps, in characters, before escaping: as the
+/// journal keeps a name the model made up (#146).
+const MAX_NAME_CHARS: usize = MAX_REJECTED_TOOL_CHARS;
+/// The code of a call whose span outlived its run's: never expected.
+const OUTLIVED_RUN: &str = "internal_error";
 
 /// What a call span records, besides its tool and sequence.
 #[derive(Debug, Default)]
@@ -45,17 +52,58 @@ pub(crate) struct CallEnd {
 }
 
 /// A call's span, between its start and its end.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct CallSpan {
+struct CallSpan {
     context: SpanContext,
     parent: [u8; 8],
     start: u64,
+    seq: u64,
+    /// `server.tool`, or the model's name; shown only when the span ends.
+    tool: String,
+    /// The gate's verdict and rules, once it allowed the call.
+    decided: Option<(&'static str, Vec<String>)>,
 }
 
-impl CallSpan {
-    /// The `traceparent` the downstream call carries.
-    pub(crate) fn traceparent(&self) -> String {
-        self.context.traceparent()
+/// A call's span, from its start ([`Telemetry::call_started`]) until
+/// [`end`](Self::end) queues it. Dropped before its end, it is a call cut
+/// off when its run ended (its future dropped, in the journal
+/// `abandoned`): the span stays with its run's, and ends with it, with the
+/// run's code ([`Telemetry::run_finished`]). Nothing with telemetry off.
+#[must_use = "a call span ends with `end`"]
+pub(crate) struct OpenCall {
+    open: Option<(Arc<Exporter>, String, CallSpan)>,
+}
+
+impl OpenCall {
+    /// The `traceparent` the downstream call carries; `None` with
+    /// telemetry off.
+    pub(crate) fn traceparent(&self) -> Option<String> {
+        self.open
+            .as_ref()
+            .map(|(_, _, span)| span.context.traceparent())
+    }
+
+    /// The gate allowed the call under `rules`: what the span says if the
+    /// call is cut off before it ends.
+    pub(crate) fn allowed(&mut self, rules: &[String]) {
+        if let Some((_, _, span)) = &mut self.open {
+            span.decided = Some(("allow", rules.to_vec()));
+        }
+    }
+
+    /// Ends the span with `end`, and queues it.
+    pub(crate) fn end(mut self, end: CallEnd) {
+        if let Some((exporter, _, span)) = self.open.take() {
+            let ended = exporter.call_span(span, end, now());
+            exporter.queue(ended);
+        }
+    }
+}
+
+impl Drop for OpenCall {
+    fn drop(&mut self) {
+        if let Some((exporter, run_id, span)) = self.open.take() {
+            exporter.cut_off(&run_id, span);
+        }
     }
 }
 
@@ -65,6 +113,8 @@ struct RunSpan {
     parent: Option<[u8; 8]>,
     start: u64,
     attributes: Vec<KeyValue>,
+    /// The spans of its calls cut off before they ended.
+    cut_off: Vec<CallSpan>,
 }
 
 /// The telemetry of one `serve`: off, or an exporter.
@@ -186,9 +236,13 @@ impl Telemetry {
     /// call it inside a tokio runtime.
     pub(crate) fn start(
         endpoint: &str,
-        headers: reqwest::header::HeaderMap,
+        mut headers: reqwest::header::HeaderMap,
         secrets: Arc<LoadedSecrets>,
     ) -> Result<Self, String> {
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/x-protobuf"),
+        );
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -243,70 +297,52 @@ impl Telemetry {
                 parent: parent.map(|p| p.span_id),
                 start: now(),
                 attributes,
+                cut_off: Vec::new(),
             },
         );
     }
 
-    /// Starts a call span under run `run_id`'s span; `None` with telemetry
-    /// off, or for a run whose span did not start.
-    pub(crate) fn call_started(&self, run_id: &str) -> Option<CallSpan> {
-        let exporter = self.exporter.as_ref()?;
-        let runs = lock(&exporter.runs);
-        let run = runs.get(run_id)?;
-        Some(CallSpan {
-            context: SpanContext {
-                trace_id: run.context.trace_id,
-                span_id: random_id::<8>(),
-            },
-            parent: run.context.span_id,
-            start: now(),
-        })
-    }
-
-    /// Ends `span`, call `seq` of `tool` (`server.tool`, or the model's
-    /// name for a call refused before the gate), and queues it.
-    pub(crate) fn call_ended(&self, span: Option<CallSpan>, seq: u64, tool: &str, end: CallEnd) {
-        let (Some(exporter), Some(span)) = (&self.exporter, span) else {
-            return;
-        };
-        let mut attributes = vec![
-            integer("callgate.call.seq", seq),
-            string("gen_ai.tool.name", escaped(&exporter.secrets.text(tool))),
-        ];
-        if let Some(verdict) = end.verdict {
-            attributes.push(string("callgate.decision.verdict", verdict));
-            attributes.push(strings("callgate.decision.rules", &end.rules));
-        }
-        if let Some(bytes) = end.result_bytes {
-            attributes.push(integer(
-                "callgate.result.bytes",
-                u64::try_from(bytes).unwrap_or(u64::MAX),
-            ));
-        }
-        if let Some(code) = end.error_code {
-            attributes.push(string("callgate.error.code", code));
-        }
-        exporter.queue(Span {
-            trace_id: span.context.trace_id.to_vec(),
-            span_id: span.context.span_id.to_vec(),
-            parent_span_id: span.parent.to_vec(),
-            name: "callgate.call".to_owned(),
-            kind: SpanKind::Internal as i32,
-            start_time_unix_nano: span.start,
-            end_time_unix_nano: now().max(span.start),
-            attributes,
-            ..Span::default()
+    /// Starts the span of call `seq` of run `run_id`, to `tool`
+    /// (`server.tool`, or the model's name for a call refused before the
+    /// gate), under the run's span. Nothing with telemetry off, or for a run
+    /// whose span did not start.
+    pub(crate) fn call_started(&self, run_id: &str, seq: u64, tool: &str) -> OpenCall {
+        let open = self.exporter.as_ref().and_then(|exporter| {
+            let runs = lock(&exporter.runs);
+            let run = runs.get(run_id)?;
+            let span = CallSpan {
+                context: SpanContext {
+                    trace_id: run.context.trace_id,
+                    span_id: random_id::<8>(),
+                },
+                parent: run.context.span_id,
+                start: now(),
+                seq,
+                tool: tool.to_owned(),
+                decided: None,
+            };
+            Some((exporter.clone(), run_id.to_owned(), span))
         });
+        OpenCall { open }
     }
 
-    /// Ends run `run_id`'s span, and queues it.
-    pub(crate) fn run_finished(&self, run_id: &str) {
+    /// Ends run `run_id`'s span, and queues it. `code` is the model-facing
+    /// code of the run's answer, when it failed: the spans of calls cut off
+    /// when it ended end now with that code.
+    pub(crate) fn run_finished(&self, run_id: &str, code: Option<&str>) {
         let Some(exporter) = &self.exporter else {
             return;
         };
         let Some(run) = lock(&exporter.runs).remove(run_id) else {
             return;
         };
+        let at = now();
+        for span in run.cut_off {
+            // A run that answers without an error has no call in flight.
+            let code = code.unwrap_or(OUTLIVED_RUN);
+            let ended = exporter.call_span(span, CallEnd::default(), at);
+            exporter.queue(with_code(ended, code));
+        }
         exporter.queue(Span {
             trace_id: run.context.trace_id.to_vec(),
             span_id: run.context.span_id.to_vec(),
@@ -337,6 +373,59 @@ impl Telemetry {
 }
 
 impl Exporter {
+    /// The finished span of `span`, ended `at` with `end`. The tool's name
+    /// is redacted, then cut, then escaped: a model's name may hold a
+    /// secret, and be megabytes long (#146).
+    fn call_span(&self, span: CallSpan, end: CallEnd, at: u64) -> Span {
+        let shown =
+            redact_and_cut_chars(&span.tool, MAX_NAME_CHARS, "…", Some(self.secrets.as_ref()));
+        let mut attributes = vec![
+            integer("callgate.call.seq", span.seq),
+            string("gen_ai.tool.name", escaped(&shown)),
+        ];
+        let decided = match end.verdict {
+            Some(verdict) => Some((verdict, end.rules)),
+            None => span.decided,
+        };
+        if let Some((verdict, rules)) = decided {
+            attributes.push(string("callgate.decision.verdict", verdict));
+            attributes.push(strings("callgate.decision.rules", &rules));
+        }
+        if let Some(bytes) = end.result_bytes {
+            attributes.push(integer(
+                "callgate.result.bytes",
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+            ));
+        }
+        if let Some(code) = end.error_code {
+            attributes.push(string("callgate.error.code", code));
+        }
+        Span {
+            trace_id: span.context.trace_id.to_vec(),
+            span_id: span.context.span_id.to_vec(),
+            parent_span_id: span.parent.to_vec(),
+            name: "callgate.call".to_owned(),
+            kind: SpanKind::Internal as i32,
+            start_time_unix_nano: span.start,
+            end_time_unix_nano: at.max(span.start),
+            attributes,
+            ..Span::default()
+        }
+    }
+
+    /// `span`'s call was cut off: kept with its run's span until the run
+    /// ends, or, should the run have ended already, ended now.
+    fn cut_off(&self, run_id: &str, span: CallSpan) {
+        let mut runs = lock(&self.runs);
+        if let Some(run) = runs.get_mut(run_id) {
+            run.cut_off.push(span);
+            return;
+        }
+        drop(runs);
+        let ended = self.call_span(span, CallEnd::default(), now());
+        self.queue(with_code(ended, OUTLIVED_RUN));
+    }
+
     /// Queues `span`, or drops and counts it when the queue is full.
     fn queue(&self, span: Span) {
         let mut queue = lock(&self.queue);
@@ -380,11 +469,12 @@ impl Exporter {
                 ..ResourceSpans::default()
             }],
         };
+        // `headers` holds the content type, and no operator header may
+        // set it (`check`).
         let sent = self
             .client
             .post(&self.url)
             .headers(self.headers.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
             .timeout(EXPORT_TIMEOUT)
             .body(request.encode_to_vec())
             .send()
@@ -401,6 +491,12 @@ impl Exporter {
             }
         }
     }
+}
+
+/// `span` with `callgate.error.code` `code`.
+fn with_code(mut span: Span, code: &str) -> Span {
+    span.attributes.push(string("callgate.error.code", code));
+    span
 }
 
 /// Sends batches as they fill, and every [`FLUSH_EVERY`]; warns of drops at
@@ -461,11 +557,117 @@ mod tests {
         }
     }
 
+    /// Telemetry on, to a port nothing listens on; the spans stay queued
+    /// for the test to read (the first export waits [`FLUSH_EVERY`]).
+    fn on(secrets: LoadedSecrets) -> (Telemetry, Arc<Exporter>) {
+        let telemetry = Telemetry::start(
+            "http://127.0.0.1:9",
+            reqwest::header::HeaderMap::new(),
+            Arc::new(secrets),
+        )
+        .expect("start");
+        let exporter = telemetry.exporter.clone().expect("on");
+        (telemetry, exporter)
+    }
+
+    fn attribute(span: &Span, key: &str) -> Option<Any> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key == key)
+            .and_then(|kv| kv.value.clone()?.value)
+    }
+
+    /// A call span dropped before its end (its run ended first) is kept
+    /// with the run's span, and ends with it: with the run's code and the
+    /// gate's decision, after the call's start.
+    #[tokio::test]
+    async fn jrn_006_a_dropped_call_span_ends_with_its_run() {
+        let (telemetry, exporter) = on(LoadedSecrets::default());
+        telemetry.run_started("run_1", "code", Some(0), None);
+        let mut cut_off = telemetry.call_started("run_1", 1, "svc.stall");
+        cut_off.allowed(&["svc".to_owned()]);
+        drop(cut_off);
+        assert!(
+            lock(&exporter.queue).is_empty(),
+            "queued before its run ended"
+        );
+
+        telemetry.run_finished("run_1", Some("limit_exceeded"));
+        let queue: Vec<Span> = lock(&exporter.queue).drain(..).collect();
+        let names: Vec<&str> = queue.iter().map(|span| span.name.as_str()).collect();
+        assert_eq!(names, ["callgate.call", "callgate.run"]);
+        let call = &queue[0];
+        assert_eq!(call.parent_span_id, queue[1].span_id);
+        assert!(call.end_time_unix_nano >= call.start_time_unix_nano);
+        assert_eq!(
+            attribute(call, "callgate.error.code"),
+            Some(Any::StringValue("limit_exceeded".into()))
+        );
+        assert_eq!(
+            attribute(call, "callgate.decision.verdict"),
+            Some(Any::StringValue("allow".into()))
+        );
+        assert_eq!(
+            attribute(call, "gen_ai.tool.name"),
+            Some(Any::StringValue("svc.stall".into()))
+        );
+        telemetry.stop().await;
+    }
+
+    /// A span ended with `end` is queued at once, and its run's end adds
+    /// no second one.
+    #[tokio::test]
+    async fn jrn_006_an_ended_call_span_is_queued_once() {
+        let (telemetry, exporter) = on(LoadedSecrets::default());
+        telemetry.run_started("run_1", "direct", None, None);
+        telemetry
+            .call_started("run_1", 1, "svc.echo")
+            .end(CallEnd::default());
+        assert_eq!(lock(&exporter.queue).len(), 1);
+        telemetry.run_finished("run_1", None);
+        assert_eq!(lock(&exporter.queue).len(), 2);
+        telemetry.stop().await;
+    }
+
+    /// A model's name is redacted, then cut at [`MAX_NAME_CHARS`] with the
+    /// start of a secret at the cut dropped, then escaped (#146).
+    #[tokio::test]
+    async fn jrn_006_a_name_is_redacted_then_cut_then_escaped() {
+        const SECRET: &str = "tok-CANARY-0123456789abcdef";
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("tok").expect("name"),
+            &callgate_secrets::SecretString::from(SECRET),
+        );
+        let (telemetry, exporter) = on(secrets);
+        telemetry.run_started("run_1", "direct", None, None);
+        for n in 240..260 {
+            let name = format!("\u{1b}{}{SECRET}{}", "x".repeat(n), "y".repeat(10_000));
+            telemetry
+                .call_started("run_1", 1, &name)
+                .end(CallEnd::default());
+            let span = lock(&exporter.queue).pop_back().expect("span");
+            let Some(Any::StringValue(shown)) = attribute(&span, "gen_ai.tool.name") else {
+                panic!("no name");
+            };
+            assert!(shown.starts_with("\\u{001b}xxx"), "{n}: {shown}");
+            assert!(!shown.contains("tok-"), "{n}: {shown}");
+            assert!(!shown.contains(&"y".repeat(10)), "{n}: {shown}");
+            // 255 characters and the marker, one of them escaped.
+            assert!(shown.chars().count() <= MAX_NAME_CHARS + 7, "{n}: {shown}");
+        }
+        telemetry.stop().await;
+    }
+
     #[test]
     fn jrn_006_off_records_nothing() {
         let off = Telemetry::off();
         off.run_started("run_1", "code", Some(0), None);
-        assert!(off.call_started("run_1").is_none());
-        off.run_finished("run_1");
+        assert!(
+            off.call_started("run_1", 1, "svc.echo")
+                .traceparent()
+                .is_none()
+        );
+        off.run_finished("run_1", None);
     }
 }

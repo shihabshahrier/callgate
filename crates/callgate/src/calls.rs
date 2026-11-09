@@ -210,20 +210,15 @@ impl Calls {
         caller: Caller,
     ) {
         let begun = Instant::now();
-        let span = self.telemetry.call_started(run_id);
+        let span = self.telemetry.call_started(run_id, seq, name);
         let call =
             RejectedCall::new(run_id, seq, name, arguments, error.code().as_str()).caller(caller);
         self.journal.rejected(call).await;
         log_call(run_id, name, "rejected", &[], begun, error.code().as_str());
-        self.telemetry.call_ended(
-            span,
-            seq,
-            name,
-            SpanEnd {
-                error_code: Some(error.code().as_str()),
-                ..SpanEnd::default()
-            },
-        );
+        span.end(SpanEnd {
+            error_code: Some(error.code().as_str()),
+            ..SpanEnd::default()
+        });
     }
 
     /// The error for a call to `name` (of `server`) that its tool's input
@@ -365,9 +360,9 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
-        let span = self.telemetry.call_started(run_id);
-        // The span's end, from whatever the call ends with.
-        let ended = |end: SpanEnd| self.telemetry.call_ended(span, seq, &namespaced, end);
+        // Ended by whatever the call ends with; dropped, as a call cut off
+        // when its run ended, it ends with the run.
+        let mut span = self.telemetry.call_started(run_id, seq, &namespaced);
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -388,7 +383,7 @@ impl Calls {
                 begun,
                 error.code().as_str(),
             );
-            ended(SpanEnd {
+            span.end(SpanEnd {
                 error_code: Some(error.code().as_str()),
                 ..SpanEnd::default()
             });
@@ -400,8 +395,8 @@ impl Calls {
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
         let mut call = Call::new(&namespaced, arguments).caller(caller);
-        if let Some(span) = &span {
-            call = call.traceparent(span.traceparent());
+        if let Some(traceparent) = span.traceparent() {
+            call = call.traceparent(traceparent);
         }
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
@@ -417,7 +412,7 @@ impl Calls {
                     "denied",
                 );
                 let error = denial(name, &decision);
-                ended(SpanEnd {
+                span.end(SpanEnd {
                     verdict: Some(verdict),
                     rules: decision.rules.clone(),
                     error_code: Some(error.code().as_str()),
@@ -437,7 +432,7 @@ impl Calls {
                     "denied",
                 );
                 let error = denial(name, decision);
-                ended(SpanEnd {
+                span.end(SpanEnd {
                     verdict: Some(verdict),
                     rules: decision.rules.clone(),
                     error_code: Some(error.code().as_str()),
@@ -447,10 +442,11 @@ impl Calls {
             }
         };
         let rules = permit.rules().to_vec();
+        span.allowed(&rules);
         // data.md, "Journal": no audit, no action.
         if self.journal.ensure_writable(run_id).is_err() {
             log_call(run_id, &namespaced, "allow", &rules, begun, "journal_error");
-            ended(SpanEnd {
+            span.end(SpanEnd {
                 verdict: Some("allow"),
                 rules: rules.clone(),
                 error_code: Some(ErrorCode::JournalError.as_str()),
@@ -490,7 +486,7 @@ impl Calls {
         };
         let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
         // The size the journal records: of the result's canonical JSON.
-        ended(SpanEnd {
+        span.end(SpanEnd {
             verdict: Some("allow"),
             rules: rules.clone(),
             result_bytes: Some(callgate_gate::canonical_json(&recorded).len()),
@@ -526,7 +522,7 @@ impl Calls {
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
-        self.telemetry.run_finished(run_id);
+        self.telemetry.run_finished(run_id, answer_code(answer));
     }
 
     /// Ends a script's run: its answer, what the script printed as the
@@ -548,8 +544,16 @@ impl Calls {
             record = record.limit(limit);
         }
         self.journal.run_finished(record).await;
-        self.telemetry.run_finished(run_id);
+        self.telemetry.run_finished(run_id, answer_code(answer));
     }
+}
+
+/// The model-facing code (DX-002) of `answer`, when it is an error.
+fn answer_code(answer: &CallToolResult) -> Option<&str> {
+    if answer.is_error != Some(true) {
+        return None;
+    }
+    answer.structured_content.as_ref()?.get("code")?.as_str()
 }
 
 /// The record that ends run `run_id`, with the size of `answer`.

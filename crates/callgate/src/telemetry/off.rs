@@ -16,14 +16,18 @@ pub(crate) struct CallEnd {
     pub(crate) error_code: Option<&'static str>,
 }
 
-/// A call's span: none without the feature.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CallSpan {}
+/// A call's span: nothing without the feature.
+#[must_use = "a call span ends with `end`"]
+pub(crate) struct OpenCall;
 
-impl CallSpan {
-    pub(crate) fn traceparent(&self) -> String {
-        match *self {}
+impl OpenCall {
+    pub(crate) fn traceparent(&self) -> Option<String> {
+        None
     }
+
+    pub(crate) fn allowed(&mut self, _rules: &[String]) {}
+
+    pub(crate) fn end(self, _end: CallEnd) {}
 }
 
 /// Telemetry, always off.
@@ -44,20 +48,11 @@ impl Telemetry {
     ) {
     }
 
-    pub(crate) fn call_started(&self, _run_id: &str) -> Option<CallSpan> {
-        None
+    pub(crate) fn call_started(&self, _run_id: &str, _seq: u64, _tool: &str) -> OpenCall {
+        OpenCall
     }
 
-    pub(crate) fn call_ended(
-        &self,
-        _span: Option<CallSpan>,
-        _seq: u64,
-        _tool: &str,
-        _end: CallEnd,
-    ) {
-    }
-
-    pub(crate) fn run_finished(&self, _run_id: &str) {}
+    pub(crate) fn run_finished(&self, _run_id: &str, _code: Option<&str>) {}
 
     pub(crate) async fn stop(&self) {}
 }
