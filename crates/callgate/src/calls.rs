@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas};
+use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
@@ -98,10 +98,10 @@ impl Calls {
         &self.modes
     }
 
-    /// `tool` of `server`, its description stating its calling mode
-    /// ([`Listings::marked`]).
-    pub(crate) fn marked(&self, server: &str, tool: Tool) -> Tool {
-        self.listings.marked(server, tool)
+    /// What the stub of `server`'s tool `tool` says of its calling mode
+    /// ([`Listings::note`]).
+    pub(crate) fn note(&self, server: &str, tool: &str) -> Option<Note> {
+        self.listings.note(server, tool)
     }
 
     /// The server names, in config order.

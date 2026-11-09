@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
-use callgate_catalog::{MAX_RESULTS, python_tool_stub};
+use callgate_catalog::{MAX_RESULTS, python_noted_tool_stub};
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::{ConditionalLabels, Hints, Labels};
 use callgate_secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
@@ -348,7 +348,11 @@ impl Tools {
             )));
         };
         Ok(Shown {
-            stub: python_tool_stub(server, &self.listings.marked(server, shown.clone())),
+            stub: python_noted_tool_stub(
+                server,
+                &shown,
+                self.listings.note(server, &shown.name).as_ref(),
+            ),
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema

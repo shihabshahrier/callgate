@@ -47,8 +47,29 @@ const MAX_LINE: usize = 88;
 /// What every stub imports, so no class or function may take these names.
 const IMPORTS: &[&str] = &["Any", "Literal", "NotRequired", "TypedDict"];
 
+/// What a stub says of a tool besides what its server wrote, such as its
+/// calling mode (EXP-004). The stub writer adds it after the description,
+/// so the description, and the text search indexes, stay as the server
+/// wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// A paragraph of the tool's docstring, after the line naming the tool.
+    pub sentence: String,
+    /// A few words in parentheses at the end of its `signature` line.
+    pub tag: String,
+}
+
 /// The stub of `server`'s module: every tool in `tools`, in order.
 pub fn python_stub(server: &str, tools: &[Tool]) -> String {
+    python_noted_stub(server, tools, |_| None)
+}
+
+/// [`python_stub`], with the [`Note`] `note` gives each tool, if any.
+pub fn python_noted_stub(
+    server: &str,
+    tools: &[Tool],
+    note: impl Fn(&Tool) -> Option<Note>,
+) -> String {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -60,7 +81,7 @@ pub fn python_stub(server: &str, tools: &[Tool]) -> String {
     let functions: Vec<Function> = tools
         .iter()
         .zip(&names)
-        .map(|(tool, name)| module.function(server, tool, name))
+        .map(|(tool, name)| module.function(server, tool, name, note(tool).as_ref()))
         .collect();
 
     let count = tools.len();
@@ -92,15 +113,15 @@ pub fn python_stub(server: &str, tools: &[Tool]) -> String {
 }
 
 /// One tool as one line of Python (DIS-002's `signature` detail): its
-/// stub's signature, `...`, and a comment with `server.tool` and the first
-/// sentence of its description.
-pub(crate) fn python_signature(server: &str, tool: &Tool) -> String {
+/// stub's signature, `...`, and a comment with `server.tool`, the first
+/// sentence of its description and its note's tag.
+pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -> String {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
     }
     let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
-    let function = module.function(server, tool, &name);
+    let function = module.function(server, tool, &name, None);
     let mut line = format!(
         "{}: ...  # {}.{}",
         function.head(),
@@ -116,6 +137,9 @@ pub(crate) fn python_signature(server: &str, tool: &Tool) -> String {
         line.push_str(" — ");
         line.push_str(&comment_text(&cut(&sentence, MAX_SENTENCE_CHARS)));
     }
+    if let Some(note) = note {
+        line.push_str(&format!(" ({})", comment_text(&note.tag)));
+    }
     line
 }
 
@@ -130,7 +154,12 @@ pub fn python_functions(tools: &[Tool]) -> Vec<String> {
 /// The stub of one tool, for `get_tool`: the module of `server` with only
 /// `tool` in it.
 pub fn python_tool_stub(server: &str, tool: &Tool) -> String {
-    python_stub(server, std::slice::from_ref(tool))
+    python_noted_tool_stub(server, tool, None)
+}
+
+/// [`python_tool_stub`], with `note` in the tool's docstring.
+pub fn python_noted_tool_stub(server: &str, tool: &Tool, note: Option<&Note>) -> String {
+    python_noted_stub(server, std::slice::from_ref(tool), |_| note.cloned())
 }
 
 // --- types ---------------------------------------------------------------------------
@@ -345,8 +374,8 @@ impl<'a> Root<'a> {
 }
 
 impl Module {
-    /// The stub of one tool, named `name`.
-    fn function(&mut self, server: &str, tool: &Tool, name: &str) -> Function {
+    /// The stub of one tool, named `name`, with `note` in its docstring.
+    fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
         let mut root = Root::of(&input);
         let tool_class = pascal(name).unwrap_or_else(|| "Tool".to_owned());
@@ -426,6 +455,10 @@ impl Module {
         ));
         if name != tool.name.as_ref() {
             doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
+        }
+        if let Some(note) = note {
+            doc.push_str("\n\n");
+            doc.push_str(&clean(&note.sentence));
         }
         if !param_docs.is_empty() {
             doc.push_str("\n\nParameters:");
@@ -1122,5 +1155,45 @@ mod tests {
         assert_eq!(docstring_body("say \"\"\" \\", ""), r#"say \"\"\" \\"#);
         assert_eq!(first_paragraph("one\ntwo\n\n three"), "one\ntwo\n");
         assert_eq!(cut("abcdef", 4), "abc…");
+    }
+
+    /// A note comes after the description, so the description's first
+    /// sentence and its cut stay the server's, and the note is never cut.
+    #[test]
+    fn exp_004_a_note_follows_the_description() {
+        let long = format!("The secret tool. {}", "x".repeat(MAX_DOC_CHARS));
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "secret",
+            "description": long,
+            "inputSchema": {"type": "object"}
+        }))
+        .expect("tool");
+        let note = Note {
+            sentence: "Calling mode: code only.".to_owned(),
+            tag: "code only".to_owned(),
+        };
+
+        let stub = python_noted_tool_stub("svc", &tool, Some(&note));
+        let doc = stub.split("\"\"\"").nth(1).expect("docstring");
+        assert!(doc.starts_with("The secret tool. xxx"), "{doc}");
+        assert!(
+            doc.contains("…\n\n    Calls `svc.secret`.\n\n    Calling mode: code only.\n"),
+            "{doc}"
+        );
+        assert_eq!(
+            python_tool_stub("svc", &tool),
+            stub.replace("\n\n    Calling mode: code only.", ""),
+            "a note adds only its paragraph"
+        );
+
+        let line = python_signature("svc", &tool, Some(&note));
+        assert!(
+            line.ends_with("# svc.secret — The secret tool. (code only)"),
+            "{line}"
+        );
+        assert_eq!(
+            python_signature("svc", &tool, None),
+            line.replace(" (code only)", "")
+        );
     }
 }

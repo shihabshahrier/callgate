@@ -19,7 +19,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub};
+use callgate_catalog::{
+    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_noted_tool_stub,
+};
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
@@ -144,9 +146,10 @@ impl CodeMode {
             // The stub is written from the redacted tool (CRD-003).
             Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
                 // Its stub states its calling mode (EXP-004).
-                Some(shown) => Ok(text_result(python_tool_stub(
+                Some(shown) => Ok(text_result(python_noted_tool_stub(
                     server,
-                    &self.calls.marked(server, shown),
+                    &shown,
+                    self.calls.note(server, &shown.name).as_ref(),
                 ))),
                 None => Err(unknown_tool(
                     name,

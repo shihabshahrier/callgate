@@ -36,8 +36,9 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 
 **Calling modes** (EXP-004; config.md, "`[expose]`"). Each tool is `both`, `code_only` (`[expose] code_only`) or `direct_only` (`[expose] direct_only`).
 - A code-only tool is in no direct listing (passthrough's `tools/list`, `hybrid`'s direct tools), and a direct call to it (`call_tool`, passthrough, `hybrid`) is refused before the gate with `not_callable_directly`.
-- A direct-only tool keeps its stub, marked "Calling mode: direct only" before its description, and a script's call to it is refused before the gate with `not_callable_from_code`. The executor maps that to a denial, so the script gets `PermissionError`.
-- Both refusals are journaled as rejected calls, with no decision. A code-only tool's stub says "code only" in the same place.
+- A direct-only tool keeps its stub, and a script's call to it is refused before the gate with `not_callable_from_code`. The executor maps that to a denial, so the script gets `PermissionError`.
+- Both refusals are journaled as rejected calls, with no decision. Only a tool its server lists is refused for its mode: any other name, even one under a `code_only` pattern, is `unknown_tool`.
+- A stub states a code-only or direct-only tool's mode in a docstring paragraph of its own, after the line naming the tool ("Calling mode: code only. Call it from a script, not directly."), and a `signature` line ends with a tag after the description's first sentence: `# svc.secret — The secret tool. (code only)`. The description stays as the server wrote it, and so does the text search indexes, so a mode changes no ranking.
 - `hybrid` lists the meta-tools and the tools `[expose] direct` names. A `both` tool it does not name is still callable through `call_tool` and from scripts.
 - Modes come only from the operator's config: callgate never reads a server's `allowed_callers` (adapters get it in Phase 4, EXP-007).
 

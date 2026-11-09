@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{python_signature, python_tool_stub};
+use crate::stubs::{Note, python_noted_tool_stub, python_signature};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -80,6 +80,8 @@ pub struct Hit {
 struct Entry {
     server: String,
     tool: Tool,
+    /// What its stub says besides its description; not indexed.
+    note: Option<Note>,
     /// `server.tool`.
     full: String,
     /// The document's length, in tokens.
@@ -101,11 +103,23 @@ pub struct Catalog {
 impl Catalog {
     /// Indexes `tools`, each with the name of its server.
     pub fn new(tools: Vec<(String, Tool)>) -> Catalog {
+        Catalog::noted(
+            tools
+                .into_iter()
+                .map(|(server, tool)| (server, tool, None))
+                .collect(),
+        )
+    }
+
+    /// Indexes `tools`, each with the name of its server and the [`Note`]
+    /// its stubs and `signature` line give. A note is not indexed, so it
+    /// changes no ranking.
+    pub fn noted(tools: Vec<(String, Tool, Option<Note>)>) -> Catalog {
         let mut entries = Vec::with_capacity(tools.len());
         let mut postings: HashMap<String, Vec<(usize, f64)>> = HashMap::new();
         let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
         let mut total = 0usize;
-        for (index, (server, tool)) in tools.into_iter().enumerate() {
+        for (index, (server, tool, note)) in tools.into_iter().enumerate() {
             let document = document(&server, &tool);
             total += document.len();
             let mut counts: HashMap<&str, f64> = HashMap::new();
@@ -128,6 +142,7 @@ impl Catalog {
             entries.push(Entry {
                 server,
                 tool,
+                note,
                 full,
                 length: document.len() as f64,
             });
@@ -205,36 +220,47 @@ impl Catalog {
     /// The indexed tool `server.tool`, when there is one. The name splits
     /// at its first dot: server names have none, tool names may.
     pub fn tool(&self, full: &str) -> Option<(&str, &Tool)> {
-        let (server, tool) = full.split_once('.')?;
-        self.entries
-            .iter()
-            .find(|entry| entry.server == server && entry.tool.name == tool)
+        self.entry(full)
             .map(|entry| (entry.server.as_str(), &entry.tool))
     }
 
     /// `tools` (as `server.tool`), in the order given, at `detail`. Names
     /// that are no tool are left out.
     pub fn describe(&self, tools: &[&str], detail: Detail) -> String {
-        let found = tools.iter().filter_map(|full| self.tool(full));
+        let found = tools.iter().filter_map(|full| self.entry(full));
         match detail {
-            Detail::Name => found
-                .map(|(server, tool)| format!("{server}.{}\n", tool.name))
-                .collect(),
+            Detail::Name => found.map(|entry| format!("{}\n", entry.full)).collect(),
             Detail::Signature => found
-                .map(|(server, tool)| format!("{}\n", python_signature(server, tool)))
+                .map(|entry| {
+                    format!(
+                        "{}\n",
+                        python_signature(&entry.server, &entry.tool, entry.note.as_ref())
+                    )
+                })
                 .collect(),
-            Detail::Full => found
-                .map(|(server, tool)| python_tool_stub(server, tool))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
+            Detail::Full => found.map(Entry::stub).collect::<Vec<_>>().join("\n\n"),
         }
     }
 
     /// The stub of the tool `server.tool` (DIS-003): its TYP-001 stub, or
     /// `None` when there is no such tool.
     pub fn get_tool(&self, full: &str) -> Option<String> {
-        self.tool(full)
-            .map(|(server, tool)| python_tool_stub(server, tool))
+        self.entry(full).map(Entry::stub)
+    }
+
+    /// The entry of the tool `server.tool`; see [`Catalog::tool`].
+    fn entry(&self, full: &str) -> Option<&Entry> {
+        let (server, tool) = full.split_once('.')?;
+        self.entries
+            .iter()
+            .find(|entry| entry.server == server && entry.tool.name == tool)
+    }
+}
+
+impl Entry {
+    /// The tool's stub, with its note.
+    fn stub(&self) -> String {
+        python_noted_tool_stub(&self.server, &self.tool, self.note.as_ref())
     }
 }
 

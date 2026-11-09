@@ -11,11 +11,17 @@
 //!   with `not_callable_from_code`, which the script sees as
 //!   `PermissionError`.
 //!
+//! A stub states a tool's mode in a docstring paragraph of its own, after
+//! the description, and a `signature` line in a tag after the first
+//! sentence. The description stays as the server wrote it, and so does the
+//! text search indexes.
+//!
 //! `[expose] direct` names the tools `hybrid` lists directly, besides the
 //! meta-tools; a code-only tool is never among them. Modes come only from
 //! the operator's config, never from a server's tool definition (OQ4: a
 //! server's `allowed_callers` is never read).
 
+use callgate_catalog::Note;
 use callgate_policy::ToolPattern;
 
 /// How a tool may be called.
@@ -40,18 +46,24 @@ impl CallingMode {
         }
     }
 
-    /// What a stub's docstring says before a tool's description, so a
-    /// script's writer sees the mode; nothing for `both`.
-    pub(crate) fn marker(self) -> Option<&'static str> {
-        match self {
-            CallingMode::Both => None,
-            CallingMode::CodeOnly => {
-                Some("Calling mode: code only. Call it from a script, not directly.")
-            }
-            CallingMode::DirectOnly => Some(
-                "Calling mode: direct only. A script cannot call it; call it with `call_tool`.",
+    /// What a tool's stub and `signature` line say of the mode, so a
+    /// script's writer sees it; nothing for `both`.
+    pub(crate) fn note(self) -> Option<Note> {
+        let (sentence, tag) = match self {
+            CallingMode::Both => return None,
+            CallingMode::CodeOnly => (
+                "Calling mode: code only. Call it from a script, not directly.",
+                "code only",
             ),
-        }
+            CallingMode::DirectOnly => (
+                "Calling mode: direct only. A script cannot call it; call it with `call_tool`.",
+                "direct only",
+            ),
+        };
+        Some(Note {
+            sentence: sentence.to_owned(),
+            tag: tag.to_owned(),
+        })
     }
 }
 

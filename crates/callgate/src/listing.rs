@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use callgate_catalog::{Catalog, python_functions, python_stub};
+use callgate_catalog::{Catalog, Note, python_functions, python_noted_stub};
 use callgate_mcp::{DispatchError, Dispatcher};
 use rmcp::model::Tool;
 use tokio::task::JoinSet;
@@ -63,19 +63,10 @@ impl Listings {
         *lock(&self.catalog) = None;
     }
 
-    /// `tool` of `server` as stubs show it: its description says first
-    /// when it is code only or direct only (EXP-004).
-    pub(crate) fn marked(&self, server: &str, mut tool: Tool) -> Tool {
-        let mode = lock(&self.modes).mode(&format!("{server}.{}", tool.name));
-        if let Some(marker) = mode.marker() {
-            let description = tool.description.as_deref().unwrap_or("").trim();
-            tool.description = Some(if description.is_empty() {
-                marker.to_owned().into()
-            } else {
-                format!("{marker} {description}").into()
-            });
-        }
-        tool
+    /// What the stub of `server`'s tool `tool` says besides its
+    /// description: that it is code only or direct only (EXP-004).
+    pub(crate) fn note(&self, server: &str, tool: &str) -> Option<Note> {
+        lock(&self.modes).mode(&format!("{server}.{tool}")).note()
     }
 
     /// The server names, in config order.
@@ -195,17 +186,20 @@ impl Listings {
             .iter()
             .map(|(server, tools)| (server.clone(), tools.clone()))
             .collect();
-        let entries: Vec<(String, Tool)> = listed
+        let entries: Vec<(String, Tool, Option<Note>)> = listed
             .into_iter()
             .flat_map(|(server, tools)| {
                 self.secrets
                     .tools(tools)
                     .into_iter()
-                    .map(|tool| (server.clone(), self.marked(&server, tool)))
+                    .map(|tool| {
+                        let note = self.note(&server, &tool.name);
+                        (server.clone(), tool, note)
+                    })
                     .collect::<Vec<_>>()
             })
             .collect();
-        let catalog = Arc::new(Catalog::new(entries));
+        let catalog = Arc::new(Catalog::noted(entries));
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
@@ -238,10 +232,12 @@ impl Listings {
                 .iter()
                 .filter_map(|tool| {
                     let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
-                    Some((tool, self.marked(server, shown)))
+                    Some((tool, shown))
                 })
                 .unzip();
-            stubs.push_str(&python_stub(server, &shown));
+            stubs.push_str(&python_noted_stub(server, &shown, |tool| {
+                self.note(server, &tool.name)
+            }));
             stubs.push('\n');
             for (tool, function) in raw.into_iter().zip(python_functions(&shown)) {
                 names.push((
