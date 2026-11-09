@@ -673,6 +673,9 @@ async fn servers_check(
         .cloned()
         .map(|server| server.timeout(timeout))
         .collect();
+    // CON-006: a server `[servers]` excludes is not started, and is reported
+    // with why.
+    let (servers, excluded) = crate::serve::admit(&loaded.server_lists, servers);
     let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
     let dispatcher = match Dispatcher::new(servers) {
         Ok(dispatcher) => dispatcher,
@@ -747,8 +750,16 @@ async fn servers_check(
             }
         }
     }
+    for (name, reason) in &excluded {
+        reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
+    }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    if failed.is_empty() {
+    let excluded_text = excluded
+        .iter()
+        .map(|(name, reason)| format!("`{name}` ({reason})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failed.is_empty() && excluded.is_empty() {
         return Check::new(
             "servers",
             Status::Ok,
@@ -757,6 +768,30 @@ async fn servers_check(
                 count(names.len(), "server"),
                 lines.join(", ")
             ),
+        )
+        .details(details);
+    }
+    if failed.is_empty() {
+        let answered = if names.is_empty() {
+            "no server is allowed".to_owned()
+        } else {
+            format!(
+                "{} answered: {}",
+                count(names.len(), "server"),
+                lines.join(", ")
+            )
+        };
+        return Check::new(
+            "servers",
+            Status::Warn,
+            format!(
+                "{answered}; {} excluded by [servers] and not started: {excluded_text}",
+                count(excluded.len(), "server")
+            ),
+        )
+        .fix(
+            "change [servers] in the config if an excluded server should run, or remove the \
+             server",
         )
         .details(details);
     }

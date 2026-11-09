@@ -48,6 +48,8 @@ pub(crate) const LISTING_FAILED: &str = "listing_failed";
 pub(crate) const LISTING_TOO_LARGE: &str = "listing_too_large";
 /// `tools show`: no server the config names lists the tool.
 pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
+/// `tools show`: `[servers]` excludes the tool's server (CON-006).
+pub(crate) const NOT_ALLOWED: &str = "not_allowed";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
@@ -91,6 +93,7 @@ pub(crate) const ALL: &[&str] = &[
     LISTING_FAILED,
     LISTING_TOO_LARGE,
     NO_SUCH_TOOL,
+    NOT_ALLOWED,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,

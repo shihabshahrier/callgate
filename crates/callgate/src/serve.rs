@@ -149,6 +149,32 @@ impl Service {
     }
 }
 
+/// The servers `lists` admit, as they will start (CON-006), and each one
+/// they exclude, with why, in config order. An excluded server is logged
+/// once and never started.
+pub(crate) fn admit(
+    lists: &Arc<callgate_mcp::ServerLists>,
+    servers: Vec<callgate_mcp::ServerConfig>,
+) -> (Vec<callgate_mcp::ServerConfig>, Vec<(String, String)>) {
+    let path = std::env::var_os("PATH");
+    let mut allowed = Vec::new();
+    let mut excluded = Vec::new();
+    for server in servers {
+        match lists.admit(server, path.as_deref()) {
+            callgate_mcp::Admission::Allowed(server) => allowed.push(server),
+            callgate_mcp::Admission::Excluded { server, reason } => {
+                tracing::info!(
+                    server = %server,
+                    reason = %reason,
+                    "the server is excluded by [servers] and is not started",
+                );
+                excluded.push((server, reason));
+            }
+        }
+    }
+    (allowed, excluded)
+}
+
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
 pub(crate) async fn open(
@@ -180,12 +206,12 @@ pub(crate) async fn open(
     let store = open_store(path, loaded.journal.durability).await?;
     let journal = Arc::new(Journal::new(Arc::new(store), config));
 
-    let names = loaded
-        .servers
+    let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
+    let names = servers
         .iter()
         .map(|server| server.name().to_owned())
         .collect();
-    let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
+    let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     let gate = Gate::new(loaded.policy, journal.clone());
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
@@ -199,7 +225,8 @@ pub(crate) async fn open(
         names,
         run_ids,
         secrets_loaded,
-    );
+    )
+    .excluding(excluded);
     Ok((
         Arc::new(calls),
         Parts {

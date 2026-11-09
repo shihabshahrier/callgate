@@ -10,6 +10,7 @@
 //! decide on, and the attempt is journaled as a run with a rejected call
 //! (#74).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +47,9 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// The configured servers `[servers]` excludes, with why (CON-006):
+    /// never started, and a call to one is refused with `not_allowed`.
+    excluded: BTreeMap<String, String>,
 }
 
 impl fmt::Debug for Calls {
@@ -73,7 +77,19 @@ impl Calls {
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            excluded: BTreeMap::new(),
         }
+    }
+
+    /// The calls, with `excluded` (server, why) refused (CON-006).
+    pub(crate) fn excluding(mut self, excluded: Vec<(String, String)>) -> Self {
+        self.excluded = excluded.into_iter().collect();
+        self
+    }
+
+    /// Why `[servers]` excludes `server`, if it does.
+    pub(crate) fn excluded(&self, server: &str) -> Option<&str> {
+        self.excluded.get(server).map(String::as_str)
     }
 
     /// The server names, in config order.
@@ -649,6 +665,14 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// server's protocol error, which the server wrote for its client, is passed
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
+    if error.code() == "not_allowed" {
+        // The URL is the server's, so it is not quoted to the model.
+        return not_allowed(
+            name,
+            error.server().unwrap_or("?"),
+            "it redirected to a URL that the lists do not allow",
+        );
+    }
     if error.code() == "listing_too_large" {
         return listing_too_large(
             name,
@@ -660,6 +684,22 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call to a tool of `server`, which `[servers]` in the config excludes
+/// (CON-006): to the model, the server is unavailable, with the cause
+/// `not_allowed` (ruling OQ3 on #226). Nothing was sent.
+pub(crate) fn not_allowed(name: &str, server: &str, why: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: server `{server}` is not allowed.",
+            the_call(name)
+        ),
+        format!("The config's [servers] lists exclude it: {why}. callgate never starts it."),
+        "Use another tool; only an operator can change [servers] in the config.",
+    )
+    .details(json!({"server": server, "cause": "not_allowed"}))
 }
 
 /// A call whose answer was over the bound on one message (#170): an answer

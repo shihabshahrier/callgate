@@ -11,7 +11,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_allowed, not_listed, quotable, unknown_tool};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -85,6 +85,11 @@ impl Passthrough {
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         };
+        if let Some(why) = calls.excluded(server) {
+            // `[servers]` excludes it (CON-006): never started, nothing sent.
+            let error = not_allowed(name, server, why);
+            return calls.reject(MODE, name, arguments, &error, from).await;
+        }
         if !calls.servers().iter().any(|known| known == server) {
             // The model's own name, quoted only when it is whole (#147 review).
             let reason = if quotable(name) {
