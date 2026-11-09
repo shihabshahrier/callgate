@@ -304,6 +304,7 @@ const JOURNAL_KEYS: &[&str] = &[
     "queue_capacity",
     "write_timeout",
     "durability",
+    "record_results",
 ];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
@@ -721,6 +722,9 @@ pub struct JournalSettings {
     pub write_timeout: Option<Duration>,
     /// `durability`: `process` (the default) or `fsync`.
     pub durability: callgate_journal::Durability,
+    /// `record_results`: record every code-mode run's results, not only
+    /// when approvals are in use (JRN-004; data.md, "Recorded results").
+    pub record_results: bool,
 }
 
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
@@ -885,6 +889,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "journal.durability".into(),
         toml_text(loaded.journal.durability.as_str()),
+    );
+    map.insert(
+        "journal.record_results".into(),
+        loaded.journal.record_results.to_string(),
     );
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
@@ -1090,6 +1098,12 @@ pub fn load_with(
             .and_then(|t| text(t, "durability"))
             .and_then(|name| callgate_journal::Durability::parse(&name))
             .unwrap_or_default(),
+        record_results: section.is_some_and(|t| {
+            matches!(
+                t.get("record_results").map(|v| v.get_ref()),
+                Some(DeValue::Boolean(true))
+            )
+        }),
     };
     let limits = table(root, "execute").and_then(|t| table(t, "limits"));
     let limit = |key: &str| {
@@ -1547,6 +1561,11 @@ impl Checker {
             }
             if let Some(v) = table.get("write_timeout") {
                 self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
+            }
+            if let Some(v) = table.get("record_results")
+                && !matches!(v.get_ref(), DeValue::Boolean(_))
+            {
+                self.wrong_type(v, "`record_results` in [journal]", "a boolean");
             }
             if let Some(v) = table.get("durability")
                 && let Some(text) = self.string(v, "`durability` in [journal]")
@@ -3732,6 +3751,7 @@ verdict = "allow"
                 queue_capacity: Some(500),
                 write_timeout: Some(Duration::from_secs(5)),
                 durability: callgate_journal::Durability::Fsync,
+                record_results: false,
             }
         );
         assert_eq!(loaded.policy.canonical(), {

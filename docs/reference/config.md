@@ -169,10 +169,11 @@ The record of every run and call (data.md, "Journal").
 | `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
 | `durability` | string | `"process"` | `process`, `fsync` | `fsync` makes every commit survive a power loss, at a cost per write. |
+| `record_results` | boolean | `false` | | Record every code-mode run's results, sealed, in the store's `results` table, not only when approvals are in use; `callgate replay` reads them (JRN-005). Direct and passthrough calls record none (data.md, "Recorded results"). |
 
 When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
 
-**Planned:** `record_results`, a boolean, default `false`: record every code-mode run's results for `callgate replay`, not only when approvals are in use (JRN-005, Phase 2; data.md, "Recorded results"; #221). `check` refuses it until then.
+When results are recorded (`record_results`, or approvals in use), the store needs the result key, the secret `callgate.result-key` (32 random bytes, base64), the same way. It is one key, not a ring: replacing or deleting it makes every recorded result unreadable, which is how they are erased (data.md, "Recorded results").
 
 
 ## `[telemetry]`
