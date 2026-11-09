@@ -11,7 +11,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{Calls, bare_name_next, dispatch_error, not_listed, quotable, unknown_tool};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -78,10 +78,19 @@ impl Passthrough {
             .split_once(SEPARATOR)
             .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
         else {
+            // A bare tool name names the call it meant (the comments on
+            // #228), in the only form passthrough offers.
+            let offering = calls.offering(name).await;
+            let next = bare_name_next(
+                name,
+                &offering,
+                |server, tool| format!("{server}{SEPARATOR}{tool}"),
+                "",
+            );
             let error = unknown_tool(
                 name,
                 "Passthrough tool names have the form `<server>__<tool>`.",
-                NEXT,
+                next.as_deref().unwrap_or(NEXT),
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         };

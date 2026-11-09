@@ -268,9 +268,20 @@ impl Script<'_> {
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
+        // A name Monty found undefined, but that a module has as a tool,
+        // names the call it meant (the comments on #228): `f = list_issues`.
+        let hint = (exception.exc_type() == ExcType::NameError)
+            .then(|| {
+                message
+                    .strip_prefix("name '")
+                    .and_then(|rest| rest.strip_suffix("' is not defined"))
+                    .map(|name| self.modules.bare_name_hint(name))
+            })
+            .flatten()
+            .unwrap_or_default();
         WorkerMessage::Failed {
             kind,
-            message: bounded(&exception.summary()),
+            message: bounded(&format!("{}{hint}", exception.summary())),
             line: exception.traceback().last().map(|frame| frame.start.line),
             partial_output: String::new(),
             limit,
@@ -294,9 +305,11 @@ impl Script<'_> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
+            // A bare tool name names the call it meant (the comments on #228).
+            let hint = self.modules.bare_name_hint(&name);
             Some(MontyException::new(
                 ExcType::NameError,
-                Some(format!("`{name}` is not a tool this script may call")),
+                Some(format!("`{name}` is not a tool this script may call{hint}")),
             ))
         } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
@@ -534,6 +547,8 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Modules {
     modules: BTreeMap<String, BTreeSet<String>>,
+    /// The module names, in the order the stubs declare them.
+    order: Vec<String>,
 }
 
 impl Modules {
@@ -541,11 +556,15 @@ impl Modules {
     /// and its functions are its top-level `def <name>(` lines.
     fn parse(stubs: &str) -> Modules {
         let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut order = Vec::new();
         let mut current: Option<String> = None;
         for line in stubs.lines() {
             if let Some(header) = line.strip_prefix("# server: ") {
                 let server = header.split(" · ").next().unwrap_or(header).trim();
                 let name = identifier(server);
+                if !modules.contains_key(&name) && name != HOST_MODULE {
+                    order.push(name.clone());
+                }
                 modules.entry(name.clone()).or_default();
                 current = Some(name);
             } else if let Some(rest) = line.strip_prefix("def ") {
@@ -564,7 +583,43 @@ impl Modules {
         // The name is callgate's own module (`callgate check` refuses such a
         // server); no stub takes it.
         modules.remove(HOST_MODULE);
-        Modules { modules }
+        Modules { modules, order }
+    }
+
+    /// What a script that called the bare name `name` meant: `; call it as
+    /// `<module>.<name>(...)``, or one of several, for every module with that
+    /// function, in stub order, up to five; empty when no module has it.
+    fn bare_name_hint(&self, name: &str) -> String {
+        match self.with_function(name).as_slice() {
+            [] => String::new(),
+            [one] => format!("; call it as `{one}.{name}(...)`"),
+            several => format!(
+                "; call it as one of {}",
+                several
+                    .iter()
+                    .map(|module| format!("`{module}.{name}(...)`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// The modules that have a function `name`, for a bare name a script
+    /// called: in stub order, at most five; none for a name with a module.
+    fn with_function(&self, name: &str) -> Vec<&str> {
+        if name.contains('.') {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter(|module| {
+                self.modules
+                    .get(module.as_str())
+                    .is_some_and(|functions| functions.contains(name))
+            })
+            .take(5)
+            .map(String::as_str)
+            .collect()
     }
 
     /// Whether `name` (`module.function`) is a function of a module.
@@ -779,6 +834,21 @@ def get_issue(
 
 def get_customer(*, id: str) -> Any: ...
 ";
+
+    /// The comments on #228: a bare tool name finds every module with that
+    /// function, in stub order.
+    #[test]
+    fn exe_005_a_bare_name_finds_its_modules_in_stub_order() {
+        let modules = Modules::parse(
+            "# server: zeta · 1 tool\ndef lookup(*, key: str) -> Any: ...\n\
+             # server: alpha · 2 tools\ndef lookup(*, key: str) -> Any: ...\n\
+             def other() -> Any: ...\n",
+        );
+        assert_eq!(modules.with_function("lookup"), ["zeta", "alpha"]);
+        assert_eq!(modules.with_function("other"), ["alpha"]);
+        assert!(modules.with_function("nothing").is_empty());
+        assert!(modules.with_function("alpha.lookup").is_empty());
+    }
 
     #[test]
     fn exe_002_stubs_name_the_modules_and_their_functions() {

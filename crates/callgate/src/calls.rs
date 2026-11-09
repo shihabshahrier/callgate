@@ -106,6 +106,23 @@ impl Calls {
         self.listings.lookup(server, tool).await
     }
 
+    /// The servers that offer a tool named `bare`, in config order, at most
+    /// [`MAX_HINTED_SERVERS`]: what a call by a bare tool name meant (the
+    /// comments on #228). A name the model's text cannot be quoted for has
+    /// none.
+    pub(crate) async fn offering(&self, bare: &str) -> Vec<String> {
+        if bare.is_empty() || !quotable(bare) {
+            return Vec::new();
+        }
+        let catalog = self.catalog().await;
+        self.servers()
+            .iter()
+            .filter(|server| catalog.tool(&format!("{server}.{bare}")).is_some())
+            .take(MAX_HINTED_SERVERS)
+            .cloned()
+            .collect()
+    }
+
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
     pub(crate) async fn catalog(&self) -> Arc<Catalog> {
         self.listings.catalog().await
@@ -562,6 +579,30 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// The most servers a bare-name hint names (the comments on #228).
+pub(crate) const MAX_HINTED_SERVERS: usize = 5;
+
+/// The `next` of `unknown_tool` for a bare tool name that `servers` offer
+/// (the comments on #228): the names to call it by, as `form` writes a
+/// server's tool, and `how`, where to call it; `None` when no server
+/// offers it.
+pub(crate) fn bare_name_next(
+    bare: &str,
+    servers: &[String],
+    form: impl Fn(&str, &str) -> String,
+    how: &str,
+) -> Option<String> {
+    let names: Vec<String> = servers
+        .iter()
+        .map(|server| format!("`{}`", form(server, bare)))
+        .collect();
+    match names.as_slice() {
+        [] => None,
+        [one] => Some(format!("Call {one}{how}.")),
+        several => Some(format!("Call one of {}{how}.", several.join(", "))),
+    }
 }
 
 /// The longest text of the model's own (a tool or server name, a JSON

@@ -27,7 +27,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{Calls, bare_name_next, dispatch_error, not_listed, quotable, unknown_tool};
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -164,10 +164,18 @@ impl CodeMode {
         };
         let calls = &self.calls;
         let Some((server, tool)) = self.route(name) else {
+            // A bare tool name names the call it meant (the comments on #228).
+            let offering = calls.offering(name).await;
+            let next = bare_name_next(
+                name,
+                &offering,
+                |server, tool| format!("{server}.{tool}"),
+                " with `call_tool`, or from a script",
+            );
             let error = unknown_tool(
                 name,
                 "Tool names have the form `server.tool`, with a server callgate knows.",
-                NEXT,
+                next.as_deref().unwrap_or(NEXT),
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
