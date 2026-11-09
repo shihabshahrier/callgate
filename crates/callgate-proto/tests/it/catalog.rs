@@ -88,3 +88,22 @@ fn dx_002_every_catalog_example_is_a_rendering_of_its_code() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// EXE-005 criterion 7 (#228, OQ1): a script refused by the type check
+/// gets `type_error`, a model-facing code with its catalog entry and
+/// example (errors.md gains it).
+#[test]
+fn exe_005_type_error_is_a_model_facing_code() {
+    assert!(
+        ErrorCode::ALL
+            .iter()
+            .any(|code| code.as_str() == "type_error"),
+        "no `type_error` in ErrorCode"
+    );
+    assert!(
+        catalog()
+            .iter()
+            .any(|(code, examples)| code == "type_error" && !examples.is_empty()),
+        "errors.md has no `### type_error` section with an example"
+    );
+}

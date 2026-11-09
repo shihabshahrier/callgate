@@ -1,0 +1,627 @@
+//! EXE-005 (#228): scripts are type-checked against the stubs before they
+//! run. Only diagnostics at tool call sites refuse a script: an unknown
+//! tool, an unknown, missing or mistyped argument, or a positional one
+//! (OQ2). The answer is `type_error` (OQ1), naming the line and the
+//! expected parameters, and no call is made. The check runs in the
+//! sandboxed worker, bounded at 2 s of CPU and 256 MiB (OQ3, ruling 1).
+//!
+//! A bare tool name gets a hint naming the call to make, in the type
+//! check, in the runtime `NameError`, and in `unknown_tool` for a direct
+//! call, in the form the caller can use (comments on #228).
+
+use std::time::Duration;
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use rstest::rstest;
+use serde_json::{Value, json};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+
+use crate::support::{Run, callgate_with_env};
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// A loaded secret whose value is a valid Python identifier.
+const SECRET: &str = "tokCANARYexe005";
+
+fn lookup_server(name: &str) -> Scenario {
+    Scenario::from_json(
+        &json!({"name": name, "tools": [{"name": "lookup", "description": "Looks a key up.",
+            "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}},
+                            "required": ["key"]}}]})
+        .to_string(),
+    )
+    .expect("scenario")
+}
+
+/// A project serving `repo`, `crm`, and `alpha` and `beta` (both offering
+/// `lookup`), every call allowed. `repo` gets a credential from the `env`
+/// store, so `SECRET` is a loaded value.
+struct Project {
+    dir: tempfile::TempDir,
+    mocks: Vec<(&'static str, StdioMock)>,
+}
+
+impl Project {
+    fn new(mode: &str) -> Project {
+        let dir = tempfile::tempdir().expect("dir");
+        let mocks = vec![
+            ("repo", StdioMock::new(&Scenario::builtin("repo"))),
+            ("crm", StdioMock::new(&Scenario::builtin("crm"))),
+            ("alpha", StdioMock::new(&lookup_server("alpha"))),
+            ("beta", StdioMock::new(&lookup_server("beta"))),
+        ];
+        let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
+        let mut config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n"
+        );
+        for (name, mock) in &mocks {
+            config.push_str(&format!(
+                "[server.{name}]\ncommand = {:?}\nargs = {:?}\n",
+                mock.program().display().to_string(),
+                mock.args()
+            ));
+            if *name == "repo" {
+                config.push_str("env = { REPO_TOKEN = \"secret:repo-token\" }\n");
+            }
+            config.push('\n');
+        }
+        config.push_str("[[rule]]\nid      = \"all\"\nverdict = \"allow\"\n");
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Project { dir, mocks }
+    }
+
+    fn env(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("CALLGATE_SECRET_REPO_TOKEN", SECRET),
+            (
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "ZXhlLTAwNS1qb3VybmFsLW1hYy1rZXktZm9yLXRlc3Q=",
+            ),
+        ]
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        let dir = self.dir.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        for (name, value) in self.env() {
+            command.env(name, value);
+        }
+        let mut child = command.spawn().expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    fn callgate(&self, args: &[&str]) -> Run {
+        callgate_with_env(self.dir.path(), self.dir.path(), &self.env(), args)
+    }
+
+    /// Every `tools/call` any server received.
+    fn calls_received(&self) -> usize {
+        self.mocks
+            .iter()
+            .map(|(_, mock)| {
+                mock.requests()
+                    .iter()
+                    .filter(|r| r.method == "tools/call")
+                    .count()
+            })
+            .sum()
+    }
+
+    /// The newest run, from `runs show --json`.
+    fn newest_run(&self) -> Value {
+        let list = self.callgate(&["runs", "list", "--json"]);
+        assert_eq!(list.code, Some(0), "runs list: {}", list.stderr);
+        let runs: Value = serde_json::from_str(&list.stdout).expect("runs list --json");
+        let id = runs["runs"][0]["id"].as_str().expect("a run").to_owned();
+        let show = self.callgate(&["runs", "show", &id, "--json"]);
+        assert_eq!(show.code, Some(0), "runs show: {}", show.stderr);
+        serde_json::from_str(&show.stdout).expect("runs show --json")
+    }
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> CallToolResult {
+    let Value::Object(map) = arguments else {
+        panic!("arguments must be an object")
+    };
+    tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(map)),
+    )
+    .await
+    .expect("an answer in time")
+    .expect("a tool result, not a protocol error")
+}
+
+async fn run(client: &Client, script: &str) -> CallToolResult {
+    call(client, "execute_code", json!({"code": script})).await
+}
+
+fn code(result: &CallToolResult) -> Option<String> {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|s| s.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// The text blocks of `result`, joined.
+fn text(result: &CallToolResult) -> String {
+    texts(result).join("\n")
+}
+
+fn texts(result: &CallToolResult) -> Vec<String> {
+    let content = serde_json::to_value(&result.content).expect("json");
+    content
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Asserts `result` is a `type_error` whose text says each of `parts`.
+#[track_caller]
+fn assert_type_error(result: &CallToolResult, parts: &[&str]) {
+    assert_eq!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(
+        code(result).as_deref(),
+        Some("type_error"),
+        "{}",
+        text(result)
+    );
+    let said = text(result);
+    for part in parts {
+        assert!(
+            said.contains(part),
+            "the error does not say {part:?}: {said}"
+        );
+    }
+}
+
+// --- criteria 1, 2 and 6: what is refused, before anything runs ------------------------------
+
+/// A wrong argument name is refused before the script runs: the valid call
+/// on line 2 never reaches its server, and the error names line 4, the
+/// argument, and the expected parameters.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_wrong_argument_name_is_refused_before_it_runs() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = "issues = repo.list_issues(owner=\"acme\", repo=\"docs\")\n\
+                  issues = repo.list_issues(owner=\"acme\", repo=\"docs\")\n\
+                  print(issues)\n\
+                  repo.create_pull_request(owner=\"acme\", repository=\"docs\", title=\"t\", head=\"h\", base=\"b\")\n";
+    let result = run(&client, script).await;
+    assert_type_error(
+        &result,
+        &[
+            "Line 4",
+            "repo.create_pull_request",
+            "\"repository\"",
+            "owner, repo, title, head, base, body",
+        ],
+    );
+    assert_eq!(
+        project.calls_received(),
+        0,
+        "the script ran before it was checked"
+    );
+}
+
+/// Each call-site mistake is refused before running, at its line, which
+/// counts from line 1 of the script as sent (blank lines and comments
+/// included).
+#[rstest]
+#[case::missing_required_argument("repo.list_issues(owner=\"acme\")", &["repo.list_issues", "repo"])]
+#[case::wrong_literal_type("crm.list_customers(limit=\"7\")", &["crm.list_customers", "limit"])]
+#[case::positional_argument("repo.list_issues(\"acme\", \"docs\")", &["repo.list_issues"])]
+#[case::unknown_tool("repo.list_isues(owner=\"acme\", repo=\"docs\")", &["list_isues"])]
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_each_call_site_mistake_is_refused_at_its_line(
+    #[case] mistake: &str,
+    #[case] parts: &[&str],
+) {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = format!(
+        "# a comment\n\nx = repo.list_issues(owner=\"acme\", repo=\"docs\")\n\n\n# another\n{mistake}\n"
+    );
+    let result = run(&client, &script).await;
+    let mut wanted = vec!["Line 7"];
+    wanted.extend_from_slice(parts);
+    assert_type_error(&result, &wanted);
+    assert_eq!(project.calls_received(), 0);
+}
+
+/// Diagnostics that are not at a tool call site never refuse a script:
+/// the type checker does not model Monty's subset exactly (OQ2).
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_other_diagnostics_do_not_refuse_a_script() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = "issues = repo.list_issues(owner=\"acme\", repo=\"docs\")\n\
+                  n: int = \"not an int\"\n\
+                  print(len(str(issues)) + 0)\n";
+    let result = run(&client, script).await;
+    assert_ne!(
+        code(&result).as_deref(),
+        Some("type_error"),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(project.calls_received(), 1);
+}
+
+// --- criterion 7: redacted, escaped, bounded ------------------------------------------------
+
+/// The diagnostic is redacted: an unexpected argument whose name is a
+/// loaded secret's value shows as `[REDACTED:…]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_diagnostic_is_redacted() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = format!("repo.list_issues(owner=\"acme\", repo=\"docs\", {SECRET}=1)\n");
+    let result = run(&client, &script).await;
+    assert_type_error(&result, &["[REDACTED:repo-token]"]);
+    let all = serde_json::to_string(&result).expect("json");
+    assert!(!all.contains(SECRET), "the secret is in the answer: {all}");
+}
+
+/// Many mistakes: the text stays within 1,024 bytes, and `details.errors`
+/// keeps what fits in 4,096 bytes with `errors_total` (ruling 5), still
+/// valid JSON.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_many_mistakes_are_bounded() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script: String = (0..150)
+        .map(|i| format!("repo.list_issues(owner=\"acme\", repo=\"docs\", wrong_{i}=1)\n"))
+        .collect();
+    let result = run(&client, &script).await;
+    assert_type_error(&result, &["Line 1"]);
+    let first = texts(&result).into_iter().next().unwrap_or_default();
+    assert!(first.len() <= 1024, "the text is {} bytes", first.len());
+    let details = result.structured_content.clone().unwrap_or_default()["details"].clone();
+    assert!(details.is_object(), "details stay JSON: {details}");
+    assert!(
+        serde_json::to_string(&details).expect("json").len() <= 4096,
+        "{details}"
+    );
+    assert_eq!(details["errors_total"], json!(150), "{details}");
+    let shown = details["errors"].as_array().expect("errors").len();
+    assert!((1..150).contains(&shown), "{shown} errors shown");
+}
+
+// --- criterion 8: the journal ------------------------------------------------------------------
+
+/// The journal records the run as failed with `type_error`, with no call
+/// records.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_the_journal_records_a_refused_script() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    run(&client, "repo.list_issues(owner=\"acme\")\n").await;
+    let shown = project.newest_run();
+    assert_eq!(shown["run"]["status"], json!("error"), "{shown:#}");
+    assert_eq!(shown["calls"], json!([]), "{shown:#}");
+    assert!(
+        shown.to_string().contains("type_error"),
+        "the run does not say type_error: {shown:#}"
+    );
+}
+
+// --- criterion 9: hostile input ----------------------------------------------------------------
+
+/// Deep nesting, a 1 MiB script and a huge literal end promptly, as a pass
+/// or a refusal, never a crash; past the check's bounds the script is a
+/// `type_error` (ruling 1). `serve` keeps working.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_hostile_input_is_bounded() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let deep = format!("x = {}1{}\n", "[".repeat(5000), "]".repeat(5000));
+    let long: String = (0..60_000).map(|i| format!("v{i} = {i}\n")).collect();
+    let huge = format!("s = \"{}\"\nprint(len(s))\n", "a".repeat(1024 * 1024 - 64));
+    for (name, script) in [("deep", deep), ("long", long), ("huge", huge)] {
+        let started = std::time::Instant::now();
+        let result = run(&client, &script).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{name}: took {:?}",
+            started.elapsed()
+        );
+        let got = code(&result);
+        assert!(
+            got.is_none()
+                || matches!(
+                    got.as_deref(),
+                    Some("type_error" | "script_error" | "limit_exceeded")
+                ),
+            "{name}: {got:?} {}",
+            text(&result)
+        );
+    }
+    let after = run(&client, "print('after')\n").await;
+    assert!(text(&after).contains("after"), "{}", text(&after));
+}
+
+// --- criterion 10: concurrent checks -----------------------------------------------------------
+
+/// Eight scripts checked at once get the same diagnostics as one by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_concurrent_checks_give_the_same_diagnostics() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let scripts: Vec<String> = (0..8)
+        .map(|i| {
+            format!(
+                "{}repo.list_issues(owner=\"acme\", wrong_{i}=1)\n",
+                "\n".repeat(i)
+            )
+        })
+        .collect();
+    // The diagnostics, not the whole answer: the answer may name its run.
+    let diagnostics = |result: &CallToolResult| {
+        result.structured_content.clone().unwrap_or_default()["details"]["errors"].clone()
+    };
+    let mut alone = Vec::new();
+    for script in &scripts {
+        let result = run(&client, script).await;
+        assert_eq!(
+            code(&result).as_deref(),
+            Some("type_error"),
+            "{}",
+            text(&result)
+        );
+        alone.push(diagnostics(&result));
+    }
+    let (a, b, c, d, e, f, g, h) = tokio::join!(
+        run(&client, &scripts[0]),
+        run(&client, &scripts[1]),
+        run(&client, &scripts[2]),
+        run(&client, &scripts[3]),
+        run(&client, &scripts[4]),
+        run(&client, &scripts[5]),
+        run(&client, &scripts[6]),
+        run(&client, &scripts[7]),
+    );
+    let together = [a, b, c, d, e, f, g, h];
+    for (i, result) in together.iter().enumerate() {
+        assert_eq!(code(result).as_deref(), Some("type_error"), "script {i}");
+        assert_eq!(diagnostics(result), alone[i], "script {i}");
+        assert!(alone[i].is_array(), "script {i}: no `details.errors`");
+    }
+}
+
+// --- criterion 5: no false refusals (the Phase 1 corpus) --------------------------------------
+
+/// Scripts of the kinds the Phase 1 end-to-end suite runs, and the shapes
+/// models write, pass the check: none is a `type_error`. The dogfood and
+/// BikroyBuddy corpora join this test when their scripts are committed
+/// (asked on #228).
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_the_corpus_passes_the_check() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let corpus = [
+        "print(repo.list_issues(owner=\"acme\", repo=\"docs\"))\n",
+        "issues = repo.list_issues(owner=\"acme\", repo=\"docs\")\nfor issue in issues:\n    print(issue)\n",
+        "files = [repo.read_file(owner=\"acme\", repo=\"docs\", path=p) for p in [\"a.md\", \"b.md\"]]\nprint(len(files))\n",
+        "def get(path):\n    return repo.read_file(owner=\"acme\", repo=\"docs\", path=path)\n\nprint(get(\"README.md\"))\n",
+        "try:\n    crm.get_customer(id=\"c1\")\nexcept Exception as e:\n    print(\"failed\", e)\n",
+        "rows = crm.list_customers(limit=5)\nprint(sorted(str(r) for r in [rows]))\n",
+        "crm.list_customers()\n",
+        "crm.update_customer(id=\"c1\", fields={\"name\": \"Rahima\"})\n",
+        "args = {\"owner\": \"acme\", \"repo\": \"docs\"}\nprint(repo.list_issues(**args))\n",
+        "title = f\"Sync {1 + 1}\"\nrepo.create_pull_request(owner=\"acme\", repo=\"docs\", title=title, head=\"h\", base=\"main\", body=\"\")\n",
+        "print(tools.repo.list_issues(owner=\"acme\", repo=\"docs\"))\n",
+        "x = alpha.lookup(key=\"k\")\ny = beta.lookup(key=\"k\")\nprint(x == y)\n",
+        "result = callgate.read_output(\"out_00000000000000000000000000\", offset=0)\n",
+        "n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n",
+    ];
+    let mut refused = Vec::new();
+    for script in corpus {
+        let result = run(&client, script).await;
+        if code(&result).as_deref() == Some("type_error") {
+            refused.push(format!("{script}\n=> {}", text(&result)));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "false refusals:\n{}",
+        refused.join("\n\n")
+    );
+}
+
+// --- the bare-name hints (comments on #228) ----------------------------------------------------
+
+/// A bare tool name that exactly one server offers: the type check names
+/// the call to make.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_bare_tool_name_suggests_namespaced_call() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = run(&client, "r = list_issues(owner=\"acme\", repo=\"docs\")\n").await;
+    assert_type_error(
+        &result,
+        &["`list_issues` is not defined", "repo.list_issues(...)"],
+    );
+}
+
+/// A bare name that several servers offer lists them, in the config's
+/// `[server.<name>]` order.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_ambiguous_bare_name_lists_servers() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = run(&client, "r = lookup(key=\"k\")\n").await;
+    assert_type_error(&result, &["alpha.lookup", "beta.lookup"]);
+    let said = text(&result);
+    assert!(
+        said.find("alpha.lookup") < said.find("beta.lookup"),
+        "not in config order: {said}"
+    );
+}
+
+/// A bare name the type check does not see as a call (an alias) reaches
+/// the worker, whose `NameError` carries the same hint.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_runtime_bare_name_error_names_the_namespaced_call() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = run(
+        &client,
+        "f = list_issues\nf(owner=\"acme\", repo=\"docs\")\n",
+    )
+    .await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("script_error"),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains("repo.list_issues("),
+        "{}",
+        text(&result)
+    );
+    assert_eq!(project.calls_received(), 0);
+}
+
+/// `call_tool` with a bare name that one server offers: `unknown_tool`,
+/// whose `next` names `repo.list_issues` with `call_tool` or a script.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_bare_name_in_code_mode_names_the_namespaced_tool() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = call(
+        &client,
+        "call_tool",
+        json!({"tool": "list_issues", "arguments": {"owner": "acme", "repo": "docs"}}),
+    )
+    .await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("unknown_tool"),
+        "{}",
+        text(&result)
+    );
+    let next = result.structured_content.clone().unwrap_or_default()["next"].to_string();
+    assert!(next.contains("repo.list_issues"), "{next}");
+    assert!(next.contains("call_tool"), "{next}");
+    assert_eq!(project.calls_received(), 0);
+}
+
+/// `call_tool` with a bare name two servers offer lists both.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_bare_name_offered_by_two_servers_lists_them() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = call(
+        &client,
+        "call_tool",
+        json!({"tool": "lookup", "arguments": {"key": "k"}}),
+    )
+    .await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("unknown_tool"),
+        "{}",
+        text(&result)
+    );
+    let next = result.structured_content.clone().unwrap_or_default()["next"].to_string();
+    assert!(
+        next.contains("alpha.lookup") && next.contains("beta.lookup"),
+        "{next}"
+    );
+    assert!(
+        next.find("alpha.lookup") < next.find("beta.lookup"),
+        "{next}"
+    );
+}
+
+/// A name no server offers keeps today's `unknown_tool` answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_unknown_name_offered_by_none_is_unchanged() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let result = call(
+        &client,
+        "call_tool",
+        json!({"tool": "nothing_here", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("unknown_tool"),
+        "{}",
+        text(&result)
+    );
+    let next = result.structured_content.clone().unwrap_or_default()["next"].to_string();
+    for server in ["repo.", "crm.", "alpha.", "beta."] {
+        assert!(
+            !next.contains(server),
+            "a hint for a name no server offers: {next}"
+        );
+    }
+}
+
+/// In passthrough the hint names the `server__tool` form, the only one a
+/// passthrough client can call.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_bare_name_in_passthrough_names_the_server_tool_form() {
+    let project = Project::new("passthrough");
+    let (_serve, client) = project.serve().await;
+    let result = call(
+        &client,
+        "list_issues",
+        json!({"owner": "acme", "repo": "docs"}),
+    )
+    .await;
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("unknown_tool"),
+        "{}",
+        text(&result)
+    );
+    let next = result.structured_content.clone().unwrap_or_default()["next"].to_string();
+    assert!(next.contains("repo__list_issues"), "{next}");
+    assert!(
+        !next.contains("call_tool"),
+        "passthrough has no call_tool: {next}"
+    );
+}

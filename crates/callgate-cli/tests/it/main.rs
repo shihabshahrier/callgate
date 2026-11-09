@@ -35,5 +35,6 @@ mod smoke;
 mod support;
 mod tool_error_cuts;
 mod tools;
+mod typecheck;
 mod version;
 mod worker_paths;
