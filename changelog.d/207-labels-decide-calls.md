@@ -24,4 +24,7 @@
 ### Security
 
 - `callgate-policy` and `callgate-gate` refuse clock, file, network and environment calls
-  in a `clippy.toml`, so a decision depends only on the policy and the call.
+  in a `clippy.toml`, and a test that parses their sources refuses any path through the
+  standard library's file, network, environment, process, thread, OS, I/O, channel and
+  clock modules, its random hash state, `tokio`, `rand`, `getrandom` and `chrono`. So a
+  decision depends only on the policy and the call.
