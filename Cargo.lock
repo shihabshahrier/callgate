@@ -710,7 +710,9 @@ name = "callgate-gate"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "callgate-policy",
+ "insta",
  "proptest",
  "serde_json",
  "sha2 0.11.1",

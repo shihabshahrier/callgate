@@ -88,3 +88,22 @@ fn dx_002_every_catalog_example_is_a_rendering_of_its_code() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// APP-003 criterion 8 (#215): a pending approval fails closed. At its
+/// expiry the call is denied with `approval_expired`, a model-facing code
+/// with its own catalog entry and example (errors.md gains it).
+#[test]
+fn app_003_approval_expired_is_a_model_facing_code() {
+    assert!(
+        ErrorCode::ALL
+            .iter()
+            .any(|code| code.as_str() == "approval_expired"),
+        "no `approval_expired` in ErrorCode"
+    );
+    assert!(
+        catalog()
+            .iter()
+            .any(|(code, examples)| code == "approval_expired" && !examples.is_empty()),
+        "errors.md has no `### approval_expired` section with an example"
+    );
+}
