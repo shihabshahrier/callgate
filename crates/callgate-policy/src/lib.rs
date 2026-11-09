@@ -1928,10 +1928,13 @@ mod tests {
         ));
     }
 
-    /// The review of #240, finding 2: when label tests decide a condition
-    /// without CEL, the value is the one CEL gives, whatever the other parts
-    /// do, a part that errors included; when they leave the residual, it
-    /// gives what the whole condition gives, an error included.
+    /// The review of #240, finding 2, and fix 3 of its re-review: a label
+    /// shortcut never changes a verdict. When label tests decide a
+    /// condition without CEL, the value is the one CEL gives, whatever the
+    /// other parts do, a part that errors or is not a boolean included.
+    /// When they leave the residual, its value may differ from CEL's (a part
+    /// that is an `int` is the residual's value, where CEL's `&&` gives an
+    /// error), but never what a rule of any verdict decides.
     #[test]
     fn gat_003_a_label_shortcut_agrees_with_cel() {
         let conditions = [
@@ -1944,6 +1947,14 @@ mod tests {
             r#"args.missing.x && !("write" in tool["sinks"])"#,
             r#"!!("write" in tool.sinks) && args.n > 1"#,
             r#"("write" in tool.sinks && args.n > 1) || "egress" in tool.sinks"#,
+            // Parts that are not booleans, or are, depending on the call.
+            r#""destructive" in tool.sinks && args.n"#,
+            r#"args.n && "destructive" in tool.sinks"#,
+            r#"args.flag && "write" in tool.sinks && args.owner"#,
+            r#"args.repo || "public" in tool.sinks"#,
+            r#""untrusted" in tool.sources || args.tags || args.flag"#,
+            r#"!("private" in tool.sources) && args.meta"#,
+            r#"args.flag || !("egress" in tool.sinks) || args.n"#,
         ];
         let labels: [(&[&str], &[&str]); 4] = [
             (&[], &[]),
@@ -1955,15 +1966,34 @@ mod tests {
             (&["private"], &["egress"]),
         ];
         let args = [
-            serde_json::json!({"owner": "acme", "repo": "docs", "database": "prod", "n": 2}),
-            serde_json::json!({"owner": "evil-x", "repo": 7, "database": 1}),
+            serde_json::json!({"owner": "acme", "repo": "docs", "database": "prod", "n": 2,
+                               "flag": true, "tags": ["a"], "meta": {"a": 1}}),
+            serde_json::json!({"owner": "evil-x", "repo": 7, "database": 1, "flag": false}),
+            serde_json::json!({"flag": "yes", "n": true, "meta": false, "tags": true}),
             serde_json::json!({}),
         ];
-        let (mut decided, mut reduced) = (0, 0);
+        // What a rule of `verdict` makes of a condition's value (GAT-002):
+        // a value that is not a boolean fails closed.
+        let holds = |value: &Result<cel::Value, ExecutionError>, verdict: Verdict| match value {
+            Ok(cel::Value::Bool(holds)) => *holds,
+            _ => verdict != Verdict::Allow,
+        };
+        let (mut decided, mut reduced, mut other_values) = (0, 0, 0);
         for when in conditions {
             let (condition, patterns) = compile_condition(when).expect("compiles");
             let base = Base::new(Arc::new(patterns.into_iter().collect()));
             let shortcut = Shortcut::of(condition.expression());
+            // An allow rule alone; an ask or deny rule after an allow-all,
+            // so each verdict shows whether its condition held.
+            let policies = [Verdict::Allow, Verdict::Ask, Verdict::Deny].map(|verdict| {
+                let rule = Rule::new("r", verdict).when(when);
+                let rules = if verdict == Verdict::Allow {
+                    vec![rule]
+                } else {
+                    vec![Rule::new("all", Verdict::Allow), rule]
+                };
+                (verdict, Policy::new(rules).expect("valid"))
+            });
             for (sources, sinks) in labels {
                 let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
                 let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
@@ -1973,30 +2003,49 @@ mod tests {
                         .sinks(sinks.clone());
                     let context = call_context(&call, &base).expect("a context");
                     let whole = condition.execute(&context);
+                    let case = format!("{when} with {sources:?} {sinks:?} {args}");
                     match shortcut.decide(&sources, &sinks) {
                         Decision::Value(value) => {
                             decided += 1;
-                            assert_eq!(
-                                whole,
-                                Ok(cel::Value::Bool(value)),
-                                "{when} with {sources:?} {sinks:?} {args}"
-                            );
+                            assert_eq!(whole, Ok(cel::Value::Bool(value)), "{case}");
                         }
                         Decision::Residual(residual) => {
                             reduced += 1;
-                            assert_eq!(
-                                cel::Value::resolve(residual, &context),
-                                whole,
-                                "residual of {when} with {sources:?} {sinks:?} {args}"
-                            );
+                            let part = cel::Value::resolve(residual, &context);
+                            if part != whole {
+                                other_values += 1;
+                            }
+                            for verdict in [Verdict::Allow, Verdict::Ask, Verdict::Deny] {
+                                assert_eq!(
+                                    holds(&part, verdict),
+                                    holds(&whole, verdict),
+                                    "residual of {case}, {verdict:?}: {part:?} for {whole:?}"
+                                );
+                            }
                         }
                         Decision::Whole => {}
+                    }
+                    for (verdict, policy) in &policies {
+                        let expected = match (holds(&whole, *verdict), verdict) {
+                            (true, verdict) => *verdict,
+                            (false, Verdict::Allow) => Verdict::Deny,
+                            (false, _) => Verdict::Allow,
+                        };
+                        assert_eq!(
+                            policy.evaluate(&call).verdict,
+                            expected,
+                            "{verdict:?} rule, {case}: CEL gives {whole:?}"
+                        );
                     }
                 }
             }
         }
-        assert!(decided > 20, "the shortcut decided only {decided} cases");
-        assert!(reduced > 20, "the residual ran in only {reduced} cases");
+        assert!(decided > 40, "the shortcut decided only {decided} cases");
+        assert!(reduced > 40, "the residual ran in only {reduced} cases");
+        assert!(
+            other_values > 5,
+            "only {other_values} residuals differ from CEL in value"
+        );
     }
 
     /// The architect's re-review of #240, fix 1, as given: arguments too
