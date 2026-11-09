@@ -740,9 +740,11 @@ mod tests {
             of(Some(hints(Some(true), None, Some(false)))),
             Vec::<String>::new()
         );
-        // No hints at all: the same four as the pessimistic default.
-        assert_eq!(of(None), PESSIMISTIC);
-        assert_eq!(of(Some(Hints::default())), PESSIMISTIC);
+        // No hints at all: the MCP defaults' four. The pessimistic default
+        // adds `private` (R2 on #207), which no hint can say.
+        let no_hints = ["destructive", "egress", "untrusted", "write"];
+        assert_eq!(of(None), no_hints);
+        assert_eq!(of(Some(Hints::default())), no_hints);
         // A closed-world write that says it is not destructive.
         assert_eq!(
             of(Some(hints(Some(false), Some(false), Some(false)))),

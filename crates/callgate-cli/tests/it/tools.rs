@@ -46,7 +46,11 @@ use serde_json::{Value, json};
 use crate::support::{Run, callgate_with_env};
 
 const LIMIT: Duration = Duration::from_secs(30);
-const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
+/// The pessimistic default (R2 on #207): every built-in source, and every
+/// built-in sink but `public`.
+const PESSIMISTIC: [&str; 5] = ["destructive", "egress", "private", "untrusted", "write"];
+/// A trusted tool with no hints: the MCP defaults' four, without `private`.
+const NO_HINTS: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
 
 /// A project with three servers:
 /// - `svc`, whose tools the operator labels: `svc.*` with `write`, the more
@@ -183,7 +187,7 @@ fn expected_labels() -> Vec<(&'static str, Vec<&'static str>)> {
         ("docs.define", vec![]),
         // Trusted with no hints: a write, destructive and open-world, so
         // `untrusted` too.
-        ("docs.post", PESSIMISTIC.to_vec()),
+        ("docs.post", NO_HINTS.to_vec()),
         // Trusted, closed-world, not destructive: a write only.
         ("docs.save", vec!["write"]),
         // Trusted, not destructive, `readOnlyHint` and `openWorldHint`

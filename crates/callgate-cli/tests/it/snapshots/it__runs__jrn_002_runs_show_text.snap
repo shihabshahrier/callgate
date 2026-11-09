@@ -16,11 +16,11 @@ script (sha256 [HASH]):
 calls: 2, 0 not allowed
   #1 svc.echo (code)
      arguments  {"text":"[REDACTED:svc-token]"} (redacted)
-     decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), untrusted (source, default), write (sink, default)
+     decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), private (source, default), untrusted (source, default), write (sink, default)
      result     ok, 166 bytes, [DURATION]
   #2 svc.whoami (code)
      arguments  {}
-     decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), untrusted (source, default), write (sink, default)
+     decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), private (source, default), untrusted (source, default), write (sink, default)
      result     ok, 108 bytes, [DURATION]
 
 output, the answer was 441 bytes:
