@@ -22,6 +22,8 @@ tokio = { workspace = true, features = ["rt"] }
 callgate-policy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+# TRU-003: the fuzz crate's `[[bin]]` list, read by check_fuzz.rs.
+toml.workspace = true
 
 [lints]
 workspace = true
