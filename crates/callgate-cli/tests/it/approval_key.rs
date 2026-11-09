@@ -152,3 +152,52 @@ fn app_003_a_bad_approval_key_names_the_line_never_the_value() {
         );
     }
 }
+
+/// Ruling 3 on #215, at startup: an expired signing (first) line, or a key
+/// repeated in the ring, stops `serve`, naming the secret and the line; an
+/// expired verify-only line is kept, with one `warn` naming its key id,
+/// and `serve` starts.
+#[test]
+fn app_003_the_approval_key_ring_is_checked_at_startup() {
+    const OTHER_KEY: &str = "b3RoZXIta2V5LWFwcC0wMDMtdGVzdC1yaW5nLTMyYnk=";
+    let dir = tempfile::tempdir().expect("dir");
+    write_config(
+        dir.path(),
+        "backend = \"env\"",
+        &format!("{CHANNELS}\n{ASKS}"),
+    );
+    let key = |value: &str| {
+        serve(
+            dir.path(),
+            &[("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", value)],
+        )
+    };
+
+    let expired_signing = format!("{APPROVAL_KEY} 2020-01-01T00:00:00Z\n{OTHER_KEY}");
+    assert_fails_naming(&key(&expired_signing), &["callgate.approval-key", "line 1"]);
+
+    let repeated = format!("{APPROVAL_KEY}\n{APPROVAL_KEY} 2099-01-01T00:00:00Z");
+    assert_fails_naming(&key(&repeated), &["callgate.approval-key", "line 2"]);
+
+    let retired = format!("{APPROVAL_KEY}\n{OTHER_KEY} 2020-01-01T00:00:00Z");
+    let run = key(&retired);
+    assert_starts(&run);
+    let warnings: Vec<&str> = run
+        .stderr
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("callgate.approval-key"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warn for the retired key:\n{}",
+        run.stderr
+    );
+    for value in [APPROVAL_KEY, OTHER_KEY] {
+        assert!(
+            !run.stderr.contains(value),
+            "a key was printed:\n{}",
+            run.stderr
+        );
+    }
+}
