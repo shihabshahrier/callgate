@@ -439,13 +439,15 @@ impl Compiled {
 /// `*`, or `<server>.<tool>` where `*` matches any run of characters within a
 /// part. A tool name splits at its first `.`, so the tool part may contain dots.
 #[derive(Debug, Clone)]
-struct ToolPattern {
+pub struct ToolPattern {
     /// `None` for `*`, which matches every tool.
     parts: Option<(String, String)>,
 }
 
 impl ToolPattern {
-    fn parse(pattern: &str) -> Result<ToolPattern, String> {
+    /// The pattern `pattern`, if it is one a rule may use
+    /// ([`check_tool_pattern`]).
+    pub fn parse(pattern: &str) -> Result<ToolPattern, String> {
         check_tool_pattern(pattern)
             .map_err(|why| format!("invalid tool pattern `{pattern}`: {why}"))?;
         Ok(ToolPattern {
@@ -455,7 +457,8 @@ impl ToolPattern {
         })
     }
 
-    fn matches(&self, tool: &str) -> bool {
+    /// Whether the tool `tool` (`server.tool`) matches.
+    pub fn matches(&self, tool: &str) -> bool {
         let Some((p_server, p_tool)) = &self.parts else {
             return true;
         };

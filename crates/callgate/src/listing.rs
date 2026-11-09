@@ -11,6 +11,7 @@ use callgate_mcp::{DispatchError, Dispatcher};
 use rmcp::model::Tool;
 use tokio::task::JoinSet;
 
+use crate::calling::CallingModes;
 use crate::redaction::LoadedSecrets;
 
 /// Longest downstream tool name used, in characters (the MCP guidance for
@@ -30,6 +31,8 @@ pub(crate) struct Listings {
     catalog: Mutex<Option<(u64, Arc<Catalog>)>>,
     /// What is redacted from every tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
+    /// Each tool's calling mode, which its stub states (EXP-004).
+    modes: Mutex<Arc<CallingModes>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -50,7 +53,29 @@ impl Listings {
             tools: Mutex::new(BTreeMap::new()),
             catalog: Mutex::new(None),
             secrets,
+            modes: Mutex::new(Arc::new(CallingModes::default())),
         }
+    }
+
+    /// Sets each tool's calling mode, which stubs and the catalog state.
+    pub(crate) fn set_modes(&self, modes: Arc<CallingModes>) {
+        *lock(&self.modes) = modes;
+        *lock(&self.catalog) = None;
+    }
+
+    /// `tool` of `server` as stubs show it: its description says first
+    /// when it is code only or direct only (EXP-004).
+    pub(crate) fn marked(&self, server: &str, mut tool: Tool) -> Tool {
+        let mode = lock(&self.modes).mode(&format!("{server}.{}", tool.name));
+        if let Some(marker) = mode.marker() {
+            let description = tool.description.as_deref().unwrap_or("").trim();
+            tool.description = Some(if description.is_empty() {
+                marker.to_owned().into()
+            } else {
+                format!("{marker} {description}").into()
+            });
+        }
+        tool
     }
 
     /// The server names, in config order.
@@ -176,7 +201,8 @@ impl Listings {
                 self.secrets
                     .tools(tools)
                     .into_iter()
-                    .map(move |tool| (server.clone(), tool))
+                    .map(|tool| (server.clone(), self.marked(&server, tool)))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let catalog = Arc::new(Catalog::new(entries));
@@ -212,7 +238,7 @@ impl Listings {
                 .iter()
                 .filter_map(|tool| {
                     let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
-                    Some((tool, shown))
+                    Some((tool, self.marked(server, shown)))
                 })
                 .unzip();
             stubs.push_str(&python_stub(server, &shown));

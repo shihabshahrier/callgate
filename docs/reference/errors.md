@@ -83,6 +83,22 @@ No connected server offers a tool by that name.
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
 ```
 
+### not_callable_from_code
+
+The tool is direct only (`[expose] direct_only`, EXP-004), and a script called it. callgate refuses the call before the gate and sends nothing; the script sees `PermissionError`, which it can catch, and the run goes on.
+
+```text
+not_callable_from_code: `svc.ping` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`.
+```
+
+### not_callable_directly
+
+The tool is code only (`[expose] code_only`, EXP-004), and it was called directly: through `call_tool`, passthrough, or `hybrid`'s direct tools. callgate refuses the call before the gate and sends nothing.
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+```
+
 ### tool_error
 
 The tool ran and reported an error (`isError: true`). The reason is the tool's own message, at most 2,000 characters before the 1,024-byte bound.
@@ -201,7 +217,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
-| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `tool_quarantined` | The tool changed and waits for the operator to accept it | CON-004 (#224) |

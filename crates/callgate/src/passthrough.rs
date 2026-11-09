@@ -11,7 +11,10 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calling::CallingMode;
+use crate::calls::{
+    Calls, dispatch_error, not_callable_directly, not_listed, quotable, unknown_tool,
+};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -25,6 +28,9 @@ const NEXT: &str = "Use a tool from tools/list.";
 /// The passthrough surface.
 pub(crate) struct Passthrough {
     calls: Arc<Calls>,
+    /// Whether it serves `hybrid`'s direct tools: only those `[expose]
+    /// direct` names are listed (EXP-004).
+    hybrid: bool,
 }
 
 impl fmt::Debug for Passthrough {
@@ -37,7 +43,19 @@ impl fmt::Debug for Passthrough {
 
 impl Passthrough {
     pub(crate) fn new(calls: Arc<Calls>) -> Self {
-        Self { calls }
+        Self {
+            calls,
+            hybrid: false,
+        }
+    }
+
+    /// The direct tools of `hybrid` (EXP-004): only those `[expose] direct`
+    /// names are listed.
+    pub(crate) fn hybrid(calls: Arc<Calls>) -> Self {
+        Self {
+            calls,
+            hybrid: true,
+        }
     }
 }
 
@@ -47,10 +65,19 @@ impl Surface for Passthrough {
         let mut tools = Vec::new();
         for (server, listed) in self.calls.list_all().await {
             if let Ok(listed) = listed {
-                tools.extend(listed.into_iter().map(|mut tool| {
-                    tool.name = format!("{server}{SEPARATOR}{}", tool.name).into();
-                    tool
-                }));
+                // A code-only tool is in no direct listing (EXP-004).
+                let modes = self.calls.modes();
+                tools.extend(
+                    listed
+                        .into_iter()
+                        .filter(|tool| {
+                            modes.listed_directly(&format!("{server}.{}", tool.name), self.hybrid)
+                        })
+                        .map(|mut tool| {
+                            tool.name = format!("{server}{SEPARATOR}{}", tool.name).into();
+                            tool
+                        }),
+                );
             }
         }
         // Descriptions and schemas are the servers' (CRD-003).
@@ -95,6 +122,13 @@ impl Passthrough {
             let error = unknown_tool(name, &reason, NEXT);
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
+        let full = format!("{server}.{tool}");
+        if calls.mode(&full) == CallingMode::CodeOnly {
+            // EXP-004: refused before the gate, nothing sent; journaled
+            // under the tool's own name.
+            let error = not_callable_directly(&full);
+            return calls.reject(MODE, &full, arguments, &error, from).await;
+        }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -121,5 +155,52 @@ impl Passthrough {
                 |result| result,
             )
             .await
+    }
+}
+
+/// `hybrid` (EXP-004; interface.md, "Modes"): code mode's meta-tools, and
+/// the tools `[expose] direct` names as `server__tool`. A call to a
+/// meta-tool goes to code mode, any other to the direct tools.
+pub(crate) struct Hybrid {
+    code: crate::code::CodeMode,
+    direct: Passthrough,
+}
+
+impl fmt::Debug for Hybrid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hybrid")
+            .field("direct", &self.direct)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hybrid {
+    pub(crate) fn new(code: crate::code::CodeMode, direct: Passthrough) -> Self {
+        Self { code, direct }
+    }
+}
+
+#[async_trait]
+impl Surface for Hybrid {
+    async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+        let mut tools = self.code.list_tools().await?;
+        tools.extend(self.direct.list_tools().await?);
+        Ok(tools)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData> {
+        if crate::code::is_meta_tool(request.name.as_ref()) {
+            self.code.call_tool(request, from).await
+        } else {
+            self.direct.call_tool(request, from).await
+        }
+    }
+
+    fn tool(&self, name: &str) -> Option<Tool> {
+        self.code.tool(name)
     }
 }

@@ -27,6 +27,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
+use crate::calling::{CallingMode, CallingModes};
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
 
@@ -46,6 +47,8 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// Each tool's calling mode (EXP-004).
+    modes: Arc<CallingModes>,
 }
 
 impl fmt::Debug for Calls {
@@ -73,7 +76,32 @@ impl Calls {
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            modes: Arc::new(CallingModes::default()),
         }
+    }
+
+    /// The calls, with each tool's calling mode from `modes` (EXP-004).
+    pub(crate) fn calling_modes(mut self, modes: CallingModes) -> Self {
+        let modes = Arc::new(modes);
+        self.listings.set_modes(modes.clone());
+        self.modes = modes;
+        self
+    }
+
+    /// The calling mode of `tool` (`server.tool`).
+    pub(crate) fn mode(&self, tool: &str) -> CallingMode {
+        self.modes.mode(tool)
+    }
+
+    /// The calling modes.
+    pub(crate) fn modes(&self) -> &CallingModes {
+        &self.modes
+    }
+
+    /// `tool` of `server`, its description stating its calling mode
+    /// ([`Listings::marked`]).
+    pub(crate) fn marked(&self, server: &str, tool: Tool) -> Tool {
+        self.listings.marked(server, tool)
     }
 
     /// The server names, in config order.
@@ -562,6 +590,28 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// A direct call to `tool` (`server.tool`), which is code only (EXP-004).
+/// The name is a listed tool's, not the model's text.
+pub(crate) fn not_callable_directly(tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::NotCallableDirectly,
+        format!("`{tool}` can be called only from a script."),
+        "The operator made it code only, so a direct call is refused and nothing was sent.",
+        "Call it in a script with `execute_code`.",
+    )
+}
+
+/// A script's call to `tool` (`server.tool`), which is direct only
+/// (EXP-004). The script sees `PermissionError`.
+pub(crate) fn not_callable_from_code(tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::NotCallableFromCode,
+        format!("`{tool}` cannot be called from a script."),
+        "The operator made it direct only, so a script's call is refused and nothing was sent.",
+        "Call it directly with `call_tool`.",
+    )
 }
 
 /// The longest text of the model's own (a tool or server name, a JSON

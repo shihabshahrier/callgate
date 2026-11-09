@@ -27,7 +27,10 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calling::CallingMode;
+use crate::calls::{
+    Calls, dispatch_error, not_callable_directly, not_listed, quotable, unknown_tool,
+};
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -50,6 +53,11 @@ const SEARCH_TOOLS: &str = "search_tools";
 const GET_TOOL: &str = "get_tool";
 const CALL_TOOL: &str = "call_tool";
 const EXECUTE_CODE: &str = "execute_code";
+
+/// Whether `name` is one of code mode's meta-tools (for `hybrid`, EXP-004).
+pub(crate) fn is_meta_tool(name: &str) -> bool {
+    matches!(name, SEARCH_TOOLS | GET_TOOL | CALL_TOOL | EXECUTE_CODE)
+}
 
 /// The code-mode surface.
 pub(crate) struct CodeMode {
@@ -135,7 +143,11 @@ impl CodeMode {
         match self.calls.lookup(server, tool).await {
             // The stub is written from the redacted tool (CRD-003).
             Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub(server, &shown))),
+                // Its stub states its calling mode (EXP-004).
+                Some(shown) => Ok(text_result(python_tool_stub(
+                    server,
+                    &self.calls.marked(server, shown),
+                ))),
                 None => Err(unknown_tool(
                     name,
                     &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -171,6 +183,11 @@ impl CodeMode {
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
+        if calls.mode(name) == CallingMode::CodeOnly {
+            // EXP-004: `call_tool` is a direct call; refused before the gate.
+            let error = not_callable_directly(name);
+            return calls.reject(MODE, name, call_arguments, &error, from).await;
+        }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {

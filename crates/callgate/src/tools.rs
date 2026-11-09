@@ -35,10 +35,6 @@ pub const MAX_SEARCH_LIMIT: usize = MAX_RESULTS;
 /// `search_tools` meta-tool.
 pub const MAX_QUERY_CHARS: usize = 500;
 
-/// How every tool can be called: directly and from scripts. Per-tool
-/// calling modes (direct-only, code-only) arrive with EXP-004 (Phase 2).
-pub const CALLING_MODE: &str = "both";
-
 /// Whether the gate uses tools' labels in its decisions. Not until GAT-003
 /// wires the resolver in (Phase 2): until then, conditions that read labels
 /// evaluate fail-closed, and the labels shown are what they will be.
@@ -51,6 +47,8 @@ pub struct Tools {
     secrets: Arc<LoadedSecrets>,
     labels: Labels,
     trusted: BTreeSet<String>,
+    /// Each tool's calling mode (EXP-004).
+    modes: std::sync::Arc<crate::calling::CallingModes>,
 }
 
 impl fmt::Debug for Tools {
@@ -161,6 +159,9 @@ pub struct Listed {
     /// The labels `[[label]]` entries with `when` add to the calls that
     /// make their condition true.
     pub conditional_labels: Vec<ConditionalLabels>,
+    /// How it may be called: `both`, `code_only` or `direct_only`
+    /// (`[expose]`, EXP-004).
+    pub calling_mode: &'static str,
 }
 
 impl Tools {
@@ -180,6 +181,7 @@ impl Tools {
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
             labels: resolved.labels().iter().cloned().collect(),
             conditional_labels: resolved.conditional(),
+            calling_mode: self.modes.mode(&name).as_str(),
             name,
         }
     }
@@ -248,12 +250,16 @@ impl Tools {
             .collect();
         let dispatcher = serve::dispatcher(loaded.servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
+        let modes = std::sync::Arc::new(loaded.calling_modes);
+        let listings = Listings::new(dispatcher.clone(), names, secrets.clone());
+        listings.set_modes(modes.clone());
         Ok(Tools {
-            listings: Listings::new(dispatcher.clone(), names, secrets.clone()),
+            listings,
             dispatcher,
             secrets,
             labels: loaded.labels,
             trusted: loaded.trusted_servers,
+            modes,
         })
     }
 
@@ -342,7 +348,7 @@ impl Tools {
             )));
         };
         Ok(Shown {
-            stub: python_tool_stub(server, &shown),
+            stub: python_tool_stub(server, &self.listings.marked(server, shown.clone())),
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema

@@ -132,9 +132,12 @@ pub fn specificity(pattern: &str) -> (bool, usize) {
 /// and some tool name matches both. Neither would win for that tool, so a
 /// config with both does not load.
 pub fn patterns_tie(a: &str, b: &str) -> bool {
-    if specificity(a) != specificity(b) {
-        return false;
-    }
+    specificity(a) == specificity(b) && patterns_overlap(a, b)
+}
+
+/// Whether some tool name matches both tool patterns (`*`, or
+/// `<server>.<tool>` globs).
+pub fn patterns_overlap(a: &str, b: &str) -> bool {
     match (a.split_once('.'), b.split_once('.')) {
         (Some((a_server, a_tool)), Some((b_server, b_tool))) => {
             globs_overlap(a_server.as_bytes(), b_server.as_bytes())
