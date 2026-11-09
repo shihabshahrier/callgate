@@ -1,0 +1,28 @@
+# GAT-003 criterion 11 (ruling 3 on #207): the crates that decide calls read
+# no clock and do no I/O, so a decision depends only on the policy and the
+# call. The gate gets time only from the host's `Clock` (#206 ruling 1), as
+# precomputed facts, and does I/O only through `Store`. CI's clippy job
+# refuses any use of these.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "decisions read no clock: the host passes precomputed facts" },
+    { path = "std::time::Instant::now", reason = "decisions read no clock: the host passes precomputed facts" },
+    { path = "std::fs::read", reason = "decisions do no I/O" },
+    { path = "std::fs::read_to_string", reason = "decisions do no I/O" },
+    { path = "std::fs::read_dir", reason = "decisions do no I/O" },
+    { path = "std::fs::write", reason = "decisions do no I/O" },
+    { path = "std::fs::metadata", reason = "decisions do no I/O" },
+    { path = "std::env::var", reason = "decisions read no environment" },
+    { path = "std::env::var_os", reason = "decisions read no environment" },
+    { path = "std::env::vars", reason = "decisions read no environment" },
+    { path = "std::env::vars_os", reason = "decisions read no environment" },
+    { path = "std::env::args", reason = "decisions read no environment" },
+    { path = "std::env::current_dir", reason = "decisions read no environment" },
+    { path = "std::env::temp_dir", reason = "decisions read no environment" },
+]
+disallowed-types = [
+    { path = "std::fs::File", reason = "decisions do no I/O" },
+    { path = "std::fs::OpenOptions", reason = "decisions do no I/O" },
+    { path = "std::net::TcpStream", reason = "decisions do no I/O" },
+    { path = "std::net::TcpListener", reason = "decisions do no I/O" },
+    { path = "std::net::UdpSocket", reason = "decisions do no I/O" },
+]

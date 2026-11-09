@@ -135,8 +135,9 @@ pub struct CallFacts {
     caller: Caller,
     sources: Vec<String>,
     sinks: Vec<String>,
-    /// Whether the tool's labels were given; until they are (GAT-003,
-    /// Phase 2), conditions that read them evaluate fail-closed.
+    /// Whether the tool's labels were given. When they were not,
+    /// conditions see the pessimistic default (gate.md, "Where labels come
+    /// from"), as for a tool nothing says anything about.
     labels_known: bool,
     run_calls: u64,
 }
@@ -163,7 +164,7 @@ impl CallFacts {
 
     /// The tool's source labels. Giving sources or sinks (even none) makes
     /// the labels known; without either, conditions that read `tool.sources`
-    /// or `tool.sinks` evaluate fail-closed.
+    /// or `tool.sinks` see the pessimistic default ([`labels::PESSIMISTIC`]).
     pub fn sources(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.sources = labels.into_iter().map(Into::into).collect();
         self.labels_known = true;
@@ -245,22 +246,24 @@ struct Compiled {
     source: Rule,
 }
 
-/// What a condition reads that callgate does not track yet in Phase 1: until
-/// it does, the condition evaluates fail-closed, like a condition that
-/// fails at run time (false for an allow rule, true for an ask or deny rule).
+/// What a condition reads beyond the call itself. Taint is not tracked yet
+/// (Phase 2): until it is, a condition that reads it evaluates fail-closed,
+/// like a condition that fails at run time (false for an allow rule, true
+/// for an ask or deny rule).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
     /// Run or conversation taint: `run.seen()`, `conv.seen()` (GAT-004, GAT-005).
     pub taint: bool,
-    /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). Known when the
-    /// call gives them ([`CallFacts::sources`], [`CallFacts::sinks`]).
+    /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). A label's own
+    /// condition cannot read them.
     pub labels: bool,
 }
 
 impl Needs {
-    /// Whether the condition reads anything not tracked yet.
+    /// Whether the condition reads anything not tracked yet, so it
+    /// evaluates fail-closed.
     pub fn any(self) -> bool {
-        self.taint || self.labels
+        self.taint
     }
 }
 
@@ -360,8 +363,8 @@ impl Policy {
             .map_or(&[], |rule| &rule.case_insensitive)
     }
 
-    /// What rule `id`'s condition reads that is not tracked yet, so it
-    /// evaluates fail-closed (for `callgate check`'s warnings).
+    /// What rule `id`'s condition reads beyond the call; [`Needs::any`] says
+    /// whether it evaluates fail-closed (for `callgate check`'s warnings).
     pub fn needs(&self, id: &str) -> Option<Needs> {
         self.rules
             .iter()
@@ -376,7 +379,7 @@ impl Policy {
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(call, context.as_ref()))
+            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref()))
             .collect();
 
         let Some(verdict) = matching
@@ -417,14 +420,14 @@ impl Compiled {
     }
 
     /// Whether the condition holds. A condition that cannot be evaluated (or
-    /// whose context could not be built), or that reads taint or labels not
-    /// known yet, never loosens the verdict.
-    fn holds(&self, call: &CallFacts, context: Option<&Context<'_, '_>>) -> bool {
+    /// whose context could not be built), or that reads taint, not tracked
+    /// yet, never loosens the verdict.
+    fn holds(&self, context: Option<&Context<'_, '_>>) -> bool {
         let Some(program) = &self.when else {
             return true;
         };
         let fail_closed = self.verdict != Verdict::Allow;
-        if self.needs.taint || (self.needs.labels && !call.labels_known) {
+        if self.needs.taint {
             return fail_closed;
         }
         match context.map(|context| program.execute(context)) {
@@ -1036,8 +1039,14 @@ fn call_context(
     let mut tool: HashMap<&str, cel::Value> = HashMap::new();
     tool.insert("name", name.into());
     tool.insert("server", server.into());
-    tool.insert("sources", list(&call.sources));
-    tool.insert("sinks", list(&call.sinks));
+    if call.labels_known {
+        tool.insert("sources", list(&call.sources));
+        tool.insert("sinks", list(&call.sinks));
+    } else {
+        let (sources, sinks) = labels::split(&labels::pessimistic());
+        tool.insert("sources", list(&sources));
+        tool.insert("sinks", list(&sinks));
+    }
     let mut run: HashMap<&str, cel::Value> = HashMap::new();
     // `int`, as gate.md's expression table says.
     run.insert(

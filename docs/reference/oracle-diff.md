@@ -17,7 +17,8 @@ It compares the policy's decisions, not everything `serve` does around them. Bik
 - **`[limits]`.** `calls_per_run`, `denials_per_run` and `denials_per_conversation` are not applied: `serve` enforces them around the gate, not in it. A call's `run_calls` is only what conditions see as `run.calls`.
 - **The catalog.** No server lists any tool, so the gate decides any `server.tool` the case names. `serve` would refuse a tool no server lists (`unknown_tool`) before the gate. The harness requires only the `server.tool` form.
 - **Input schemas.** A call's arguments are not checked against a tool's input schema, which `serve` does before the gate (`invalid_arguments`).
-- **Taint and labels.** They are not tracked yet (Phase 2), so conditions that read them evaluate fail-closed, as in `serve`.
+- **Labels.** Each call's labels are resolved from the case's `[[label]]` and `[label_kinds]` as `serve` resolves them (GAT-003), with no annotations, since no server lists a tool: a tool no `when`-less entry labels gets the pessimistic default (`untrusted`, `write`, `egress`, `destructive`), on a server with `trust_annotations = true` too, as for a tool listed without annotations.
+- **Taint.** It is not tracked yet (GAT-004, GAT-005), so conditions that read it evaluate fail-closed, as in `serve`.
 - **Approvals.** An ask is recorded as `ask` with `approval_unavailable`, as in Phase 1.
 
 ## Input: the cases file
@@ -59,7 +60,7 @@ Each call:
 | `caller` | string, optional | `direct` (the default), `code` or `adapter` |
 | `run_calls` | integer, optional | The calls the run has made before this one (`run.calls` in conditions); 0 when left out |
 
-Each call is decided on its own, in a run of its own. Taint and labels are not tracked yet (Phase 2), so conditions that read them evaluate fail-closed, as in `serve`.
+Each call is decided on its own, in a run of its own, with its labels resolved as above. Taint is not tracked yet (Phase 2), so conditions that read it evaluate fail-closed, as in `serve`.
 
 ## Output
 

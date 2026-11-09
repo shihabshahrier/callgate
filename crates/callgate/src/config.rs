@@ -162,11 +162,6 @@ pub struct NotInEffect {
     pub requirement: &'static str,
     /// That requirement's phase (requirements.md).
     pub phase: u8,
-    /// What it has no effect on yet, as the warning says it: empty for
-    /// anything, or ` on decisions` for what only `callgate tools` uses.
-    pub scope: &'static str,
-    /// The warning's last clause.
-    pub note: &'static str,
 }
 
 /// The last clause of the warning for a key accepted ahead of its phase.
@@ -186,22 +181,6 @@ const fn later(
         values,
         requirement,
         phase,
-        scope: "",
-        note: LATER_PHASES,
-    }
-}
-
-/// A label setting: until GAT-003 it shapes only what `callgate tools`
-/// shows (`labels_in_effect: false`), not a decision (the ruling on #177).
-const fn labels(table: &'static str, key: &'static str) -> NotInEffect {
-    NotInEffect {
-        table,
-        key,
-        values: &[],
-        requirement: "GAT-003",
-        phase: 2,
-        scope: " on decisions",
-        note: "`callgate tools` shows the labels it would give",
     }
 }
 
@@ -211,13 +190,6 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    labels("", "label"),
-    labels("", "label_kinds"),
-    // `false` is the default and can change nothing: only `true` warns (#191).
-    NotInEffect {
-        values: &["true"],
-        ..labels("server.<name>", "trust_annotations")
-    },
     later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
@@ -732,7 +704,8 @@ pub struct Loaded {
     /// Every `[[rule]]`, of the main file and the included ones, compiled.
     pub policy: Policy,
     /// Every `[[label]]`, of the main file and the included ones, compiled
-    /// (GAT-003). The gate does not use them yet (Phase 2).
+    /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
+    /// are resolved with them before the gate decides.
     pub labels: Labels,
     /// The servers with `trust_annotations = true`, whose MCP annotations
     /// give their tools' labels when no operator entry does.
@@ -836,6 +809,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         map.insert(key("timeout"), toml_duration(configured.timeout));
         map.insert(key("concurrency"), configured.concurrency.to_string());
     }
+    map.insert(
+        "label_kinds.sources".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Source)),
+    );
+    map.insert(
+        "label_kinds.sinks".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Sink)),
+    );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
@@ -1658,8 +1639,8 @@ impl Checker {
                     file: self.file.clone(),
                     position: Some(position(self.source.as_bytes(), span.start)),
                     message: format!(
-                        "{setting} has no effect{} until {} (Phase {}); {}",
-                        entry.scope, entry.requirement, entry.phase, entry.note
+                        "{setting} has no effect until {} (Phase {}); {LATER_PHASES}",
+                        entry.requirement, entry.phase
                     ),
                     hint: None,
                 };
@@ -2425,8 +2406,8 @@ impl Checker {
                             );
                         }
                         Ok(policy) => {
-                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
-                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            if policy.needs("check").is_some_and(Needs::any) {
+                                self.fail_closed_warning(span.clone(), &ctx);
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
                         }
@@ -2550,20 +2531,14 @@ impl Checker {
 
     /// Warns that the condition at `span` reads what callgate does not track
     /// yet, so the gate evaluates it fail-closed (#31).
-    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
-        let what = match (needs.taint, needs.labels) {
-            (true, true) => {
-                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
-            }
-            (true, false) => "taint (`run.seen`, `conv.seen`)",
-            _ => "labels (`tool.sources`, `tool.sinks`)",
-        };
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses {what}, which callgate does not track until taint and approvals \
-                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+                "{ctx} uses taint (`run.seen`, `conv.seen`), which callgate does not track until \
+                 taint and approvals arrive (Phase 2): the condition is evaluated fail-closed \
+                 until then"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -2584,7 +2559,17 @@ impl Checker {
         // Each entry was checked on its own, ties included; this catches
         // anything only the whole set shows.
         match Labels::new(std::mem::take(&mut self.label_rules)) {
-            Ok(labels) => self.compiled_labels = Some(labels),
+            Ok(labels) => {
+                let declared = |kind: &str| {
+                    self.label_kinds
+                        .iter()
+                        .filter(|(_, (declared, _, _))| *declared == kind)
+                        .map(|(label, _)| label.clone())
+                        .collect::<Vec<_>>()
+                };
+                let (sources, sinks) = (declared("sources"), declared("sinks"));
+                self.compiled_labels = Some(labels.with_kinds(sources, sinks));
+            }
             Err(error) => self.push(
                 0,
                 Diagnostic {
