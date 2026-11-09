@@ -61,6 +61,9 @@ fn svc_scenario() -> Scenario {
                 tool("leaky_protocol", object.clone()),
                 // Not a JSON Schema: `type` names no type.
                 tool("bad_schema", json!({"type": "objekt"})),
+                // Code only and direct only (EXP-004).
+                tool("scripted", object.clone()),
+                tool("console", object.clone()),
             ],
             "responses": {
                 "echo": "echo",
@@ -117,6 +120,8 @@ impl Setup {
 
 [expose]
 mode = "{mode}"
+code_only   = ["svc.scripted"]
+direct_only = ["svc.console"]
 
 [journal]
 store = {journal:?}
@@ -396,6 +401,22 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
             "script_error",
             "execute_code",
             json!({"code": "print('before')\n1 / 0\n"}),
+        ),
+        // EXP-004: a direct call to a code-only tool.
+        (
+            "not_callable_directly",
+            "not_callable_directly",
+            "call_tool",
+            json!({"tool": "svc.scripted", "arguments": {}}),
+        ),
+        // EXP-004: a script's call to a direct-only tool raises
+        // `PermissionError`; uncaught, the model reads it in the script's
+        // error.
+        (
+            "not_callable_from_code",
+            "script_error",
+            "execute_code",
+            json!({"code": "svc.console()\n"}),
         ),
         (
             "limit_exceeded",
