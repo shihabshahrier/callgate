@@ -289,7 +289,8 @@ pub struct Summary {
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
     /// Problems that do not make the config invalid, such as a rule whose
-    /// condition evaluates fail-closed until taint and labels arrive.
+    /// condition reads taint, which evaluates fail-closed until taint
+    /// arrives.
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -2542,8 +2543,6 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
     /// An allow rule that reads a custom label negated (R2 on #207).
     fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
         let diagnostic = Diagnostic {
@@ -2562,6 +2561,8 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
@@ -3516,6 +3517,15 @@ mod tests {
             r#"!("finance" in tool.sources)"#,
             r#"args.x == 1 && !("finance" in tool.sources)"#,
             r#"!("finance" in tool["sources"])"#,
+            // Fix 6 of the re-review of #240: other ways to read it negated.
+            r#"("finance" in tool.sources) == false"#,
+            r#"false == ("finance" in tool.sources)"#,
+            r#"("finance" in tool.sources) != true"#,
+            r#"!(("finance" in tool.sources) == true)"#,
+            r#"("finance" in tool.sources) == args.flag"#,
+            r#""finance" in tool.sources ? args.x == 1 : true"#,
+            r#""finance" in tool.sources ? false : args.x == 1"#,
+            r#"!("finance" in tool.sources ? true : false)"#,
         ] {
             let found = warnings("allow", when);
             assert_eq!(found.len(), 1, "{when}: {found:?}");
@@ -3526,6 +3536,15 @@ mod tests {
             ("allow", r#""finance" in tool.sources"#),
             ("allow", r#"!!("finance" in tool.sources)"#),
             ("allow", r#"!("private" in tool.sources)"#),
+            ("allow", r#"("finance" in tool.sources) == true"#),
+            ("allow", r#"("finance" in tool.sources) != false"#),
+            ("allow", r#"!(("finance" in tool.sources) == false)"#),
+            (
+                "allow",
+                r#""finance" in tool.sources ? args.x == 1 : false"#,
+            ),
+            ("allow", r#"!("finance" in tool.sources ? false : true)"#),
+            ("deny", r#""finance" in tool.sources ? false : true"#),
         ] {
             let found = warnings(verdict, when);
             assert!(found.is_empty(), "{verdict} {when}: {found:?}");

@@ -379,8 +379,10 @@ impl Policy {
 
     /// The labels rule `id`'s condition tests the absence of, sorted: each
     /// string literal `x` of an `x in tool.sources` or `x in tool.sinks`
-    /// under an odd number of `!` (for `callgate check`'s warning on an
-    /// allow rule that reads a custom label negated, R2 on #207).
+    /// read negated, by `!`, `== false` or `!= true`, or as a ternary's
+    /// condition with an `else` branch that can hold (for `callgate
+    /// check`'s warning on an allow rule that reads a custom label negated,
+    /// R2 on #207).
     pub fn labels_tested_absent(&self, id: &str) -> &[String] {
         self.rules
             .iter()
@@ -1322,10 +1324,20 @@ fn label_list(expr: &cel::IdedExpr) -> Option<bool> {
 }
 
 /// The labels `expr` tests the absence of: a string literal `x` in
-/// `x in tool.sources` or `x in tool.sinks` (`tool["sources"]` too) under
-/// an odd number of `!`. Sorted, one of each.
+/// `x in tool.sources` or `x in tool.sinks` (`tool["sources"]` too) read
+/// negated: under an odd number of `!`, compared `== false` or `!= true`
+/// (`e == true` and `e != false` keep the reading; compared with anything
+/// but a boolean literal, `e` is read both ways), or as the condition of a
+/// ternary whose `else` branch can hold. Sorted, one of each.
 fn labels_tested_absent(expr: &cel::IdedExpr) -> Vec<String> {
     use cel::common::ast::{Expr, LiteralValue, operators};
+    /// The value of a boolean literal.
+    fn literal(expr: &cel::IdedExpr) -> Option<bool> {
+        match &expr.expr {
+            Expr::Literal(LiteralValue::Boolean(value)) => Some(*value.inner()),
+            _ => None,
+        }
+    }
     fn walk(expr: &cel::IdedExpr, negated: bool, found: &mut Vec<String>) {
         let Expr::Call(call) = &expr.expr else {
             match &expr.expr {
@@ -1337,6 +1349,37 @@ fn labels_tested_absent(expr: &cel::IdedExpr) -> Vec<String> {
         };
         if call.func_name == operators::LOGICAL_NOT && call.args.len() == 1 {
             walk(&call.args[0], !negated, found);
+            return;
+        }
+        let equals = call.func_name == operators::EQUALS;
+        if (equals || call.func_name == operators::NOT_EQUALS) && call.args.len() == 2 {
+            let (left, right) = (&call.args[0], &call.args[1]);
+            match (literal(left), literal(right)) {
+                (Some(_), Some(_)) => {}
+                (Some(value), None) => walk(right, negated ^ (value != equals), found),
+                (None, Some(value)) => walk(left, negated ^ (value != equals), found),
+                (None, None) => {
+                    for side in [left, right] {
+                        walk(side, negated, found);
+                        walk(side, !negated, found);
+                    }
+                }
+            }
+            return;
+        }
+        // `c ? a : b` is `(c && a) || (!c && b)`, and negated, `(c && !a) ||
+        // (!c && !b)`: `c` is read as it is when `a` can make the whole hold,
+        // and negated when `b` can.
+        if call.func_name == operators::CONDITIONAL && call.args.len() == 3 {
+            let can_hold = |branch: &cel::IdedExpr| literal(branch) != Some(negated);
+            if can_hold(&call.args[1]) {
+                walk(&call.args[0], false, found);
+            }
+            if can_hold(&call.args[2]) {
+                walk(&call.args[0], true, found);
+            }
+            walk(&call.args[1], negated, found);
+            walk(&call.args[2], negated, found);
             return;
         }
         if negated
