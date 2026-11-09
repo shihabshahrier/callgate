@@ -1,0 +1,1290 @@
+//! JRN-006 (#223): OpenTelemetry. With `[telemetry] otlp_endpoint` set,
+//! `callgate serve` exports one span per run and one per call to an
+//! OpenTelemetry collector, and passes each call's trace context to the
+//! downstream server. The rulings on #223:
+//!
+//! - **Protocol (ruling 1).** OTLP/HTTP with protobuf, `POST
+//!   <otlp_endpoint>/v1/traces`. `check` accepts `https` to any host, but
+//!   `http` only to a loopback address, since spans carry tool names and run
+//!   ids.
+//! - **Names (ruling 2).** Spans `callgate.run` and `callgate.call`.
+//!   Attributes `callgate.run.id`, `callgate.run.mode`, `callgate.tier`,
+//!   `gen_ai.tool.name` (the `server.tool` name, redacted and escaped),
+//!   `callgate.call.seq`, `callgate.decision.verdict`,
+//!   `callgate.decision.rules`, `callgate.result.bytes` and
+//!   `callgate.error.code`.
+//! - **Drops (ruling 3).** The queue holds 2,048 spans and drops new ones
+//!   when full, with one `warn` a minute giving the count. Each export has a
+//!   timeout, so a hung collector can only fill the queue.
+//! - **Headers (ruling 4).** `[telemetry] headers`, each value literal or
+//!   `secret:<name>`, resolved when the exporter starts, redacted from logs
+//!   and never exported.
+//! - **Trace context (OQ2, OQ3).** A client's `traceparent` in its
+//!   request's `_meta` becomes the run span's parent; it is parsed strictly,
+//!   and an invalid one is ignored, so the run starts a new trace.
+//!   `tracestate` is not read. With telemetry off, no `traceparent` goes
+//!   downstream, not even the client's.
+//!
+//! The collector is the test kit's (`callgate_testkit::otlp`), and the
+//! server `svc` a testkit stdio process, which records each request's
+//! `_meta` as it arrived. Spans are read after serve has exited: a span
+//! still queued is exported when serve stops, and a test that waits on the
+//! collector waits for that.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::otlp::{Collector, Span};
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+use crate::support::{assert_invalid, assert_mentions, assert_valid, callgate, callgate_with_env};
+
+const LIMIT: Duration = Duration::from_secs(60);
+/// The journal's MAC key, for a config that loads secrets.
+const MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+
+/// `svc`'s credential, in its environment from the `env` store.
+const TOKEN: &str = "tok-CANARY-otel-5c2a";
+/// The collector's credential, a `[telemetry] headers` secret.
+const HEADER_SECRET: &str = "hdr-CANARY-otel-44f1";
+/// Canaries for criterion 3: what no export may hold.
+const ARGUMENT: &str = "arg-CANARY-otel-71d0";
+const RESULT: &str = "result-CANARY-otel-a3f9";
+const TOOL_ERROR: &str = "error-CANARY-otel-0b4e";
+const SCRIPT: &str = "script-CANARY-otel-e81c";
+const OUTPUT: &str = "output-CANARY-otel-9d27";
+
+/// A config, `svc`, and the directory both live in.
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+/// A running `callgate serve --stdio` and its client.
+struct Serve {
+    child: Child,
+    client: Client,
+}
+
+impl Setup {
+    fn new() -> Setup {
+        Setup {
+            dir: tempfile::tempdir().expect("dir"),
+            svc: StdioMock::new(&scenario()),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// `callgate.toml` in `mode`, ending with `telemetry` (a `[telemetry]`
+    /// table, or nothing). Limits leave room for a long script.
+    fn config(&self, mode: &str, telemetry: &str) {
+        let args: Vec<String> = self.svc.args().iter().map(|a| format!("{a:?}")).collect();
+        let config = format!(
+            r#"version = 1
+
+[expose]
+mode = "{mode}"
+
+[journal]
+store = {journal:?}
+
+[secrets]
+backend = "env"
+
+[execute.limits]
+wall_ms = 300000
+cpu_ms  = 300000
+
+[limits]
+calls_per_run = 6000
+
+[server.svc]
+command = {command:?}
+args    = [{args}]
+env     = {{ ECHO_SECRET = "secret:svc-token" }}
+
+[[rule]]
+id      = "svc"
+tools   = ["svc.echo", "svc.fixed", "svc.whoami", "svc.broken"]
+verdict = "allow"
+
+[[rule]]
+id      = "odd"
+tools   = ["svc.who-*", "svc.no-*"]
+verdict = "allow"
+
+{telemetry}
+"#,
+            journal = format!("sqlite:{}", self.path().join("journal.db").display()),
+            command = self.svc.program().display().to_string(),
+            args = args.join(", "),
+        );
+        callgate_testkit::home::write_config(&self.path().join("callgate.toml"), &config);
+    }
+
+    /// `serve --stdio <args>` with the secrets in `env`, its stderr in
+    /// `stderr` (or inherited).
+    fn command(&self, args: &[&str], env: &[(&str, &str)], stderr: Option<&Path>) -> Command {
+        let dir = self.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .arg("serve")
+            .args(args)
+            .arg("--stdio")
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC)
+            .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        match stderr {
+            Some(path) => {
+                command.stderr(std::fs::File::create(path).expect("stderr file"));
+            }
+            None => {
+                command.stderr(Stdio::inherit());
+            }
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        command
+    }
+
+    async fn serve(&self, args: &[&str], env: &[(&str, &str)], stderr: Option<&Path>) -> Serve {
+        let mut child = self
+            .command(args, env, stderr)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        Serve { child, client }
+    }
+
+    /// The `_meta` of each `tools/call` `svc` received, in order.
+    fn downstream_metas(&self) -> Vec<Value> {
+        self.svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .map(|r| {
+                r.params
+                    .as_ref()
+                    .and_then(|p| p.get("_meta"))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect()
+    }
+
+    /// The `svc` tools called, in order.
+    fn downstream_tools(&self) -> Vec<String> {
+        self.svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .filter_map(|r| r.tool)
+            .collect()
+    }
+
+    /// The runs in the journal.
+    async fn run_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = crate::support::journal_entries(self.path())
+            .await
+            .into_iter()
+            .map(|e| e.run_id)
+            .collect();
+        ids.dedup();
+        ids
+    }
+
+    /// `runs show <id> --json`'s calls: each call's journaled result size.
+    fn journaled_sizes(&self, run_id: &str) -> Vec<Value> {
+        let shown = callgate_with_env(
+            self.path(),
+            self.path(),
+            &[],
+            &["runs", "show", run_id, "--json"],
+        );
+        assert_eq!(shown.code, Some(0), "runs show: {}", shown.stderr);
+        let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+        document["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .map(|c| c["result"]["size"].clone())
+            .collect()
+    }
+}
+
+impl Serve {
+    /// Ends the session and waits, up to `LIMIT`, for serve to exit; how
+    /// long that took.
+    async fn stop(mut self) -> Duration {
+        drop(self.client);
+        let start = Instant::now();
+        let exited = tokio::time::timeout(LIMIT, self.child.wait()).await;
+        let took = start.elapsed();
+        if exited.is_err() {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+            panic!("serve did not exit within {LIMIT:?} of its session ending");
+        }
+        took
+    }
+}
+
+fn scenario() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": "A tool.",
+               "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}})
+    };
+    let who = format!("who-{TOKEN}");
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("echo"), tool("fixed"), tool("whoami"), tool("broken"),
+                      tool("drop_table"), tool(&who)],
+            "responses": {
+                "echo": "echo",
+                "fixed": {"text": RESULT},
+                "whoami": {"env": "ECHO_SECRET"},
+                "broken": {"tool_error": TOOL_ERROR},
+                who: {"text": "odd"}
+            }
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+/// `[telemetry]` exporting to `collector`, with `more` lines.
+fn telemetry(collector: &Collector, more: &str) -> String {
+    format!(
+        "[telemetry]\notlp_endpoint = {:?}\n{more}",
+        collector.endpoint()
+    )
+}
+
+/// `tool` with `arguments`, as the model gets the answer.
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+/// `execute_code` with `code`: its `run_id`, after checking it ran.
+async fn script(client: &Client, code: &str) -> String {
+    let answer = call(client, "execute_code", json!({"code": code})).await;
+    assert_ne!(
+        answer["isError"],
+        json!(true),
+        "the script failed: {answer}"
+    );
+    answer["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned()
+}
+
+/// Waits for `runs` run spans and `calls` call spans.
+async fn spans(collector: &Collector, runs: usize, calls: usize) -> Vec<Span> {
+    collector
+        .wait_for(LIMIT, |spans| {
+            named(spans, "callgate.run").len() >= runs
+                && named(spans, "callgate.call").len() >= calls
+        })
+        .await
+}
+
+fn named<'a>(spans: &'a [Span], name: &str) -> Vec<&'a Span> {
+    spans.iter().filter(|s| s.name == name).collect()
+}
+
+/// The run span with `callgate.run.id` `run_id`.
+fn run_span<'a>(spans: &'a [Span], run_id: &str) -> &'a Span {
+    let found: Vec<&Span> = named(spans, "callgate.run")
+        .into_iter()
+        .filter(|s| s.attributes.get("callgate.run.id") == Some(&json!(run_id)))
+        .collect();
+    assert_eq!(found.len(), 1, "one run span for {run_id}: {spans:#?}");
+    found[0]
+}
+
+/// The call spans whose parent is `run`, by `callgate.call.seq`.
+fn calls_of<'a>(spans: &'a [Span], run: &Span) -> Vec<&'a Span> {
+    let mut calls: Vec<&Span> = named(spans, "callgate.call")
+        .into_iter()
+        .filter(|s| s.parent_span_id == run.span_id)
+        .collect();
+    calls.sort_by_key(|s| {
+        s.attributes
+            .get("callgate.call.seq")
+            .and_then(Value::as_u64)
+    });
+    calls
+}
+
+/// A W3C `traceparent`'s trace id and parent id, if it is one, version
+/// `00`, in lower-case hex.
+fn traceparent(value: &Value) -> Option<(String, String)> {
+    let text = value.as_str()?;
+    let parts: Vec<&str> = text.split('-').collect();
+    let hex = |s: &str, len: usize| {
+        s.len() == len
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    (parts.len() == 4
+        && parts[0] == "00"
+        && hex(parts[1], 32)
+        && hex(parts[2], 16)
+        && hex(parts[3], 2))
+    .then(|| (parts[1].to_owned(), parts[2].to_owned()))
+}
+
+/// Everything the collector received, headers and bodies, run together.
+fn received(collector: &Collector) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for export in collector.exports() {
+        for (name, value) in &export.headers {
+            bytes.extend(name.as_bytes());
+            bytes.push(b':');
+            bytes.extend(value.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.extend(&export.body);
+    }
+    bytes
+}
+
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// A span tree for a snapshot: names, parents by name, attributes, with
+/// the run id and the sizes (checked against the journal) replaced.
+fn tree(run: &Span, calls: &[&Span], run_id: &str) -> String {
+    let entry = |span: &Span, parent: Value| {
+        let attributes: Map<String, Value> = span
+            .attributes
+            .iter()
+            .map(|(key, value)| {
+                let shown = match key.as_str() {
+                    "callgate.run.id" if value == &json!(run_id) => json!("[run id]"),
+                    "callgate.result.bytes" => json!("[size]"),
+                    _ => value.clone(),
+                };
+                (key.clone(), shown)
+            })
+            .collect();
+        let mut out = Map::new();
+        out.insert("attributes".to_owned(), Value::Object(attributes));
+        out.insert("name".to_owned(), json!(span.name));
+        out.insert("parent".to_owned(), parent);
+        Value::Object(out)
+    };
+    let mut all = vec![entry(run, Value::Null)];
+    all.extend(calls.iter().map(|c| entry(c, json!("callgate.run"))));
+    serde_json::to_string_pretty(&Value::Array(all)).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_script_run_exports_a_run_span_with_a_child_per_call() {
+    // Criterion 1: one span for the run, one child span per call, with the
+    // verdict, rule ids, tier and sizes as attributes.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    let run_id = script(
+        &serve.client,
+        "svc.echo(text='a')\nsvc.fixed()\nprint('done')\n",
+    )
+    .await;
+    serve.stop().await;
+
+    let spans = spans(&collector, 1, 2).await;
+    let run = run_span(&spans, &run_id);
+    assert_eq!(run.parent_span_id, "", "the run span is a root: {run:#?}");
+    assert_eq!(run.trace_id.len(), 32, "{run:#?}");
+    assert_eq!(
+        run.attributes["callgate.run.mode"],
+        json!("code"),
+        "{run:#?}"
+    );
+    assert_eq!(run.attributes["callgate.tier"], json!(0), "{run:#?}");
+
+    let calls = calls_of(&spans, run);
+    assert_eq!(calls.len(), 2, "two calls under the run: {spans:#?}");
+    let sizes = setup.journaled_sizes(&run_id);
+    for (index, (call, tool)) in calls.iter().zip(["svc.echo", "svc.fixed"]).enumerate() {
+        let seq = index + 1;
+        assert_eq!(call.trace_id, run.trace_id, "call {seq}: {call:#?}");
+        assert_ne!(call.span_id, run.span_id, "call {seq}: {call:#?}");
+        assert_eq!(
+            call.attributes["gen_ai.tool.name"],
+            json!(tool),
+            "{call:#?}"
+        );
+        assert_eq!(
+            call.attributes["callgate.call.seq"],
+            json!(seq),
+            "{call:#?}"
+        );
+        assert_eq!(
+            call.attributes["callgate.decision.verdict"],
+            json!("allow"),
+            "{call:#?}"
+        );
+        assert_eq!(
+            call.attributes["callgate.decision.rules"],
+            json!(["svc"]),
+            "{call:#?}"
+        );
+        assert_eq!(
+            call.attributes["callgate.result.bytes"], sizes[index],
+            "call {seq}'s size is the journal's: {call:#?}"
+        );
+        assert!(
+            run.start_unix_nano <= call.start_unix_nano
+                && call.start_unix_nano <= call.end_unix_nano
+                && call.end_unix_nano <= run.end_unix_nano,
+            "call {seq} lies within its run: {run:#?} {call:#?}"
+        );
+        assert!(
+            !call.attributes.contains_key("callgate.error.code"),
+            "an error code on a call that succeeded: {call:#?}"
+        );
+    }
+    assert_ne!(calls[0].span_id, calls[1].span_id);
+
+    insta::assert_snapshot!(tree(run, &calls, &run_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_passthrough_and_call_tool_calls_export_a_run_and_a_call_span() {
+    // Criterion 2: a direct call is a run of its own, with one call. A
+    // denied call is a span too, with its verdict and the code the model
+    // got.
+    for (mode, tool, run_mode) in [
+        ("passthrough", "svc__echo", "passthrough"),
+        ("code", "call_tool", "direct"),
+    ] {
+        let collector = Collector::start().await;
+        let setup = Setup::new();
+        setup.config(mode, &telemetry(&collector, ""));
+        let serve = setup.serve(&[], &[], None).await;
+        let (allowed, denied) = if mode == "passthrough" {
+            (
+                call(&serve.client, tool, json!({"text": "a"})).await,
+                call(&serve.client, "svc__drop_table", json!({})).await,
+            )
+        } else {
+            (
+                call(
+                    &serve.client,
+                    tool,
+                    json!({"tool": "svc.echo", "arguments": {"text": "a"}}),
+                )
+                .await,
+                call(
+                    &serve.client,
+                    tool,
+                    json!({"tool": "svc.drop_table", "arguments": {}}),
+                )
+                .await,
+            )
+        };
+        assert_ne!(allowed["isError"], json!(true), "{mode}: {allowed}");
+        assert_eq!(denied["isError"], json!(true), "{mode}: {denied}");
+        let code = denied["structuredContent"]["code"].clone();
+        assert_eq!(code, json!("denied"), "{mode}: {denied}");
+        serve.stop().await;
+
+        let runs = setup.run_ids().await;
+        assert_eq!(runs.len(), 2, "{mode}: two runs: {runs:?}");
+        let spans = spans(&collector, 2, 2).await;
+        let mut verdicts = Vec::new();
+        for run_id in &runs {
+            let run = run_span(&spans, run_id);
+            assert_eq!(run.parent_span_id, "", "{mode}: {run:#?}");
+            assert_eq!(
+                run.attributes["callgate.run.mode"],
+                json!(run_mode),
+                "{mode}: {run:#?}"
+            );
+            let calls = calls_of(&spans, run);
+            assert_eq!(calls.len(), 1, "{mode}: one call in {run_id}: {spans:#?}");
+            let call = calls[0];
+            assert_eq!(call.trace_id, run.trace_id, "{mode}: {call:#?}");
+            assert_eq!(call.attributes["callgate.call.seq"], json!(1), "{mode}");
+            verdicts.push((
+                call.attributes["gen_ai.tool.name"].clone(),
+                call.attributes["callgate.decision.verdict"].clone(),
+                call.attributes.get("callgate.error.code").cloned(),
+            ));
+        }
+        verdicts.sort_by_key(|v| v.0.to_string());
+        assert_eq!(
+            verdicts,
+            [
+                (json!("svc.drop_table"), json!("deny"), Some(code)),
+                (json!("svc.echo"), json!("allow"), None),
+            ],
+            "{mode}: {spans:#?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_nothing_exported_holds_an_argument_a_result_a_script_or_a_secret() {
+    // Criterion 3: a canary in an argument, a result, a tool error, a
+    // script's text and its output, and a secret (in `svc`'s answer), in
+    // a script and in a direct call: none is in anything the collector
+    // receives, headers or bodies.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    let code = format!(
+        "# {SCRIPT}\nnote = '{SCRIPT}'\nsvc.echo(text='{ARGUMENT}')\nsvc.fixed()\n\
+         svc.whoami()\ntry:\n    svc.broken()\nexcept Exception:\n    pass\nprint('{OUTPUT}')\n"
+    );
+    let answer = call(&serve.client, "execute_code", json!({"code": code})).await;
+    assert!(
+        answer.to_string().contains(OUTPUT),
+        "the script ran: {answer}"
+    );
+    let direct = call(
+        &serve.client,
+        "call_tool",
+        json!({"tool": "svc.echo", "arguments": {"text": ARGUMENT}}),
+    )
+    .await;
+    assert_ne!(direct["isError"], json!(true), "{direct}");
+    serve.stop().await;
+
+    spans(&collector, 2, 5).await;
+    let bytes = received(&collector);
+    for (what, canary) in [
+        ("an argument", ARGUMENT),
+        ("a result", RESULT),
+        ("a tool error", TOOL_ERROR),
+        ("the script", SCRIPT),
+        ("the output", OUTPUT),
+        ("svc-token", TOKEN),
+    ] {
+        assert!(!contains(&bytes, canary), "{what} was exported: {canary}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_each_downstream_call_carries_its_call_spans_traceparent() {
+    // Criterion 4: `_meta.traceparent`, W3C version 00, with the trace id
+    // and span id of the call's own span, from a script and from a direct
+    // call.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    let run_id = script(&serve.client, "svc.echo(text='a')\nsvc.fixed()\n").await;
+    let direct = call(
+        &serve.client,
+        "call_tool",
+        json!({"tool": "svc.echo", "arguments": {"text": "b"}}),
+    )
+    .await;
+    assert_ne!(direct["isError"], json!(true), "{direct}");
+    serve.stop().await;
+
+    let spans = spans(&collector, 2, 3).await;
+    let script_calls = calls_of(&spans, run_span(&spans, &run_id));
+    let runs = setup.run_ids().await;
+    let direct_run = runs.iter().find(|r| **r != run_id).expect("the direct run");
+    let direct_calls = calls_of(&spans, run_span(&spans, direct_run));
+    let expected: Vec<(String, String)> = script_calls
+        .iter()
+        .chain(&direct_calls)
+        .map(|s| (s.trace_id.clone(), s.span_id.clone()))
+        .collect();
+
+    let metas = setup.downstream_metas();
+    assert_eq!(
+        setup.downstream_tools(),
+        ["echo", "fixed", "echo"],
+        "{metas:?}"
+    );
+    let sent: Vec<Option<(String, String)>> = metas
+        .iter()
+        .map(|meta| traceparent(&meta["traceparent"]))
+        .collect();
+    let expected: Vec<Option<(String, String)>> = expected.into_iter().map(Some).collect();
+    assert_eq!(sent, expected, "each call's own span: {metas:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_telemetry_is_off_unless_an_endpoint_is_set() {
+    // Criterion 5 and OQ3: without `[telemetry]`, and with an empty
+    // `otlp_endpoint`, nothing is exported, not even where OpenTelemetry's
+    // own environment variables point, and no `traceparent` goes
+    // downstream, not even the client's.
+    let collector = Collector::start().await;
+    let endpoint = collector.endpoint().to_owned();
+    let traces = format!("{endpoint}/v1/traces");
+    let otel_env = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces.as_str()),
+        ("OTEL_TRACES_EXPORTER", "otlp"),
+        ("OTEL_SDK_DISABLED", "false"),
+    ];
+    let client_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    for (what, table) in [
+        ("no [telemetry]", ""),
+        ("an empty endpoint", "[telemetry]\notlp_endpoint = \"\"\n"),
+    ] {
+        let setup = Setup::new();
+        setup.config("code", table);
+        let log = setup.path().join("serve.log");
+        let mut raw = Raw::start(setup.command(&[], &otel_env, Some(&log))).await;
+        let answer = raw
+            .call(
+                2,
+                "execute_code",
+                json!({"code": "svc.echo(text='a')\n"}),
+                json!({"traceparent": client_parent}),
+            )
+            .await;
+        assert_ne!(answer["result"]["isError"], json!(true), "{what}: {answer}");
+        raw.stop().await;
+
+        let metas = setup.downstream_metas();
+        assert_eq!(metas.len(), 1, "{what}: {metas:?}");
+        assert!(
+            metas[0].get("traceparent").is_none(),
+            "{what}: a traceparent went downstream: {metas:?}"
+        );
+        let log = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+        assert!(
+            !log.to_lowercase().contains("telemetry"),
+            "{what}: serve says something of telemetry:\n{log}"
+        );
+    }
+    assert!(
+        collector.exports().is_empty(),
+        "telemetry off exported: {:#?}",
+        collector.spans()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_hung_collector_never_blocks_a_call_and_drops_are_warned() {
+    // Criterion 6 and ruling 3: a collector that takes each export and never
+    // answers. A script of 5,000 calls (more spans than the 2,048 the queue
+    // holds) runs to the end, later calls answer as quickly as ever, serve
+    // warns once that it dropped spans, giving the count, and it still
+    // exits when its session ends. The calls make spans faster than an
+    // exporter that waits out its timeout on each batch can send them, for
+    // any timeout of a few seconds (OTLP's default is 10 s).
+    let collector = Collector::hanging().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let log = setup.path().join("serve.log");
+    let serve = setup.serve(&[], &[], Some(&log)).await;
+    let started = Instant::now();
+    let run_id = script(
+        &serve.client,
+        "for i in range(5000):\n    svc.echo(text='a')\nprint('all done')\n",
+    )
+    .await;
+    assert!(!run_id.is_empty());
+    for n in 0..20 {
+        let start = Instant::now();
+        let answer = call(
+            &serve.client,
+            "call_tool",
+            json!({"tool": "svc.echo", "arguments": {"text": "b"}}),
+        )
+        .await;
+        assert_ne!(answer["isError"], json!(true), "call {n}: {answer}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "call {n} took {:?} with the collector hung",
+            start.elapsed()
+        );
+    }
+    assert!(
+        !collector.exports().is_empty(),
+        "the collector was never sent anything, so it never hung an export"
+    );
+
+    let warned = |log: &str| -> Vec<String> {
+        log.lines()
+            .filter(|l| l.contains("WARN") && l.contains("dropped") && l.contains("span"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let deadline = Instant::now() + LIMIT;
+    let lines = loop {
+        let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+        let lines = warned(&text);
+        if !lines.is_empty() || Instant::now() > deadline {
+            break lines;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let took = serve.stop().await;
+    let elapsed = started.elapsed();
+    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+    assert!(!lines.is_empty(), "no warning of dropped spans:\n{text}");
+    let message = lines[0].split_once("WARN").map_or("", |(_, m)| m);
+    assert!(
+        message
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n.parse::<u64>().is_ok_and(|n| n > 0)),
+        "the warning gives no count: {}",
+        lines[0]
+    );
+    let all = warned(&text);
+    let allowed = 1 + elapsed.as_secs() / 60;
+    assert!(
+        all.len() as u64 <= allowed,
+        "{} warnings in {elapsed:?}, more than one a minute:\n{}",
+        all.len(),
+        all.join("\n")
+    );
+    assert!(
+        took < Duration::from_secs(30),
+        "serve took {took:?} to exit with the collector hung"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_collector_that_is_down_fails_no_call() {
+    // Criterion 6: nothing listens at the endpoint. Every call answers, and
+    // serve exits promptly when its session ends.
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").port()
+    };
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &format!("[telemetry]\notlp_endpoint = \"http://127.0.0.1:{port}\"\n"),
+    );
+    let serve = setup.serve(&[], &[], None).await;
+    let start = Instant::now();
+    script(
+        &serve.client,
+        "for i in range(50):\n    svc.echo(text='a')\n",
+    )
+    .await;
+    for n in 0..10 {
+        let answer = call(
+            &serve.client,
+            "call_tool",
+            json!({"tool": "svc.echo", "arguments": {"text": "b"}}),
+        )
+        .await;
+        assert_ne!(answer["isError"], json!(true), "call {n}: {answer}");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "the calls took {:?}",
+        start.elapsed()
+    );
+    let took = serve.stop().await;
+    assert!(
+        took < Duration::from_secs(30),
+        "serve took {took:?} to exit with the collector down"
+    );
+    assert_eq!(setup.downstream_tools().len(), 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_tool_names_in_attributes_are_redacted_and_escaped() {
+    // Criterion 7: a tool name is untrusted text. A server's tool may be
+    // named with a secret's value (callgate lists only names of letters,
+    // digits, `_`, `-` and `.`, so a server's name holds no control
+    // character): its call span shows it redacted. A name the model makes
+    // up may hold anything, here the secret, an escape sequence and a
+    // zero-width space: the call is refused, and nothing exported holds the
+    // secret or a raw control or invisible character.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    let who = format!("who-{TOKEN}");
+    let answer = call(
+        &serve.client,
+        "call_tool",
+        json!({"tool": format!("svc.{who}"), "arguments": {}}),
+    )
+    .await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    let made_up = format!("svc.no-{TOKEN}\u{1b}[2J\u{200b}x");
+    let refused = call(
+        &serve.client,
+        "call_tool",
+        json!({"tool": made_up, "arguments": {}}),
+    )
+    .await;
+    assert_eq!(
+        refused["structuredContent"]["code"],
+        json!("unknown_tool"),
+        "{refused}"
+    );
+    assert_eq!(setup.downstream_tools(), [who.as_str()]);
+    serve.stop().await;
+
+    let spans = collector
+        .wait_for(LIMIT, |spans| {
+            named(spans, "callgate.call").iter().any(|s| {
+                s.attributes
+                    .get("gen_ai.tool.name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| n.starts_with("svc.who-"))
+            })
+        })
+        .await;
+    let names: Vec<&Value> = named(&spans, "callgate.call")
+        .iter()
+        .filter_map(|s| s.attributes.get("gen_ai.tool.name"))
+        .collect();
+    assert!(
+        names.contains(&&json!("svc.who-[REDACTED:svc-token]")),
+        "{spans:#?}"
+    );
+    let bytes = received(&collector);
+    assert!(!contains(&bytes, TOKEN), "the secret was exported");
+    assert!(
+        !contains(&bytes, "\u{1b}") && !contains(&bytes, "\u{200b}"),
+        "a raw escape or zero-width space was exported: {names:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_headers_reach_the_collector_and_no_log_or_export() {
+    // Ruling 4: a literal header and one from the secret store go with every
+    // export. The secret is in no log line (serve at `debug`) and in no
+    // span.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &telemetry(
+            &collector,
+            "headers = { \"x-api-key\" = \"secret:otel-key\", \"x-team\" = \"callgate\" }\n",
+        ),
+    );
+    let log = setup.path().join("serve.log");
+    let serve = setup
+        .serve(
+            &["--log-level", "debug"],
+            &[("CALLGATE_SECRET_OTEL_KEY", HEADER_SECRET)],
+            Some(&log),
+        )
+        .await;
+    script(&serve.client, "svc.echo(text='a')\n").await;
+    serve.stop().await;
+
+    spans(&collector, 1, 1).await;
+    let exports = collector.exports();
+    assert!(!exports.is_empty());
+    for export in &exports {
+        let header = |name: &str| {
+            export
+                .headers
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(header("x-api-key"), [HEADER_SECRET], "{:?}", export.headers);
+        assert_eq!(header("x-team"), ["callgate"], "{:?}", export.headers);
+        assert!(
+            !contains(&export.body, HEADER_SECRET),
+            "the header's secret is in a span"
+        );
+    }
+    let log = std::fs::read(&log).unwrap_or_default();
+    assert!(!log.is_empty(), "serve logged nothing at debug");
+    assert!(
+        !contains(&log, HEADER_SECRET),
+        "the header's secret is in serve's log:\n{}",
+        String::from_utf8_lossy(&log)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_clients_traceparent_becomes_the_run_spans_parent() {
+    // OQ2: in code mode and in passthrough, the client's trace continues:
+    // the run span's parent is the client's span, and the downstream call
+    // carries the client's trace id. `tracestate` is not read.
+    let client_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let client_span = "00f067aa0ba902b7";
+    let parent = format!("00-{client_trace}-{client_span}-01");
+    for (mode, tool, arguments) in [
+        (
+            "code",
+            "execute_code",
+            json!({"code": "svc.echo(text='a')\n"}),
+        ),
+        ("passthrough", "svc__echo", json!({"text": "a"})),
+    ] {
+        let collector = Collector::start().await;
+        let setup = Setup::new();
+        setup.config(mode, &telemetry(&collector, ""));
+        let mut raw = Raw::start(setup.command(&[], &[], None)).await;
+        let answer = raw
+            .call(
+                2,
+                tool,
+                arguments,
+                json!({"traceparent": parent, "tracestate": "vendor=CANARY-state"}),
+            )
+            .await;
+        assert_ne!(answer["result"]["isError"], json!(true), "{mode}: {answer}");
+        raw.stop().await;
+
+        let runs = setup.run_ids().await;
+        assert_eq!(runs.len(), 1, "{mode}: {runs:?}");
+        let spans = spans(&collector, 1, 1).await;
+        let run = run_span(&spans, &runs[0]);
+        assert_eq!(
+            (run.trace_id.as_str(), run.parent_span_id.as_str()),
+            (client_trace, client_span),
+            "{mode}: the run span continues the client's trace: {run:#?}"
+        );
+        let calls = calls_of(&spans, run);
+        assert_eq!(calls.len(), 1, "{mode}: {spans:#?}");
+        assert_eq!(calls[0].trace_id, client_trace, "{mode}");
+        let metas = setup.downstream_metas();
+        assert_eq!(
+            metas
+                .iter()
+                .map(|m| traceparent(&m["traceparent"]))
+                .collect::<Vec<_>>(),
+            [Some((client_trace.to_owned(), calls[0].span_id.clone()))],
+            "{mode}: {metas:?}"
+        );
+        assert!(
+            !contains(&received(&collector), "CANARY-state"),
+            "{mode}: the client's tracestate was exported"
+        );
+        assert!(
+            metas.iter().all(|m| m.get("tracestate").is_none()),
+            "{mode}: the client's tracestate went downstream: {metas:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_an_invalid_client_traceparent_starts_a_new_trace() {
+    // OQ2: a `traceparent` that is not exactly W3C's is ignored. The call
+    // still runs, its run span is a root, and its trace is new.
+    let trace = |n: u8| format!("4bf92f3577b34da6a3ce929d0e0e47{n:02x}");
+    let span = "00f067aa0ba902b7";
+    let cases: Vec<(&str, Value, String)> = vec![
+        (
+            "a zero trace id",
+            json!(format!("00-{}-{span}-01", "0".repeat(32))),
+            "0".repeat(32),
+        ),
+        (
+            "a zero parent id",
+            json!(format!("00-{}-{}-01", trace(1), "0".repeat(16))),
+            trace(1),
+        ),
+        (
+            "upper-case hex",
+            json!(format!(
+                "00-{}-{}-01",
+                trace(2).to_uppercase(),
+                span.to_uppercase()
+            )),
+            trace(2),
+        ),
+        (
+            "version ff",
+            json!(format!("ff-{}-{span}-01", trace(3))),
+            trace(3),
+        ),
+        (
+            "a short trace id",
+            json!(format!("00-{}-{span}-01", &trace(4)[..31])),
+            trace(4)[..31].to_owned(),
+        ),
+        (
+            "a fifth field in version 00",
+            json!(format!("00-{}-{span}-01-00", trace(5))),
+            trace(5),
+        ),
+        (
+            "flags that are not hex",
+            json!(format!("00-{}-{span}-0g", trace(6))),
+            trace(6),
+        ),
+        (
+            "underscores for dashes",
+            json!(format!("00_{}_{span}_01", trace(7))),
+            trace(7),
+        ),
+        (
+            "a space before it",
+            json!(format!(" 00-{}-{span}-01", trace(8))),
+            trace(8),
+        ),
+        ("a number", json!(42), trace(9)),
+        (
+            "an object",
+            json!({"trace_id": trace(10), "span_id": span}),
+            trace(10),
+        ),
+    ];
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let mut raw = Raw::start(setup.command(&[], &[], None)).await;
+    let mut run_ids = Vec::new();
+    for (index, (what, value, _)) in cases.iter().enumerate() {
+        let id = 2 + index as u64;
+        let answer = raw
+            .call(
+                id,
+                "execute_code",
+                json!({"code": "svc.echo(text='a')\n"}),
+                json!({"traceparent": value}),
+            )
+            .await;
+        let result = &answer["result"];
+        assert_ne!(result["isError"], json!(true), "{what}: {answer}");
+        run_ids.push(
+            result["structuredContent"]["run_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{what}: {answer}"))
+                .to_owned(),
+        );
+    }
+    raw.stop().await;
+
+    let spans = spans(&collector, cases.len(), cases.len()).await;
+    let mut wrong = Vec::new();
+    for ((what, value, client_trace), run_id) in cases.iter().zip(&run_ids) {
+        let run = run_span(&spans, run_id);
+        if !run.parent_span_id.is_empty() || run.trace_id == *client_trace {
+            wrong.push(format!("{what} ({value}) was continued: {run:#?}"));
+        }
+        if run.trace_id.len() != 32 || run.trace_id == "0".repeat(32) {
+            wrong.push(format!("{what}: not a new trace id: {run:#?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let traces: std::collections::BTreeSet<&str> = run_ids
+        .iter()
+        .map(|id| run_span(&spans, id).trace_id.as_str())
+        .collect();
+    assert_eq!(
+        traces.len(),
+        cases.len(),
+        "each run a new trace: {traces:?}"
+    );
+}
+
+/// `check` on a config with `[telemetry]` `body` added.
+fn check_telemetry(body: &str) -> crate::support::Run {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(
+        dir.path().join("callgate.toml"),
+        format!("version = 1\n\n[server.github]\ncommand = \"github-mcp\"\n\n[telemetry]\n{body}"),
+    )
+    .expect("write config");
+    callgate(dir.path(), &["check", "callgate.toml"])
+}
+
+#[test]
+fn jrn_006_check_accepts_an_endpoint_and_headers_without_a_not_in_effect_warning() {
+    // Criterion 5 and rulings 1 and 4: `otlp_endpoint` loses "Not in effect
+    // yet", and `headers` is a key. `http` to a loopback address and
+    // `https` to any host are accepted, with no warning.
+    for body in [
+        "otlp_endpoint = \"http://127.0.0.1:4318\"\n",
+        "otlp_endpoint = \"http://127.8.9.10:4318/otel\"\n",
+        "otlp_endpoint = \"http://[::1]:4318\"\n",
+        "otlp_endpoint = \"https://collector.example:4318\"\n",
+        "otlp_endpoint = \"https://otel.collector.example\"\n\
+         headers = { \"x-api-key\" = \"secret:otel-key\", \"x-team\" = \"callgate\" }\n",
+    ] {
+        let result = check_telemetry(body);
+        assert_valid(&result, "callgate.toml");
+        assert!(
+            !result.stderr.contains("warning"),
+            "{body:?} warns:\n{}",
+            result.stderr
+        );
+    }
+}
+
+#[test]
+fn jrn_006_check_refuses_an_endpoint_that_could_send_spans_in_the_clear() {
+    // Ruling 1: `http` only to a loopback address; `https` otherwise; any
+    // other scheme, or no URL at all, is refused, at the key's line.
+    for body in [
+        "otlp_endpoint = \"http://collector.example:4318\"\n",
+        "otlp_endpoint = \"http://10.0.0.5:4318\"\n",
+        "otlp_endpoint = \"http://0.0.0.0:4318\"\n",
+        "otlp_endpoint = \"ftp://127.0.0.1:4318\"\n",
+        "otlp_endpoint = \"grpc://127.0.0.1:4317\"\n",
+        "otlp_endpoint = \"127.0.0.1:4318\"\n",
+        "otlp_endpoint = \"not a url\"\n",
+    ] {
+        let result = check_telemetry(body);
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["otlp_endpoint"]);
+    }
+}
+
+#[test]
+fn jrn_006_check_refuses_a_header_that_is_not_one() {
+    // Ruling 4: each header is a name and a value, literal or `secret:<name>`.
+    // A name that is not an HTTP token, a value with a line break, or a value
+    // that is not a string is refused, at its line.
+    for (body, key) in [
+        (
+            "otlp_endpoint = \"https://otel.example\"\nheaders = { \"x bad\" = \"v\" }\n",
+            "x bad",
+        ),
+        (
+            "otlp_endpoint = \"https://otel.example\"\nheaders = { \"x-a\" = \"v\\r\\nx-b: w\" }\n",
+            "x-a",
+        ),
+        (
+            "otlp_endpoint = \"https://otel.example\"\nheaders = { \"x-a\" = 3 }\n",
+            "x-a",
+        ),
+        (
+            "otlp_endpoint = \"https://otel.example\"\nheaders = \"x-a: v\"\n",
+            "headers",
+        ),
+    ] {
+        let result = check_telemetry(body);
+        assert_invalid(&result, "callgate.toml", Some(8));
+        assert_mentions(&result.stderr, &[key]);
+    }
+}
+
+/// One JSON-RPC message per line on `serve --stdio`, written and read by
+/// hand, for requests whose `_meta` the test sets.
+struct Raw {
+    child: Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Raw {
+    async fn start(mut command: Command) -> Raw {
+        let mut child = command.spawn().expect("start callgate serve --stdio");
+        let stdin = child.stdin.take().expect("stdin");
+        let lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let mut raw = Raw {
+            child,
+            stdin,
+            lines,
+        };
+        raw.send(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "raw", "version": "0"}}}),
+        )
+        .await;
+        raw.until(1).await;
+        raw.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .await;
+        raw
+    }
+
+    async fn send(&mut self, message: &Value) {
+        let line = format!("{message}\n");
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .expect("write to serve");
+    }
+
+    /// `tools/call` of `tool` with `arguments` and `meta` as `_meta`: the
+    /// response.
+    async fn call(&mut self, id: u64, tool: &str, arguments: Value, meta: Value) -> Value {
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                          "params": {"name": tool, "arguments": arguments, "_meta": meta}}))
+            .await;
+        self.until(id).await.pop().expect("the response")
+    }
+
+    /// Every message up to and including the response with `id`.
+    async fn until(&mut self, id: u64) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let line = tokio::time::timeout(LIMIT, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no response {id} in time: {seen:?}"))
+                .expect("read serve's stdout")
+                .unwrap_or_else(|| panic!("serve closed stdout before response {id}: {seen:?}"));
+            let message: Value =
+                serde_json::from_str(&line).unwrap_or_else(|e| panic!("not JSON ({e}): {line:?}"));
+            let done = message["id"] == json!(id);
+            seen.push(message);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    async fn stop(mut self) {
+        drop(self.stdin);
+        if tokio::time::timeout(LIMIT, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+            panic!("serve did not exit within {LIMIT:?} of its stdin closing");
+        }
+    }
+}
