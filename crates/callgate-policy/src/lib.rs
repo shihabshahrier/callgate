@@ -1492,15 +1492,63 @@ fn mismatch(operator: &str, left: &str, right: &str) -> ExecutionError {
     )
 }
 
-/// `left == right`, or an evaluation error when they are of different
-/// types (R1 on #207): a type mismatch must never quietly make a condition
-/// false, which could loosen a decision.
-fn equal(operator: &str, args: Vec<CowVal<'_, '_>>) -> Result<bool, ExecutionError> {
-    let [left, right] = operands(operator, args)?;
-    let (l, r) = (family(left.as_ref()), family(right.as_ref()));
+/// Deepest nesting a typed comparison looks into; past it, the comparison
+/// is an error. Arguments nest at most [`MAX_ARGS_DEPTH`].
+const MAX_COMPARE_DEPTH: usize = 2 * MAX_ARGS_DEPTH;
+
+/// Whether `left` and `right` may be compared: of one kind, and so, at
+/// every depth, their elements (lists, by position), and their keys (all
+/// of one kind across both maps) and the values under the keys both have
+/// (maps). R1.1 on #207: a mismatch anywhere is an evaluation error.
+fn comparable(
+    operator: &str,
+    left: &dyn Val,
+    right: &dyn Val,
+    depth: usize,
+) -> Result<(), ExecutionError> {
+    let (l, r) = (family(left), family(right));
     if l != r {
         return Err(mismatch(operator, l, r));
     }
+    if depth > MAX_COMPARE_DEPTH {
+        return Err(ExecutionError::function_error(
+            operator,
+            "compares values nested too deep",
+        ));
+    }
+    if let (Some(a), Some(b)) = (
+        left.downcast_ref::<CelList>(),
+        right.downcast_ref::<CelList>(),
+    ) {
+        for (x, y) in a.inner().iter().zip(b.inner()) {
+            comparable(operator, x.as_ref(), y.as_ref(), depth + 1)?;
+        }
+    } else if let (Some(a), Some(b)) = (
+        left.downcast_ref::<CelMap>(),
+        right.downcast_ref::<CelMap>(),
+    ) {
+        let (a, b) = (a.inner(), b.inner());
+        if let Some(first) = a.keys().chain(b.keys()).next() {
+            for key in a.keys().chain(b.keys()) {
+                comparable(operator, first.inner(), key.inner(), depth + 1)?;
+            }
+        }
+        for (key, x) in a {
+            if let Some(y) = b.get(key) {
+                comparable(operator, x.as_ref(), y.as_ref(), depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `left == right`, or an evaluation error when they, or any of their
+/// elements, are of different types (R1 and R1.1 on #207): a type
+/// mismatch must never quietly make a condition false, which could loosen
+/// a decision.
+fn equal(operator: &str, args: Vec<CowVal<'_, '_>>) -> Result<bool, ExecutionError> {
+    let [left, right] = operands(operator, args)?;
+    comparable(operator, left.as_ref(), right.as_ref(), 0)?;
     Ok(left == right)
 }
 
@@ -1513,19 +1561,11 @@ fn typed_not_equals<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>,
 }
 
 /// `item in container`, or an evaluation error when an element (of a list)
-/// or a key (of a map) is of another type than `item`, or `container` is
-/// neither (R1 on #207).
+/// or a key (of a map) cannot be compared with `item`, at any depth, or
+/// `container` is neither (R1 and R1.1 on #207).
 fn typed_in<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
     let [item, container] = operands("in", args)?;
-    let want = family(item.as_ref());
-    let check = |other: &dyn Val| {
-        let got = family(other);
-        if got == want {
-            Ok(())
-        } else {
-            Err(mismatch("in", want, got))
-        }
-    };
+    let check = |other: &dyn Val| comparable("in", item.as_ref(), other, 0);
     if let Some(list) = container.downcast_ref::<CelList>() {
         list.inner()
             .iter()
@@ -1777,6 +1817,115 @@ mod tests {
         assert!(!allows("args.x == null", serde_json::json!({"x": "a"})));
         assert!(allows("args.x != null", serde_json::json!({"x": 5})));
         assert!(allows("null == args.x", serde_json::json!({"x": null})));
+    }
+
+    /// R1.1 on #207: equality and `in` compare element types at every
+    /// depth, so a mismatch inside a list or a map is an evaluation error
+    /// too, never a quiet `false`.
+    #[test]
+    fn gat_003_a_comparison_checks_types_at_every_depth() {
+        let call = |args: Json| CallFacts::new("svc.get", args);
+        for (when, args) in [
+            // The ruling's three examples.
+            (r#"args.tags == ["a"]"#, serde_json::json!({"tags": [1]})),
+            (
+                r#"args.meta == {"repo": "secrets"}"#,
+                serde_json::json!({"meta": {"repo": ["secrets"]}}),
+            ),
+            (
+                r#"["secrets"] in args.lists"#,
+                serde_json::json!({"lists": [[1]]}),
+            ),
+            // Deeper, and the other operators.
+            (
+                r#"args.tags != [["a"]]"#,
+                serde_json::json!({"tags": [[1]]}),
+            ),
+            (
+                r#"args.meta == {"a": {"b": ["c"]}}"#,
+                serde_json::json!({"meta": {"a": {"b": [true]}}}),
+            ),
+            (
+                r#"args.rows == [{"id": "x"}]"#,
+                serde_json::json!({"rows": [{"id": 1}]}),
+            ),
+            (
+                r#"{"repo": "secrets"} in args.metas"#,
+                serde_json::json!({"metas": [{"repo": 1}]}),
+            ),
+            // Map keys of another kind.
+            (
+                r#"args.meta == {1: "a"}"#,
+                serde_json::json!({"meta": {"1": "a"}}),
+            ),
+            // A mismatch after a matching element.
+            (
+                r#"args.tags == ["a", "b"]"#,
+                serde_json::json!({"tags": ["a", 2]}),
+            ),
+        ] {
+            let call = call(args.clone());
+            for (verdict, failed) in [
+                (Verdict::Allow, Verdict::Deny),
+                (Verdict::Ask, Verdict::Ask),
+                (Verdict::Deny, Verdict::Deny),
+            ] {
+                assert_eq!(
+                    verdict_of(verdict, when, &call),
+                    failed,
+                    "{verdict:?} when {when} with {args}"
+                );
+            }
+        }
+    }
+
+    /// R1.1 on #207: nested values of one type compare as CEL does, numbers
+    /// as one kind; lists of different lengths are unequal, not an error.
+    #[test]
+    fn gat_003_nested_comparisons_of_one_type_still_evaluate() {
+        let allows = |when: &str, args: Json| {
+            verdict_of(Verdict::Allow, when, &CallFacts::new("svc.get", args)) == Verdict::Allow
+        };
+        assert!(allows(
+            r#"args.tags == ["a"]"#,
+            serde_json::json!({"tags": ["a"]})
+        ));
+        assert!(!allows(
+            r#"args.tags == ["a"]"#,
+            serde_json::json!({"tags": ["b"]})
+        ));
+        assert!(!allows(
+            r#"args.tags == ["a"]"#,
+            serde_json::json!({"tags": ["a", 1]})
+        ));
+        assert!(allows(
+            r#"args.tags == []"#,
+            serde_json::json!({"tags": []})
+        ));
+        assert!(allows(
+            r#"args.mixed == ["a", 1]"#,
+            serde_json::json!({"mixed": ["a", 1]})
+        ));
+        assert!(allows(
+            "args.ns == [1.0, 2]",
+            serde_json::json!({"ns": [1, 2.0]})
+        ));
+        assert!(allows(
+            r#"args.meta == {"repo": ["secrets"]}"#,
+            serde_json::json!({"meta": {"repo": ["secrets"]}})
+        ));
+        assert!(!allows(
+            r#"args.meta == {"repo": "secrets"}"#,
+            serde_json::json!({"meta": {"owner": 1}})
+        ));
+        assert!(allows(
+            r#"["secrets"] in args.lists"#,
+            serde_json::json!({"lists": [["docs"], ["secrets"]]})
+        ));
+        assert!(allows(
+            r#"args.meta != {"a": [1]}"#,
+            serde_json::json!({"meta": {"a": [2]}})
+        ));
     }
 
     /// The review of #240, finding 2: when label tests decide a condition
