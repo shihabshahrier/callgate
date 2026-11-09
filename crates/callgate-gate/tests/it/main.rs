@@ -6,5 +6,6 @@
 
 mod args_hash;
 mod check;
+mod clock_free;
 mod compile_fail;
 mod support;
