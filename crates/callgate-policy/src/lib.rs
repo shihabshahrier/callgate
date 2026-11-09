@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
+use cel::common::types::{CelBool, CelList, CelMap, DYN_TYPE, Kind};
+use cel::common::value::{CowVal, Val};
 use cel::extractors::This;
 use cel::{Context, Env, ExecutionError, Program};
 use regex::{Regex, RegexBuilder};
@@ -240,6 +242,8 @@ struct Compiled {
     when: Option<Arc<Condition>>,
     /// The labels the condition tests the absence of (R2 on #207).
     absent: Vec<String>,
+    /// Label tests its value can be read from without CEL.
+    shortcut: Shortcut,
     /// What the condition reads that may not be known yet.
     needs: Needs,
     /// The condition's `matches()` patterns that set the `i` flag.
@@ -309,12 +313,17 @@ impl Policy {
                 }
                 None => (None, Needs::default(), Vec::new(), Vec::new()),
             };
+            let shortcut = when
+                .as_ref()
+                .map(|condition| Shortcut::of(condition.expression()))
+                .unwrap_or_default();
             compiled.push(Compiled {
                 id: rule.id.clone(),
                 verdict: rule.verdict,
                 tools,
                 when,
                 absent,
+                shortcut,
                 needs,
                 case_insensitive,
                 reason: rule.reason.clone(),
@@ -392,10 +401,17 @@ impl Policy {
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
         let context = call_context(call, &self.base);
+        let pessimistic;
+        let labels = if call.labels_known {
+            (call.sources.as_slice(), call.sinks.as_slice())
+        } else {
+            pessimistic = labels::split(&labels::pessimistic());
+            (pessimistic.0.as_slice(), pessimistic.1.as_slice())
+        };
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref()))
+            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref(), labels))
             .collect();
 
         let Some(verdict) = matching
@@ -435,10 +451,12 @@ impl Compiled {
         self.tools.is_empty() || self.tools.iter().any(|pattern| pattern.matches(tool))
     }
 
-    /// Whether the condition holds. A condition that cannot be evaluated (or
-    /// whose context could not be built), or that reads taint, not tracked
-    /// yet, never loosens the verdict.
-    fn holds(&self, context: Option<&Context<'_, '_>>) -> bool {
+    /// Whether the condition holds, for a call with `labels` (its sources,
+    /// then its sinks). A condition that cannot be evaluated (or whose
+    /// context could not be built), or that reads taint, not tracked yet,
+    /// never loosens the verdict. One whose value its label tests decide
+    /// ([`Shortcut`]) is not run.
+    fn holds(&self, context: Option<&Context<'_, '_>>, labels: (&[String], &[String])) -> bool {
         let Some(program) = &self.when else {
             return true;
         };
@@ -446,7 +464,14 @@ impl Compiled {
         if self.needs.taint {
             return fail_closed;
         }
-        match context.map(|context| program.execute(context)) {
+        let result = match self.shortcut.decide(labels.0, labels.1) {
+            Decision::Value(value) => return value,
+            Decision::Residual(residual) => {
+                context.map(|context| cel::Value::resolve(residual, context))
+            }
+            Decision::Whole => context.map(|context| program.execute(context)),
+        };
+        match result {
             Some(Ok(cel::Value::Bool(holds))) => holds,
             _ => fail_closed,
         }
@@ -1075,19 +1100,16 @@ fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'sta
 }
 
 /// What conditions are evaluated in, set up once for a policy or a set of
-/// labels: CEL's standard library (without clock functions), `matches()`
-/// over the patterns compiled at load, and the typed comparisons that
-/// [`typed`] rewrites `==`, `!=` and `in` into. Each call adds its
-/// variables in a scope of its own ([`call_context`]).
+/// labels: [`environment`] and `matches()` over the patterns compiled at
+/// load. Each call adds its variables in a scope of its own
+/// ([`call_context`]).
 pub(crate) struct Base(Context<'static, 'static>);
 
 impl Base {
     pub(crate) fn new(regexes: Arc<HashMap<String, Regex>>) -> Base {
         let mut context = Context::with_env(Arc::clone(environment()));
-        // None of these names is the standard library's: `matches` is
-        // compiled out of the `cel` crate (no `regex` feature), and the
-        // typed ones start with `__`, which a condition cannot call. So
-        // registering cannot fail.
+        // `matches` is compiled out of the `cel` crate (no `regex`
+        // feature), so the name is free; registering cannot fail.
         let _ = context.add_function(
             "matches",
             move |This(subject): This<Arc<String>>,
@@ -1099,24 +1121,6 @@ impl Base {
                     .ok_or_else(|| {
                         ExecutionError::function_error("matches", "the pattern was not compiled")
                     })
-            },
-        );
-        let _ = context.add_function(
-            TYPED_EQUALS,
-            |left: cel::Value, right: cel::Value| -> Result<bool, ExecutionError> {
-                typed_equal("==", &left, &right)
-            },
-        );
-        let _ = context.add_function(
-            TYPED_NOT_EQUALS,
-            |left: cel::Value, right: cel::Value| -> Result<bool, ExecutionError> {
-                typed_equal("!=", &left, &right).map(|equal| !equal)
-            },
-        );
-        let _ = context.add_function(
-            TYPED_IN,
-            |item: cel::Value, container: cel::Value| -> Result<bool, ExecutionError> {
-                typed_in(&item, &container)
             },
         );
         Base(context)
@@ -1135,11 +1139,182 @@ impl fmt::Debug for Base {
     }
 }
 
-/// CEL's standard library (without clock functions), built once rather than
-/// for every evaluation.
+/// CEL's standard library (without clock functions), with the typed
+/// comparisons [`retype`] rewrites `==`, `!=` and `in` into, built once
+/// rather than for every evaluation. Their names start with `__`, which a
+/// condition cannot call, so they are only ever the rewrite's.
 fn environment() -> &'static Arc<Env> {
     static ENVIRONMENT: OnceLock<Arc<Env>> = OnceLock::new();
-    ENVIRONMENT.get_or_init(|| Arc::new(Env::stdlib()))
+    ENVIRONMENT.get_or_init(|| {
+        let mut env = Env::stdlib();
+        let any = || vec![DYN_TYPE, DYN_TYPE];
+        for (name, op) in [
+            (
+                TYPED_EQUALS,
+                typed_equals as cel::common::functions::Function,
+            ),
+            (TYPED_NOT_EQUALS, typed_not_equals),
+            (TYPED_IN, typed_in),
+        ] {
+            env.add_overload(name, name, any(), op)
+                .expect("the typed comparisons are declared once");
+        }
+        Arc::new(env)
+    })
+}
+
+/// What decides a condition's value from the call's labels alone, so it
+/// need not run (the review of #240, finding 2: a cheap reject before CEL).
+/// In a top-level `&&` chain, one conjunct that is a label test and false
+/// makes the whole condition false; in a top-level `||` chain, one such
+/// disjunct that is true makes it true. CEL's `&&` and `||` absorb errors
+/// that way (`false && error` is `false`), and a label test cannot error,
+/// so the value is exactly the one CEL would give.
+///
+/// When no label test decides, each is the neutral value (`true` in an
+/// `&&` chain, `false` in an `||` chain), and `X && true` is `X` in CEL,
+/// errors included. So the condition's value is that of the chain of its
+/// other parts, the residual, which is what runs then.
+#[derive(Debug, Clone, Default)]
+struct Shortcut {
+    /// `true` for an `||` chain, `false` for an `&&` chain (or one test).
+    any: bool,
+    tests: Vec<LabelTest>,
+    /// The other parts, chained and typed; `None` when there are none.
+    residual: Option<Arc<cel::IdedExpr>>,
+}
+
+/// What a [`Shortcut`] leaves to run.
+enum Decision<'s> {
+    /// The label tests decide the value.
+    Value(bool),
+    /// The residual decides it.
+    Residual(&'s cel::IdedExpr),
+    /// The whole condition must run.
+    Whole,
+}
+
+/// `"x" in tool.sources` (or `tool.sinks`), negated or not.
+#[derive(Debug, Clone)]
+struct LabelTest {
+    label: String,
+    sinks: bool,
+    negated: bool,
+}
+
+impl Shortcut {
+    fn of(expr: &cel::IdedExpr) -> Shortcut {
+        use cel::common::ast::{Expr, operators};
+        fn chain<'e>(expr: &'e cel::IdedExpr, op: &str, out: &mut Vec<&'e cel::IdedExpr>) {
+            match &expr.expr {
+                Expr::Call(call) if call.func_name == op && call.args.len() == 2 => {
+                    chain(&call.args[0], op, out);
+                    chain(&call.args[1], op, out);
+                }
+                _ => out.push(expr),
+            }
+        }
+        let any = matches!(&expr.expr, Expr::Call(call) if call.func_name == operators::LOGICAL_OR);
+        let op = if any {
+            operators::LOGICAL_OR
+        } else {
+            operators::LOGICAL_AND
+        };
+        let mut parts = Vec::new();
+        chain(expr, op, &mut parts);
+        let mut tests = Vec::new();
+        let mut rest: Vec<cel::IdedExpr> = Vec::new();
+        for part in parts {
+            match label_test(part) {
+                Some(test) => tests.push(test),
+                None => rest.push(part.clone()),
+            }
+        }
+        let residual = rest.into_iter().reduce(|left, right| cel::IdedExpr {
+            id: 0,
+            expr: Expr::Call(cel::common::ast::CallExpr {
+                func_name: op.to_owned(),
+                target: None,
+                args: vec![left, right],
+            }),
+        });
+        let residual = residual.map(|mut residual| {
+            retype(&mut residual);
+            Arc::new(residual)
+        });
+        Shortcut {
+            any,
+            tests,
+            residual,
+        }
+    }
+
+    /// What decides the condition for a call with these labels.
+    fn decide(&self, sources: &[String], sinks: &[String]) -> Decision<'_> {
+        if self.tests.is_empty() {
+            return Decision::Whole;
+        }
+        for test in &self.tests {
+            let labels = if test.sinks { sinks } else { sources };
+            let value = labels.iter().any(|label| *label == test.label) != test.negated;
+            if value == self.any {
+                return Decision::Value(value);
+            }
+        }
+        match &self.residual {
+            Some(residual) => Decision::Residual(residual),
+            // Every part was a label test, and each the neutral value.
+            None => Decision::Value(!self.any),
+        }
+    }
+}
+
+/// `expr` as a label test: `"x" in tool.sources` or `tool.sinks` (also
+/// `tool["…"]`), under any number of `!`.
+fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let Expr::Call(call) = &expr.expr else {
+        return None;
+    };
+    if call.func_name == operators::LOGICAL_NOT && call.args.len() == 1 {
+        return label_test(&call.args[0]).map(|test| LabelTest {
+            negated: !test.negated,
+            ..test
+        });
+    }
+    if call.func_name != operators::IN || call.args.len() != 2 {
+        return None;
+    }
+    let Expr::Literal(LiteralValue::String(label)) = &call.args[0].expr else {
+        return None;
+    };
+    Some(LabelTest {
+        label: label.inner().to_owned(),
+        sinks: label_list(&call.args[1])?,
+        negated: false,
+    })
+}
+
+/// Whether `expr` is `tool.sources` (`Some(false)`) or `tool.sinks`
+/// (`Some(true)`), selected or indexed by a string literal.
+fn label_list(expr: &cel::IdedExpr) -> Option<bool> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let is_tool = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "tool");
+    let field = match &expr.expr {
+        Expr::Select(select) if !select.test && is_tool(&select.operand) => select.field.as_str(),
+        Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
+            match (&call.args[1].expr, is_tool(&call.args[0])) {
+                (Expr::Literal(LiteralValue::String(field)), true) => field.inner(),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    match field {
+        "sources" => Some(false),
+        "sinks" => Some(true),
+        _ => None,
+    }
 }
 
 /// The labels `expr` tests the absence of: a string literal `x` in
@@ -1147,26 +1322,6 @@ fn environment() -> &'static Arc<Env> {
 /// an odd number of `!`. Sorted, one of each.
 fn labels_tested_absent(expr: &cel::IdedExpr) -> Vec<String> {
     use cel::common::ast::{Expr, LiteralValue, operators};
-    fn is_labels(expr: &cel::IdedExpr) -> bool {
-        let is_tool =
-            |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "tool");
-        match &expr.expr {
-            Expr::Select(select) => {
-                !select.test
-                    && matches!(select.field.as_str(), "sources" | "sinks")
-                    && is_tool(&select.operand)
-            }
-            Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
-                is_tool(&call.args[0])
-                    && matches!(
-                        &call.args[1].expr,
-                        Expr::Literal(LiteralValue::String(field))
-                            if matches!(field.inner(), "sources" | "sinks")
-                    )
-            }
-            _ => false,
-        }
-    }
     fn walk(expr: &cel::IdedExpr, negated: bool, found: &mut Vec<String>) {
         let Expr::Call(call) = &expr.expr else {
             match &expr.expr {
@@ -1183,7 +1338,7 @@ fn labels_tested_absent(expr: &cel::IdedExpr) -> Vec<String> {
         if negated
             && call.func_name == operators::IN
             && call.args.len() == 2
-            && is_labels(&call.args[1])
+            && label_list(&call.args[1]).is_some()
             && let Expr::Literal(LiteralValue::String(label)) = &call.args[0].expr
         {
             found.push(label.inner().to_owned());
@@ -1304,80 +1459,89 @@ fn retype(expr: &mut cel::IdedExpr) {
 /// The kind of value a comparison holds to: numbers (`int`, `uint` and
 /// `double`) compare with each other, as CEL defines; every other type only
 /// with itself.
-fn family(value: &cel::Value) -> &'static str {
-    match value {
-        cel::Value::Int(_) | cel::Value::UInt(_) | cel::Value::Float(_) => "a number",
-        cel::Value::String(_) => "a string",
-        cel::Value::Bool(_) => "a bool",
-        cel::Value::Bytes(_) => "bytes",
-        cel::Value::Null => "null",
-        cel::Value::List(_) => "a list",
-        cel::Value::Map(_) => "a map",
+fn family(value: &dyn Val) -> &'static str {
+    match value.get_type().kind() {
+        Kind::Int | Kind::UInt | Kind::Double => "a number",
+        Kind::String => "a string",
+        Kind::Boolean => "a bool",
+        Kind::Bytes => "bytes",
+        Kind::NullType => "null",
+        Kind::List => "a list",
+        Kind::Map => "a map",
         _ => "a value of another type",
     }
+}
+
+/// The two operands of a typed comparison.
+fn operands<'b, 'v>(
+    operator: &str,
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<[CowVal<'b, 'v>; 2], ExecutionError> {
+    <[CowVal<'b, 'v>; 2]>::try_from(args)
+        .map_err(|_| ExecutionError::function_error(operator, "takes two operands"))
+}
+
+fn mismatch(operator: &str, left: &str, right: &str) -> ExecutionError {
+    ExecutionError::function_error(
+        operator,
+        format!("compares {left} with {right}; a comparison across types is an error"),
+    )
 }
 
 /// `left == right`, or an evaluation error when they are of different
 /// types (R1 on #207): a type mismatch must never quietly make a condition
 /// false, which could loosen a decision.
-fn typed_equal(
-    operator: &str,
-    left: &cel::Value,
-    right: &cel::Value,
-) -> Result<bool, ExecutionError> {
-    let (l, r) = (family(left), family(right));
+fn equal(operator: &str, args: Vec<CowVal<'_, '_>>) -> Result<bool, ExecutionError> {
+    let [left, right] = operands(operator, args)?;
+    let (l, r) = (family(left.as_ref()), family(right.as_ref()));
     if l != r {
-        return Err(ExecutionError::function_error(
-            operator,
-            format!("compares {l} with {r}; a comparison across types is an error"),
-        ));
+        return Err(mismatch(operator, l, r));
     }
     Ok(left == right)
+}
+
+fn typed_equals<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    equal("==", args).map(|equal| CowVal::owned(CelBool::from(equal)))
+}
+
+fn typed_not_equals<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    equal("!=", args).map(|equal| CowVal::owned(CelBool::from(!equal)))
 }
 
 /// `item in container`, or an evaluation error when an element (of a list)
 /// or a key (of a map) is of another type than `item`, or `container` is
 /// neither (R1 on #207).
-fn typed_in(item: &cel::Value, container: &cel::Value) -> Result<bool, ExecutionError> {
-    let mismatch = |other: &str| {
-        ExecutionError::function_error(
-            "in",
-            format!(
-                "looks for {} among {other}; a comparison across types is an error",
-                family(item)
-            ),
-        )
+fn typed_in<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    let [item, container] = operands("in", args)?;
+    let want = family(item.as_ref());
+    let check = |other: &dyn Val| {
+        let got = family(other);
+        if got == want {
+            Ok(())
+        } else {
+            Err(mismatch("in", want, got))
+        }
     };
-    match container {
-        cel::Value::List(elements) => {
-            let mut found = false;
-            for element in elements.iter() {
-                if family(element) != family(item) {
-                    return Err(mismatch(family(element)));
-                }
-                found |= element == item;
-            }
-            Ok(found)
-        }
-        cel::Value::Map(map) => {
-            let mut found = false;
-            for key in map.map.keys() {
-                let key = cel::Value::from(key.clone());
-                if family(&key) != family(item) {
-                    return Err(mismatch(family(&key)));
-                }
-                found |= &key == item;
-            }
-            Ok(found)
-        }
-        other => Err(ExecutionError::function_error(
+    if let Some(list) = container.downcast_ref::<CelList>() {
+        list.inner()
+            .iter()
+            .try_for_each(|element| check(element.as_ref()))?;
+    } else if let Some(map) = container.downcast_ref::<CelMap>() {
+        map.inner().keys().try_for_each(|key| check(key.inner()))?;
+    } else {
+        return Err(ExecutionError::function_error(
             "in",
             format!(
                 "looks in {}, which is neither a list nor a map",
-                family(other)
+                family(container.as_ref())
             ),
-        )),
+        ));
     }
+    let found = container
+        .as_container()
+        .ok_or_else(|| ExecutionError::function_error("in", "the container cannot be searched"))?
+        .contains(item.as_ref())?;
+    Ok(CowVal::owned(CelBool::from(found)))
 }
 
 /// JSON to a CEL value: integers that fit become `int`, larger ones `uint`.
@@ -1609,6 +1773,77 @@ mod tests {
         assert!(!allows("args.x == null", serde_json::json!({"x": "a"})));
         assert!(allows("args.x != null", serde_json::json!({"x": 5})));
         assert!(allows("null == args.x", serde_json::json!({"x": null})));
+    }
+
+    /// The review of #240, finding 2: when label tests decide a condition
+    /// without CEL, the value is the one CEL gives, whatever the other parts
+    /// do, a part that errors included; when they leave the residual, it
+    /// gives what the whole condition gives, an error included.
+    #[test]
+    fn gat_003_a_label_shortcut_agrees_with_cel() {
+        let conditions = [
+            r#""destructive" in tool.sinks && args.database == "prod""#,
+            r#"args.database == "prod" && "destructive" in tool.sinks"#,
+            r#""untrusted" in tool.sources && "egress" in tool.sinks"#,
+            r#"!("private" in tool.sources) && args.repo.startsWith("docs")"#,
+            r#"args.owner.matches("^evil-") || "public" in tool.sinks"#,
+            r#""public" in tool.sinks || args.missing.x"#,
+            r#"args.missing.x && !("write" in tool["sinks"])"#,
+            r#"!!("write" in tool.sinks) && args.n > 1"#,
+            r#"("write" in tool.sinks && args.n > 1) || "egress" in tool.sinks"#,
+        ];
+        let labels: [(&[&str], &[&str]); 4] = [
+            (&[], &[]),
+            (&["untrusted"], &["write"]),
+            (
+                &["private", "untrusted"],
+                &["destructive", "egress", "public", "write"],
+            ),
+            (&["private"], &["egress"]),
+        ];
+        let args = [
+            serde_json::json!({"owner": "acme", "repo": "docs", "database": "prod", "n": 2}),
+            serde_json::json!({"owner": "evil-x", "repo": 7, "database": 1}),
+            serde_json::json!({}),
+        ];
+        let (mut decided, mut reduced) = (0, 0);
+        for when in conditions {
+            let (condition, patterns) = compile_condition(when).expect("compiles");
+            let base = Base::new(Arc::new(patterns.into_iter().collect()));
+            let shortcut = Shortcut::of(condition.expression());
+            for (sources, sinks) in labels {
+                let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
+                let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
+                for args in &args {
+                    let call = CallFacts::new("svc.t", args.clone())
+                        .sources(sources.clone())
+                        .sinks(sinks.clone());
+                    let context = call_context(&call, &base).expect("a context");
+                    let whole = condition.execute(&context);
+                    match shortcut.decide(&sources, &sinks) {
+                        Decision::Value(value) => {
+                            decided += 1;
+                            assert_eq!(
+                                whole,
+                                Ok(cel::Value::Bool(value)),
+                                "{when} with {sources:?} {sinks:?} {args}"
+                            );
+                        }
+                        Decision::Residual(residual) => {
+                            reduced += 1;
+                            assert_eq!(
+                                cel::Value::resolve(residual, &context),
+                                whole,
+                                "residual of {when} with {sources:?} {sinks:?} {args}"
+                            );
+                        }
+                        Decision::Whole => {}
+                    }
+                }
+            }
+        }
+        assert!(decided > 20, "the shortcut decided only {decided} cases");
+        assert!(reduced > 20, "the residual ran in only {reduced} cases");
     }
 
     /// #31: `matches()` with a string-literal pattern, in both call forms.
