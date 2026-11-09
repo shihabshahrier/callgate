@@ -22,6 +22,9 @@ pub struct ServerConfig {
     /// a stdio one, where they mean nothing;
     /// [`Dispatcher::new`](crate::Dispatcher::new) refuses the config.
     pub(crate) misplaced_setting: Option<&'static str>,
+    /// The `[servers]` lists that admitted it (CON-006): a redirect is
+    /// followed only to a URL they admit too.
+    pub(crate) lists: Option<std::sync::Arc<crate::server_lists::ServerLists>>,
 }
 
 /// What a [`ServerConfig`] holds, for showing it ([`ServerConfig::configured`]).
@@ -74,6 +77,7 @@ impl ServerConfig {
             timeout: DEFAULT_TIMEOUT,
             concurrency: DEFAULT_CONCURRENCY,
             misplaced_setting: None,
+            lists: None,
         }
     }
 
@@ -89,6 +93,7 @@ impl ServerConfig {
             timeout: DEFAULT_TIMEOUT,
             concurrency: DEFAULT_CONCURRENCY,
             misplaced_setting: None,
+            lists: None,
         }
     }
 

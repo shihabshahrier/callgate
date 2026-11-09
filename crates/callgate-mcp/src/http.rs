@@ -38,6 +38,7 @@ use sse_stream::{Sse, SseStream};
 
 use crate::line::{Oversized, Seen, handle};
 use crate::listing::MAX_MESSAGE_BYTES;
+use crate::server_lists::ServerLists;
 use crate::sse::{Bounded, Events, too_large};
 
 /// Most redirects followed for one request, as rmcp's client follows.
@@ -45,6 +46,39 @@ const MAX_REDIRECTS: usize = 10;
 
 /// Longest `Retry-After` value kept, as rmcp keeps it.
 const MAX_RETRY_AFTER_BYTES: usize = 128;
+
+/// The last redirect the `[servers]` lists refused for a server (CON-006):
+/// the URL it pointed to. The connection reads it when the handshake fails,
+/// to say why.
+#[derive(Debug, Default)]
+pub(crate) struct Refused(std::sync::Mutex<Option<String>>);
+
+impl Refused {
+    fn record(&self, url: &str) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(url.to_owned());
+    }
+
+    /// The refused URL, if a redirect was refused.
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+/// A redirect the lists refused, as reqwest's error source.
+#[derive(Debug)]
+struct NotAllowed(String);
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a redirect to {}, which [servers] does not allow",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotAllowed {}
 
 /// One HTTP server's client.
 #[derive(Clone)]
@@ -57,11 +91,18 @@ pub(crate) struct BoundedHttp {
 impl BoundedHttp {
     /// The client for server `server`, built as rmcp builds its default one:
     /// no idle connections kept (a body left unread would stall the next
-    /// request), and same-origin 307 and 308 redirects only.
-    pub(crate) fn new(server: &str, oversized: Arc<Oversized>) -> Result<Self, reqwest::Error> {
+    /// request), and same-origin 307 and 308 redirects only; with `lists`,
+    /// only to a URL they admit for the server, a refusal recorded in
+    /// `refused` (CON-006).
+    pub(crate) fn new(
+        server: &str,
+        oversized: Arc<Oversized>,
+        lists: Option<Arc<ServerLists>>,
+        refused: Arc<Refused>,
+    ) -> Result<Self, reqwest::Error> {
         let client = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
-            .redirect(same_origin_redirects())
+            .redirect(same_origin_redirects(server.into(), lists, refused))
             .build()?;
         Ok(Self {
             client,
@@ -132,9 +173,22 @@ async fn read_bounded(mut response: reqwest::Response) -> Result<Body, reqwest::
 
 /// The redirect policy of rmcp's client: same-origin 307 and 308 only (they
 /// keep the method and the body), at most [`MAX_REDIRECTS`]; a 301, 302 or
-/// 303, or a redirect to another origin, is returned as it is.
-fn same_origin_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+/// 303, or a redirect to another origin, is returned as it is. First, a
+/// target the server's `[servers]` lists do not admit is an error, and
+/// nothing is sent to it (CON-006).
+fn same_origin_redirects(
+    server: Arc<str>,
+    lists: Option<Arc<ServerLists>>,
+    refused: Arc<Refused>,
+) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if let Some(lists) = &lists
+            && !lists.admits_url(&server, attempt.url().as_str())
+        {
+            let url = attempt.url().to_string();
+            refused.record(&url);
+            return attempt.error(NotAllowed(url));
+        }
         let keeps_body = matches!(
             attempt.status(),
             StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
@@ -523,7 +577,13 @@ mod tests {
                 .await;
             String::from_utf8_lossy(&head).to_lowercase()
         });
-        let client = BoundedHttp::new("web", Arc::new(Oversized::default())).expect("client");
+        let client = BoundedHttp::new(
+            "web",
+            Arc::new(Oversized::default()),
+            None,
+            Arc::new(Refused::default()),
+        )
+        .expect("client");
         let notice: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
             {"jsonrpc": "2.0", "method": "notifications/initialized"}
         ))

@@ -507,7 +507,14 @@ async fn connect(
             }
             // callgate's own client, which bounds every body and SSE event
             // at 16 MiB (#170).
-            let client = crate::http::BoundedHttp::new(name, oversized).map_err(|error| {
+            let refused = Arc::new(crate::http::Refused::default());
+            let client = crate::http::BoundedHttp::new(
+                name,
+                oversized,
+                config.lists.clone(),
+                Arc::clone(&refused),
+            )
+            .map_err(|error| {
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
@@ -515,9 +522,16 @@ async fn connect(
                 inner: transport,
                 routes,
             };
-            client_config()
+            let served = client_config()
                 .serve_with_lifecycle(transport, lifecycle())
-                .await
+                .await;
+            // A redirect outside `[servers]` (CON-006) says so.
+            if served.is_err()
+                && let Some(url) = refused.take()
+            {
+                return Err(DispatchError::not_allowed(name, &url));
+            }
+            served
         }
     };
     let running = started.map_err(|error| init_error(name, error, stderr.map(|r| r.as_ref())))?;
