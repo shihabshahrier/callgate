@@ -1,23 +1,50 @@
-# GAT-003 criterion 11 (ruling 3 on #207): the crates that decide calls read
-# no clock, do no I/O and start no process, so a decision depends only on the
-# policy and the call. The gate gets time only from the host's `Clock` (#206
-# ruling 1), as precomputed facts, and does I/O only through `Store`. CI's
-# clippy job refuses any use of these.
+# GAT-003 criterion 11 (ruling 3 on #207; finding 3 of the review of #240):
+# the crates that decide calls read no clock, do no I/O, read no
+# environment, start no process or thread and draw no randomness, so a
+# decision depends only on the policy and the call. The gate gets time only
+# from the host's `Clock` (#206 ruling 1), as precomputed facts, and does
+# I/O only through `Store`. CI's clippy job refuses any use of these, and
+# `crates/callgate-gate/tests/it/clippy_probe.rs` checks that it does.
 disallowed-methods = [
+    # The clock.
     { path = "std::time::SystemTime::now", reason = "decisions read no clock: the host passes precomputed facts" },
+    { path = "std::time::SystemTime::elapsed", reason = "decisions read no clock: the host passes precomputed facts" },
     { path = "std::time::Instant::now", reason = "decisions read no clock: the host passes precomputed facts" },
+    { path = "std::time::Instant::elapsed", reason = "decisions read no clock: the host passes precomputed facts" },
+    # Files.
     { path = "std::fs::read", reason = "decisions do no I/O" },
     { path = "std::fs::read_to_string", reason = "decisions do no I/O" },
     { path = "std::fs::read_dir", reason = "decisions do no I/O" },
     { path = "std::fs::write", reason = "decisions do no I/O" },
+    { path = "std::fs::copy", reason = "decisions do no I/O" },
+    { path = "std::fs::remove_file", reason = "decisions do no I/O" },
+    { path = "std::fs::create_dir_all", reason = "decisions do no I/O" },
+    { path = "std::fs::canonicalize", reason = "decisions do no I/O" },
     { path = "std::fs::metadata", reason = "decisions do no I/O" },
+    { path = "std::path::Path::exists", reason = "decisions do no I/O" },
+    { path = "std::path::Path::read_dir", reason = "decisions do no I/O" },
+    { path = "std::path::Path::metadata", reason = "decisions do no I/O" },
+    { path = "std::path::Path::canonicalize", reason = "decisions do no I/O" },
+    # The environment.
+    { path = "std::env::args", reason = "decisions read no environment" },
+    { path = "std::env::args_os", reason = "decisions read no environment" },
+    { path = "std::env::current_exe", reason = "decisions read no environment" },
+    { path = "std::env::current_dir", reason = "decisions read no environment" },
+    { path = "std::env::home_dir", reason = "decisions read no environment" },
+    { path = "std::env::temp_dir", reason = "decisions read no environment" },
     { path = "std::env::var", reason = "decisions read no environment" },
     { path = "std::env::var_os", reason = "decisions read no environment" },
     { path = "std::env::vars", reason = "decisions read no environment" },
     { path = "std::env::vars_os", reason = "decisions read no environment" },
-    { path = "std::env::args", reason = "decisions read no environment" },
-    { path = "std::env::current_dir", reason = "decisions read no environment" },
-    { path = "std::env::temp_dir", reason = "decisions read no environment" },
+    # The network.
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "decisions do no I/O" },
+    # The terminal, threads and randomness.
+    { path = "std::io::stdin", reason = "decisions do no I/O" },
+    { path = "std::io::stdout", reason = "decisions do no I/O" },
+    { path = "std::io::stderr", reason = "decisions do no I/O" },
+    { path = "std::thread::sleep", reason = "decisions read no clock and start no thread" },
+    { path = "std::thread::spawn", reason = "decisions start no thread" },
+    { path = "std::collections::hash_map::RandomState::new", reason = "decisions draw no randomness" },
 ]
 disallowed-types = [
     { path = "std::fs::File", reason = "decisions do no I/O" },

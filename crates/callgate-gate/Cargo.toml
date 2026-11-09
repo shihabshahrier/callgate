@@ -22,6 +22,8 @@ sha2.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+# The clippy probe's scratch crate (GAT-003 criterion 11).
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 trybuild.workspace = true
 
