@@ -1275,8 +1275,10 @@ async fn jrn_006_a_made_up_tool_name_is_redacted_then_cut_before_it_is_exported(
         names[0].chars().count()
     );
     let bytes = received(&collector);
+    // The name's `x`s run up to the secret: any start of it left after an
+    // `x` is a cut made before redaction, however short.
     assert!(
-        !contains(&bytes, "tok-"),
+        !contains(&bytes, "xt"),
         "the start of the secret was exported"
     );
     assert!(
