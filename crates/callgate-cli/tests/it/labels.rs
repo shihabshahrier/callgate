@@ -537,6 +537,39 @@ async fn gat_003_the_record_cuts_a_long_when_condition() {
     );
 }
 
+/// Ruling 2 on #207: a type mismatch in a `when` condition adds its labels
+/// (the architect's review of #240; R1: comparisons across types are an
+/// evaluation error).
+#[rstest]
+#[case::list(json!({"repo": ["secrets"]}))]
+#[case::int(json!({"repo": 1}))]
+#[case::null(json!({"repo": null}))]
+#[tokio::test(flavor = "multi_thread")]
+async fn gat_003_review_a_type_mismatch_in_eq_adds_the_when_labels(#[case] arguments: Value) {
+    let loose = json!({"name": "get_file", "description": "x", "inputSchema": {"type": "object"}});
+    let when = r#"args.repo == "secrets""#;
+    let lab = Lab::one(
+        vec![loose],
+        "",
+        &format!(
+            "[[label]]\ntools = [\"svc.get_file\"]\nadd   = []\n\n\
+             [[label]]\ntools = [\"svc.get_file\"]\nwhen  = '{when}'\nadd   = [\"private\"]\n{BY_PRIVATE}"
+        ),
+    );
+    let (_serve, client) = lab.serve().await;
+    call(&client, "svc.get_file", &arguments).await;
+    let decision = lab.decision("svc.get_file", &arguments);
+    assert_eq!(
+        decision["labels"],
+        sorted(vec![used("private", "source", "when", Some(when))]),
+        "{decision:#}"
+    );
+    assert!(
+        !lab.received("svc", "get_file"),
+        "the call reached the server"
+    );
+}
+
 // --- criterion 6: custom labels -------------------------------------------------------------
 
 /// Labels declared in `[label_kinds]` act as what they are declared: a
