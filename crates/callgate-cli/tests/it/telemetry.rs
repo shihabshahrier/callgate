@@ -90,6 +90,11 @@ impl Setup {
     /// `callgate.toml` in `mode`, ending with `telemetry` (a `[telemetry]`
     /// table, or nothing). Limits leave room for a long script.
     fn config(&self, mode: &str, telemetry: &str) {
+        self.config_with_wall_ms(mode, telemetry, 300_000);
+    }
+
+    /// [`Setup::config`], with a script's wall time `wall_ms`.
+    fn config_with_wall_ms(&self, mode: &str, telemetry: &str, wall_ms: u64) {
         let args: Vec<String> = self.svc.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
             r#"version = 1
@@ -104,7 +109,7 @@ store = {journal:?}
 backend = "env"
 
 [execute.limits]
-wall_ms = 300000
+wall_ms = {wall_ms}
 cpu_ms  = 300000
 
 [limits]
@@ -117,7 +122,7 @@ env     = {{ ECHO_SECRET = "secret:svc-token" }}
 
 [[rule]]
 id      = "svc"
-tools   = ["svc.echo", "svc.fixed", "svc.whoami", "svc.broken"]
+tools   = ["svc.echo", "svc.fixed", "svc.whoami", "svc.broken", "svc.stall"]
 verdict = "allow"
 
 [[rule]]
@@ -271,12 +276,13 @@ fn scenario() -> Scenario {
         &json!({
             "name": "svc",
             "tools": [tool("echo"), tool("fixed"), tool("whoami"), tool("broken"),
-                      tool("drop_table"), tool(&who)],
+                      tool("drop_table"), tool("stall"), tool(&who)],
             "responses": {
                 "echo": "echo",
                 "fixed": {"text": RESULT},
                 "whoami": {"env": "ECHO_SECRET"},
                 "broken": {"tool_error": TOOL_ERROR},
+                "stall": "hang",
                 who: {"text": "odd"}
             }
         })
@@ -1225,6 +1231,126 @@ fn jrn_006_check_refuses_a_header_that_is_not_one() {
         let result = check_telemetry(body);
         assert_invalid(&result, "callgate.toml", Some(8));
         assert_mentions(&result.stderr, &[key]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_made_up_tool_name_is_redacted_then_cut_before_it_is_exported() {
+    // Every string from outside callgate is redacted, then cut (#146). A
+    // name the model makes up is refused before the gate; the journal keeps
+    // it redacted, then cut at 256 characters (`MAX_REJECTED_TOOL_CHARS`),
+    // and its span's `gen_ai.tool.name` is bounded the same way. A client
+    // message may be 8 MiB, so an uncut name could hold 2,048 queued spans
+    // of megabytes each. The secret sits across the 256th character: a cut
+    // before redaction would leave its start.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    let name = format!("svc.{}{TOKEN}{}", "x".repeat(248), "y".repeat(100_000));
+    let refused = call(
+        &serve.client,
+        "call_tool",
+        json!({"tool": name, "arguments": {}}),
+    )
+    .await;
+    assert_eq!(
+        refused["structuredContent"]["code"],
+        json!("unknown_tool"),
+        "{}",
+        refused["structuredContent"]
+    );
+    serve.stop().await;
+
+    let spans = spans(&collector, 1, 1).await;
+    let names: Vec<&str> = named(&spans, "callgate.call")
+        .iter()
+        .filter_map(|s| s.attributes.get("gen_ai.tool.name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names.len(), 1, "one call span: {names:?}");
+    assert!(names[0].starts_with("svc.xxxx"), "{:?}", &names[0][..40]);
+    assert!(
+        names[0].chars().count() <= 256,
+        "a name of {} characters was exported",
+        names[0].chars().count()
+    );
+    let bytes = received(&collector);
+    assert!(
+        !contains(&bytes, "tok-"),
+        "the start of the secret was exported"
+    );
+    assert!(
+        !contains(&bytes, &"y".repeat(64)),
+        "the name was exported past the cut"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_call_cut_off_by_the_wall_time_still_exports_its_span() {
+    // Criteria 1 and 4: a span per call, and each downstream call names its
+    // own. A call still waiting when the run's wall time ends was sent with
+    // its `traceparent`, so its span must reach the collector too, or the
+    // server's trace has a parent no collector ever gets. It carries an
+    // error code, as the journal records the call.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config_with_wall_ms("code", &telemetry(&collector, ""), 2_000);
+    let serve = setup.serve(&[], &[], None).await;
+    let answer = call(
+        &serve.client,
+        "execute_code",
+        json!({"code": "svc.stall()\n"}),
+    )
+    .await;
+    assert_eq!(
+        answer["structuredContent"]["code"],
+        json!("limit_exceeded"),
+        "{answer}"
+    );
+    serve.stop().await;
+
+    assert_eq!(setup.downstream_tools(), ["stall"]);
+    let metas = setup.downstream_metas();
+    let (trace, span) =
+        traceparent(&metas[0]["traceparent"]).expect("a traceparent went downstream");
+    let spans = collector
+        .wait_for(LIMIT, |spans| spans.iter().any(|s| s.span_id == span))
+        .await;
+    let call = spans
+        .iter()
+        .find(|s| s.span_id == span)
+        .expect("the call's span");
+    assert_eq!(call.name, "callgate.call", "{call:#?}");
+    assert_eq!(call.trace_id, trace, "{call:#?}");
+    assert_eq!(
+        call.attributes["gen_ai.tool.name"],
+        json!("svc.stall"),
+        "{call:#?}"
+    );
+    assert!(
+        call.attributes.contains_key("callgate.error.code"),
+        "{call:#?}"
+    );
+}
+
+#[test]
+fn jrn_006_check_refuses_a_header_callgate_sets_itself() {
+    // Ruling 4, as for a server's `headers`: the headers that frame the
+    // request are callgate's. `Content-Type` is the protobuf's, and `Host`,
+    // `Content-Length` and `Connection` the HTTP client's. An operator's
+    // value would send a second one, or a request the collector cannot read.
+    for header in [
+        "content-type",
+        "Content-Type",
+        "host",
+        "content-length",
+        "connection",
+    ] {
+        let result = check_telemetry(&format!(
+            "otlp_endpoint = \"https://otel.example\"\nheaders = {{ \"{header}\" = \"v\" }}\n"
+        ));
+        assert_invalid(&result, "callgate.toml", Some(8));
+        assert_mentions(&result.stderr, &[header]);
     }
 }
 
