@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas};
-use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
+use callgate_gate::{Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord,
+    RunRecord, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -367,7 +367,12 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(caller);
+        // JRN-004: the plain key of the plain arguments, also for a call
+        // whose arguments the journal keeps redacted.
+        let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
+        let call = Call::new(&namespaced, arguments)
+            .caller(caller)
+            .idempotency_key(key);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,

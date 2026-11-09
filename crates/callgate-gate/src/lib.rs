@@ -91,6 +91,7 @@ pub struct Call {
     tool: String,
     args: Value,
     caller: Caller,
+    idempotency_key: Option<String>,
 }
 
 impl Call {
@@ -100,7 +101,21 @@ impl Call {
             tool: tool.into(),
             args,
             caller: Caller::Direct,
+            idempotency_key: None,
         }
+    }
+
+    /// The call's idempotency key (JRN-004; data.md, "Idempotency"), which
+    /// the dispatcher sends downstream as
+    /// `_meta["io.callgate/idempotency-key"]`.
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// The key [`idempotency_key`](Self::idempotency_key) set, if any.
+    pub fn key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref()
     }
 
     /// Who made the call (default: [`Caller::Direct`]).

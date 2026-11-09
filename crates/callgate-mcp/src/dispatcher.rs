@@ -12,7 +12,7 @@ use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
     CancelledNotificationParam, ClientRequest, ListToolsRequest, ListToolsResult,
-    PaginatedRequestParams, RequestId, ServerResult, Tool,
+    PaginatedRequestParams, RequestId, RequestMetaObject, ServerResult, Tool,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -29,6 +29,9 @@ use crate::listing::{ListingLimits, Over, Tally};
 use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
 use crate::stderr::LineRedactor;
+
+/// The `_meta` key a call's idempotency key goes downstream under (JRN-004).
+pub const IDEMPOTENCY_KEY_META: &str = "io.callgate/idempotency-key";
 
 /// How often started stdio servers are health-checked, unless
 /// [`Dispatcher::with_health_interval`] says otherwise.
@@ -300,6 +303,17 @@ impl Dispatcher {
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
+        }
+        // JRN-004: the key goes downstream on every call, so a server that
+        // honours it can deduplicate a call callgate sent but never saw
+        // complete.
+        if let Some(key) = call.key() {
+            let mut meta = RequestMetaObject::new();
+            meta.0.0.insert(
+                IDEMPOTENCY_KEY_META.to_owned(),
+                Value::String(key.to_owned()),
+            );
+            params.meta = Some(meta);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.
         // An answer over the bound on one message fails the call at once
