@@ -226,8 +226,9 @@ impl std::error::Error for PolicyError {}
 pub struct Policy {
     /// Sorted by id, so evaluation does not depend on rule order.
     rules: Vec<Compiled>,
-    /// Every `matches()` pattern in the conditions, compiled at load.
-    regexes: Arc<HashMap<String, Regex>>,
+    /// What conditions are evaluated in: `matches()` over every pattern
+    /// compiled at load, and the typed comparisons.
+    base: Arc<Base>,
 }
 
 #[derive(Debug, Clone)]
@@ -236,7 +237,7 @@ struct Compiled {
     verdict: Verdict,
     /// Empty: every tool.
     tools: Vec<ToolPattern>,
-    when: Option<Arc<Program>>,
+    when: Option<Arc<Condition>>,
     /// What the condition reads that may not be known yet.
     needs: Needs,
     /// The condition's `matches()` patterns that set the `i` flag.
@@ -319,7 +320,7 @@ impl Policy {
         compiled.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(Policy {
             rules: compiled,
-            regexes: Arc::new(regexes),
+            base: Arc::new(Base::new(Arc::new(regexes))),
         })
     }
 
@@ -375,7 +376,7 @@ impl Policy {
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
-        let context = call_context(call, &self.regexes);
+        let context = call_context(call, &self.base);
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
@@ -968,7 +969,7 @@ fn is_operator(name: &str) -> bool {
 }
 
 /// The program for `source`, and its `matches()` patterns, compiled.
-fn compile_condition(source: &str) -> Result<(Program, Vec<(String, Regex)>), String> {
+fn compile_condition(source: &str) -> Result<(Condition, Vec<(String, Regex)>), String> {
     let program =
         Program::compile(source).map_err(|e| format!("invalid condition `{source}`: {e}"))?;
     if contains_comprehension(program.expression()) {
@@ -1009,20 +1010,16 @@ fn compile_condition(source: &str) -> Result<(Program, Vec<(String, Regex)>), St
     }
     let patterns = matches_patterns(program.expression())
         .map_err(|why| format!("condition `{source}`: {why}"))?;
-    Ok((program, patterns))
+    Ok((Condition::new(program), patterns))
 }
 
 /// Deepest JSON nesting converted into a condition's `args`; deeper arguments
 /// make every condition fail closed.
 const MAX_ARGS_DEPTH: usize = 128;
 
-/// The variables a condition sees for `call`, and `matches()` over the
-/// patterns compiled at load, or `None` when the call's arguments cannot be
-/// represented (too deep).
-fn call_context(
-    call: &CallFacts,
-    regexes: &Arc<HashMap<String, Regex>>,
-) -> Option<Context<'static, 'static>> {
+/// The variables a condition sees for `call`, in a scope of `base`, or
+/// `None` when the call's arguments cannot be represented (too deep).
+fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'static>> {
     let args = to_cel(&call.args, 0)?;
     let (server, name) = call
         .tool
@@ -1054,15 +1051,28 @@ fn call_context(
         cel::Value::Int(i64::try_from(call.run_calls).unwrap_or(i64::MAX)),
     );
 
-    let mut context = Context::with_env(Arc::clone(environment()));
+    let mut context = base.0.new_inner_scope();
     context.add_variable_from_value("args", args);
     context.add_variable_from_value("caller", call.caller.as_str());
     context.add_variable_from_value("tool", tool);
     context.add_variable_from_value("run", run);
-    if !regexes.is_empty() {
-        let regexes = Arc::clone(regexes);
-        // The `cel` crate's own `matches` is compiled out (no `regex`
-        // feature), so the name is free; it cannot fail to register.
+    Some(context)
+}
+
+/// What conditions are evaluated in, set up once for a policy or a set of
+/// labels: CEL's standard library (without clock functions), `matches()`
+/// over the patterns compiled at load, and the typed comparisons that
+/// [`typed`] rewrites `==`, `!=` and `in` into. Each call adds its
+/// variables in a scope of its own ([`call_context`]).
+pub(crate) struct Base(Context<'static, 'static>);
+
+impl Base {
+    pub(crate) fn new(regexes: Arc<HashMap<String, Regex>>) -> Base {
+        let mut context = Context::with_env(Arc::clone(environment()));
+        // None of these names is the standard library's: `matches` is
+        // compiled out of the `cel` crate (no `regex` feature), and the
+        // typed ones start with `__`, which a condition cannot call. So
+        // registering cannot fail.
         let _ = context.add_function(
             "matches",
             move |This(subject): This<Arc<String>>,
@@ -1076,8 +1086,38 @@ fn call_context(
                     })
             },
         );
+        let _ = context.add_function(
+            TYPED_EQUALS,
+            |left: cel::Value, right: cel::Value| -> Result<bool, ExecutionError> {
+                typed_equal("==", &left, &right)
+            },
+        );
+        let _ = context.add_function(
+            TYPED_NOT_EQUALS,
+            |left: cel::Value, right: cel::Value| -> Result<bool, ExecutionError> {
+                typed_equal("!=", &left, &right).map(|equal| !equal)
+            },
+        );
+        let _ = context.add_function(
+            TYPED_IN,
+            |item: cel::Value, container: cel::Value| -> Result<bool, ExecutionError> {
+                typed_in(&item, &container)
+            },
+        );
+        Base(context)
     }
-    Some(context)
+}
+
+impl Default for Base {
+    fn default() -> Self {
+        Base::new(Arc::default())
+    }
+}
+
+impl fmt::Debug for Base {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Base")
+    }
 }
 
 /// CEL's standard library (without clock functions), built once rather than
@@ -1085,6 +1125,184 @@ fn call_context(
 fn environment() -> &'static Arc<Env> {
     static ENVIRONMENT: OnceLock<Arc<Env>> = OnceLock::new();
     ENVIRONMENT.get_or_init(|| Arc::new(Env::stdlib()))
+}
+
+// --- typed comparisons (R1 on #207) ----------------------------------------------
+
+/// `==` across types, as conditions run it.
+const TYPED_EQUALS: &str = "__typed_equals";
+/// `!=` across types, as conditions run it.
+const TYPED_NOT_EQUALS: &str = "__typed_not_equals";
+/// `in`, as conditions run it.
+const TYPED_IN: &str = "__typed_in";
+
+/// A condition, compiled: the program as written, which says what it reads,
+/// and the same expression with `==`, `!=` and `in` typed (R1 on #207),
+/// which is what runs.
+#[derive(Debug)]
+pub(crate) struct Condition {
+    program: Program,
+    typed: cel::IdedExpr,
+}
+
+impl Condition {
+    fn new(program: Program) -> Condition {
+        let mut typed = program.expression().clone();
+        retype(&mut typed);
+        Condition { program, typed }
+    }
+
+    /// The expression as written.
+    pub(crate) fn expression(&self) -> &cel::IdedExpr {
+        self.program.expression()
+    }
+
+    /// The variables and functions it references, as written.
+    pub(crate) fn references(&self) -> cel::parser::ExpressionReferences<'_> {
+        self.program.references()
+    }
+
+    /// Evaluates it in `context`.
+    pub(crate) fn execute(&self, context: &Context<'_, '_>) -> cel::ResolveResult {
+        cel::Value::resolve(&self.typed, context)
+    }
+}
+
+/// Rewrites `==`, `!=` and `in` into their typed functions, everywhere in
+/// `expr`. A comparison with the literal `null` stays as it is: it is a
+/// presence test (`args.x == null`), and the one comparison across types a
+/// condition may make.
+fn retype(expr: &mut cel::IdedExpr) {
+    use cel::common::ast::{EntryExpr, Expr, LiteralValue, operators};
+    match &mut expr.expr {
+        Expr::Call(call) => {
+            if let Some(target) = &mut call.target {
+                retype(target);
+            }
+            for arg in &mut call.args {
+                retype(arg);
+            }
+            if call.target.is_none() && call.args.len() == 2 {
+                let with_null = call
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg.expr, Expr::Literal(LiteralValue::Null)));
+                let typed = match call.func_name.as_str() {
+                    operators::EQUALS if !with_null => Some(TYPED_EQUALS),
+                    operators::NOT_EQUALS if !with_null => Some(TYPED_NOT_EQUALS),
+                    operators::IN => Some(TYPED_IN),
+                    _ => None,
+                };
+                if let Some(typed) = typed {
+                    typed.clone_into(&mut call.func_name);
+                }
+            }
+        }
+        Expr::List(list) => list.elements.iter_mut().for_each(retype),
+        Expr::Map(map) => {
+            for entry in &mut map.entries {
+                if let EntryExpr::MapEntry(entry) = &mut entry.expr {
+                    retype(&mut entry.key);
+                    retype(&mut entry.value);
+                }
+            }
+        }
+        Expr::Struct(structure) => {
+            for entry in &mut structure.entries {
+                if let EntryExpr::StructField(field) = &mut entry.expr {
+                    retype(&mut field.value);
+                }
+            }
+        }
+        Expr::Select(select) => retype(&mut select.operand),
+        Expr::Comprehension(comprehension) => {
+            retype(&mut comprehension.iter_range);
+            retype(&mut comprehension.accu_init);
+            retype(&mut comprehension.loop_cond);
+            retype(&mut comprehension.loop_step);
+            retype(&mut comprehension.result);
+        }
+        Expr::Ident(_) | Expr::Literal(_) | Expr::Unspecified => {}
+    }
+}
+
+/// The kind of value a comparison holds to: numbers (`int`, `uint` and
+/// `double`) compare with each other, as CEL defines; every other type only
+/// with itself.
+fn family(value: &cel::Value) -> &'static str {
+    match value {
+        cel::Value::Int(_) | cel::Value::UInt(_) | cel::Value::Float(_) => "a number",
+        cel::Value::String(_) => "a string",
+        cel::Value::Bool(_) => "a bool",
+        cel::Value::Bytes(_) => "bytes",
+        cel::Value::Null => "null",
+        cel::Value::List(_) => "a list",
+        cel::Value::Map(_) => "a map",
+        _ => "a value of another type",
+    }
+}
+
+/// `left == right`, or an evaluation error when they are of different
+/// types (R1 on #207): a type mismatch must never quietly make a condition
+/// false, which could loosen a decision.
+fn typed_equal(
+    operator: &str,
+    left: &cel::Value,
+    right: &cel::Value,
+) -> Result<bool, ExecutionError> {
+    let (l, r) = (family(left), family(right));
+    if l != r {
+        return Err(ExecutionError::function_error(
+            operator,
+            format!("compares {l} with {r}; a comparison across types is an error"),
+        ));
+    }
+    Ok(left == right)
+}
+
+/// `item in container`, or an evaluation error when an element (of a list)
+/// or a key (of a map) is of another type than `item`, or `container` is
+/// neither (R1 on #207).
+fn typed_in(item: &cel::Value, container: &cel::Value) -> Result<bool, ExecutionError> {
+    let mismatch = |other: &str| {
+        ExecutionError::function_error(
+            "in",
+            format!(
+                "looks for {} among {other}; a comparison across types is an error",
+                family(item)
+            ),
+        )
+    };
+    match container {
+        cel::Value::List(elements) => {
+            let mut found = false;
+            for element in elements.iter() {
+                if family(element) != family(item) {
+                    return Err(mismatch(family(element)));
+                }
+                found |= element == item;
+            }
+            Ok(found)
+        }
+        cel::Value::Map(map) => {
+            let mut found = false;
+            for key in map.map.keys() {
+                let key = cel::Value::from(key.clone());
+                if family(&key) != family(item) {
+                    return Err(mismatch(family(&key)));
+                }
+                found |= &key == item;
+            }
+            Ok(found)
+        }
+        other => Err(ExecutionError::function_error(
+            "in",
+            format!(
+                "looks in {}, which is neither a list nor a map",
+                family(other)
+            ),
+        )),
+    }
 }
 
 /// JSON to a CEL value: integers that fit become `int`, larger ones `uint`.
@@ -1215,6 +1433,107 @@ mod tests {
         assert!(!needs(r#""egress" in tool.sources"#).any());
         assert!(needs("has(tool.sinks)").labels);
         assert!(!needs(r#"tool.name == "x" && tool.server == "y""#).any());
+    }
+
+    /// R1 on #207: `==`, `!=` and `in` across types are an evaluation
+    /// error, which a rule condition handles as GAT-002 handles any error:
+    /// an allow rule does not match, an ask or deny rule does.
+    #[test]
+    fn gat_003_a_comparison_across_types_is_an_evaluation_error() {
+        let call = |args: Json| CallFacts::new("svc.get", args);
+        for (when, args) in [
+            (r#"args.repo == "secrets""#, serde_json::json!({"repo": 1})),
+            (
+                r#"args.repo == "secrets""#,
+                serde_json::json!({"repo": ["secrets"]}),
+            ),
+            (
+                r#"args.repo == "secrets""#,
+                serde_json::json!({"repo": {"name": "secrets"}}),
+            ),
+            (
+                r#"args.repo == "secrets""#,
+                serde_json::json!({"repo": null}),
+            ),
+            (r#"args.repo != "secrets""#, serde_json::json!({"repo": 1})),
+            (
+                r#"args.repo in ["internal", "secrets"]"#,
+                serde_json::json!({"repo": ["secrets"]}),
+            ),
+            (
+                r#"args.repo in ["internal", "secrets"]"#,
+                serde_json::json!({"repo": 7}),
+            ),
+            (
+                r#""secrets" in args.repos"#,
+                serde_json::json!({"repos": [1, 2]}),
+            ),
+            (
+                r#""secrets" in args.repos"#,
+                serde_json::json!({"repos": "secrets"}),
+            ),
+        ] {
+            let call = call(args.clone());
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &call),
+                Verdict::Deny,
+                "{when} {args}"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Ask, when, &call),
+                Verdict::Ask,
+                "{when} {args}"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Deny, when, &call),
+                Verdict::Deny,
+                "{when} {args}"
+            );
+        }
+    }
+
+    /// R1: comparisons of one type keep their meaning, numbers compare
+    /// with each other, and a comparison with the literal `null` is a
+    /// presence test, never an error.
+    #[test]
+    fn gat_003_comparisons_of_one_type_and_null_tests_still_evaluate() {
+        let allows = |when: &str, args: Json| {
+            verdict_of(Verdict::Allow, when, &CallFacts::new("svc.get", args)) == Verdict::Allow
+        };
+        assert!(allows(
+            r#"args.repo == "secrets""#,
+            serde_json::json!({"repo": "secrets"})
+        ));
+        assert!(!allows(
+            r#"args.repo == "secrets""#,
+            serde_json::json!({"repo": "docs"})
+        ));
+        assert!(allows(
+            r#"args.repo != "secrets""#,
+            serde_json::json!({"repo": "docs"})
+        ));
+        assert!(allows(
+            r#"args.repo in ["internal", "secrets"]"#,
+            serde_json::json!({"repo": "secrets"})
+        ));
+        assert!(allows(
+            r#""a" in args.tags"#,
+            serde_json::json!({"tags": ["a", "b"]})
+        ));
+        assert!(allows(
+            r#""a" in args.meta"#,
+            serde_json::json!({"meta": {"a": 1}})
+        ));
+        assert!(allows("args.n == 3.0", serde_json::json!({"n": 3})));
+        assert!(allows("args.n in [1, 2.5, 3]", serde_json::json!({"n": 3})));
+        assert!(allows(
+            "args.list == [1, 2]",
+            serde_json::json!({"list": [1, 2]})
+        ));
+        assert!(allows("args.x == null", serde_json::json!({"x": null})));
+        assert!(!allows("args.x == null", serde_json::json!({"x": "a"})));
+        assert!(allows("args.x != null", serde_json::json!({"x": 5})));
+        assert!(allows("null == args.x", serde_json::json!({"x": null})));
     }
 
     /// #31: `matches()` with a string-literal pattern, in both call forms.

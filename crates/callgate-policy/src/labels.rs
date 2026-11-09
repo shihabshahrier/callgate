@@ -30,11 +30,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use cel::Program;
 use regex::Regex;
 use serde_json::Value as Json;
 
-use crate::{CallFacts, Caller, ToolPattern, call_context, compile_condition, condition_needs};
+use crate::{
+    Base, CallFacts, Caller, Condition, ToolPattern, call_context, compile_condition,
+    condition_needs,
+};
 
 /// The labels of a tool that nothing says anything about.
 pub const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
@@ -207,8 +209,9 @@ pub struct Labels {
     /// `when`-less entries' patterns.
     operator: Vec<Operator>,
     conditional: Vec<Arc<Conditional>>,
-    /// Every `matches()` pattern in the conditions, compiled at load.
-    regexes: Arc<HashMap<String, Regex>>,
+    /// What the conditions are evaluated in: `matches()` over every pattern
+    /// compiled at load, and the typed comparisons.
+    base: Arc<Base>,
     /// The custom labels declared in `[label_kinds]`, by name.
     kinds: Arc<HashMap<String, Kind>>,
 }
@@ -232,7 +235,7 @@ struct Conditional {
     source: String,
     /// `source` cut at [`MAX_ENTRY_CHARS`], as the decision record quotes it.
     shown: String,
-    program: Program,
+    program: Condition,
 }
 
 impl Labels {
@@ -283,7 +286,7 @@ impl Labels {
                 program,
             }));
         }
-        labels.regexes = Arc::new(regexes);
+        labels.base = Arc::new(Base::new(Arc::new(regexes)));
         Ok(labels)
     }
 
@@ -360,7 +363,7 @@ impl Labels {
                 .filter(|entry| entry.tools.iter().any(|pattern| pattern.matches(tool)))
                 .cloned()
                 .collect(),
-            regexes: Arc::clone(&self.regexes),
+            base: Arc::clone(&self.base),
         }
     }
 }
@@ -382,7 +385,7 @@ pub fn tie_message(pattern: &str, first: &str) -> String {
 fn compile_label_condition(
     source: &str,
     regexes: &mut HashMap<String, Regex>,
-) -> Result<Program, String> {
+) -> Result<Condition, String> {
     if source.trim().is_empty() {
         return Err("the `when` is empty".to_owned());
     }
@@ -511,7 +514,7 @@ pub struct Resolved {
     entry: Option<String>,
     kinds: Arc<HashMap<String, Kind>>,
     conditional: Vec<Arc<Conditional>>,
-    regexes: Arc<HashMap<String, Regex>>,
+    base: Arc<Base>,
 }
 
 /// Labels that an entry with `when` adds to a call.
@@ -593,7 +596,7 @@ impl Resolved {
             return Vec::new();
         }
         let facts = CallFacts::new(self.tool.clone(), args.clone()).caller(caller);
-        let context = call_context(&facts, &self.regexes);
+        let context = call_context(&facts, &self.base);
         self.conditional
             .iter()
             .filter(|entry| {
@@ -944,6 +947,48 @@ mod tests {
                 ("notify".to_owned(), Kind::Sink),
                 ("stray".to_owned(), Kind::Sink),
             ]
+        );
+    }
+
+    /// R1 on #207: a `when` condition comparing across types errors, and
+    /// so adds its labels; `in` with a list value included.
+    #[test]
+    fn gat_003_a_when_condition_comparing_across_types_adds_its_labels() {
+        for (when, args) in [
+            (r#"args.repo == "secrets""#, json!({"repo": 1})),
+            (r#"args.repo == "secrets""#, json!({"repo": null})),
+            (
+                r#"args.repo in ["internal", "secrets"]"#,
+                json!({"repo": ["secrets"]}),
+            ),
+        ] {
+            let labels = Labels::new(vec![
+                LabelRule::new(["a.b"], Vec::<String>::new()),
+                LabelRule::new(["a.b"], ["private"]).when(when),
+            ])
+            .expect("loads");
+            let resolved = labels.resolve("a.b", false, None);
+            assert_eq!(
+                names(&resolved.for_call(&args, Caller::Direct)),
+                ["private"],
+                "{when} {args}"
+            );
+        }
+        // Of one type, the condition decides; `== null` is a presence test.
+        let labels = Labels::new(vec![
+            LabelRule::new(["a.b"], Vec::<String>::new()),
+            LabelRule::new(["a.b"], ["private"]).when("args.owner == null"),
+        ])
+        .expect("loads");
+        let resolved = labels.resolve("a.b", false, None);
+        assert!(
+            resolved
+                .for_call(&json!({"owner": "acme"}), Caller::Direct)
+                .is_empty()
+        );
+        assert_eq!(
+            names(&resolved.for_call(&json!({"owner": null}), Caller::Direct)),
+            ["private"]
         );
     }
 }
