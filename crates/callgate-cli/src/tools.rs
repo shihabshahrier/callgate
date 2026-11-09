@@ -40,8 +40,9 @@ it and tools accept pins it, starting no server.
 
 Exit status:
   0    done
-  1    the config is not valid, a secret cannot be resolved, a server could
-       not list its tools (list), or there is no such tool (show)
+  1    the config or callgate.lock is not valid, a secret cannot be resolved,
+       a server could not list its tools (list), there is no such tool, or it
+       is quarantined (show), or accept refused the tool (see cli.md)
   2    usage error
   130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped";
 
