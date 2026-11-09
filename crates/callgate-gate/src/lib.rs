@@ -7,6 +7,7 @@
 //! written. A `Permit` cannot be built, cloned or defaulted outside this crate
 //! (threat-model invariant I1); the dispatcher will take one per call.
 
+pub mod approvals;
 mod canonical;
 
 use std::fmt;

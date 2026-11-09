@@ -390,7 +390,9 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
-                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                ErrorCode::Denied | ErrorCode::ApprovalUnavailable | ErrorCode::ApprovalExpired => {
+                    CallErrorKind::Denied
+                }
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,
             };

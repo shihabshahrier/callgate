@@ -1,0 +1,591 @@
+//! Approval binding and approval text (APP-003; gate.md, "Approvals";
+//! data.md, "Keys and cryptography"; rulings on #215).
+//!
+//! - **Binding (invariant I3).** An approval authorizes exactly one
+//!   [`Binding`]: one item of one request, for one tool, arguments hash,
+//!   run and user, before its expiry, once. [`sign`] mints a token for it
+//!   when an answer is accepted, `v1.<key id>.<base64url HMAC-SHA256>`
+//!   over the binding's canonical JSON (RFC 8785), and [`verify`] checks
+//!   it, and spends it, when the approval becomes a permit. The token never
+//!   leaves the host.
+//! - **Key ring.** `callgate.approval-key` is 1 to 8 lines of
+//!   `<base64 32 bytes> [<expires RFC 3339>]` ([`KeyRing::parse`]). The
+//!   first line signs; the others only verify, until they expire. A key's
+//!   id is the first 16 hex characters of its SHA-256. Nothing here prints
+//!   a key.
+//! - **Request text.** [`render`] builds what a person sees from the call
+//!   and its decision only, never from text the model wrote: every
+//!   argument key and value is escaped and stays on its item's line, so no
+//!   value can add, hide or forge a line.
+//!
+//! Like the rest of the gate, nothing here reads a clock: `now` is given.
+
+use std::collections::HashSet;
+use std::fmt::{self, Write as _};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use callgate_proto::text::is_invisible;
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{ArgsHash, canonical_json};
+
+/// Most keys a ring holds.
+pub const MAX_KEYS: usize = 8;
+
+/// Longest token [`verify`] reads; any longer one is malformed.
+const MAX_TOKEN_CHARS: usize = 128;
+
+/// Characters of an argument value a request shows, after escaping; the
+/// rest is cut with a marker (ruling 6 on #215).
+pub const MAX_VALUE_CHARS: usize = 200;
+
+/// What one approval authorizes (invariant I3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The approval request.
+    pub approval_id: String,
+    /// The request item it approves, from 1: a plan request has several.
+    pub item: u32,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The hash of the call's canonical arguments.
+    pub args_hash: ArgsHash,
+    /// The run.
+    pub run_id: String,
+    /// The user the run acts for.
+    pub user: String,
+    /// When the approval expires, in milliseconds since 1970; it is valid
+    /// strictly before.
+    pub expires_at_ms: u64,
+}
+
+impl Binding {
+    /// The bytes a token is computed over: the canonical JSON (RFC 8785)
+    /// of every field.
+    fn signed_bytes(&self) -> String {
+        canonical_json(&json!({
+            "approval_id": self.approval_id,
+            "item": self.item,
+            "tool": self.tool,
+            "args_hash": self.args_hash.to_string(),
+            "run_id": self.run_id,
+            "user": self.user,
+            "expires_at_ms": self.expires_at_ms,
+        }))
+    }
+}
+
+/// One key of a ring.
+struct RingKey {
+    id: String,
+    secret: [u8; 32],
+    /// Valid strictly before this, in milliseconds since 1970.
+    expires_at_ms: Option<u64>,
+}
+
+/// `callgate.approval-key`, parsed: its first key signs, every key
+/// verifies until it expires.
+pub struct KeyRing {
+    keys: Vec<RingKey>,
+}
+
+impl fmt::Debug for KeyRing {
+    /// The key ids only, never a key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyRing")
+            .field("key_ids", &self.key_ids())
+            .finish()
+    }
+}
+
+/// Why a key ring does not parse, or cannot be used. It names the line,
+/// never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRingError {
+    /// The line, from 1; 0 when the error is about the whole value.
+    pub line: usize,
+    /// What is wrong with it.
+    pub message: String,
+}
+
+impl fmt::Display for KeyRingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "line {}: {}", self.line, self.message)
+        }
+    }
+}
+
+impl std::error::Error for KeyRingError {}
+
+impl KeyRing {
+    /// The secret's value: 1 to [`MAX_KEYS`] lines, each a base64 key of
+    /// exactly 32 bytes, then optionally its expiry as an RFC 3339 time
+    /// with an offset. Surrounding whitespace is ignored; anything else is
+    /// refused, naming the line and never quoting it.
+    pub fn parse(text: &str) -> Result<KeyRing, KeyRingError> {
+        let whole = |message: &str| KeyRingError {
+            line: 0,
+            message: message.to_owned(),
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(whole("the key ring is empty: it needs a base64 key"));
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > MAX_KEYS {
+            return Err(whole(&format!(
+                "the key ring holds {} lines, and at most {MAX_KEYS} keys are allowed",
+                lines.len()
+            )));
+        }
+        let mut keys: Vec<RingKey> = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            let at = index + 1;
+            let error = |message: &str| KeyRingError {
+                line: at,
+                message: message.to_owned(),
+            };
+            let mut fields = line.split_whitespace();
+            let Some(encoded) = fields.next() else {
+                return Err(error("the line is empty; each line holds one key"));
+            };
+            let expiry = fields.next();
+            if fields.next().is_some() {
+                return Err(error(
+                    "the line holds more than a key and its expiry, separated by a space",
+                ));
+            }
+            let secret: [u8; 32] = STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| error("the key is not exactly 32 bytes in base64"))?;
+            let expires_at_ms = match expiry {
+                None => None,
+                Some(expiry) => Some(parse_rfc3339_ms(expiry).ok_or_else(|| {
+                    error(
+                        "the expiry is not an RFC 3339 time with an offset, such as \
+                         2027-01-01T00:00:00Z",
+                    )
+                })?),
+            };
+            let id = key_id(&secret);
+            if let Some(first) = keys.iter().position(|key| key.id == id) {
+                return Err(error(&format!(
+                    "the key repeats the key on line {}",
+                    first + 1
+                )));
+            }
+            keys.push(RingKey {
+                id,
+                secret,
+                expires_at_ms,
+            });
+        }
+        Ok(KeyRing { keys })
+    }
+
+    /// The keys' ids, in the ring's order: the first signs.
+    pub fn key_ids(&self) -> Vec<String> {
+        self.keys.iter().map(|key| key.id.clone()).collect()
+    }
+
+    /// The ring at startup, at `now_ms`: an error if the signing (first)
+    /// key has expired, else the ids of the other keys that have, which
+    /// verify nothing any more (ruling 3 on #215).
+    pub fn check(&self, now_ms: u64) -> Result<Vec<String>, KeyRingError> {
+        let expired = |key: &RingKey| key.expires_at_ms.is_some_and(|at| at <= now_ms);
+        if self.keys.first().is_some_and(expired) {
+            return Err(KeyRingError {
+                line: 1,
+                message: "the signing key (the first line) has expired: put a new key first"
+                    .to_owned(),
+            });
+        }
+        Ok(self
+            .keys
+            .iter()
+            .skip(1)
+            .filter(|key| expired(key))
+            .map(|key| key.id.clone())
+            .collect())
+    }
+
+    fn signing(&self) -> &RingKey {
+        // `parse` never builds an empty ring.
+        &self.keys[0]
+    }
+
+    fn find(&self, id: &str) -> Option<&RingKey> {
+        self.keys.iter().find(|key| key.id == id)
+    }
+}
+
+/// A key's id: the first 16 hex characters of its SHA-256.
+fn key_id(secret: &[u8; 32]) -> String {
+    Sha256::digest(secret)
+        .iter()
+        .take(8)
+        .fold(String::with_capacity(16), |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        })
+}
+
+/// An RFC 3339 time with an offset, in milliseconds since 1970; `None`
+/// when it is not one, or is before 1970.
+fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+    let at: jiff::Timestamp = text.parse().ok()?;
+    u64::try_from(at.as_millisecond()).ok()
+}
+
+fn mac(key: &RingKey, binding: &Binding) -> Hmac<Sha256> {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&key.secret).expect("HMAC takes any key length");
+    mac.update(binding.signed_bytes().as_bytes());
+    mac
+}
+
+/// The token for `binding`, signed with `ring`'s first key:
+/// `v1.<key id>.<base64url HMAC-SHA256>`.
+pub fn sign(ring: &KeyRing, binding: &Binding) -> String {
+    let key = ring.signing();
+    let tag = mac(key, binding).finalize().into_bytes();
+    format!("v1.{}.{}", key.id, URL_SAFE_NO_PAD.encode(tag))
+}
+
+/// Why a token authorizes nothing (ruling 3 on #215). The journal records
+/// it as the reason of an `approval_invalid` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalid {
+    /// Not a token this code writes.
+    Malformed,
+    /// Signed with a key the ring does not hold.
+    UnknownKey,
+    /// Signed with a key that has expired.
+    ExpiredKey,
+    /// Signed for another binding: another item, tool, arguments, run,
+    /// user, approval or expiry.
+    WrongBinding,
+    /// The approval has expired.
+    Expired,
+    /// The approval was used already.
+    AlreadyUsed,
+}
+
+impl Invalid {
+    /// The reason as the journal records it, such as `wrong_binding`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::UnknownKey => "unknown_key",
+            Self::ExpiredKey => "expired_key",
+            Self::WrongBinding => "wrong_binding",
+            Self::Expired => "expired",
+            Self::AlreadyUsed => "already_used",
+        }
+    }
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where used tokens are kept: `serve` keeps them in the store, in the
+/// transaction that turns the approval into a permit.
+pub trait Spend {
+    /// Marks `token` used; `false` when it was already.
+    fn spend(&mut self, token: &str) -> bool;
+}
+
+impl Spend for HashSet<String> {
+    fn spend(&mut self, token: &str) -> bool {
+        self.insert(token.to_owned())
+    }
+}
+
+/// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
+/// binding, the approval's expiry, then whether it was used. Only a token
+/// that passes every check is spent, so a refused one leaves the approval
+/// usable by the right call.
+pub fn verify(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<(), Invalid> {
+    if token.len() > MAX_TOKEN_CHARS {
+        return Err(Invalid::Malformed);
+    }
+    let mut parts = token.split('.');
+    let (Some("v1"), Some(id), Some(tag), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Invalid::Malformed);
+    };
+    if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(Invalid::Malformed);
+    }
+    let tag = URL_SAFE_NO_PAD
+        .decode(tag)
+        .ok()
+        .filter(|tag| tag.len() == 32)
+        .ok_or(Invalid::Malformed)?;
+    let key = ring.find(id).ok_or(Invalid::UnknownKey)?;
+    if key.expires_at_ms.is_some_and(|at| at <= now_ms) {
+        return Err(Invalid::ExpiredKey);
+    }
+    mac(key, binding)
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    if !spend.spend(token) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(())
+}
+
+// --- the request text ---------------------------------------------------------------
+
+/// An approval request, as callgate builds it from the real calls and their
+/// decisions (APP-003).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    /// The request's id, which `callgate approvals approve` and `show` take.
+    pub approval_id: String,
+    /// The run asking.
+    pub run_id: String,
+    /// The user the run acts for.
+    pub user: String,
+    /// When the request expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
+    /// One per call, or per site of a plan, numbered from 1 in this order.
+    pub items: Vec<Item>,
+}
+
+/// One call a request asks about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments, redacted (CRD-003) by the host.
+    pub arguments: Value,
+    /// The hash of the call's canonical arguments.
+    pub args_hash: ArgsHash,
+    /// The call's labels.
+    pub labels: Vec<String>,
+    /// The deciding rule.
+    pub rule: Option<String>,
+    /// The deciding rule's reason.
+    pub reason: Option<String>,
+    /// For each label of the taint, the call that first added it (ruling 5
+    /// on #215).
+    pub why: Vec<Taint>,
+}
+
+/// A label of the run's or the conversation's taint, and the tool whose
+/// result first added it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taint {
+    /// The label, such as `untrusted`.
+    pub label: String,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+}
+
+/// The request as a person sees it, in gate.md's layout, at `now_ms`:
+///
+/// ```text
+/// Approval needed · run r_8f2c · user shihab · expires in 10 min
+///   1  github.create_pull_request  owner=acme repo=public-docs title="Sync notes"
+///      labels: write, public · rule: no-public-after-untrusted
+///      reason: This run read untrusted content and is about to publish something.
+///      why: this run read untrusted content (github.get_issue) and private content (github.get_file)
+///      arguments: sha256 4f1c…
+///   [approve] [deny]
+/// ```
+///
+/// Every part is built from the request, and every text in it is escaped,
+/// so each item has exactly these lines whatever its arguments hold.
+pub fn render(request: &Request, now_ms: u64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Approval needed · run {} · user {} · {}",
+        line_text(&request.run_id),
+        line_text(&request.user),
+        expires_in(request.expires_at_ms, now_ms)
+    );
+    for (index, item) in request.items.iter().enumerate() {
+        let arguments = arguments_text(&item.arguments, &request.approval_id);
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            index + 1,
+            line_text(&item.tool),
+            arguments
+        );
+        let labels = if item.labels.is_empty() {
+            "-".to_owned()
+        } else {
+            line_text(&item.labels.join(", "))
+        };
+        let rule = item
+            .rule
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), line_text);
+        let _ = writeln!(out, "     labels: {labels} · rule: {rule}");
+        let reason = item
+            .reason
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), line_text);
+        let _ = writeln!(out, "     reason: {reason}");
+        let _ = writeln!(out, "     why: {}", why_text(&item.why));
+        let _ = writeln!(out, "     arguments: sha256 {}", item.args_hash);
+    }
+    out.push_str("  [approve] [deny]\n");
+    out
+}
+
+/// `expires in 10 min`, rounded up: minutes under two hours, then hours
+/// under two days, then days.
+fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
+    let left = expires_at_ms.saturating_sub(now_ms);
+    if left == 0 {
+        return "expired".to_owned();
+    }
+    let minutes = left.div_ceil(60_000);
+    if minutes < 120 {
+        return format!("expires in {minutes} min");
+    }
+    let hours = minutes.div_ceil(60);
+    if hours < 48 {
+        return format!("expires in {hours} h");
+    }
+    format!("expires in {} d", hours.div_ceil(24))
+}
+
+/// "this run read untrusted content (github.get_issue) and private content
+/// (github.get_file)".
+fn why_text(why: &[Taint]) -> String {
+    let parts: Vec<String> = why
+        .iter()
+        .map(|taint| {
+            format!(
+                "{} content ({})",
+                line_text(&taint.label),
+                line_text(&taint.tool)
+            )
+        })
+        .collect();
+    match parts.as_slice() {
+        [] => "the policy asks for this call".to_owned(),
+        [only] => format!("this run read {only}"),
+        [rest @ .., last] => format!("this run read {} and {last}", rest.join(", ")),
+    }
+}
+
+/// The arguments on one line: `key=value`, each key and value escaped, a
+/// value quoted unless it is a plain word, and a value longer than
+/// [`MAX_VALUE_CHARS`] after escaping cut with a marker.
+fn arguments_text(arguments: &Value, approval_id: &str) -> String {
+    let Value::Object(map) = arguments else {
+        return value_text(arguments, approval_id);
+    };
+    if map.is_empty() {
+        return "(no arguments)".to_owned();
+    }
+    map.iter()
+        .map(|(key, value)| {
+            let key = if is_word(key) {
+                key.clone()
+            } else {
+                quoted(&escape_units(key).concat())
+            };
+            format!("{key}={}", value_text(value, approval_id))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One argument value: a string as it is (quoted unless a plain word),
+/// anything else as compact JSON, escaped, and cut.
+fn value_text(value: &Value, approval_id: &str) -> String {
+    let (text, quote) = match value {
+        Value::String(text) => (text.clone(), !is_word(text)),
+        other => (other.to_string(), false),
+    };
+    let units = escape_units(&text);
+    let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            break;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    let shown = if quote { quoted(&shown) } else { shown };
+    if used == total {
+        return shown;
+    }
+    format!(
+        "{shown}… ({} more characters; callgate approvals show {})",
+        total - used,
+        line_text(approval_id)
+    )
+}
+
+fn quoted(escaped: &str) -> String {
+    format!("\"{escaped}\"")
+}
+
+/// A plain word, printed as it is, unquoted: ASCII letters, digits and
+/// `_-./:@`, so a word never reorders the text around it.
+fn is_word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
+}
+
+/// Whether `c` is printed as an escape: a control character (C0, DEL, C1)
+/// or one that is invisible or reorders text.
+fn unsafe_char(c: char) -> bool {
+    c.is_control() || is_invisible(c)
+}
+
+/// `text` as the escapes it prints as, one per character, so a cut never
+/// splits one: `\\`, `\"`, `\n`, `\r`, `\t`, `\u{…}` for any other unsafe
+/// character, else the character.
+fn escape_units(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            '"' => "\\\"".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if unsafe_char(c) => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// `text` escaped for a line of the request.
+fn line_text(text: &str) -> String {
+    escape_units(text).concat()
+}

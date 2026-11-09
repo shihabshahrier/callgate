@@ -13,7 +13,15 @@ include = ["src/**/*", "README.md"]
 
 [dependencies]
 async-trait.workspace = true
+# Approval tokens (APP-003): the key ring is base64, a token's tag base64url.
+base64.workspace = true
 callgate-policy.workspace = true
+# The request text escapes what `is_invisible` names, as the CLI does.
+callgate-proto.workspace = true
+# Approval tokens are HMAC-SHA256 (data.md, "Keys and cryptography").
+hmac.workspace = true
+# A key ring's expiries are RFC 3339 times; parsing reads no clock.
+jiff.workspace = true
 # Integers of any size keep their exact digits, so `args_hash` never makes two
 # different ids collide (data.md, "Canonical arguments").
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
