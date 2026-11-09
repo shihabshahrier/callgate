@@ -1,0 +1,393 @@
+//! Pending approvals (APP-003; gate.md, "Approvals"; data.md, "Phase 2
+//! records"): rows beside the journal, in the same store. A row is decided
+//! once, while it is pending and before its expiry, and each approved item
+//! is spent once. Both are compare-and-set in the store, so two tasks or
+//! two replicas can never both use one approval (invariant I3).
+//!
+//! The store keeps what the engine (`callgate`'s approvals) tells it and
+//! checks nothing about tokens: binding and verifying are the engine's.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use async_trait::async_trait;
+use serde_json::{Map, Value, json};
+use sqlx::Row;
+
+use crate::store::{MemoryStore, SqliteStore, StoreError, sql};
+
+/// Where an approval request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalState {
+    /// Waiting for an answer.
+    Pending,
+    /// Approved: each item's token may be spent once.
+    Approved,
+    /// Denied.
+    Denied,
+    /// Expired unanswered.
+    Expired,
+}
+
+impl ApprovalState {
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        [Self::Pending, Self::Approved, Self::Denied, Self::Expired]
+            .into_iter()
+            .find(|state| state.as_str() == text)
+    }
+}
+
+/// One item of an approval request: what it binds, its seal, and the
+/// details the journal records about it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalItem {
+    /// From 1, in the request's order.
+    pub item: u32,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The hash of the call's canonical arguments.
+    pub args_hash: String,
+    /// The binding token minted when the request was made, so an item
+    /// whose binding is changed in the store is refused when answered.
+    pub seal: String,
+    /// What the journal's `approval` record holds about the item: its
+    /// arguments (redacted), labels, verdict, rules and why. Opaque here.
+    pub detail: Value,
+}
+
+/// An approval request as the store keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRow {
+    /// The request's id.
+    pub approval_id: String,
+    /// The run asking.
+    pub run_id: String,
+    /// The user the run acts for.
+    pub user: String,
+    /// `plan` or `call`.
+    pub kind: String,
+    /// The request as a person sees it.
+    pub text: String,
+    /// When it was made, in milliseconds since 1970.
+    pub created_ms: u64,
+    /// When it expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
+    /// The items, from 1.
+    pub items: Vec<ApprovalItem>,
+    /// Where it stands.
+    pub state: ApprovalState,
+    /// For an approved request, each item's token.
+    pub tokens: BTreeMap<u32, String>,
+    /// Who answered.
+    pub approver: Option<String>,
+    /// The channel the answer came through.
+    pub channel: Option<String>,
+    /// When it was decided, or expired.
+    pub decided_ms: Option<u64>,
+}
+
+impl ApprovalRow {
+    fn to_json(&self) -> String {
+        let items: Vec<Value> = self
+            .items
+            .iter()
+            .map(|item| {
+                json!({
+                    "item": item.item,
+                    "tool": item.tool,
+                    "args_hash": item.args_hash,
+                    "seal": item.seal,
+                    "detail": item.detail,
+                })
+            })
+            .collect();
+        let tokens: Map<String, Value> = self
+            .tokens
+            .iter()
+            .map(|(item, token)| (item.to_string(), json!(token)))
+            .collect();
+        json!({
+            "approval_id": self.approval_id,
+            "run_id": self.run_id,
+            "user": self.user,
+            "kind": self.kind,
+            "text": self.text,
+            "created_ms": self.created_ms,
+            "expires_at_ms": self.expires_at_ms,
+            "items": items,
+            "state": self.state.as_str(),
+            "tokens": tokens,
+            "approver": self.approver,
+            "channel": self.channel,
+            "decided_ms": self.decided_ms,
+        })
+        .to_string()
+    }
+
+    fn from_json(text: &str) -> Result<Self, StoreError> {
+        let bad = || StoreError::new("an approval row in the store does not parse");
+        let value: Value = serde_json::from_str(text).map_err(|_| bad())?;
+        let text_of = |key: &str| value[key].as_str().map(str::to_owned).ok_or_else(bad);
+        let optional = |key: &str| value[key].as_str().map(str::to_owned);
+        let items = value["items"]
+            .as_array()
+            .ok_or_else(bad)?
+            .iter()
+            .map(|item| {
+                Ok(ApprovalItem {
+                    item: item["item"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(bad)?,
+                    tool: item["tool"].as_str().ok_or_else(bad)?.to_owned(),
+                    args_hash: item["args_hash"].as_str().ok_or_else(bad)?.to_owned(),
+                    seal: item["seal"].as_str().ok_or_else(bad)?.to_owned(),
+                    detail: item["detail"].clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let tokens = value["tokens"]
+            .as_object()
+            .ok_or_else(bad)?
+            .iter()
+            .map(|(item, token)| {
+                Ok((
+                    item.parse().map_err(|_| bad())?,
+                    token.as_str().ok_or_else(bad)?.to_owned(),
+                ))
+            })
+            .collect::<Result<BTreeMap<u32, String>, StoreError>>()?;
+        Ok(ApprovalRow {
+            approval_id: text_of("approval_id")?,
+            run_id: text_of("run_id")?,
+            user: text_of("user")?,
+            kind: text_of("kind")?,
+            text: text_of("text")?,
+            created_ms: value["created_ms"].as_u64().ok_or_else(bad)?,
+            expires_at_ms: value["expires_at_ms"].as_u64().ok_or_else(bad)?,
+            items,
+            state: value["state"]
+                .as_str()
+                .and_then(ApprovalState::parse)
+                .ok_or_else(bad)?,
+            tokens,
+            approver: optional("approver"),
+            channel: optional("channel"),
+            decided_ms: value["decided_ms"].as_u64(),
+        })
+    }
+}
+
+/// Where approval requests are kept.
+#[async_trait]
+pub trait ApprovalStore: Send + Sync {
+    /// Stores a new request. An id already stored is an error.
+    async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError>;
+
+    /// The request `approval_id`, if stored.
+    async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError>;
+
+    /// Stores `decided` (the request with its new state and answer) in
+    /// place of the stored request, only if that is still pending and
+    /// unexpired at `now_ms`: `true` when it did.
+    async fn decide_approval(&self, decided: &ApprovalRow, now_ms: u64)
+    -> Result<bool, StoreError>;
+
+    /// Marks item `item` of the approved request `approval_id` used:
+    /// `true` the first time, `false` when it was used already or the
+    /// request is not approved.
+    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
+
+    /// Every request still pending at its expiry, `now_ms` or before, made
+    /// expired and returned as stored now. Decided requests are left as
+    /// they are.
+    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+}
+
+/// The approval rows of a [`MemoryStore`].
+#[derive(Debug, Default)]
+pub(crate) struct MemoryApprovals {
+    rows: HashMap<String, ApprovalRow>,
+    spent: HashSet<(String, u32)>,
+}
+
+#[async_trait]
+impl ApprovalStore for MemoryStore {
+    async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError> {
+        let mut approvals = self.approvals();
+        if approvals.rows.contains_key(&row.approval_id) {
+            return Err(StoreError::new(format!(
+                "approval `{}` is stored already",
+                row.approval_id
+            )));
+        }
+        approvals.rows.insert(row.approval_id.clone(), row.clone());
+        Ok(())
+    }
+
+    async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError> {
+        Ok(self.approvals().rows.get(approval_id).cloned())
+    }
+
+    async fn decide_approval(
+        &self,
+        decided: &ApprovalRow,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        match approvals.rows.get_mut(&decided.approval_id) {
+            Some(row) if row.state == ApprovalState::Pending && row.expires_at_ms > now_ms => {
+                *row = decided.clone();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        let approved = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state == ApprovalState::Approved);
+        Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
+    }
+
+    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+        let mut approvals = self.approvals();
+        let mut expired = Vec::new();
+        for row in approvals.rows.values_mut() {
+            if row.state == ApprovalState::Pending && row.expires_at_ms <= now_ms {
+                row.state = ApprovalState::Expired;
+                row.decided_ms = Some(now_ms);
+                expired.push(row.clone());
+            }
+        }
+        expired.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
+        Ok(expired)
+    }
+}
+
+/// The approval tables, created with the journal's (`SqliteStore::open`).
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS approvals (
+        approval_id   TEXT    NOT NULL PRIMARY KEY,
+        state         TEXT    NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        data          TEXT    NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS approval_spends (
+        approval_id TEXT    NOT NULL,
+        item        INTEGER NOT NULL,
+        PRIMARY KEY (approval_id, item)
+    )",
+];
+
+fn millis(ms: u64) -> Result<i64, StoreError> {
+    i64::try_from(ms).map_err(|_| StoreError::new("a time past what SQLite holds"))
+}
+
+#[async_trait]
+impl ApprovalStore for SqliteStore {
+    async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(&row.approval_id)
+        .bind(row.state.as_str())
+        .bind(millis(row.expires_at_ms)?)
+        .bind(row.to_json())
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(())
+    }
+
+    async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError> {
+        let row = sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1")
+            .bind(approval_id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(sql)?;
+        row.map(|row| ApprovalRow::from_json(&row.get::<String, _>("data")))
+            .transpose()
+    }
+
+    async fn decide_approval(
+        &self,
+        decided: &ApprovalRow,
+        now_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE approvals SET state = ?1, data = ?2
+             WHERE approval_id = ?3 AND state = 'pending' AND expires_at_ms > ?4",
+        )
+        .bind(decided.state.as_str())
+        .bind(decided.to_json())
+        .bind(&decided.approval_id)
+        .bind(millis(now_ms)?)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        // One statement: the insert happens only for an approved request,
+        // and the primary key lets exactly one spend of an item through.
+        let done = sqlx::query(
+            "INSERT INTO approval_spends (approval_id, item)
+             SELECT ?1, ?2 WHERE EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state = 'approved')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(approval_id)
+        .bind(i64::from(item))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        let due = sqlx::query(
+            "SELECT data FROM approvals WHERE state = 'pending' AND expires_at_ms <= ?1
+             ORDER BY approval_id",
+        )
+        .bind(millis(now_ms)?)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(sql)?;
+        let mut expired = Vec::with_capacity(due.len());
+        for row in due {
+            let mut row = ApprovalRow::from_json(&row.get::<String, _>("data"))?;
+            row.state = ApprovalState::Expired;
+            row.decided_ms = Some(now_ms);
+            let done = sqlx::query(
+                "UPDATE approvals SET state = 'expired', data = ?1
+                 WHERE approval_id = ?2 AND state = 'pending'",
+            )
+            .bind(row.to_json())
+            .bind(&row.approval_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+            // Decided meanwhile: it stays as it was decided.
+            if done.rows_affected() == 1 {
+                expired.push(row);
+            }
+        }
+        transaction.commit().await.map_err(sql)?;
+        Ok(expired)
+    }
+}

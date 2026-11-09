@@ -231,7 +231,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `decision` is the call's last decision. When the call asked first, it also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own decision record (#238 item 2).
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`.
-- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC.
+- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
 - `runs list` gains no field.
 
 ### Failures

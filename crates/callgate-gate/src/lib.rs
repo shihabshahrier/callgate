@@ -57,6 +57,32 @@ impl fmt::Display for ArgsHash {
     }
 }
 
+/// An arguments hash as [`Display`](fmt::Display) writes it: exactly 64
+/// lowercase hex characters, read back from a store.
+impl std::str::FromStr for ArgsHash {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let bad = || "an arguments hash is 64 lowercase hex characters".to_owned();
+        if text.len() != 64 {
+            return Err(bad());
+        }
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
+            let digit = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            };
+            *byte = digit(pair[0])
+                .zip(digit(pair[1]))
+                .map(|(h, l)| h << 4 | l)
+                .ok_or_else(bad)?;
+        }
+        Ok(ArgsHash(Digest32(bytes)))
+    }
+}
+
 /// The hash of a policy's canonical text; the same for the same rules in any
 /// order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -281,6 +281,12 @@ pub trait Store: Send + Sync {
 | Postgres | `sqlx` 0.9 | Team mode |
 | Redis | `redis` 1.8 | Team mode: approval notifications and run wake-ups across replicas (not the system of record) |
 
+**Approvals (APP-003).** Approval requests are rows of the `approvals` table, in the same store as the journal, one per request. Each row holds every item's binding (tool, arguments hash, run, user, expiry), sealed when the request is made with a token under `callgate.approval-key`, and its state: `pending`, `approved`, `denied` or `expired`.
+- **Deciding.** A request is decided once, by compare-and-set: the update applies only while it is `pending` and unexpired. An answer first checks every item's seal, so a request whose binding was changed in the store is refused (`approval_invalid`). An approval stores a token per item.
+- **Spending.** An approved item is spent once, as the primary key of `approval_spends`: two tasks or two replicas cannot both use it (invariant I3). Before that, the item's token is checked against the stored binding, and the binding against the call.
+- **Expiring.** Requests still pending past their expiry become `expired`, and decided ones are left as they are.
+- **Records.** Every decision and expiry is an `approval` record, and every refused token an `approval_invalid` record, in the run that asked ("Phase 2 records").
+
 The SQLite database is `[journal] store = "sqlite:<path>"`. A leading `~/` is the home directory, and a relative path is relative to the directory of the main config file. By default it is `callgate/journal.db` in the user data directory (`$XDG_DATA_HOME` or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows). `callgate serve` creates missing directories readable only by the user, because the journal holds call arguments. Other values of `store` are refused by `callgate check`.
 
 Per call, records arrive in a fixed order: the call record (enqueued before `Gate::check`), the decision (written synchronously, invariant I1), then after dispatch the result record. A decision with no preceding call record in the same run is rejected with `journal_error`. Hot-path writes are `async`: when the queue is full, a write waits asynchronously for a free slot (a semaphore permit sized to `queue_capacity`), so no runtime thread is ever blocked and the writer cannot be starved.

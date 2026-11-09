@@ -546,6 +546,39 @@ fn show_text(detail: &Detail) -> String {
     if let Some(code) = &detail.rejected {
         let _ = write!(status, " (rejected: {})", escape::line(code));
     }
+    if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
+        let _ = writeln!(out, "\napprovals:");
+        let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
+        for approval in &detail.approvals {
+            let items = approval["items"].as_array().map_or(0, Vec::len);
+            let mut line = format!(
+                "  {}  {}, {} item{}: {}",
+                field(approval, "approval_id"),
+                field(approval, "kind"),
+                items,
+                if items == 1 { "" } else { "s" },
+                field(approval, "response"),
+            );
+            if approval["approver"].is_string() {
+                let _ = write!(line, " by {}", field(approval, "approver"));
+            }
+            if approval["channel"].is_string() {
+                let _ = write!(line, " via {}", field(approval, "channel"));
+            }
+            if let Some(latency) = approval["latency_ms"].as_u64() {
+                let _ = write!(line, ", after {latency} ms");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        for invalid in &detail.approvals_invalid {
+            let _ = writeln!(
+                out,
+                "  {}  an answer's token authorized nothing: {}",
+                field(invalid, "approval_id"),
+                field(invalid, "reason")
+            );
+        }
+    }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {
             ("1 entry".to_owned(), "was")
