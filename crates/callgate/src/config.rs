@@ -80,6 +80,10 @@ const RESERVED_HEADERS: &[&str] = &[
     "mcp-protocol-version",
     "origin",
 ];
+/// Headers the telemetry exporter sets itself (JRN-006, #252), in lower
+/// case: the protobuf's `content-type`, and the HTTP client's framing.
+const TELEMETRY_RESERVED_HEADERS: &[&str] =
+    &["content-type", "host", "content-length", "connection"];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 /// `hybrid` is refused until EXP-004 (#181).
@@ -2101,19 +2105,38 @@ impl Checker {
     }
 
     /// `headers` in `[telemetry]` (ruling 4 on #223): HTTP-token names,
-    /// each value a literal with no line break, or `secret:<name>`.
+    /// none the exporter sets itself and none twice, each value a literal
+    /// with no line break, or `secret:<name>`.
     fn telemetry_headers(&mut self, value: &Value<'_>) {
         let what = "`headers` in [telemetry]";
         let Some(headers) = self.table(value, what) else {
             return;
         };
+        let mut seen = std::collections::BTreeSet::new();
         for (name, value) in headers.iter() {
             let header = name.get_ref();
+            let lower = header.to_ascii_lowercase();
             if !is_http_token(header) {
                 self.error(
                     Some(name.span()),
                     format!("`{header}` in {what} is not an HTTP header name"),
                     Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            if TELEMETRY_RESERVED_HEADERS.contains(&lower.as_str()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} cannot set `{header}`: the exporter sets it"),
+                    None,
+                );
+                continue;
+            }
+            if !seen.insert(lower.clone()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{lower}` twice (header names are compared without case)"),
+                    None,
                 );
                 continue;
             }
