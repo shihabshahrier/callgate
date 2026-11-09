@@ -1256,7 +1256,7 @@ impl Shortcut {
         }
         for test in &self.tests {
             let labels = if test.sinks { sinks } else { sources };
-            let value = labels.iter().any(|label| *label == test.label) != test.negated;
+            let value = labels.contains(&test.label) != test.negated;
             if value == self.any {
                 return Decision::Value(value);
             }
