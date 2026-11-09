@@ -483,11 +483,14 @@ async fn con_006_a_redirect_to_an_excluded_url_is_refused() {
     let listed = names(&client).await;
     assert!(!listed.contains(&"web__ping".to_owned()), "{listed:?}");
     assert_not_allowed(&call(&client, "web__ping", json!({})).await);
-    assert!(
-        untouched(&target),
-        "the redirect target was reached: {:?}",
-        target.requests()
-    );
+    // The test started the target's process itself, which the mock records
+    // as `process/start`: what must be missing is any request to it.
+    let reached: Vec<_> = target
+        .requests()
+        .into_iter()
+        .filter(|request| request.method != "process/start")
+        .collect();
+    assert!(reached.is_empty(), "the redirect target was reached: {reached:?}");
 }
 
 // --- criteria 5 and 6: `check`, `tools` and no lists ------------------------------------------
