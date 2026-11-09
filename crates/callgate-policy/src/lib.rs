@@ -1537,6 +1537,9 @@ mod tests {
     /// Not a budget test (those are criterion benchmarks): a rough guard that
     /// evaluation stays in microseconds for a 200-rule policy.
     #[test]
+    // The test times the evaluation; the clock stays out of the code that
+    // decides (GAT-003, ruling 3 on #207).
+    #[allow(clippy::disallowed_methods)]
     fn gat_002_evaluation_of_200_rules_is_fast_enough() {
         let rules = (0..200)
             .map(|i| {
