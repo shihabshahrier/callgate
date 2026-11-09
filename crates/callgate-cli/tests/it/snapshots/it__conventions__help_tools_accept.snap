@@ -1,0 +1,38 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Pin a quarantined tool in callgate.lock, as tools diff shows it
+
+Usage: callgate tools accept [OPTIONS] [TOOL]
+
+Arguments:
+  [TOOL]  The tool, as server.tool
+
+Options:
+      --all            Every tool tools diff lists
+      --config <FILE>  The config file whose servers to list [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+      --hash <PIN>     Refuse unless the tool's pending pin is PIN, the one reviewed
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The servers are the config's (found as for every command: --config FILE,
+$CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Each is
+started as callgate serve starts it, with the secrets it refers to, and asked
+for its tools; no tool is called. Tool names are server.tool. Descriptions
+and schemas are the servers' own text, redacted and shown escaped.
+
+Tools are pinned in callgate.lock, next to the config. A tool that is new, or
+changed since it was pinned, is quarantined: not shown, and refused by serve.
+Each listing records what changed in the journal's store; tools diff shows
+it and tools accept pins it, starting no server.
+
+Exit status:
+  0    done
+  1    the config or callgate.lock is not valid, a secret cannot be resolved,
+       a server could not list its tools (list), there is no such tool, or it
+       is quarantined (show), or accept refused the tool (see cli.md)
+  2    usage error
+  130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped
