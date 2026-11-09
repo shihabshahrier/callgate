@@ -52,6 +52,10 @@ jsonschema = { version = "0.60.2", default-features = false, features = ["arbitr
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
+# Recorded results sealed at rest with XChaCha20-Poly1305 (JRN-004; ruling 1 on
+# #221): RustCrypto's, on the `chacha20` already in the tree. Nonces come from
+# getrandom, so not its `getrandom` feature; `zeroize` clears the cipher's key.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }

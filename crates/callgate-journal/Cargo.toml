@@ -14,8 +14,12 @@ include = ["src/**/*", "README.md"]
 [dependencies]
 async-trait.workspace = true
 callgate-gate.workspace = true
+# The sealed result store (JRN-004).
+chacha20poly1305.workspace = true
 # Who made a call, for calls refused before the gate.
 callgate-policy.workspace = true
+# A fresh nonce for each sealed result (JRN-004).
+getrandom.workspace = true
 hmac.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
