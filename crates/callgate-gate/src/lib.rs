@@ -91,6 +91,9 @@ pub struct Call {
     tool: String,
     args: Value,
     caller: Caller,
+    /// The W3C `traceparent` of the call's span, sent downstream in `_meta`
+    /// (JRN-006); none with telemetry off.
+    traceparent: Option<String>,
 }
 
 impl Call {
@@ -100,7 +103,20 @@ impl Call {
             tool: tool.into(),
             args,
             caller: Caller::Direct,
+            traceparent: None,
         }
+    }
+
+    /// The call, carrying `traceparent` downstream (JRN-006). It plays no
+    /// part in the decision.
+    pub fn traceparent(mut self, traceparent: impl Into<String>) -> Self {
+        self.traceparent = Some(traceparent.into());
+        self
+    }
+
+    /// The `traceparent` the call carries downstream, if any.
+    pub fn trace_context(&self) -> Option<&str> {
+        self.traceparent.as_deref()
     }
 
     /// Who made the call (default: [`Caller::Direct`]).

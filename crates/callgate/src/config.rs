@@ -227,7 +227,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
     later("approvals", "channels", &[], "APP-005", 2),
     later("approvals", "timeout", &[], "APP-005", 2),
-    later("telemetry", "otlp_endpoint", &[], "JRN-006", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -307,7 +306,7 @@ const JOURNAL_KEYS: &[&str] = &[
 ];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
-const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
+const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint", "headers"];
 
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,6 +722,15 @@ pub struct JournalSettings {
     pub durability: callgate_journal::Durability,
 }
 
+/// `[telemetry]` with an endpoint (JRN-006; data.md, "Telemetry").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySettings {
+    /// `otlp_endpoint`: spans go to `<endpoint>/v1/traces`.
+    pub endpoint: String,
+    /// `headers`: each name, and its literal value or `secret:<name>`.
+    pub headers: Vec<(String, String)>,
+}
+
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
 /// `check` is exactly what loads.
 #[derive(Debug)]
@@ -758,8 +766,11 @@ pub struct Loaded {
     pub listing: callgate_mcp::ListingLimits,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
-    /// Whether a server setting refers to a `secret:<name>`.
+    /// Whether a server setting, or a `[telemetry]` header, refers to a
+    /// `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[telemetry]`, when `otlp_endpoint` is set (JRN-006).
+    pub telemetry: Option<TelemetrySettings>,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -1091,6 +1102,24 @@ pub fn load_with(
             .and_then(|name| callgate_journal::Durability::parse(&name))
             .unwrap_or_default(),
     };
+    // `[telemetry]` (JRN-006): on only with an endpoint.
+    let telemetry = table(root, "telemetry").and_then(|t| {
+        let endpoint = text(t, "otlp_endpoint").filter(|e| !e.is_empty())?;
+        let headers = table(t, "headers")
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Some((
+                            name.get_ref().to_string(),
+                            value.get_ref().as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(TelemetrySettings { endpoint, headers })
+    });
     let limits = table(root, "execute").and_then(|t| table(t, "limits"));
     let limit = |key: &str| {
         limits
@@ -1141,9 +1170,45 @@ pub fn load_with(
         calls_per_run,
         listing,
         secrets: secrets_settings(bytes),
-        uses_secrets,
+        uses_secrets: uses_secrets
+            || telemetry
+                .as_ref()
+                .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
+        telemetry,
         warnings: summary.warnings,
     })
+}
+
+/// Whether `endpoint` may receive spans (ruling 1 on #223): `https://` to
+/// any host, `http://` only to a loopback address; why not when it may not.
+pub(crate) fn otlp_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("must be an `https://` URL, or `http://` to a loopback address");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("must be a URL with a host and no user info");
+    }
+    if secure {
+        return Ok(());
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) if address.is_loopback() => Ok(()),
+        _ => Err("sends spans in the clear: `http://` is only for a loopback address"),
+    }
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -1571,7 +1636,39 @@ impl Checker {
             && let Some(table) = self.table(value, "`telemetry`")
         {
             self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
-            self.optional_string(table, "otlp_endpoint", "[telemetry]");
+            // Ruling 1 on #223: `https` to any host, `http` only to a
+            // loopback address, since spans carry tool names and run ids.
+            if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = self.string(endpoint, "`otlp_endpoint` in [telemetry]")
+                && !text.is_empty()
+                && !cfg!(feature = "telemetry")
+            {
+                // A key that would do nothing (OQ1 on #223).
+                self.error(
+                    Some(endpoint.span()),
+                    "`otlp_endpoint` in [telemetry] is set, but this callgate was built without \
+                     the `telemetry` feature"
+                        .into(),
+                    Some("leave it empty, or use a build with the `telemetry` feature".into()),
+                );
+            } else if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = endpoint.get_ref().as_str()
+                && !text.is_empty()
+                && let Err(why) = otlp_endpoint(text)
+            {
+                self.error(
+                    Some(endpoint.span()),
+                    format!("`otlp_endpoint` in [telemetry] {why}, not `{text}`"),
+                    Some(
+                        "use `https://<host>[:<port>]`, or `http://` to a loopback address such \
+                         as `http://127.0.0.1:4318`"
+                            .into(),
+                    ),
+                );
+            }
+            if let Some(headers) = table.get("headers") {
+                self.telemetry_headers(headers);
+            }
         }
         if let Some(value) = root.get("secrets")
             && let Some(table) = self.table(value, "`secrets`")
@@ -1986,6 +2083,39 @@ impl Checker {
                          `callgate secrets set <name>`, then `secret:<name>`"
                             .into(),
                     ),
+                );
+            }
+        }
+    }
+
+    /// `headers` in `[telemetry]` (ruling 4 on #223): HTTP-token names,
+    /// each value a literal with no line break, or `secret:<name>`.
+    fn telemetry_headers(&mut self, value: &Value<'_>) {
+        let what = "`headers` in [telemetry]";
+        let Some(headers) = self.table(value, what) else {
+            return;
+        };
+        for (name, value) in headers.iter() {
+            let header = name.get_ref();
+            if !is_http_token(header) {
+                self.error(
+                    Some(name.span()),
+                    format!("`{header}` in {what} is not an HTTP header name"),
+                    Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            let item = format!("`headers.{header}` in [telemetry]");
+            let Some(text) = self.string(value, &item) else {
+                continue;
+            };
+            if text.starts_with("secret:") {
+                self.secret_reference(text, value.span(), &item);
+            } else if text.chars().any(char::is_control) {
+                self.error(
+                    Some(value.span()),
+                    format!("{item} holds a control character, such as a line break"),
+                    None,
                 );
             }
         }

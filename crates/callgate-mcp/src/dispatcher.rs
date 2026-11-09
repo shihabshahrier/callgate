@@ -12,7 +12,7 @@ use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
     CancelledNotificationParam, ClientRequest, ListToolsRequest, ListToolsResult,
-    PaginatedRequestParams, RequestId, ServerResult, Tool,
+    PaginatedRequestParams, RequestId, RequestMetaObject, ServerResult, Tool,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -300,6 +300,15 @@ impl Dispatcher {
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
+        }
+        // The call span's trace context (JRN-006), when telemetry is on.
+        if let Some(traceparent) = call.trace_context() {
+            let mut meta = RequestMetaObject::new();
+            meta.0.0.insert(
+                "traceparent".to_owned(),
+                Value::String(traceparent.to_owned()),
+            );
+            params.meta = Some(meta);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.
         // An answer over the bound on one message fails the call at once

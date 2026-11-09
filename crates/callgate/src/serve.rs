@@ -26,6 +26,7 @@ use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
+use crate::telemetry::Telemetry;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -45,6 +46,8 @@ pub struct Service {
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
+    /// The span exporter, stopped after the servers (JRN-006).
+    pub(crate) telemetry: Telemetry,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -141,6 +144,8 @@ impl Service {
             return Ok(());
         };
         parts.dispatcher.shutdown().await;
+        // What is queued is sent within a bound, and never holds the exit.
+        parts.telemetry.stop().await;
         parts
             .journal
             .close()
@@ -159,6 +164,7 @@ pub(crate) async fn open(
     let redaction = loaded.needs_journal_mac();
     let secrets_loaded = seen.0;
     let secrets = open_secrets(&loaded, &secrets_loaded, redaction).await?;
+    let telemetry = start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded).await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
@@ -199,14 +205,79 @@ pub(crate) async fn open(
         names,
         run_ids,
         secrets_loaded,
-    );
+    )
+    .telemetry(telemetry.clone());
     Ok((
         Arc::new(calls),
         Parts {
             dispatcher,
             journal,
+            telemetry,
         },
     ))
+}
+
+/// A build without the `telemetry` feature: `check` refuses an endpoint, so
+/// a config with one never gets here.
+#[cfg(not(feature = "telemetry"))]
+async fn start_telemetry(
+    loaded: &Loaded,
+    _store: Option<&dyn SecretStore>,
+    _seen: &Arc<LoadedSecrets>,
+) -> Result<Telemetry, ServeError> {
+    match &loaded.telemetry {
+        None => Ok(Telemetry::off()),
+        Some(_) => Err(ServeError(
+            "[telemetry] otlp_endpoint is set, but this callgate was built without the \
+             `telemetry` feature"
+                .into(),
+        )),
+    }
+}
+
+/// The span exporter `[telemetry]` sets up (JRN-006), or none without an
+/// endpoint. A `secret:` header is resolved now, from `store`, and joins
+/// what logs redact; it is never exported.
+#[cfg(feature = "telemetry")]
+async fn start_telemetry(
+    loaded: &Loaded,
+    store: Option<&dyn SecretStore>,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Telemetry, ServeError> {
+    let Some(settings) = &loaded.telemetry else {
+        return Ok(Telemetry::off());
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &settings.headers {
+        let value = match value.strip_prefix("secret:") {
+            Some(reference) => {
+                let missing = |why: String| {
+                    ServeError(format!(
+                        "cannot resolve `secret:{reference}` for the telemetry header `{name}`: \
+                         {why}"
+                    ))
+                };
+                let name = SecretName::parse(reference).map_err(|e| missing(e.to_string()))?;
+                let store = store.ok_or_else(|| missing("no secrets backend is open".into()))?;
+                let secret = store
+                    .get(&name, None)
+                    .await
+                    .map_err(|e| missing(e.to_string()))?;
+                secret.expose_secret().to_owned()
+            }
+            None => value.clone(),
+        };
+        let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ServeError(format!("the telemetry header `{name}`: {e}")))?;
+        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+            ServeError(format!(
+                "the telemetry header `{name}` has an invalid value"
+            ))
+        })?;
+        value.set_sensitive(true);
+        headers.insert(header, value);
+    }
+    Telemetry::start(&settings.endpoint, headers, seen.clone()).map_err(ServeError)
 }
 
 /// The secrets backend `loaded` names, when `needed`, with every value it

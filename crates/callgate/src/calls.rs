@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
+use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -46,6 +47,8 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// The spans of runs and calls, when telemetry is on (JRN-006).
+    telemetry: Telemetry,
 }
 
 impl fmt::Debug for Calls {
@@ -73,7 +76,15 @@ impl Calls {
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            telemetry: Telemetry::off(),
         }
+    }
+
+    /// The calls, their runs and calls exported as spans by `telemetry`
+    /// (JRN-006).
+    pub(crate) fn telemetry(mut self, telemetry: Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     /// The server names, in config order.
@@ -133,6 +144,8 @@ impl Calls {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
         self.journal.run_started(run).await;
+        self.telemetry
+            .run_started(&run_id, mode, None, from.trace());
         run_id
     }
 
@@ -159,6 +172,8 @@ impl Calls {
             run = run.conversation(conversation_id(conversation, &self.secrets));
         }
         self.journal.run_started(run).await;
+        self.telemetry
+            .run_started(&run_id, "code", Some(0), from.trace());
         run_id
     }
 
@@ -195,10 +210,20 @@ impl Calls {
         caller: Caller,
     ) {
         let begun = Instant::now();
+        let span = self.telemetry.call_started(run_id);
         let call =
             RejectedCall::new(run_id, seq, name, arguments, error.code().as_str()).caller(caller);
         self.journal.rejected(call).await;
         log_call(run_id, name, "rejected", &[], begun, error.code().as_str());
+        self.telemetry.call_ended(
+            span,
+            seq,
+            name,
+            SpanEnd {
+                error_code: Some(error.code().as_str()),
+                ..SpanEnd::default()
+            },
+        );
     }
 
     /// The error for a call to `name` (of `server`) that its tool's input
@@ -340,6 +365,9 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
+        let span = self.telemetry.call_started(run_id);
+        // The span's end, from whatever the call ends with.
+        let ended = |end: SpanEnd| self.telemetry.call_ended(span, seq, &namespaced, end);
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -360,6 +388,10 @@ impl Calls {
                 begun,
                 error.code().as_str(),
             );
+            ended(SpanEnd {
+                error_code: Some(error.code().as_str()),
+                ..SpanEnd::default()
+            });
             return CallEnd::Rejected(error);
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
@@ -367,7 +399,10 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(caller);
+        let mut call = Call::new(&namespaced, arguments).caller(caller);
+        if let Some(span) = &span {
+            call = call.traceparent(span.traceparent());
+        }
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
@@ -381,7 +416,14 @@ impl Calls {
                     begun,
                     "denied",
                 );
-                return CallEnd::Denied(denial(name, &decision));
+                let error = denial(name, &decision);
+                ended(SpanEnd {
+                    verdict: Some(verdict),
+                    rules: decision.rules.clone(),
+                    error_code: Some(error.code().as_str()),
+                    ..SpanEnd::default()
+                });
+                return CallEnd::Denied(error);
             }
             Outcome::NeedsApproval(ticket) => {
                 let decision = ticket.decision();
@@ -394,13 +436,26 @@ impl Calls {
                     begun,
                     "denied",
                 );
-                return CallEnd::Denied(denial(name, decision));
+                let error = denial(name, decision);
+                ended(SpanEnd {
+                    verdict: Some(verdict),
+                    rules: decision.rules.clone(),
+                    error_code: Some(error.code().as_str()),
+                    ..SpanEnd::default()
+                });
+                return CallEnd::Denied(error);
             }
         };
         let rules = permit.rules().to_vec();
         // data.md, "Journal": no audit, no action.
         if self.journal.ensure_writable(run_id).is_err() {
             log_call(run_id, &namespaced, "allow", &rules, begun, "journal_error");
+            ended(SpanEnd {
+                verdict: Some("allow"),
+                rules: rules.clone(),
+                error_code: Some(ErrorCode::JournalError.as_str()),
+                ..SpanEnd::default()
+            });
             return CallEnd::Failed(ModelError::new(
                 ErrorCode::JournalError,
                 format!("callgate could not record the call to `{name}`, so it did not make it."),
@@ -434,6 +489,13 @@ impl Calls {
             }
         };
         let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
+        // The size the journal records: of the result's canonical JSON.
+        ended(SpanEnd {
+            verdict: Some("allow"),
+            rules: rules.clone(),
+            result_bytes: Some(callgate_gate::canonical_json(&recorded).len()),
+            error_code: code.map(ErrorCode::as_str),
+        });
         let mut record = ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms);
         if let Some(code) = code {
             record = record.error_code(code.as_str());
@@ -464,6 +526,7 @@ impl Calls {
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
+        self.telemetry.run_finished(run_id);
     }
 
     /// Ends a script's run: its answer, what the script printed as the
@@ -485,6 +548,7 @@ impl Calls {
             record = record.limit(limit);
         }
         self.journal.run_finished(record).await;
+        self.telemetry.run_finished(run_id);
     }
 }
 

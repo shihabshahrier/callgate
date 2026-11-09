@@ -17,6 +17,7 @@
 pub mod errors;
 pub mod python;
 pub mod text;
+pub mod trace;
 
 use std::fmt;
 
