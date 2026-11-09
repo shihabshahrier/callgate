@@ -208,6 +208,11 @@ impl Calls {
             .await;
         let answer = error_result(error);
         self.finish(&run_id, RunEnd::Rejected, &answer).await;
+        // Stored before the model hears of it, as a decision is (GAT-001):
+        // a refused call is in the journal by the time its answer is read.
+        if let Err(error) = self.journal.flush().await {
+            tracing::warn!(error = %error, "a rejected call could not be stored");
+        }
         answer
     }
 

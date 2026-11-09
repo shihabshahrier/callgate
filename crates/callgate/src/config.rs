@@ -1459,7 +1459,7 @@ impl Checker {
                 self.error(
                     Some(mode.span()),
                     format!("unknown mode `{text}` in [expose]"),
-                    Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
+                    Some(format!("`mode` is {}", either(EXPOSE_MODES))),
                 );
             }
             for key in ["direct", "code_only", "direct_only"] {

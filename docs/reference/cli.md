@@ -29,7 +29,7 @@ Validates a config without starting servers or resolving secrets. `FILE` default
 
 Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
 
-Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 and `[expose] mode = "hybrid"` until EXP-004 (#181). A valid config still warns:
+Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 (#181). A valid config still warns:
 - for each condition that reads taint or labels, which is evaluated fail-closed until Phase 2;
 - when `[policy] presets` names a preset, since presets have no effect before GAT-006 (Phase 2). The gate loads only the config's own rules.
 - once for each other key, or value, that has no effect yet, at its line, naming the requirement that gives it its effect and its phase. [config.md](config.md) marks these rows **Not in effect yet**. Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) warn that they have no effect on decisions until GAT-003, since `callgate tools` already shows the labels they give.
@@ -252,7 +252,7 @@ Lists, searches and shows the tools of the discovered config's servers (DX-001).
 
 Descriptions and schemas are the servers' own text, so they are untrusted. Text views escape every control and invisible character and show each field outside the stub on one line, a description's line breaks included (`\n`). The stub, as `get_tool` gives it, keeps a description's line breaks inside its docstring, indented, with control characters dropped. With `--json`, those characters are `\u` escapes inside the document's strings.
 
-Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool calling modes arrive with EXP-004 (Phase 2).
+Each tool's `calling_mode` is `both` (directly and from scripts), `code_only` or `direct_only`, as `[expose] code_only` and `direct_only` set it (EXP-004; config.md, "`[expose]`").
 
 **Ctrl-C and SIGTERM** (#138). Each server `tools` starts runs in a process group of its own, so a terminal's Ctrl-C reaches `tools` only. It then ends every server's process group (SIGTERM, then SIGKILL after 2 s) and exits `130` (`143` on SIGTERM), with the shared `interrupted` error: on stderr, or as the `--json` document.
 

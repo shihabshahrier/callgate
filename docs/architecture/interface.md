@@ -34,7 +34,12 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `passthrough` | Every downstream tool, namespaced `server__tool`, plus `search_tools` | Clients that want only the gate (EXP-003) |
 | `hybrid` | Meta-tools plus tools marked `direct` in config | Frequent single-call tools stay one hop away (EXP-004) |
 
-Until EXP-004 (Phase 2), `callgate check` refuses `hybrid` mode, so no config with it loads (#181).
+**Calling modes** (EXP-004; config.md, "`[expose]`"). Each tool is `both`, `code_only` (`[expose] code_only`) or `direct_only` (`[expose] direct_only`).
+- A code-only tool is in no direct listing (passthrough's `tools/list`, `hybrid`'s direct tools), and a direct call to it (`call_tool`, passthrough, `hybrid`) is refused before the gate with `not_callable_directly`.
+- A direct-only tool keeps its stub, marked "Calling mode: direct only" before its description, and a script's call to it is refused before the gate with `not_callable_from_code`. The executor maps that to a denial, so the script gets `PermissionError`.
+- Both refusals are journaled as rejected calls, with no decision. A code-only tool's stub says "code only" in the same place.
+- `hybrid` lists the meta-tools and the tools `[expose] direct` names. A `both` tool it does not name is still callable through `call_tool` and from scripts.
+- Modes come only from the operator's config: callgate never reads a server's `allowed_callers` (adapters get it in Phase 4, EXP-007).
 
 ### Passthrough mode (EXP-003)
 
