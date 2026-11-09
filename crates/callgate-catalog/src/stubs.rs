@@ -61,15 +61,12 @@ pub struct Note {
 
 /// The stub of `server`'s module: every tool in `tools`, in order.
 pub fn python_stub(server: &str, tools: &[Tool]) -> String {
-    python_noted_stub(server, tools, |_| None)
+    python_noted_stub(server, tools, &[])
 }
 
-/// [`python_stub`], with the [`Note`] `note` gives each tool, if any.
-pub fn python_noted_stub(
-    server: &str,
-    tools: &[Tool],
-    note: impl Fn(&Tool) -> Option<Note>,
-) -> String {
+/// [`python_stub`], with `notes[i]` in the docstring of `tools[i]`; a tool
+/// past the end of `notes` has none.
+pub fn python_noted_stub(server: &str, tools: &[Tool], notes: &[Option<Note>]) -> String {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -81,7 +78,11 @@ pub fn python_noted_stub(
     let functions: Vec<Function> = tools
         .iter()
         .zip(&names)
-        .map(|(tool, name)| module.function(server, tool, name, note(tool).as_ref()))
+        .enumerate()
+        .map(|(i, (tool, name))| {
+            let note = notes.get(i).and_then(Option::as_ref);
+            module.function(server, tool, name, note)
+        })
         .collect();
 
     let count = tools.len();
@@ -159,7 +160,7 @@ pub fn python_tool_stub(server: &str, tool: &Tool) -> String {
 
 /// [`python_tool_stub`], with `note` in the tool's docstring.
 pub fn python_noted_tool_stub(server: &str, tool: &Tool, note: Option<&Note>) -> String {
-    python_noted_stub(server, std::slice::from_ref(tool), |_| note.cloned())
+    python_noted_stub(server, std::slice::from_ref(tool), &[note.cloned()])
 }
 
 // --- types ---------------------------------------------------------------------------

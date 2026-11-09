@@ -165,9 +165,11 @@ pub struct Listed {
 }
 
 impl Tools {
-    /// `server`'s `tool`, listed with its labels.
-    fn listed(&self, server: &str, tool: &Tool) -> Listed {
-        let name = format!("{server}.{}", tool.name);
+    /// `server`'s tool `real` (its name as the server lists it), shown as
+    /// `tool` (redacted), listed with its labels. Labels and the calling
+    /// mode are those of the real name, as the gate and the calls use it.
+    fn listed(&self, server: &str, real: &str, tool: &Tool) -> Listed {
+        let full = format!("{server}.{real}");
         let hints = tool.annotations.as_ref().map(|hints| Hints {
             read_only: hints.read_only_hint,
             destructive: hints.destructive_hint,
@@ -175,14 +177,14 @@ impl Tools {
         });
         let resolved = self
             .labels
-            .resolve(&name, self.trusted.contains(server), hints);
+            .resolve(&full, self.trusted.contains(server), hints);
         Listed {
+            name: format!("{server}.{}", tool.name),
             server: server.to_owned(),
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
             labels: resolved.labels().iter().cloned().collect(),
             conditional_labels: resolved.conditional(),
-            calling_mode: self.modes.mode(&name).as_str(),
-            name,
+            calling_mode: self.modes.mode(&full).as_str(),
         }
     }
 }
@@ -274,12 +276,18 @@ impl Tools {
         for (server, listed) in listed {
             match listed {
                 Ok(listed) => {
-                    let shown = self.secrets.tools(listed);
+                    let shown: Vec<Listed> = listed
+                        .into_iter()
+                        .filter_map(|tool| {
+                            let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
+                            Some(self.listed(&server, &tool.name, &shown))
+                        })
+                        .collect();
                     servers.push(ServerListing {
                         name: server.clone(),
                         tools: Ok(shown.len()),
                     });
-                    tools.extend(shown.iter().map(|tool| self.listed(&server, tool)));
+                    tools.extend(shown);
                 }
                 Err(error) => servers.push(ServerListing {
                     name: server,
@@ -300,15 +308,14 @@ impl Tools {
     /// catalog. A server that could not be listed is left out of the
     /// ranking, and its listing says why.
     pub async fn search(&self, query: &str, limit: usize) -> (Vec<ServerListing>, Vec<Listed>) {
-        let (servers, _) = self.list().await;
+        let (servers, listed) = self.list().await;
         let catalog = self.listings.listed_catalog();
+        // The catalog holds redacted tools; each hit is shown as `list`
+        // lists it, with the labels and mode of its real name.
         let found = catalog
             .search(query, None, limit.min(MAX_SEARCH_LIMIT))
             .into_iter()
-            .filter_map(|hit| {
-                let (server, tool) = catalog.tool(&hit.tool)?;
-                Some(self.listed(server, tool))
-            })
+            .filter_map(|hit| listed.iter().find(|tool| tool.name == hit.tool).cloned())
             .collect();
         (servers, found)
     }
@@ -348,17 +355,13 @@ impl Tools {
             )));
         };
         Ok(Shown {
-            stub: python_noted_tool_stub(
-                server,
-                &shown,
-                self.listings.note(server, &shown.name).as_ref(),
-            ),
+            stub: python_noted_tool_stub(server, &shown, self.listings.note(server, tool).as_ref()),
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema
                 .as_ref()
                 .map(|schema| Value::Object((**schema).clone())),
-            listed: self.listed(server, &shown),
+            listed: self.listed(server, tool, &shown),
         })
     }
 

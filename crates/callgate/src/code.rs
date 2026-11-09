@@ -143,13 +143,13 @@ impl CodeMode {
             ));
         };
         match self.calls.lookup(server, tool).await {
-            // The stub is written from the redacted tool (CRD-003).
+            // The stub is written from the redacted tool (CRD-003). It
+            // states the calling mode of the tool's real name (EXP-004).
             Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                // Its stub states its calling mode (EXP-004).
                 Some(shown) => Ok(text_result(python_noted_tool_stub(
                     server,
                     &shown,
-                    self.calls.note(server, &shown.name).as_ref(),
+                    self.calls.note(server, tool).as_ref(),
                 ))),
                 None => Err(unknown_tool(
                     name,

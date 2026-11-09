@@ -186,15 +186,17 @@ impl Listings {
             .iter()
             .map(|(server, tools)| (server.clone(), tools.clone()))
             .collect();
+        // A note is looked up by the tool's real name, which redaction may
+        // change.
         let entries: Vec<(String, Tool, Option<Note>)> = listed
             .into_iter()
             .flat_map(|(server, tools)| {
-                self.secrets
-                    .tools(tools)
+                tools
                     .into_iter()
-                    .map(|tool| {
+                    .filter_map(|tool| {
                         let note = self.note(&server, &tool.name);
-                        (server.clone(), tool, note)
+                        let shown = self.secrets.tools(vec![tool]).pop()?;
+                        Some((server.clone(), shown, note))
                     })
                     .collect::<Vec<_>>()
             })
@@ -235,9 +237,11 @@ impl Listings {
                     Some((tool, shown))
                 })
                 .unzip();
-            stubs.push_str(&python_noted_stub(server, &shown, |tool| {
-                self.note(server, &tool.name)
-            }));
+            let notes: Vec<Option<Note>> = raw
+                .iter()
+                .map(|tool| self.note(server, &tool.name))
+                .collect();
+            stubs.push_str(&python_noted_stub(server, &shown, &notes));
             stubs.push('\n');
             for (tool, function) in raw.into_iter().zip(python_functions(&shown)) {
                 names.push((
