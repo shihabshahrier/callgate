@@ -1846,6 +1846,27 @@ mod tests {
         assert!(reduced > 20, "the residual ran in only {reduced} cases");
     }
 
+    /// The architect's re-review of #240, fix 1, as given: arguments too
+    /// deep for a condition fail every condition closed, whatever its label
+    /// tests say.
+    #[test]
+    fn review_deep_args_skip_fail_closed() {
+        let mut deep = serde_json::json!(1);
+        for _ in 0..200 {
+            deep = serde_json::json!([deep]);
+        }
+        let policy = Policy::new(vec![
+            Rule::new("all", Verdict::Allow),
+            Rule::new("guard", Verdict::Ask)
+                .when(r#""egress" in tool.sinks && args.url.startsWith("http:")"#),
+        ])
+        .unwrap();
+        let call = CallFacts::new("svc.t", serde_json::json!({"x": deep}))
+            .sources(Vec::<String>::new())
+            .sinks(Vec::<String>::new());
+        assert_ne!(policy.evaluate(&call).verdict, Verdict::Allow); // observed: Allow
+    }
+
     /// #31: `matches()` with a string-literal pattern, in both call forms.
     #[test]
     fn gat_002_matches_a_literal_pattern() {
