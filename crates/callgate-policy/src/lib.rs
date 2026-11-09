@@ -461,18 +461,18 @@ impl Compiled {
             return true;
         };
         let fail_closed = self.verdict != Verdict::Allow;
-        if self.needs.taint {
+        // Taint, not tracked yet, and arguments too deep to represent fail
+        // every condition closed, before any label test is read.
+        let Some(context) = context.filter(|_| !self.needs.taint) else {
             return fail_closed;
-        }
+        };
         let result = match self.shortcut.decide(labels.0, labels.1) {
             Decision::Value(value) => return value,
-            Decision::Residual(residual) => {
-                context.map(|context| cel::Value::resolve(residual, context))
-            }
-            Decision::Whole => context.map(|context| program.execute(context)),
+            Decision::Residual(residual) => cel::Value::resolve(residual, context),
+            Decision::Whole => program.execute(context),
         };
         match result {
-            Some(Ok(cel::Value::Bool(holds))) => holds,
+            Ok(cel::Value::Bool(holds)) => holds,
             _ => fail_closed,
         }
     }
@@ -1004,8 +1004,12 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
 }
 
 /// CEL's operators, as the parser names them.
+/// Whether `name` is a CEL operator (`_==_`, `_[_]`, `!_`, `@in`, ...),
+/// which a condition may use. A name starting `__` is none: it is
+/// callgate's own (the typed comparisons), and a condition cannot call it.
 fn is_operator(name: &str) -> bool {
-    name.starts_with('_') || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
+    (name.starts_with('_') && !name.starts_with("__"))
+        || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
 }
 
 /// The program for `source`, and its `matches()` patterns, compiled.
@@ -1865,6 +1869,21 @@ mod tests {
             .sources(Vec::<String>::new())
             .sinks(Vec::<String>::new());
         assert_ne!(policy.evaluate(&call).verdict, Verdict::Allow); // observed: Allow
+    }
+
+    /// The re-review of #240, fix 2: a condition cannot call callgate's own
+    /// `__` functions, the typed comparisons included.
+    #[test]
+    fn gat_003_a_condition_cannot_call_a_reserved_name() {
+        for when in [
+            r#"__typed_equals(args.x, "a")"#,
+            r#"__typed_in("a", args.tags)"#,
+            "__anything(1)",
+        ] {
+            let error = compile_condition(when).expect_err(when);
+            assert!(error.contains("cannot use"), "{when}: {error}");
+        }
+        assert!(compile_condition(r#"args.x == "a" && "b" in args.tags"#).is_ok());
     }
 
     /// #31: `matches()` with a string-literal pattern, in both call forms.
