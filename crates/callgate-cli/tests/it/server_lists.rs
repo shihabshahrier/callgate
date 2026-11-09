@@ -490,7 +490,10 @@ async fn con_006_a_redirect_to_an_excluded_url_is_refused() {
         .into_iter()
         .filter(|request| request.method != "process/start")
         .collect();
-    assert!(reached.is_empty(), "the redirect target was reached: {reached:?}");
+    assert!(
+        reached.is_empty(),
+        "the redirect target was reached: {reached:?}"
+    );
 }
 
 // --- criteria 5 and 6: `check`, `tools` and no lists ------------------------------------------

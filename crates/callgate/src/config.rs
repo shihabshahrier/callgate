@@ -3331,9 +3331,10 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 15] = [
+        let tables: [(&str, &[&str]); 16] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
+            ("`[servers]`", SERVERS_KEYS),
             ("`[expose]`", EXPOSE_KEYS),
             ("`[execute]`", EXECUTE_KEYS),
             ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
@@ -3826,7 +3827,7 @@ mod tests {
     #[test]
     fn dx_001_typo_hints() {
         assert_eq!(closest("arg", SERVER_KEYS), Some("args"));
-        assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
+        assert_eq!(closest("sever", TOP_LEVEL_KEYS), Some("server"));
         assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
         assert_eq!(closest("zzz", SERVER_KEYS), None);
     }
