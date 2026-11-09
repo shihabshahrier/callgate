@@ -47,6 +47,11 @@ mod pins;
 mod redaction;
 mod script;
 
+/// `callgate.lock`, the pins of the servers' tools (CON-004).
+pub mod lock {
+    pub use callgate_catalog::lock::{LOCK_FILE, Lock, LockError, PINNED_KEYS};
+}
+
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
     pub use callgate_secrets::{

@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
+use callgate_catalog::lock::{Lock, definition};
 use callgate_catalog::{MAX_RESULTS, python_tool_stub_pinned};
 use callgate_journal::PendingTools;
 use callgate_mcp::Dispatcher;
@@ -48,6 +49,75 @@ pub const CALLING_MODE: &str = "both";
 /// wires the resolver in (Phase 2): until then, conditions that read labels
 /// evaluate fail-closed, and the labels shown are what they will be.
 pub const LABELS_IN_EFFECT: bool = false;
+
+/// How long [`first_lock`] gives each server to start and list its tools.
+pub const FIRST_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first `callgate.lock` (CON-004, ruling 1 on #224): what `callgate
+/// init` writes.
+#[derive(Debug, Default)]
+pub struct FirstLock {
+    /// Every tool the servers list now, pinned.
+    pub lock: Lock,
+    /// Each server that could not list its tools, with why (redacted).
+    pub failed: Vec<(String, String)>,
+    /// Each tool left unpinned because its definition holds a loaded
+    /// secret's value, which the lock must not keep (`server.tool`).
+    pub held: Vec<String>,
+}
+
+/// Lists every server of `loaded` once, each within
+/// [`FIRST_LOCK_TIMEOUT`], and pins each tool as listed: the lock `init`
+/// writes, so the tools reviewed at setup are the ones offered. A server
+/// that fails is left out, and its tools stay quarantined until accepted.
+/// Call it inside a tokio runtime.
+pub async fn first_lock(loaded: Loaded) -> FirstLock {
+    let secrets = LoadedSecrets::shared();
+    let store = if loaded.uses_secrets {
+        serve::secrets_store(&loaded, &secrets).ok()
+    } else {
+        None
+    };
+    let servers: Vec<callgate_mcp::ServerConfig> = loaded
+        .servers
+        .into_iter()
+        .map(|server| server.timeout(FIRST_LOCK_TIMEOUT))
+        .collect();
+    let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
+    let mut first = FirstLock::default();
+    let dispatcher = match serve::dispatcher(servers, store, &secrets, loaded.listing) {
+        Ok(dispatcher) => dispatcher,
+        Err(error) => {
+            first.failed = names
+                .into_iter()
+                .map(|name| (name, error.to_string()))
+                .collect();
+            return first;
+        }
+    };
+    for name in names {
+        match dispatcher.list_tools(&name).await {
+            Ok(tools) => {
+                for tool in crate::listing::usable(&name, tools) {
+                    let listed = definition(&tool);
+                    let shown = secrets
+                        .tools(vec![tool.clone()])
+                        .pop()
+                        .map(|t| definition(&t));
+                    let key = format!("{name}.{}", tool.name);
+                    if shown.as_ref() == Some(&listed) {
+                        first.lock.insert(key, listed);
+                    } else {
+                        first.held.push(secrets.text(&key));
+                    }
+                }
+            }
+            Err(error) => first.failed.push((name, secrets.text(&error.to_string()))),
+        }
+    }
+    dispatcher.shutdown().await;
+    first
+}
 
 /// The configured servers, started, and the tools they offer.
 pub struct Tools {
