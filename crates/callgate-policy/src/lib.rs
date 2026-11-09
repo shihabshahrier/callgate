@@ -1174,18 +1174,31 @@ mod tests {
         );
     }
 
-    /// #31: a condition on labels evaluates only when the call gives them;
-    /// the Phase 1 gate does not, so there it is fail-closed too.
+    /// GAT-003 criterion 7: a condition on labels evaluates normally. A call
+    /// given no labels has the pessimistic default (`untrusted`; `write`,
+    /// `egress`, `destructive`), where Phase 1 evaluated it fail-closed.
     #[test]
-    fn gat_002_label_conditions_need_known_labels() {
+    fn gat_003_label_conditions_see_the_default_labels() {
         let unlabelled = CallFacts::new("github.get_issue", serde_json::json!({}));
         let labelled = unlabelled.clone().sinks(Vec::<String>::new());
         let when = "tool.sinks.size() == 0";
         assert_eq!(verdict_of(Verdict::Allow, when, &labelled), Verdict::Allow);
         assert_eq!(verdict_of(Verdict::Allow, when, &unlabelled), Verdict::Deny);
-        assert_eq!(verdict_of(Verdict::Ask, when, &unlabelled), Verdict::Ask);
-        assert_eq!(verdict_of(Verdict::Deny, when, &unlabelled), Verdict::Deny);
-        // `tool.name` and `tool.server` are always known.
+        // Fail-closed, these would not match: the default labels make them hold.
+        assert_eq!(
+            verdict_of(Verdict::Allow, "tool.sinks.size() == 3", &unlabelled),
+            Verdict::Allow
+        );
+        assert_eq!(
+            verdict_of(
+                Verdict::Allow,
+                r#""untrusted" in tool.sources"#,
+                &unlabelled
+            ),
+            Verdict::Allow
+        );
+        // Fail-closed, an ask would match: a false condition does not.
+        assert_eq!(verdict_of(Verdict::Ask, when, &unlabelled), Verdict::Deny);
         assert_eq!(
             verdict_of(Verdict::Allow, r#"tool.server == "github""#, &unlabelled),
             Verdict::Allow
@@ -1196,7 +1209,10 @@ mod tests {
                 .needs("r")
                 .expect("rule r")
         };
+        // A label's own condition may not read labels, so they are still
+        // noticed; they no longer make a condition fail closed.
         assert!(needs(r#""egress" in tool.sources"#).labels);
+        assert!(!needs(r#""egress" in tool.sources"#).any());
         assert!(needs("has(tool.sinks)").labels);
         assert!(!needs(r#"tool.name == "x" && tool.server == "y""#).any());
     }

@@ -3420,8 +3420,9 @@ mod tests {
     }
 
     /// #163: `check` warns for every condition the gate evaluates
-    /// fail-closed in Phase 1, `run.seen` read as a field included, from
-    /// the gate's own analysis; tracked reads get no warning.
+    /// fail-closed, `run.seen` read as a field included, from the gate's
+    /// own analysis; tracked reads get no warning. Labels are tracked since
+    /// GAT-003 (criterion 7).
     #[test]
     fn gat_002_check_warns_for_every_fail_closed_condition() {
         let config = |when: &str| {
@@ -3436,8 +3437,6 @@ mod tests {
             r#"run.seen("pii")"#,
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
-            r#""write" in tool.sinks"#,
-            "has(tool.sources)",
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -3448,7 +3447,12 @@ mod tests {
                 summary.warnings
             );
         }
-        for when in ["run.calls > 3", r#"tool.name == "x""#] {
+        for when in [
+            "run.calls > 3",
+            r#"tool.name == "x""#,
+            r#""write" in tool.sinks"#,
+            "has(tool.sources)",
+        ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert!(
