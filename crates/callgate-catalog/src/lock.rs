@@ -577,7 +577,11 @@ mod tests {
         let lock = locked(&[numbers]);
         let read = Lock::parse(&lock.text()).expect("parses");
         assert_eq!(read, lock);
-        assert!(read.text().contains("18446744073709551616"), "{}", read.text());
+        assert!(
+            read.text().contains("18446744073709551616"),
+            "{}",
+            read.text()
+        );
         assert_eq!(
             Lock::parse(&Lock::new().text()).expect("parses"),
             Lock::new()
