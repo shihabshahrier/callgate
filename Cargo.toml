@@ -94,6 +94,9 @@ clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 # `cargo xtask check-fuzz` (TRU-003): Rust source read as syntax, not text.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+# `check-fuzz`'s token scan (ruling 3 on #253): every identifier, with its
+# line. In the tree through syn, `span-locations` already on.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
 monty = { version = "1.4.0", default-features = false }

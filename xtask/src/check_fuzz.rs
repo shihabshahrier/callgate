@@ -18,17 +18,22 @@
 //! from types to targets is exact both ways. It exits 2 when it cannot read
 //! the tree.
 //!
-//! The trait is found by its name, so a `use` that renames it (`use
-//! callgate_proto::UntrustedParser as Untrusted;`) fails the check too: a
-//! mark through the new name would go unseen. A mark that a macro expands
-//! to is not seen either, since macro bodies are not expanded: write marks
-//! as plain `impl`s.
+//! It also fails for any place the trait's name is written that it cannot
+//! read as one of three things (ruling 3 on #253): the trait's definition,
+//! a `use` of it that does not rename it (`as _` is allowed), or the trait
+//! of an `impl` it recorded. Every token stream of the source is scanned
+//! for the identifier, macro bodies and invocations included, and comments
+//! and strings not. So a mark inside `macro_rules!`, a supertrait bound, a
+//! re-export or an import under another name, or a type alias fails,
+//! naming its `file:line`, instead of hiding a mark. Marks are plain
+//! `impl`s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use proc_macro2::{LineColumn, TokenStream, TokenTree};
 use syn::visit::Visit;
 use toml::de::{DeTable, DeValue};
 
@@ -138,6 +143,18 @@ fn marks(root: &Path) -> Result<(Marks, Vec<String>), String> {
                 syn::parse_file(&text).map_err(|e| format!("cannot parse {shown} as Rust: {e}"))?;
             let mut found = Found::default();
             found.visit_file(&syntax);
+            let tokens: TokenStream = text
+                .parse()
+                .map_err(|e| format!("cannot read {shown}'s tokens: {e}"))?;
+            for at in unread(&tokens, &found.read) {
+                problems.push(format!(
+                    "{shown}:{}: `{TRAIT}` is written where check-fuzz cannot tell whether \
+                     it marks a type (a macro body, a bound, an alias, a re-export under \
+                     another name); write marks as plain `impl {TRAIT} for <Type>` items and \
+                     name the trait only there, in its definition and in plain `use`s",
+                    at.line
+                ));
+            }
             for ty in found.types {
                 marks
                     .entry(format!("{krate}::{ty}"))
@@ -174,6 +191,46 @@ struct Found {
     unnamed: Vec<String>,
     /// The names a `use` gives the trait in place of its own.
     renamed: Vec<String>,
+    /// Where the trait's name is written in a way the visitor read: its
+    /// definition, a `use` (renaming ones are reported as `renamed`) and
+    /// the trait of an `impl`.
+    read: BTreeSet<(usize, usize)>,
+}
+
+impl Found {
+    fn read_at(&mut self, ident: &proc_macro2::Ident) {
+        let at = ident.span().start();
+        self.read.insert((at.line, at.column));
+    }
+}
+
+/// Whether `ident` is the trait's name, written plain or raw (`r#…`).
+fn is_trait(ident: &proc_macro2::Ident) -> bool {
+    let name = ident.to_string();
+    name.strip_prefix("r#").unwrap_or(&name) == TRAIT
+}
+
+/// Where `tokens` write the trait's name as an identifier, at any depth,
+/// other than the places in `read`, in order.
+fn unread(tokens: &TokenStream, read: &BTreeSet<(usize, usize)>) -> Vec<LineColumn> {
+    let mut out = Vec::new();
+    let mut stack = vec![tokens.clone()];
+    while let Some(stream) = stack.pop() {
+        for tree in stream {
+            match tree {
+                TokenTree::Ident(ident) if is_trait(&ident) => {
+                    let at = ident.span().start();
+                    if !read.contains(&(at.line, at.column)) {
+                        out.push(at);
+                    }
+                }
+                TokenTree::Group(group) => stack.push(group.stream()),
+                _ => {}
+            }
+        }
+    }
+    out.sort_by_key(|at| (at.line, at.column));
+    out
 }
 
 impl<'ast> Visit<'ast> for Found {
@@ -185,6 +242,12 @@ impl<'ast> Visit<'ast> for Found {
                     .last()
                     .is_some_and(|segment| segment.ident == TRAIT)
         });
+        if marks
+            && let Some((_, path, _)) = &item.trait_
+            && let Some(last) = path.segments.last()
+        {
+            self.read_at(&last.ident);
+        }
         if marks {
             match &*item.self_ty {
                 syn::Type::Path(path) if path.qself.is_none() => {
@@ -200,10 +263,28 @@ impl<'ast> Visit<'ast> for Found {
 
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
         // `as _` imports the trait for its methods only, and cannot mark.
-        if rename.ident == TRAIT && rename.rename != "_" {
-            self.renamed.push(rename.rename.to_string());
+        if rename.ident == TRAIT {
+            self.read_at(&rename.ident);
+            if rename.rename != "_" {
+                self.renamed.push(rename.rename.to_string());
+            }
         }
         syn::visit::visit_use_rename(self, rename);
+    }
+
+    fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+        if name.ident == TRAIT {
+            self.read_at(&name.ident);
+        }
+        syn::visit::visit_use_name(self, name);
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        // The definition, not a bound: a supertrait's name is not read.
+        if item.ident == TRAIT {
+            self.read_at(&item.ident);
+        }
+        syn::visit::visit_item_trait(self, item);
     }
 }
 
@@ -344,6 +425,41 @@ mod tests {
         assert_eq!(found.types, ["A", "B", "C", "D", "E"]);
         assert_eq!(found.unnamed, ["a reference"]);
         assert_eq!(found.renamed, ["Untrusted"]);
+    }
+
+    /// The lines of `source` where the trait's name is written in a way
+    /// the visitor did not read.
+    fn unread_lines(source: &str) -> Vec<usize> {
+        let found = found(source);
+        let tokens: TokenStream = source.parse().expect("tokens");
+        unread(&tokens, &found.read)
+            .into_iter()
+            .map(|at| at.line)
+            .collect()
+    }
+
+    /// Ruling 3 on #253: every place the trait's name is written is read,
+    /// or fails. Comments, doc comments and strings do not count.
+    #[test]
+    fn tru_003_every_place_the_trait_is_named_is_read_or_refused() {
+        let read = "pub trait UntrustedParser<Site: ?Sized = ()> {}\n\
+                    use callgate_proto::UntrustedParser;\n\
+                    use callgate_proto::{Other, UntrustedParser as _};\n\
+                    impl callgate_proto::UntrustedParser for A {}\n\
+                    impl UntrustedParser<Peer> for B {}\n\
+                    /// A doc line naming UntrustedParser.\n\
+                    // A comment naming UntrustedParser.\n\
+                    const C: &str = \"UntrustedParser\";\n\
+                    use callgate_proto::UntrustedParser as Renamed;\n";
+        assert_eq!(unread_lines(read), Vec::<usize>::new());
+        let refused = "macro_rules! mark { ($t:ty) => { impl UntrustedParser for $t {} }; }\n\
+                       pub trait Alias: UntrustedParser {}\n\
+                       type Dyn = dyn UntrustedParser;\n\
+                       fn f<T: UntrustedParser>() {}\n\
+                       impl r#UntrustedParser for D {}\n\
+                       impl !UntrustedParser for E {}\n\
+                       mark!(UntrustedParser);\n";
+        assert_eq!(unread_lines(refused), [1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
