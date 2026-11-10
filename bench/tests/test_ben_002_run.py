@@ -197,6 +197,18 @@ def test_ben_002_a_server_that_needs_the_internet_needs_the_egress_network(
         docker_argv("docker", egress, tmp_path, label="x")
 
 
+def test_ben_002_mcp_universes_servers_run_as_its_server_list_says() -> None:
+    from callgate_bench.suites import SUITES
+
+    suite = SUITES["mcp-universe"]
+    task = suite.task("financial_analysis/yfinance_task_0001")
+    specs = suite.servers(task)
+    # mcpuniverse/mcp/configs/server_list.json at the pinned commit 0df6c42.
+    assert specs["yfinance"].argv == ("python3", "-m", "mcpuniverse.mcp.servers.yahoo_finance")
+    assert specs["calculator"].argv == ("python3", "-m", "mcp_server_calculator")
+    assert (specs["yfinance"].network, specs["calculator"].network) == ("egress", "none")
+
+
 # ---- the relay ---------------------------------------------------------------------------
 
 
