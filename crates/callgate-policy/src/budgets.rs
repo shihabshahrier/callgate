@@ -259,6 +259,9 @@ mod tests {
             "1/M",
             "01/min/x",
             "99999999/s",
+            // #260, finding 4: a count never starts with 0.
+            "010/s",
+            "0000010/s",
             "",
         ] {
             assert!(parse_rate(bad).is_err(), "{bad} parsed");

@@ -3770,6 +3770,36 @@ mod tests {
         }
     }
 
+    /// GAT-007, ruling 8 on #260: a typo in a rule fails closed, but a typo in
+    /// a budget fails open, so `check` warns when the server part of a
+    /// budget's tool pattern names no `[server.*]`. `*`, and a server part
+    /// whose `*` matches a server, give no warning.
+    #[test]
+    fn gat_007_check_warns_for_a_budget_that_names_no_server() {
+        let warnings = |tools: &str| {
+            let text = format!(
+                "version = 1\n\n[server.github]\ncommand = \"gh-mcp\"\n\n\
+                 [[budget]]\nid = \"b\"\nscope = \"run\"\ntools = [{tools}]\nmax_calls = 3\n"
+            );
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for tools in [r#""gihtub.*""#, r#""github.*", "gitlab.create_issue""#] {
+            let found = warnings(tools);
+            assert_eq!(found.len(), 1, "{tools}: {found:?}");
+            assert!(
+                found[0].message.contains("no [server.") && found[0].message.contains("[[budget]]"),
+                "{tools}: {found:?}"
+            );
+            assert_eq!(found[0].position.map(|p| p.line), Some(9), "{tools}");
+        }
+        for tools in [r#""*""#, r#""github.*""#, r#""git*.list_issues""#] {
+            let found = warnings(tools);
+            assert!(found.is_empty(), "{tools}: {found:?}");
+        }
+    }
+
     /// R2 on #207: no default gives a custom label, so `check` warns when an
     /// allow rule reads one negated. A built-in label (which the pessimistic
     /// default covers), a deny rule, or a label read as present gives no

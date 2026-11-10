@@ -848,6 +848,65 @@ mod tests {
         );
     }
 
+    /// GAT-007, ruling (b) on #260: a clock that ran ahead and was corrected
+    /// does not lock a counter. When `now` is before the window's start, the
+    /// window restarts at `now` with its count kept, and that is stored even
+    /// when the call is refused: the lock lasts at most one interval after
+    /// the correction, and no slot comes back early in real time.
+    async fn survives_a_clock_correction(store: &dyn Counters) {
+        const MINUTE: i64 = 60_000;
+        let noon = 12 * 60 * MINUTE;
+        let at = |now: i64| (store, now);
+        async fn charge((store, now): (&dyn Counters, i64)) -> CounterState {
+            store
+                .charge(&[rate("m", 1, MINUTE)], true, now)
+                .await
+                .unwrap()[0]
+        }
+        // 12:00 takes the slot.
+        assert_eq!(charge(at(noon)).await.count, 0);
+        // 11:00, the clock stepped back: the count is kept, so refused, and
+        // the window now ends at 11:01.
+        let back = charge(at(noon - 60 * MINUTE)).await;
+        assert_eq!(
+            back,
+            CounterState {
+                count: 1,
+                window_end_ms: Some(noon - 59 * MINUTE)
+            }
+        );
+        // 12:01: that window has ended.
+        assert_eq!(charge(at(noon + MINUTE)).await.count, 0);
+        // A year ahead takes the slot there.
+        let year = noon + MINUTE + 365 * 24 * 60 * MINUTE;
+        assert_eq!(charge(at(year)).await.count, 0);
+        // Back to 12:03: refused, once.
+        let corrected = charge(at(noon + 3 * MINUTE)).await;
+        assert_eq!(
+            corrected,
+            CounterState {
+                count: 1,
+                window_end_ms: Some(noon + 4 * MINUTE)
+            }
+        );
+        // 12:04: the lock ended one interval after the correction.
+        assert_eq!(charge(at(noon + 4 * MINUTE)).await.count, 0);
+    }
+
+    #[tokio::test]
+    async fn gat_007_memory_counters_survive_a_clock_correction() {
+        survives_a_clock_correction(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_007_sqlite_counters_survive_a_clock_correction() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        survives_a_clock_correction(&store).await;
+    }
+
     /// `PRAGMA synchronous` on one of the store's connections.
     async fn synchronous(store: &SqliteStore) -> i64 {
         sqlx::query_scalar("PRAGMA synchronous")

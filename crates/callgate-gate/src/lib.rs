@@ -528,6 +528,62 @@ mod tests {
         assert_eq!(records[0].rule, None);
     }
 
+    /// GAT-007 (#260, finding 3): a ledger whose answer does not match the
+    /// charges, one use per budget with the same ids in order, cannot be
+    /// trusted. It refuses the call, as a ledger error does.
+    #[tokio::test]
+    async fn gat_007_a_ledger_answer_that_does_not_match_refuses_the_call() {
+        struct Answers(Vec<BudgetUse>);
+
+        #[async_trait]
+        impl BudgetLedger for Answers {
+            async fn charge(&self, _: &[Charge], _: bool) -> Result<Vec<BudgetUse>, LedgerError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let use_of = |id: &str| BudgetUse {
+            id: id.to_owned(),
+            limit: 1,
+            count: 0,
+            resets_at_ms: None,
+            resets_at: None,
+        };
+        for (case, answer) in [
+            ("short", vec![]),
+            ("another id", vec![use_of("other")]),
+            ("long", vec![use_of("calls"), use_of("calls")]),
+        ] {
+            let budget = callgate_policy::budgets::Budget::new(
+                "calls",
+                callgate_policy::budgets::BudgetScope::Run,
+                ["svc.*"],
+                callgate_policy::budgets::BudgetLimit::MaxCalls(1),
+            )
+            .expect("a valid budget");
+            let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow).tools(["svc.echo"])])
+                .expect("policy")
+                .with_budgets(vec![budget])
+                .expect("unique budget ids");
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Answers(answer)));
+
+            let outcome = gate
+                .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+                .await;
+
+            assert!(
+                matches!(outcome, Outcome::Denied(_)),
+                "{case}: the call went through"
+            );
+            assert_eq!(
+                log.records()[0].code.as_deref(),
+                Some("decision_log_unavailable"),
+                "{case}"
+            );
+        }
+    }
+
     /// #30: a permit names the namespaced tool it was issued for, next to the
     /// arguments' hash, so the dispatcher can refuse any other tool.
     #[tokio::test]
