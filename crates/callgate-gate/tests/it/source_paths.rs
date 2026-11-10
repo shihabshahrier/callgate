@@ -47,6 +47,10 @@ const REFUSED: &[&str] = &[
 /// Macros that write to the process's output, reached without a path.
 const REFUSED_MACROS: [&str; 5] = ["print", "println", "eprint", "eprintln", "dbg"];
 
+/// Macros that pull in another file's code or bytes, which this test does
+/// not read (#261 ruling 3): each fails the test, and none is followed.
+const INCLUDE_MACROS: [&str; 3] = ["include", "include_str", "include_bytes"];
+
 /// The exceptions, each with why: a path under one of these is not
 /// refused. None is needed today. `std::time::Duration` (a length of time,
 /// no clock) and `std::fmt::Write` (formatting into a string) are not
@@ -291,12 +295,34 @@ impl<'ast> Visit<'ast> for Paths<'_> {
                     entry: "a macro that writes to the process's output",
                 });
             }
+            // #261 ruling 3: code or data from another file is not read by
+            // this test, so pulling it in fails, whatever it holds.
+            if reached_without_a_path && INCLUDE_MACROS.contains(&name.as_str()) {
+                self.findings.push(Finding {
+                    line: line_of(last.ident.span()),
+                    path: format!("{name}!"),
+                    entry: "a macro that includes a file this test does not read",
+                });
+            }
         }
         visit::visit_macro(self, mac);
         self.tokens(mac.tokens.clone());
     }
 
     fn visit_attribute(&mut self, attribute: &'ast Attribute) {
+        // #261 ruling 3: `#[path = "…"]` loads a module from a file this
+        // test does not read, so it fails, and is not followed. So does a
+        // `path` inside `cfg_attr`.
+        let conditional_path = attribute.path().is_ident("cfg_attr")
+            && matches!(&attribute.meta, Meta::List(list)
+                if list.tokens.clone().into_iter().any(|t| matches!(t, TokenTree::Ident(i) if i == "path")));
+        if attribute.path().is_ident("path") || conditional_path {
+            self.findings.push(Finding {
+                line: line_of(attribute.pound_token.span),
+                path: "#[path]".into(),
+                entry: "an attribute that loads a module from a file this test does not read",
+            });
+        }
         visit::visit_attribute(self, attribute);
         if let Meta::List(list) = &attribute.meta {
             self.tokens(list.tokens.clone());
