@@ -95,12 +95,19 @@ impl Setup {
 
     /// [`Setup::config`], with a script's wall time `wall_ms`.
     fn config_with_wall_ms(&self, mode: &str, telemetry: &str, wall_ms: u64) {
+        self.config_with(mode, "", telemetry, wall_ms);
+    }
+
+    /// [`Setup::config`], with more `[expose]` lines `expose` and a
+    /// script's wall time `wall_ms`.
+    fn config_with(&self, mode: &str, expose: &str, telemetry: &str, wall_ms: u64) {
         let args: Vec<String> = self.svc.args().iter().map(|a| format!("{a:?}")).collect();
         let config = format!(
             r#"version = 1
 
 [expose]
 mode = "{mode}"
+{expose}
 
 [journal]
 store = {journal:?}
@@ -1380,6 +1387,85 @@ async fn jrn_006_a_made_up_tool_name_is_redacted_then_cut_before_it_is_exported(
         !contains(&bytes, &"y".repeat(64)),
         "the name was exported past the cut"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_call_refused_before_the_gate_exports_its_code() {
+    // data.md, "OpenTelemetry spans": a call refused before the gate still
+    // gets its `callgate.call` span, and a call that did not succeed carries
+    // `callgate.error.code`, the model's code. Four refusals come before the
+    // gate: a name that is no offered tool, arguments the tool's schema
+    // refuses, and EXP-004's two calling modes (#227), a code-only tool
+    // called directly and a direct-only one called from a script. None was
+    // decided, so none has a verdict, and nothing reached `svc`.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config_with(
+        "code",
+        "code_only = [\"svc.fixed\"]\ndirect_only = [\"svc.whoami\"]",
+        &telemetry(&collector, ""),
+        300_000,
+    );
+    let serve = setup.serve(&[], &[], None).await;
+    let mut codes = Vec::new();
+    for (tool, arguments) in [
+        ("svc.no-such", json!({})),
+        ("svc.echo", json!({"text": 5})),
+        ("svc.fixed", json!({})),
+    ] {
+        let refused = call(
+            &serve.client,
+            "call_tool",
+            json!({"tool": tool, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(refused["isError"], json!(true), "{tool}: {refused}");
+        codes.push((json!(tool), refused["structuredContent"]["code"].clone()));
+    }
+    let run = script(
+        &serve.client,
+        "try:\n    svc.whoami()\nexcept PermissionError:\n    print('refused')\n",
+    )
+    .await;
+    codes.push((json!("svc.whoami"), json!("not_callable_from_code")));
+    serve.stop().await;
+
+    assert_eq!(
+        codes[..3],
+        [
+            (json!("svc.no-such"), json!("unknown_tool")),
+            (json!("svc.echo"), json!("invalid_arguments")),
+            (json!("svc.fixed"), json!("not_callable_directly")),
+        ],
+        "the refusals the model got"
+    );
+    assert_eq!(setup.downstream_tools(), Vec::<String>::new());
+    let spans = spans(&collector, 4, 4).await;
+    let runs = named(&spans, "callgate.run");
+    let mut exported = Vec::new();
+    for call in named(&spans, "callgate.call") {
+        assert!(
+            runs.iter()
+                .any(|r| r.span_id == call.parent_span_id && r.trace_id == call.trace_id),
+            "a call span with no run span: {call:#?}"
+        );
+        assert!(
+            !call.attributes.contains_key("callgate.decision.verdict"),
+            "the gate did not decide: {call:#?}"
+        );
+        exported.push((
+            call.attributes["gen_ai.tool.name"].clone(),
+            call.attributes
+                .get("callgate.error.code")
+                .cloned()
+                .unwrap_or(Value::Null),
+        ));
+    }
+    exported.sort_by_key(|e| e.0.to_string());
+    codes.sort_by_key(|c| c.0.to_string());
+    assert_eq!(exported, codes, "{spans:#?}");
+    let script_run = run_span(&spans, &run);
+    assert_eq!(calls_of(&spans, script_run).len(), 1, "{spans:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
