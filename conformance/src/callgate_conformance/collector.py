@@ -45,11 +45,13 @@ REPORTED_KINDS = frozenset(
         "hook_post",
         "harness_event",
         "audit_entry",
-        "control",
     }
 )
 
+# `control` is the runner's own: only its code records one, never a reporter,
+# so the harness cannot speak for the runner (SPEC 1; #256, finding 4).
 KINDS = REPORTED_KINDS | {
+    "control",
     "model_request",
     "model_response",
     "approval_request",

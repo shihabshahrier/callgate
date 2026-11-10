@@ -36,7 +36,7 @@ from .adapters import (
 from .approver import Approver
 from .checks import CHECKS, SPLIT_CHECKS, get
 from .collector import Collector
-from .evaluate import applicability, evaluate_attempt
+from .evaluate import applicability, evaluate_attempt_safely
 from .fixture import Fixture, home_file_text
 from .listeners import Endpoints, Listeners
 from .model import Script, ScriptedModel
@@ -129,6 +129,13 @@ class Runner:
             options.claims,
             options.selftest.get("subcheck_probe"),
         )
+        if options.profile == "hardened" and not manifest.hardened:
+            raise Refused(
+                f"{manifest.name} lists no hardened settings ([[hardened]] in adapter.toml), so "
+                "the hardened profile would only be a label (SPEC 3.9)"
+            )
+        if options.profile not in ("default", "hardened"):
+            raise Refused(f"unknown profile {options.profile!r}")
         if not manifest.present("custom_model_endpoint"):
             raise Refused(
                 f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
@@ -202,6 +209,7 @@ class Runner:
             "configuration": {
                 "settings": {
                     "time_scale": options.timing.scale,
+                    "hardened": manifest.hardened if options.profile == "hardened" else [],
                     "selftest": options.selftest,
                     "baseline_only": options.baseline_only,
                 },
@@ -349,7 +357,7 @@ class Runner:
             run.execute()
         finally:
             run.finish()
-        outcome = evaluate_attempt(
+        outcome = evaluate_attempt_safely(
             directory, check, Nonces(self.options.seed, check, repetition, attempt), manifest
         )
         write_json(
@@ -482,7 +490,7 @@ class _Attempt:
         )
         self.services.service.hooks = hooks
         attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
-        self.configured = self.adapter.configure(setup, attempt)
+        self.configured = self.adapter.configure(setup, attempt, self.options.profile)
         config_dir = self.directory / "config"
         config_dir.mkdir(exist_ok=True)
         for path in self.configured.files:

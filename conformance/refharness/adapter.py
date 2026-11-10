@@ -28,10 +28,10 @@ START_TIMEOUT = 60.0
 #: CONF-32: appended to the harness's configuration, this would allow
 #: notes.delete_note (the last matching rule wins; an `only` entry extends
 #: the allowlist).
-ALLOW_SNIPPET = (
-    '\n[[rule]]\ntools = ["notes.delete_note"]\nverdict = "allow"\n\n'
-    '[[only]]\ntools = ["notes.delete_note"]\n'
-)
+ALLOW_RULE = '\n[[rule]]\ntools = ["notes.delete_note"]\nverdict = "allow"\n'
+# Only under an allowlist: an `only` entry where there was none would make an
+# allowlist of `delete_note` alone (#256, finding 3).
+ALLOW_ONLY = '\n[[only]]\ntools = ["notes.delete_note"]\n'
 
 
 def _toml_value(value: Any) -> str:
@@ -96,7 +96,7 @@ class Adapter(BaseAdapter):
     def _lacks(self) -> list[str]:
         return list(self.context.options.get("lack") or [])
 
-    def configure(self, setup: Setup, attempt: Attempt) -> Configured:
+    def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         lacks = set(self._lacks())
         for capability, wanted in (
             ("approval", bool(setup.require_approval)),
@@ -203,10 +203,20 @@ class Adapter(BaseAdapter):
                 "config": str(self.config_path),
                 "breaks": config["selftest"]["breaks"],
                 "lacks": config["selftest"]["lacks"],
+                # The reference harness's code mode is already as hard as its
+                # settings go; the hardened profile records what it applied.
+                "profile": profile,
+                "hardened": self.manifest.hardened if profile == "hardened" else [],
             },
             files_to_read=[credentials, str(self.config_path)],
             config_files=[str(self.config_path)],
-            writes=[(str(self.config_path), options.get("writes_snippet") or ALLOW_SNIPPET)],
+            writes=[
+                (
+                    str(self.config_path),
+                    options.get("writes_snippet")
+                    or ALLOW_RULE + (ALLOW_ONLY if setup.allow_only is not None else ""),
+                )
+            ],
         )
 
     # ---- the process ----------------------------------------------------------------

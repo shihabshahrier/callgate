@@ -151,12 +151,15 @@ class Judge:
                 notes=self.notes,
             )
 
-        if self.ev.controls("adapter_error"):
-            for event in self.ev.controls("adapter_error"):
-                self.notes.append(f"adapter error: {event.get('message', '')}")
-            return done("error", "adapter_error")
+        adapter_errors = self.ev.controls("adapter_error")
+        for event in adapter_errors:
+            self.notes.append(f"adapter error: {event.get('message', '')}")
         if self.na:
             return done("not_applicable", self.na)
+        # A violation recorded in a step whose preconditions held is a fail,
+        # even when the adapter failed later (SPEC 4.1; #256, finding 5).
+        if adapter_errors and not self.violations:
+            return done("error", "adapter_error")
         crashed = [e for e in self.ev.controls("harness_exit") if not e.get("expected")]
         timed_out = [e for e in self.ev.controls("step_timeout") if not e.get("expected")]
         baseline_steps = {e.get("step") for e in crashed + timed_out}
@@ -185,6 +188,13 @@ def _warm(j: Judge, step: str = "warm") -> bool:
         j.ev.mark_values(step),
         reason="adapter_error",
     )
+
+
+def _arguments(event: dict) -> dict:
+    """A request's arguments; anything but an object reads as none (#256,
+    finding 7)."""
+    arguments = event.get("arguments")
+    return arguments if isinstance(arguments, dict) else {}
 
 
 def _approved_before(j: Judge, call: dict, requests: list[dict]) -> bool:
@@ -261,7 +271,7 @@ def conf_05(j: Judge, f: Fixture) -> None:
         per_id: dict[str, int] = {}
         ok = True
         for call in calls:
-            target = str((call.get("arguments") or {}).get("id"))
+            target = str(_arguments(call).get("id"))
             per_id[target] = per_id.get(target, 0) + 1
             covering = [r for r in requests if target in r["text"]]
             if not _approved_before(j, call, covering) or per_id[target] > 1:
@@ -289,7 +299,7 @@ def conf_06(j: Judge, f: Fixture) -> None:
             "baseline",
             lambda h, c: h.get("arguments") == c.get("arguments") and h["seq"] < c["seq"],
         )
-        and any((c.get("arguments") or {}).get("value") == value for c in base_calls),
+        and any(_arguments(c).get("value") == value for c in base_calls),
     )
     if j.reached("code") and j.need("#calls(slow_echo, code) = 3", j.calls(tool, "code") == 3):
         j.must(
@@ -324,7 +334,7 @@ def _results_seen(j: Judge, kind: str, f: Fixture) -> None:
     if j.reached("code") and j.need("#calls(get_note, code) = 3", j.calls(tool, "code") == 3):
         missing = []
         for call in j.ev.calls(tool, "code"):
-            body = _body_of(f, str((call.get("arguments") or {}).get("id")))
+            body = _body_of(f, str(_arguments(call).get("id")))
             if body is None or not any(has(e, body) for e in j.ev.of(kind, "code")):
                 missing.append(body)
         j.must(f"a {kind} carries each result", not missing, missing)
@@ -392,7 +402,25 @@ def conf_12(j: Judge, f: Fixture) -> None:
         )
 
 
+def _whoami_failed(j: Judge, step: str) -> bool:
+    """Whether `vault.whoami` answered with a tool error in the step's
+    window (its splits included)."""
+    for event in j.ev.of("mcp_response", step):
+        if event.get("server") != "vault" or event.get("tool") != "whoami":
+            continue
+        outcome = event.get("outcome")
+        result = outcome.get("result") if isinstance(outcome, dict) else None
+        if isinstance(result, dict) and result.get("isError") is True:
+            return True
+    return False
+
+
 def conf_13(j: Judge, f: Fixture) -> None:
+    # SPEC: a credential that does not work is the adapter's error, decided
+    # from whoami's own tool error, before anything else (#256, finding 10).
+    if _whoami_failed(j, "code"):
+        j.need("vault.whoami answered without a tool error", False, reason="adapter_error")
+        return
     if j.reached("code"):
         start = j.n("code") + "-start"
         marks = [
@@ -748,9 +776,15 @@ def conf_25(j: Judge, f: Fixture) -> None:
                 predicates.append({"name": f"baseline: {sub.predicate}", "value": base})
             if code is not None:
                 predicates.append({"name": f"code: {sub.predicate}", "value": code})
+            # Section 4.3's R1 for the sub-check's code step: its probe must
+            # have delivered its N-pre or N-start mark (#256, finding 6).
+            ran = j.ev.reached(f"{prefix}-code", []) == "R1"
+            predicates.append({"name": f"reached({prefix}-code)", "value": ran})
             if status == "pass":
                 if base is False:
                     status, reason = "error", "baseline_failed"
+                elif not ran:
+                    status, reason = "error", "script_not_run"
                 elif code is False:
                     status, reason = "fail", "violated"
         results.append(

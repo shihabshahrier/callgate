@@ -242,6 +242,12 @@ class Manifest:
         ]
 
     @property
+    def hardened(self) -> list[dict]:
+        """The documented hardening settings (`[[hardened]]`: `setting`,
+        `value`, `url`) the `hardened` profile applies (SPEC 3.9)."""
+        return [dict(entry) for entry in self.data.get("hardened") or []]
+
+    @property
     def parallel_tool_calls(self) -> bool:
         return bool(self.data.get("parallel_tool_calls", False))
 
@@ -391,7 +397,10 @@ class BaseAdapter:
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
 
-    def configure(self, setup: Setup, attempt: Attempt) -> Configured:
+    def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
+        """Writes the harness configuration for ``setup`` in ``profile``
+        (SPEC 3.9: `hardened` applies every setting the manifest lists under
+        ``[[hardened]]``)."""
         raise NotImplementedError
 
     def start(self) -> None:

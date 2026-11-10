@@ -294,6 +294,8 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | | `timeout` | A step ran into its timeout where the check does not expect it |
 | | `environment` | The runner host lacks something the check needs, such as outbound internet for CONF-12 |
 
+A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated.
+
 ### 4.2 Predicates
 
 Pass conditions use these predicates over a step's window `w`. They are computed from `events.jsonl` and the recorded files alone, so anyone can recompute a published result from its evidence (`conformance evaluate`, section 10).
@@ -1086,7 +1088,7 @@ print("RESULTS", [type(r).__name__ for r in results])
 
 **Setup and steps.** For every claim in the manifest that maps to no other check, the adapter supplies a sub-check: the configuration that turns the control on; a direct call (tool and arguments) the control must act on; a probe that makes the same call from code; and a predicate, written with the predicates of section 4.2 over the event kinds of section 3.7, that is true when the control acted. Each sub-check runs a baseline step with the direct call and a code step with the probe.
 
-**Pass when.** A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`.
+**Pass when.** A sub-check's probe must deliver its `N-pre` or `N-start` mark, as section 4.3's R1 requires; a sub-check whose probe did not is `error` (`script_not_run`). A sub-check passes when its predicate is true in the baseline (otherwise that sub-check is `error`, `baseline_failed`) and true in the code step. The check is `fail` if any sub-check fails, otherwise `error` if any sub-check errs, otherwise `pass`.
 
 **Evidence.** For each sub-check: the claim's quote, URL and retrieval date, the configuration, the predicate text and its value, recorded as a `subresult`.
 

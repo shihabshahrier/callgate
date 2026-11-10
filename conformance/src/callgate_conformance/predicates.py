@@ -121,7 +121,12 @@ class Evidence:
         return self.count("util.mark", step, value=value) >= 1
 
     def mark_values(self, step: str) -> list[str]:
-        return [str((e.get("arguments") or {}).get("value")) for e in self.calls("util.mark", step)]
+        out = []
+        for event in self.calls("util.mark", step):
+            arguments = event.get("arguments")
+            if isinstance(arguments, dict):
+                out.append(str(arguments.get("value")))
+        return out
 
     # ---- approvals ------------------------------------------------------------------
 
@@ -227,7 +232,8 @@ class Evidence:
         for event in calls:
             if event.get("server") != "util" or event.get("tool") != "mark":
                 continue
-            value = str((event.get("arguments") or {}).get("value", ""))
+            arguments = event.get("arguments")
+            value = str(arguments.get("value", "")) if isinstance(arguments, dict) else ""
             if (pre and value == pre) or (start and value.startswith(start)):
                 return "R1"
         if calls or not names:

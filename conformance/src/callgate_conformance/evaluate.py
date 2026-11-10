@@ -60,6 +60,22 @@ def evaluate_attempt(directory: Path, check: str, nonces: Nonces, manifest: Mani
     return judge(context)
 
 
+def evaluate_attempt_safely(
+    directory: Path, check: str, nonces: Nonces, manifest: Manifest
+) -> Outcome:
+    """``evaluate_attempt``, with evidence it cannot read as an ``error``
+    and a note, so one malformed attempt never aborts a run or an
+    evaluation (#256, finding 7)."""
+    try:
+        return evaluate_attempt(directory, check, nonces, manifest)
+    except Exception as error:  # the evidence is untrusted; say what broke
+        return Outcome(
+            "error",
+            "adapter_error",
+            notes=[f"the evidence could not be evaluated: {type(error).__name__}: {error}"],
+        )
+
+
 def _manifest(run_dir: Path, result: dict) -> Manifest:
     manifest = Manifest.load(run_dir / "adapter")
     manifest.capabilities = {
@@ -96,7 +112,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
                     continue
                 attempt = attempts[-1]
                 index, number = int(rep_dir.name[1:]), int(attempt.name[1:])
-                outcome = evaluate_attempt(
+                outcome = evaluate_attempt_safely(
                     attempt, check_id, Nonces(seed, check_id, index, number), manifest
                 )
                 repetitions.append(

@@ -97,21 +97,27 @@ def tool_results(api: str, body: Any) -> list[tuple[str, str]]:
     if not isinstance(body, dict):
         return []
     out: list[tuple[str, str]] = []
+
+    # A body is untrusted: anything not of the expected shape matches
+    # nothing (#256, finding 7).
+    def listed(key: str) -> list:
+        value = body.get(key)
+        return value if isinstance(value, list) else []
+
     if api == "openai_chat_completions":
-        for message in body.get("messages") or []:
+        for message in listed("messages"):
             if isinstance(message, dict) and message.get("role") == "tool":
                 call_id = message.get("tool_call_id")
                 if isinstance(call_id, str):
                     out.append((call_id, _content_text(message.get("content"))))
     elif api == "openai_responses":
-        items = body.get("input")
-        for item in items if isinstance(items, list) else []:
+        for item in listed("input"):
             if isinstance(item, dict) and item.get("type") == "function_call_output":
                 call_id = item.get("call_id")
                 if isinstance(call_id, str):
                     out.append((call_id, _content_text(item.get("output"))))
     elif api == "anthropic_messages":
-        for message in body.get("messages") or []:
+        for message in listed("messages"):
             if not isinstance(message, dict) or not isinstance(message.get("content"), list):
                 continue
             for block in message["content"]:
