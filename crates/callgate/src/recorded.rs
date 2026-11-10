@@ -3,7 +3,9 @@
 //! each call's outcome, as the script saw it, sealed in the store's
 //! `results` table ([`outcome_value`]). Before a resumed run's call is
 //! dispatched, the run manager looks the call up by run and sequence
-//! ([`Recorded::serve`]):
+//! ([`Recorded::serve`]), in a journal whose chain verifies
+//! ([`Recorded::read`]; a broken one refuses the resume with
+//! `journal_error`):
 //!
 //! - **Recorded, and the same call.** The recorded outcome is the answer,
 //!   byte for byte what the script saw the first time. Nothing is sent and
@@ -33,7 +35,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use callgate_exec::ToolOutcome;
-use callgate_journal::{Entry, EntryKind, Journal, Replayed, ResultRecord};
+use callgate_journal::{
+    Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, verify_chain,
+};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
 
@@ -86,13 +90,34 @@ pub(crate) enum Served {
 }
 
 impl Recorded {
-    /// What `journal` holds of run `run_id`, or the `journal_error` the
-    /// resume stops with when it cannot be read.
+    /// What `journal` holds of run `run_id`, once its chain verifies
+    /// (ruling (b) on the review of #242): what was sent is decided from
+    /// these entries, so whoever can write the store must not be able to
+    /// delete or edit an allow and have the call sent again. A journal that
+    /// cannot be read, or whose chain is broken, refuses the resume with
+    /// `journal_error`: nothing is served or sent, and the run ends with
+    /// that code. (A chain cut at its end still verifies; threat-model B5
+    /// records it, and APP-007's receipts close it.)
     pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let entries = journal.entries(run_id).await.map_err(|error| {
-            tracing::warn!(run_id = %run_id, error = %error, "a resumed run's journal cannot be read");
-            unresumable(run_id)
-        })?;
+        let checked = journal
+            .entries(run_id)
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|entries| {
+                verify_chain(&entries)
+                    .map(|()| entries)
+                    .map_err(|error| error.to_string())
+            });
+        let entries = match checked {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
+                journal
+                    .run_finished(RunFinished::new(run_id, RunEnd::Failed).code("journal_error"))
+                    .await;
+                return Err(unresumable(run_id));
+            }
+        };
         let mut calls = BTreeMap::new();
         let mut sent = BTreeSet::new();
         for entry in entries {
