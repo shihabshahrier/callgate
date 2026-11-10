@@ -23,9 +23,13 @@
 //! finish within [`JournalConfig::write_timeout`] marks the run
 //! `journal_error` ([`Journal::ensure_writable`]): no audit, no action.
 
+mod approvals;
 mod chain;
+mod pending;
 mod results;
 mod store;
+
+pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -35,14 +39,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
+use callgate_gate::approvals::{BoundArgs, Taint};
+use callgate_gate::{
+    ArgsHash, Decision, DecisionLog, LogError, args_hash, args_mac, canonical_json,
+};
 use callgate_policy::Caller;
+use callgate_policy::labels::LabelUse;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey};
 pub use store::{
     DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
@@ -424,6 +433,85 @@ impl RunFinished {
     }
 }
 
+/// An approval request, decided or expired (APP-003; data.md, "Phase 2
+/// records"): one `approval` record in the run that asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRecord {
+    /// The run that asked.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// `plan` or `call`.
+    pub kind: String,
+    /// The request as a person saw it (redacted when stored).
+    pub text: String,
+    /// One per call, or per site of a plan.
+    pub items: Vec<ApprovalRecordItem>,
+    /// When the request expired or expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
+    /// The channel the answer came through, when one did.
+    pub channel: Option<String>,
+    /// Who answered, when someone did.
+    pub approver: Option<String>,
+    /// `approved`, `denied`, `granted` or `expired`.
+    pub response: String,
+    /// From the request to its answer or expiry, in milliseconds.
+    pub latency_ms: u64,
+}
+
+/// Arguments with something to redact, and no journal MAC key to bind
+/// them by ([`Journal::bind_arguments`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoMacKey;
+
+impl fmt::Display for NoMacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the call's arguments hold a redacted value, and there is no journal MAC key to \
+             bind them by",
+        )
+    }
+}
+
+impl std::error::Error for NoMacKey {}
+
+/// One item of an [`ApprovalRecord`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRecordItem {
+    /// From 1.
+    pub item: u32,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments, as the request showed them: redacted.
+    pub arguments: Value,
+    /// What the approval bound them by, as the request showed it: their
+    /// hash, or their MAC when anything in them is redacted (R7.2 on #241).
+    /// The record keeps it as it is and never recomputes it.
+    pub args: BoundArgs,
+    /// The verdict that asked.
+    pub verdict: String,
+    /// The rules that matched.
+    pub rules: Vec<String>,
+    /// For each label of the taint, the call that first added it, and its
+    /// run when that is another run of the conversation.
+    pub why: Vec<Taint>,
+    /// The call's sequence in the run, for a call's request.
+    pub sequence: Option<u64>,
+}
+
+/// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
+/// one `approval_invalid` record in the run that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalInvalid {
+    /// The run that asked.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// Why, as `callgate_gate::approvals::Invalid` names it, such as
+    /// `wrong_binding`.
+    pub reason: String,
+}
+
 /// Longest handle an [`OutputRead`] keeps, in characters.
 const MAX_HANDLE_CHARS: usize = 128;
 
@@ -519,11 +607,15 @@ pub enum EntryKind {
     RunFinished,
     /// A script read a stored output (`callgate.read_output`).
     ReadOutput,
+    /// An approval request, decided or expired (APP-003).
+    Approval,
+    /// An answer whose token authorized nothing (APP-003).
+    ApprovalInvalid,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
-    /// `run_finished` or `read_output`.
+    /// `run_finished`, `read_output`, `approval` or `approval_invalid`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -532,6 +624,8 @@ impl EntryKind {
             Self::Result => "result",
             Self::RunFinished => "run_finished",
             Self::ReadOutput => "read_output",
+            Self::Approval => "approval",
+            Self::ApprovalInvalid => "approval_invalid",
         }
     }
 }
@@ -547,6 +641,8 @@ impl FromStr for EntryKind {
             "result" => Self::Result,
             "run_finished" => Self::RunFinished,
             "read_output" => Self::ReadOutput,
+            "approval" => Self::Approval,
+            "approval_invalid" => Self::ApprovalInvalid,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -690,6 +786,8 @@ impl std::error::Error for JournalError {}
 pub struct Journal {
     shared: Arc<Shared>,
     store: Arc<dyn Store>,
+    /// What the writer redacts with, for [`Journal::bind_arguments`].
+    config: JournalConfig,
 }
 
 impl fmt::Debug for Journal {
@@ -741,6 +839,8 @@ enum Body {
     Result(ResultRecord),
     RunFinished(RunFinished),
     ReadOutput(OutputRead),
+    Approval(Box<ApprovalRecord>),
+    ApprovalInvalid(ApprovalInvalid),
     Decision(Box<Decision>, Stored),
 }
 
@@ -779,12 +879,30 @@ impl Journal {
             shared: shared.clone(),
             store: store.clone(),
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
-            config,
+            config: config.clone(),
             chains: HashMap::new(),
             unmatched_calls: HashMap::new(),
         };
         tokio::spawn(writer.run());
-        Journal { shared, store }
+        Journal {
+            shared,
+            store,
+            config,
+        }
+    }
+
+    /// A call's `arguments` as an approval request shows and binds them
+    /// (R7.2 on #241), as the call's record stores them: redacted, and
+    /// bound by their hash when nothing in them was redacted, else by their
+    /// MAC under the MAC key. Without a MAC key, arguments with anything
+    /// to redact cannot be bound.
+    pub fn bind_arguments(&self, arguments: &Value) -> Result<(Value, BoundArgs), NoMacKey> {
+        let (shown, redacted) = redact_arguments(&self.config, arguments);
+        if !redacted {
+            return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
+        }
+        let key = self.config.mac_key.ok_or(NoMacKey)?;
+        Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -830,6 +948,20 @@ impl Journal {
     pub async fn read_output(&self, read: OutputRead) {
         let run_id = read.run_id.clone();
         self.enqueue(run_id, Body::ReadOutput(read)).await;
+    }
+
+    /// Records an approval request's outcome: decided or expired. Does not
+    /// wait for the store; waits only while the queue is full.
+    pub async fn approval(&self, record: ApprovalRecord) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::Approval(Box::new(record))).await;
+    }
+
+    /// Records an answer whose token authorized nothing. Does not wait for
+    /// the store; waits only while the queue is full.
+    pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
+        let run_id = invalid.run_id.clone();
+        self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1289,6 +1421,20 @@ impl Writer {
                 }
                 (EntryKind::ReadOutput, data, None)
             }
+            Body::Approval(record) => (
+                EntryKind::Approval,
+                self.approval_data(&record, at_ms),
+                None,
+            ),
+            Body::ApprovalInvalid(invalid) => (
+                EntryKind::ApprovalInvalid,
+                json!({
+                    "approval_id": invalid.approval_id,
+                    "reason": invalid.reason,
+                    "at_ms": at_ms,
+                }),
+                None,
+            ),
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
                 let mut data = json!({
@@ -1338,13 +1484,62 @@ impl Writer {
     /// `arguments` with the configured paths and the loaded secret values
     /// redacted, and whether anything was.
     fn redact_arguments(&self, arguments: &Value) -> (Value, bool) {
-        let (by_path, mut redacted) = redact(arguments, &self.config.redact);
-        let shown = match &self.config.values {
-            Some(values) => values.redact(&by_path),
-            None => by_path.clone(),
-        };
-        redacted |= shown != by_path;
-        (shown, redacted)
+        redact_arguments(&self.config, arguments)
+    }
+
+    /// An `approval` record's data: its text and each item's arguments
+    /// redacted, and an item's arguments hash a MAC when anything in them
+    /// was, as a call record's.
+    fn approval_data(&self, record: &ApprovalRecord, at_ms: u64) -> Value {
+        let items: Vec<Value> = record
+            .items
+            .iter()
+            .map(|item| {
+                let (arguments, redacted) = self.redact_arguments(&item.arguments);
+                let mut data = json!({
+                    "item": item.item,
+                    "tool": item.tool,
+                    "arguments": arguments,
+                    "verdict": item.verdict,
+                    "rules": item.rules,
+                    "why": item.why.iter().map(|taint| {
+                        let mut why = json!({"label": taint.label, "tool": taint.tool});
+                        if let Some(run_id) = &taint.run_id {
+                            why["run_id"] = json!(run_id);
+                        }
+                        why
+                    }).collect::<Vec<_>>(),
+                });
+                // The bound value the request showed, never one computed
+                // from the shown arguments (finding 5 on #241). Arguments
+                // bound by hash that still hold a value to redact here are
+                // stored with no hash at all, so none of a secret is kept.
+                match item.args {
+                    BoundArgs::Mac(args_mac) => {
+                        data["redacted"] = json!(true);
+                        data["args_mac"] = json!(args_mac.to_string());
+                    }
+                    BoundArgs::Hash(_) if redacted => data["redacted"] = json!(true),
+                    BoundArgs::Hash(hash) => data["args_hash"] = json!(hash.to_string()),
+                }
+                if let Some(sequence) = item.sequence {
+                    data["sequence"] = json!(sequence);
+                }
+                data
+            })
+            .collect();
+        json!({
+            "approval_id": record.approval_id,
+            "kind": record.kind,
+            "text": self.redact_text(&record.text),
+            "items": items,
+            "expires_at_ms": record.expires_at_ms,
+            "channel": record.channel,
+            "approver": record.approver,
+            "response": record.response,
+            "latency_ms": record.latency_ms,
+            "at_ms": at_ms,
+        })
     }
 
     fn call_data(&mut self, call: &CallRecord, at_ms: u64) -> Value {
@@ -1476,6 +1671,7 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "code": decision.code,
         "rules": decision.rules,
         "reason": decision.reason,
+        "labels": labels_data(&decision.labels),
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
@@ -1493,8 +1689,43 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     data
 }
 
+/// A decision's labels as data.md's "Phase 2 records" names them:
+/// `{"label", "kind", "from", "entry"}`, `entry` only when an entry gave
+/// the label. Labels, patterns and conditions come from the config, as
+/// the rule ids and reasons beside them do.
+fn labels_data(labels: &[LabelUse]) -> Value {
+    Value::Array(
+        labels
+            .iter()
+            .map(|used| {
+                let mut data = json!({
+                    "label": used.label,
+                    "kind": used.kind.as_str(),
+                    "from": used.from.as_str(),
+                });
+                if let Some(entry) = &used.entry {
+                    data["entry"] = json!(entry);
+                }
+                data
+            })
+            .collect(),
+    )
+}
+
 /// `arguments` with each path in `paths` replaced by `"[redacted]"`, and
 /// whether anything was replaced.
+/// `arguments` with `config`'s paths and loaded secret values redacted,
+/// and whether anything was.
+fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {
+    let (by_path, mut redacted) = redact(arguments, &config.redact);
+    let shown = match &config.values {
+        Some(values) => values.redact(&by_path),
+        None => by_path.clone(),
+    };
+    redacted |= shown != by_path;
+    (shown, redacted)
+}
+
 fn redact(arguments: &Value, paths: &[Vec<String>]) -> (Value, bool) {
     let mut out = arguments.clone();
     let mut redacted = false;

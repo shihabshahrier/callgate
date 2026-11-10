@@ -67,11 +67,15 @@ impl Bench {
 
     /// `server`'s tool `tool`, listing the server when needed.
     pub async fn tool(&self, server: &str, tool: &str) -> Result<Tool, String> {
-        self.calls
+        match self
+            .calls
             .lookup(server, tool)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("`{server}` offers no tool `{tool}`"))
+        {
+            crate::listing::Lookup::Offered(found) => Ok(found),
+            _ => Err(format!("`{server}` offers no tool `{tool}`")),
+        }
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a

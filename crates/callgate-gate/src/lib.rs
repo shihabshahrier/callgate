@@ -7,6 +7,7 @@
 //! written. A `Permit` cannot be built, cloned or defaulted outside this crate
 //! (threat-model invariant I1); the dispatcher will take one per call.
 
+pub mod approvals;
 mod canonical;
 
 use std::fmt;
@@ -15,7 +16,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
+use callgate_policy::labels::{self, LabelUse};
 use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -28,6 +31,26 @@ struct Digest32([u8; 32]);
 impl Digest32 {
     fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    /// The digest [`Display`](fmt::Display) writes as `text`: exactly 64
+    /// lowercase hex characters.
+    fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
+            let digit = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            };
+            *byte = digit(pair[0])
+                .zip(digit(pair[1]))
+                .map(|(h, l)| h << 4 | l)?;
+        }
+        Some(Self(bytes))
     }
 }
 
@@ -54,6 +77,52 @@ impl fmt::Display for ArgsHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// An arguments hash as [`Display`](fmt::Display) writes it: exactly 64
+/// lowercase hex characters, read back from a store.
+impl std::str::FromStr for ArgsHash {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Digest32::from_hex(text)
+            .map(ArgsHash)
+            .ok_or_else(|| "an arguments hash is 64 lowercase hex characters".to_owned())
+    }
+}
+
+/// The MAC of a call's canonical arguments under the journal MAC key
+/// ([`args_mac`]). It stands in for the [`ArgsHash`] wherever anything in
+/// the arguments is redacted, so no plain hash of a redacted value is shown,
+/// stored or journaled (data.md, "Keys and cryptography"; R7.2 on #241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArgsMac(Digest32);
+
+impl fmt::Display for ArgsMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// An arguments MAC as [`Display`](fmt::Display) writes it: exactly 64
+/// lowercase hex characters, read back from a store.
+impl std::str::FromStr for ArgsMac {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Digest32::from_hex(text)
+            .map(ArgsMac)
+            .ok_or_else(|| "an arguments MAC is 64 lowercase hex characters".to_owned())
+    }
+}
+
+/// `args_mac`: lowercase hex HMAC-SHA256, under `key`, of the canonical
+/// JSON of `args`, as a redacted call's journal record holds it.
+pub fn args_mac(key: &[u8; 32], args: &Value) -> ArgsMac {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(canonical_json(args).as_bytes());
+    ArgsMac(Digest32(mac.finalize().into_bytes().into()))
 }
 
 /// The hash of a policy's canonical text; the same for the same rules in any
@@ -92,6 +161,7 @@ pub struct Call {
     args: Value,
     caller: Caller,
     idempotency_key: Option<String>,
+    labels: Option<Vec<LabelUse>>,
 }
 
 impl Call {
@@ -102,6 +172,7 @@ impl Call {
             args,
             caller: Caller::Direct,
             idempotency_key: None,
+            labels: None,
         }
     }
 
@@ -121,6 +192,15 @@ impl Call {
     /// Who made the call (default: [`Caller::Direct`]).
     pub fn caller(mut self, caller: Caller) -> Self {
         self.caller = caller;
+        self
+    }
+
+    /// The call's labels, as the host resolved them for its tool and
+    /// arguments ([`labels::Resolved::uses`]). Without them the gate
+    /// decides with the pessimistic default, as for a tool nothing says
+    /// anything about.
+    pub fn labels(mut self, labels: Vec<LabelUse>) -> Self {
+        self.labels = Some(labels);
         self
     }
 
@@ -185,6 +265,10 @@ pub struct Decision {
     pub rules: Vec<String>,
     /// The deciding rule's reason, for the model.
     pub reason: Option<String>,
+    /// The call's labels it decided with, and where each came from, sorted
+    /// by label, then by where it came from (GAT-003; data.md, "Phase 2
+    /// records").
+    pub labels: Vec<LabelUse>,
     /// The rule that decided a deny or an ask, when a rule did: the one a
     /// denial names to the model (DX-002).
     pub rule: Option<String>,
@@ -356,8 +440,12 @@ impl Gate {
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
+        let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
+        let (sources, sinks) = labels::split(&used);
         let facts = CallFacts::new(call.tool.clone(), call.args.clone())
             .caller(call.caller)
+            .sources(sources)
+            .sinks(sinks)
             .run_calls(run.calls);
         let evaluation = self.policy.evaluate(&facts);
         let code = match (evaluation.verdict, evaluation.code) {
@@ -377,6 +465,7 @@ impl Gate {
             code: code.map(str::to_owned),
             rules: evaluation.matched,
             reason: evaluation.reason,
+            labels: used,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,
@@ -422,5 +511,37 @@ mod tests {
         assert_eq!(permit.tool(), "github.get_issue");
         assert_eq!(permit.args_hash(), &args_hash(call.args()));
         assert_eq!(permit.run_id(), "run_1");
+    }
+
+    /// GAT-003: the gate decides with the labels the call carries and
+    /// records them; a call given none is decided, and recorded, with the
+    /// pessimistic default.
+    #[tokio::test]
+    async fn gat_003_the_decision_records_the_labels_it_decided_with() {
+        use callgate_policy::labels::{Kind, Origin};
+
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).when("tool.sinks.size() == 0"),
+        ])
+        .expect("policy");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone());
+        let read = LabelUse {
+            label: "private".to_owned(),
+            kind: Kind::Source,
+            from: Origin::Operator,
+            entry: Some("docs.*".to_owned()),
+        };
+        let labelled = Call::new("docs.read", json!({})).labels(vec![read.clone()]);
+        let unlabelled = Call::new("docs.read", json!({}));
+
+        let allowed = gate.check(&labelled, &RunState::new("run_1")).await;
+        let denied = gate.check(&unlabelled, &RunState::new("run_1")).await;
+
+        assert!(matches!(allowed, Outcome::Allowed(_)));
+        assert!(matches!(denied, Outcome::Denied(_)));
+        let records = log.records();
+        assert_eq!(records[0].labels, [read]);
+        assert_eq!(records[1].labels, labels::pessimistic());
     }
 }

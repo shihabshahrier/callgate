@@ -27,11 +27,18 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::listing::Listings;
+use crate::listing::{Listings, Lookup};
+use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
+use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
+
+/// The user every run acts for until callers authenticate (Phase 4): the
+/// one local principal, a constant, never the operating system's user
+/// name (ruling 4 on #215). Runs and approval bindings name it.
+pub(crate) const LOCAL_USER: &str = "local";
 
 /// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
@@ -46,6 +53,8 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// What gives each call its labels (GAT-003).
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Calls {
@@ -64,16 +73,25 @@ impl Calls {
         servers: Vec<String>,
         run_ids: RunIds,
         secrets: Arc<LoadedSecrets>,
+        pins: Arc<Pins>,
     ) -> Self {
         Self {
-            listings: Listings::new(dispatcher.clone(), servers, secrets.clone()),
+            listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
             dispatcher,
             gate,
             journal,
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            labels: ToolLabels::default(),
         }
+    }
+
+    /// Calls whose labels come from `labels`; without, every tool has the
+    /// pessimistic default.
+    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// The server names, in config order.
@@ -98,12 +116,13 @@ impl Calls {
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
-    pub(crate) async fn lookup(
-        &self,
-        server: &str,
-        tool: &str,
-    ) -> Result<Option<Tool>, DispatchError> {
+    pub(crate) async fn lookup(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
         self.listings.lookup(server, tool).await
+    }
+
+    /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
+    pub(crate) fn lock_hash(&self) -> Option<String> {
+        self.listings.pins().hash()
     }
 
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
@@ -125,7 +144,9 @@ impl Calls {
         wall: Option<Duration>,
     ) -> String {
         let run_id = self.run_ids.next();
-        let mut run = RunRecord::without_script(&run_id).mode(mode);
+        let mut run = RunRecord::without_script(&run_id)
+            .mode(mode)
+            .user(LOCAL_USER);
         if let Some(wall) = wall {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
@@ -148,6 +169,7 @@ impl Calls {
     ) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::new(&run_id, "python")
+            .user(LOCAL_USER)
             .mode("code")
             .script(code)
             .tier(0)
@@ -370,8 +392,10 @@ impl Calls {
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
+        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
         let call = Call::new(&namespaced, arguments)
             .caller(caller)
+            .labels(labels)
             .idempotency_key(key);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
@@ -567,6 +591,20 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// A call to `server`'s `tool`, which is quarantined (CON-004): `changed`
+/// says what changed ([`Pinning::summary`](callgate_catalog::lock::Pinning)),
+/// never the new values. The name is a listed tool's, not the model's text.
+pub(crate) fn quarantined_tool(server: &str, tool: &str, changed: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ToolQuarantined,
+        format!("`{server}.{tool}` is quarantined: {changed}."),
+        "callgate offers a tool that is new, or changed since an operator pinned it, only after \
+         an operator reviews it, so the call was not made.",
+        "Use another tool, or tell the user that an operator must review the change \
+         (`callgate tools diff`) and accept it (`callgate tools accept`).",
+    )
 }
 
 /// The longest text of the model's own (a tool or server name, a JSON

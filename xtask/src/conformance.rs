@@ -68,6 +68,7 @@ fn run_suite(root: &Path) -> Result<bool, String> {
         config(&node, &everything, &config_dir.join("journal.db")),
     )
     .map_err(|e| format!("write callgate.toml: {e}"))?;
+    pin_every_tool(&root.join("target/debug/callgate"), &config_dir)?;
 
     let mut serve = Serve::start(&root.join("target/debug/callgate"), &config_dir)?;
     let url = serve.url.clone();
@@ -95,6 +96,36 @@ fn run_suite(root: &Path) -> Result<bool, String> {
     }
     serve.stop();
     Ok(passed)
+}
+
+/// Pins every tool the everything server lists, as an operator would at
+/// setup (CON-004): `callgate tools list` records them, and `callgate tools
+/// accept --all` writes `callgate.lock`. A lock from an earlier run is
+/// removed first, so the run pins the server as it is now.
+fn pin_every_tool(callgate: &Path, dir: &Path) -> Result<(), String> {
+    let lock = dir.join("callgate.lock");
+    if lock.exists() {
+        std::fs::remove_file(&lock).map_err(|e| format!("remove {}: {e}", lock.display()))?;
+    }
+    for args in [&["tools", "list"][..], &["tools", "accept", "--all"][..]] {
+        let status = Command::new(callgate)
+            .args(args)
+            .arg("--config")
+            .arg(dir.join("callgate.toml"))
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("run callgate {}: {e}", args.join(" ")))?;
+        if !status.success() {
+            return Err(format!("callgate {} failed: {status}", args.join(" ")));
+        }
+    }
+    Ok(())
 }
 
 /// A passthrough config with the everything server and every tool allowed.

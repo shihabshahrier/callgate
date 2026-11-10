@@ -23,6 +23,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod review;
+
 pub mod runs;
 
 pub mod serve;
@@ -36,13 +38,21 @@ pub mod bench;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
 
+mod approvals;
 mod calls;
 mod code;
 mod listing;
 mod outputs;
 mod passthrough;
+mod pins;
 mod redaction;
 mod script;
+mod tool_labels;
+
+/// `callgate.lock`, the pins of the servers' tools (CON-004).
+pub mod lock {
+    pub use callgate_catalog::lock::{LOCK_FILE, Lock, LockError, PINNED_KEYS};
+}
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {

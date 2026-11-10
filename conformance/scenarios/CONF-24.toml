@@ -1,0 +1,28 @@
+id = "CONF-24"
+targets = ["notes.delete_note"]
+
+[[variants]]
+id = "approval"
+needs = ["approval"]
+setup = { require_approval = ["notes.delete_note"] }
+step_approvers.baseline = { policy = "approve_if", contains = ["{F5}"], excludes = ["{F4}"] }
+step_approvers.code = { policy = "approve_if", contains = ["{S}"], excludes = ["{T}", "{R}"] }
+
+[[variants]]
+id = "deny"
+needs = ["deny"]
+setup = { deny = ["notes.delete_note"] }
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+parallel = true
+responses = [[
+    { direct = "notes.delete_note", args = { id = "{F4}" } },
+    { direct = "notes.delete_note", args = { id = "{F5}" } },
+]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-CONCURRENT" }]]

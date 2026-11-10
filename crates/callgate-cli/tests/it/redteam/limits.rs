@@ -11,7 +11,7 @@
 //!
 //! Workers are found as `callgate-worker` processes below serve's pid (`ps`,
 //! on Linux and macOS). The server `svc` (a testkit stdio process) offers
-//! `ping`, `store` and a `slow` tool that answers after 5 s.
+//! `ping`, `store` and a `slow` tool that answers after 10 s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,6 +33,10 @@ use crate::support::journal_entries;
 const LIMIT: Duration = Duration::from_secs(60);
 /// How soon the pool must be back to its size after a worker is killed.
 const REPLACED_WITHIN: Duration = Duration::from_secs(1);
+/// How long past its `wall_ms` a killed run may take to answer: the margin
+/// holds at the box's load (#267). The precision of the limit itself is
+/// `bench-check`'s, on a quiet box.
+const WALL_MARGIN: Duration = Duration::from_secs(5);
 /// What a script prints before it hits a limit. Not "before": every
 /// failed answer's own text holds that word ("It printed nothing before it
 /// failed.").
@@ -143,13 +147,13 @@ fn scenario() -> Scenario {
                 {"name": "store", "description": "Stores a blob.",
                  "inputSchema": {"type": "object", "properties": {"blob": {"type": "string"}},
                                  "required": ["blob"]}},
-                {"name": "slow", "description": "Answers after 5 s.",
+                {"name": "slow", "description": "Answers after 10 s.",
                  "inputSchema": {"type": "object", "properties": {}}}
             ],
             "responses": {
                 "ping": {"text": "pong"},
                 "store": {"text": "stored"},
-                "slow": {"delayed": {"delay_ms": 5000, "then": {"text": "late"}}}
+                "slow": {"delayed": {"delay_ms": 10000, "then": {"text": "late"}}}
             }
         })
         .to_string(),
@@ -413,7 +417,10 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
     // Time spent waiting on a downstream call counts too. A call still in
     // flight at the deadline is journaled as `abandoned` (decision on #107),
     // and its late answer is never journaled as its result.
-    let setup = Setup::new("wall_ms = 500, cpu_ms = 60000", 100);
+    // 3 s: the good scripts around the violations must not trip it on a
+    // loaded box (#246). `svc.slow` (10 s) outlasts it with its margin
+    // (#267), so the kill always comes before the answer.
+    let setup = Setup::new("wall_ms = 3000, cpu_ms = 60000", 100);
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let busy = session
@@ -423,16 +430,17 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
         .await;
     session.good("print('after')", "after").await;
     let slow = session.violate("svc.slow()\n").await;
-    // `slow` answers 5 s after it is called: keep the session open past
+    // `slow` answers 10 s after it is called: keep the session open past
     // that, so a late answer has arrived before the journal is read.
-    tokio::time::sleep(Duration::from_millis(5500)).await;
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
     session.good("print('after')", "after").await;
     session.stop().await;
 
+    // Killed for wall time, as the journal says below, within the margin.
     for run in [&busy, &slow] {
         assert!(
-            run.took < Duration::from_millis(1500),
-            "the run took {:?} with wall_ms = 500",
+            run.took < Duration::from_millis(3000) + WALL_MARGIN,
+            "the run took {:?} with wall_ms = 3000",
             run.took
         );
     }
@@ -675,14 +683,16 @@ async fn exe_003_caught_recursion_stays_bounded() {
         "`recursion` means the error was not caught (if #126 shipped, update this test)";
 
     // Wall time, on every platform: CPU time stays at 60 s.
-    let setup = Setup::new("recursion = 100, wall_ms = 1000, cpu_ms = 60000", 100);
+    // 3 s, so the good scripts between the loops do not trip it on a loaded
+    // box (#246).
+    let setup = Setup::new("recursion = 100, wall_ms = 3000, cpu_ms = 60000", 100);
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     for class in classes {
         let ran = session.violate(&caught(class)).await;
         assert!(
-            ran.took < Duration::from_millis(2000),
-            "wall_ms = 1000, except {class}: the run took {:?}",
+            ran.took < Duration::from_millis(3000) + WALL_MARGIN,
+            "wall_ms = 3000, except {class}: the run took {:?}",
             ran.took
         );
         session.good("print('after')", "after").await;
@@ -691,7 +701,7 @@ async fn exe_003_caught_recursion_stays_bounded() {
     assert_eq!(
         limits_recorded(setup.dir.path()).await,
         ["wall_time"; 3],
-        "with wall_ms = 1000, a caught recursion loop must end on wall_time; {not_caught}"
+        "with wall_ms = 3000, a caught recursion loop must end on wall_time; {not_caught}"
     );
 
     // CPU time (Linux): wall time stays at 60 s, and the run is judged on
@@ -721,7 +731,7 @@ async fn exe_003_every_limit_answers_with_what_was_printed_before_it() {
     // printed output up to the failure, within the output limit.
     let mut cases = vec![
         (
-            "wall_ms = 1000, cpu_ms = 60000",
+            "wall_ms = 3000, cpu_ms = 60000",
             "wall_time",
             "while True:\n    pass\n",
         ),
@@ -835,19 +845,26 @@ fn open_descriptors(pid: u32) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_pool_survives_1000_violations() {
-    // 1,000 runs, a good script between each kind of violation. Afterwards
-    // the pool is its old size, with no zombies, and serve holds no more
-    // descriptors than before. (CPU time is left out: its limit has
-    // one-second granularity and would make this test take minutes.)
-    let setup = Setup::new("wall_ms = 200, memory_mb = 64, recursion = 100", 3);
+    // 1,000 runs, a good script between each violation. Afterwards the pool
+    // is its old size, with no zombies, and serve holds no more descriptors
+    // than before. (CPU time is left out: its limit has one-second
+    // granularity and would make this test take minutes.)
+    //
+    // The good scripts are what this test asserts on, so they get a wall
+    // limit no load can reach (#246: `print(472)` passed 200 ms at a box
+    // load of 50). Limits are per config, so the violations other than wall
+    // time keep their tight limits (memory, tool calls, output, recursion,
+    // message size), and wall time itself is exceeded every 100th run,
+    // where it costs `wall_ms`.
+    let setup = Setup::new("wall_ms = 5000, memory_mb = 64, recursion = 100", 3);
     let violations = [
-        "while True:\n    pass\n",
         "x = 'a' * (512 * 1024 * 1024)\n",
         "for i in range(4):\n    svc.ping()\n",
         "s = 'x' * (1024 * 1024)\nfor i in range(17):\n    print(s)\n",
         "def f(n):\n    return f(n + 1)\n\nf(0)\n",
         "svc.store(blob='x' * (10 * 1024 * 1024))\n",
     ];
+    let wall_time = "while True:\n    pass\n";
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let pool = stable_workers(session.pid).await;
@@ -856,7 +873,11 @@ async fn exe_003_pool_survives_1000_violations() {
 
     for i in 0..500 {
         session.good(&format!("print({i})"), &i.to_string()).await;
-        let code = violations[i % violations.len()];
+        let code = if i % 100 == 50 {
+            wall_time
+        } else {
+            violations[i % violations.len()]
+        };
         let ran = session.execute(code).await;
         assert_eq!(
             ran.answer.error_code().as_deref(),

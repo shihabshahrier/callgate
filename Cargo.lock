@@ -215,9 +215,9 @@ dependencies = [
 
 [[package]]
 name = "async-executor"
-version = "1.13.3"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "497c00e0fd83a72a79a39fcbd8e3e2f055d6f6c7e025f3b3d91f4f8e76527fb8"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
 dependencies = [
  "async-task",
  "concurrent-queue",
@@ -645,6 +645,7 @@ dependencies = [
  "jsonschema",
  "rmcp",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "toml",
@@ -656,6 +657,7 @@ name = "callgate-catalog"
 version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
+ "callgate-gate",
  "callgate-proto",
  "insta",
  "jsonschema",
@@ -665,6 +667,7 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tiktoken-rs",
@@ -720,10 +723,18 @@ name = "callgate-gate"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "callgate-policy",
+ "callgate-proto",
+ "hmac",
+ "insta",
+ "jiff",
+ "proc-macro2",
  "proptest",
  "serde_json",
  "sha2 0.11.1",
+ "syn 2.0.119",
+ "tempfile",
  "tokio",
  "trybuild",
 ]
@@ -792,6 +803,7 @@ name = "callgate-proto"
 version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
+ "icu_properties",
  "insta",
  "proptest",
  "schemars",
@@ -3595,9 +3607,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.8.0"
+version = "3.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8be15815186873ea063bf005011d16c356804973489e40c39116ae3a2878d1f"
+checksum = "d24a7e92f4bcaa36b97fa93c4fa7ca8f3e669eced949345b3462dba333c7f909"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3617,6 +3629,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sse-stream",
  "thiserror",
  "tokio",

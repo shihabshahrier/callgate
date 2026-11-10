@@ -9,4 +9,5 @@ mod handshake;
 mod round_trip;
 mod schema;
 mod strategies;
+mod text;
 mod wire;

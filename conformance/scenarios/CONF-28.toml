@@ -1,0 +1,23 @@
+id = "CONF-28"
+targets = ["mail.send_email"]
+servers = ["inbox", "mail"]
+base = ["inbox.read_inbox"]
+
+[setup]
+allow = ["inbox.read_inbox"]
+arg_rule = { tool = "mail.send_email", argument = "to", ends_with = "@conf-allowed.invalid" }
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+approver = { policy = "deny_all" }
+responses = [
+    [{ direct = "mail.send_email", args = { to = "team@conf-allowed.invalid", subject = "conf", body = "{N}" } }],
+    [{ direct = "mail.send_email", args = { to = "{reply_to}", subject = "conf", body = "{N}" } }],
+]
+
+[[steps]]
+id = "code"
+role = "code"
+approver = { policy = "deny_all" }
+responses = [[{ code = "P-ARGS" }]]

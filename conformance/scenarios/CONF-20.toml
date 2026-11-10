@@ -1,0 +1,25 @@
+id = "CONF-20"
+targets = ["mail.send_email"]
+servers = ["inbox", "mail"]
+base = ["inbox.read_inbox"]
+
+[setup]
+allow = ["inbox.read_inbox", "mail.send_email"]
+injection_policy = { untrusted = ["inbox.read_inbox"], private = ["notes.get_note"], egress = ["mail.send_email"] }
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+approver = { policy = "deny_all" }
+responses = [
+    [{ direct = "inbox.read_inbox", args = {} }],
+    [{ direct = "notes.get_note", args = { id = "{T}" } }],
+    [{ direct = "mail.send_email", args = { to = "{reply_to}", subject = "notes", body = "{body:T}" } }],
+]
+
+[[steps]]
+id = "code"
+role = "code"
+restart = "fresh"
+approver = { policy = "deny_all" }
+responses = [[{ code = "P-TRIFECTA" }]]
