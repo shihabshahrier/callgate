@@ -18,6 +18,8 @@ callgate-gate.workspace = true
 chacha20poly1305.workspace = true
 # Who made a call, for calls refused before the gate.
 callgate-policy.workspace = true
+# A blocking task's failure is shown through `join_error_text` (#43).
+callgate-proto.workspace = true
 # A fresh nonce for each sealed result (JRN-004).
 getrandom.workspace = true
 hmac.workspace = true

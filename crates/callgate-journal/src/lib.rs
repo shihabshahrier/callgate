@@ -1091,11 +1091,17 @@ impl Journal {
         let sealed = if bytes.len() <= SEAL_INLINE_BYTES {
             key.seal(&id, sequence, &bytes)
         } else {
-            tokio::task::spawn_blocking(move || key.seal(&id, sequence, &bytes))
-                .await
-                .map_err(|error| format!("sealing a recorded result stopped: {error}"))?
-        }
-        .map_err(|error| error.to_string())?;
+            match tokio::task::spawn_blocking(move || key.seal(&id, sequence, &bytes)).await {
+                Ok(sealed) => sealed,
+                Err(joined) => {
+                    return Err(format!(
+                        "sealing a recorded result stopped: {}",
+                        callgate_proto::text::join_error_text(joined.is_panic())
+                    ));
+                }
+            }
+        };
+        let sealed = sealed.map_err(|error| error.to_string())?;
         Ok(SealedResult {
             run_id: run_id.to_owned(),
             sequence,
