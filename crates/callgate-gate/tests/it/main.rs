@@ -5,6 +5,7 @@
 //! The API these tests expect is listed in the pull request description.
 
 mod args_hash;
+mod budgets;
 mod check;
 mod compile_fail;
 mod support;

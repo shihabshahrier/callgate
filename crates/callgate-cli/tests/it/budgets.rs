@@ -550,6 +550,41 @@ async fn gat_007_a_budget_is_checked_before_anyone_is_asked() {
     assert_eq!(project.received("danger"), 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn gat_007_an_ask_holds_no_slot() {
+    // Ruling 7: a pending ask holds no slot. `svc.danger` needs an approval
+    // that no channel gives here, so it is refused, and the run's one slot
+    // is still there for `svc.echo`.
+    let project = Project::new(
+        "[[budget]]\nid = \"one\"\nscope = \"run\"\ntools = [\"svc.*\"]\nmax_calls = 1\n",
+    );
+    let (_serve, client) = project.serve().await;
+    let printed = script(&client, &calling(&["danger", "echo"])).await;
+    let got = outcomes(&printed);
+    assert_eq!(got.len(), 2, "{printed}");
+    assert!(got[0].starts_with("refused: "), "{printed}");
+    assert_eq!(got[1], "ok", "the ask took the run's slot: {printed}");
+    assert_eq!(project.received("danger"), 0);
+    assert_eq!(project.received("echo"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gat_007_a_rule_deny_keeps_its_code_when_the_budget_is_spent() {
+    // Step 5 applies to a call the rules allow or ask about. A call a rule
+    // denies is refused by that rule, with its own code, even once the
+    // budget is spent.
+    let project = Project::new(
+        "[[budget]]\nid = \"one\"\nscope = \"run\"\ntools = [\"svc.*\"]\nmax_calls = 1\n",
+    );
+    let (_serve, client) = project.serve().await;
+    let printed = script(&client, &calling(&["echo", "blocked"])).await;
+    let got = outcomes(&printed);
+    assert_eq!(got.len(), 2, "{printed}");
+    assert_eq!(got[0], "ok", "{printed}");
+    assert!(got[1].starts_with("refused: "), "{printed}");
+    assert_eq!(project.received("blocked"), 0);
+}
+
 // --- ruling 8: exact under concurrency ------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
