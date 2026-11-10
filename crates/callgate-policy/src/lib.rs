@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use cel::common::types::{CelBool, CelList, CelMap, DYN_TYPE, Kind};
+use cel::common::types::{CelBool, CelDouble, CelInt, CelList, CelMap, CelUInt, DYN_TYPE, Kind};
 use cel::common::value::{CowVal, Val};
 use cel::extractors::This;
 use cel::{Context, Env, ExecutionError, Program};
@@ -246,6 +246,8 @@ struct Compiled {
     when: Option<Arc<Condition>>,
     /// The labels the condition tests the absence of (R2 on #207).
     absent: Vec<String>,
+    /// Every label test's literal, with the list it tests (#261, ruling 1).
+    tested: Vec<LabelTested>,
     /// Label tests its value can be read from without CEL.
     shortcut: Shortcut,
     /// What the condition reads that may not be known yet.
@@ -302,7 +304,7 @@ impl Policy {
                 .map(|pattern| ToolPattern::parse(pattern))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(error)?;
-            let (when, needs, case_insensitive, absent) = match rule.when.as_deref() {
+            let (when, needs, case_insensitive, absent, tested) = match rule.when.as_deref() {
                 Some(source) => {
                     let (program, patterns) = compile_condition(source).map_err(error)?;
                     let case_insensitive = patterns
@@ -313,9 +315,16 @@ impl Policy {
                     regexes.extend(patterns);
                     let needs = condition_needs(program.expression());
                     let absent = labels_tested_absent(program.expression());
-                    (Some(Arc::new(program)), needs, case_insensitive, absent)
+                    let tested = labels_tested(program.expression());
+                    (
+                        Some(Arc::new(program)),
+                        needs,
+                        case_insensitive,
+                        absent,
+                        tested,
+                    )
                 }
-                None => (None, Needs::default(), Vec::new(), Vec::new()),
+                None => (None, Needs::default(), Vec::new(), Vec::new(), Vec::new()),
             };
             let shortcut = when
                 .as_ref()
@@ -327,6 +336,7 @@ impl Policy {
                 tools,
                 when,
                 absent,
+                tested,
                 shortcut,
                 needs,
                 case_insensitive,
@@ -392,6 +402,17 @@ impl Policy {
             .iter()
             .find(|rule| rule.id == id)
             .map_or(&[], |rule| &rule.absent)
+    }
+
+    /// Every label test in rule `id`'s condition: the string literal `x` of
+    /// each `x in tool.sources` or `x in tool.sinks` (or `tool["…"]`), at any
+    /// depth and under any negation, sorted, one of each. `callgate check`
+    /// refuses a literal no tool can carry in that list (#261, ruling 1).
+    pub fn labels_tested(&self, id: &str) -> &[LabelTested] {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map_or(&[], |rule| &rule.tested)
     }
 
     /// What rule `id`'s condition reads beyond the call; [`Needs::any`] says
@@ -1009,13 +1030,37 @@ fn unicode_escapes(pattern: &str) -> Result<(), String> {
     })
 }
 
-/// CEL's operators, as the parser names them.
-/// Whether `name` is a CEL operator (`_==_`, `_[_]`, `!_`, `@in`, ...),
-/// which a condition may use. A name starting `__` is none: it is
-/// callgate's own (the typed comparisons), and a condition cannot call it.
+/// Whether `name` is one of CEL's operators as the parser names them
+/// (`_==_`, `_[_]`, `!_`, `@in`, ...), which a condition may use. Only the
+/// names in `cel::common::ast::operators` are (#261, ruling 4): any other
+/// name starting with `_`, such as callgate's own `__typed_equals`, is a
+/// function a condition cannot call.
 fn is_operator(name: &str) -> bool {
-    (name.starts_with('_') && !name.starts_with("__"))
-        || matches!(name, "!_" | "-_" | "@in" | "@not_strictly_false")
+    use cel::common::ast::operators;
+    [
+        operators::CONDITIONAL,
+        operators::LOGICAL_AND,
+        operators::LOGICAL_OR,
+        operators::LOGICAL_NOT,
+        operators::SUBSTRACT,
+        operators::ADD,
+        operators::MULTIPLY,
+        operators::DIVIDE,
+        operators::MODULO,
+        operators::EQUALS,
+        operators::NOT_EQUALS,
+        operators::GREATER_EQUALS,
+        operators::LESS_EQUALS,
+        operators::GREATER,
+        operators::LESS,
+        operators::NEGATE,
+        operators::INDEX,
+        operators::OPT_INDEX,
+        operators::OPT_SELECT,
+        operators::NOT_STRICTLY_FALSE,
+        operators::IN,
+    ]
+    .contains(&name)
 }
 
 /// The program for `source`, and its `matches()` patterns, compiled.
@@ -1165,6 +1210,10 @@ fn environment() -> &'static Arc<Env> {
             ),
             (TYPED_NOT_EQUALS, typed_not_equals),
             (TYPED_IN, typed_in),
+            (TYPED_LESS, typed_less),
+            (TYPED_LESS_EQUALS, typed_less_equals),
+            (TYPED_GREATER, typed_greater),
+            (TYPED_GREATER_EQUALS, typed_greater_equals),
         ] {
             env.add_overload(name, name, any(), op)
                 .expect("the typed comparisons are declared once");
@@ -1327,6 +1376,44 @@ fn label_list(expr: &cel::IdedExpr) -> Option<bool> {
     }
 }
 
+/// A label test's literal: `label` in `tool.sinks` (`sinks`) or in
+/// `tool.sources`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LabelTested {
+    /// The string literal, as written.
+    pub label: String,
+    /// Whether it is tested in `tool.sinks` (else `tool.sources`).
+    pub sinks: bool,
+}
+
+/// Every label test in `expr`, at any depth: the string literal of each
+/// `"x" in tool.sources` or `"x" in tool.sinks` (also `tool["…"]`). Sorted,
+/// one of each.
+fn labels_tested(expr: &cel::IdedExpr) -> Vec<LabelTested> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let mut found: Vec<LabelTested> = nodes(expr)
+        .into_iter()
+        .filter_map(|node| {
+            let Expr::Call(call) = &node.expr else {
+                return None;
+            };
+            if call.func_name != operators::IN || call.args.len() != 2 {
+                return None;
+            }
+            let Expr::Literal(LiteralValue::String(label)) = &call.args[0].expr else {
+                return None;
+            };
+            Some(LabelTested {
+                label: label.inner().to_owned(),
+                sinks: label_list(&call.args[1])?,
+            })
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// The labels `expr` tests the absence of: a string literal `x` in
 /// `x in tool.sources` or `x in tool.sinks` (`tool["sources"]` too) read
 /// negated: under an odd number of `!`, compared `== false` or `!= true`
@@ -1416,6 +1503,14 @@ const TYPED_EQUALS: &str = "__typed_equals";
 const TYPED_NOT_EQUALS: &str = "__typed_not_equals";
 /// `in`, as conditions run it.
 const TYPED_IN: &str = "__typed_in";
+/// `<`, as conditions run it (numbers exactly, #261 ruling 2).
+const TYPED_LESS: &str = "__typed_less";
+/// `<=`, as conditions run it.
+const TYPED_LESS_EQUALS: &str = "__typed_less_equals";
+/// `>`, as conditions run it.
+const TYPED_GREATER: &str = "__typed_greater";
+/// `>=`, as conditions run it.
+const TYPED_GREATER_EQUALS: &str = "__typed_greater_equals";
 
 /// A condition, compiled: the program as written, which says what it reads,
 /// and the same expression with `==`, `!=` and `in` typed (R1 on #207),
@@ -1472,6 +1567,10 @@ fn retype(expr: &mut cel::IdedExpr) {
                     operators::EQUALS if !with_null => Some(TYPED_EQUALS),
                     operators::NOT_EQUALS if !with_null => Some(TYPED_NOT_EQUALS),
                     operators::IN => Some(TYPED_IN),
+                    operators::LESS => Some(TYPED_LESS),
+                    operators::LESS_EQUALS => Some(TYPED_LESS_EQUALS),
+                    operators::GREATER => Some(TYPED_GREATER),
+                    operators::GREATER_EQUALS => Some(TYPED_GREATER_EQUALS),
                     _ => None,
                 };
                 if let Some(typed) = typed {
@@ -1596,7 +1695,151 @@ fn comparable(
 fn equal(operator: &str, args: Vec<CowVal<'_, '_>>) -> Result<bool, ExecutionError> {
     let [left, right] = operands(operator, args)?;
     comparable(operator, left.as_ref(), right.as_ref(), 0)?;
-    Ok(left == right)
+    Ok(exactly_equal(left.as_ref(), right.as_ref()))
+}
+
+/// A number as an exact value (#261, ruling 2).
+#[derive(Debug, Clone, Copy)]
+enum Number {
+    Int(i64),
+    UInt(u64),
+    Double(f64),
+}
+
+fn number(value: &dyn Val) -> Option<Number> {
+    if let Some(i) = value.downcast_ref::<CelInt>() {
+        Some(Number::Int(*i.inner()))
+    } else if let Some(u) = value.downcast_ref::<CelUInt>() {
+        Some(Number::UInt(*u.inner()))
+    } else {
+        value
+            .downcast_ref::<CelDouble>()
+            .map(|d| Number::Double(*d.inner()))
+    }
+}
+
+/// How the double `d` orders against the integer `n`, exactly, with no
+/// rounding of either: `None` for NaN. Every `i64` and `u64` is an `i128`,
+/// and every finite integral double below 2^127 in magnitude converts to
+/// `i128` exactly.
+fn double_against_integer(d: f64, n: i128) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if d.is_nan() {
+        return None;
+    }
+    // 2^127, as a double: exact.
+    let limit = 170_141_183_460_469_231_731_687_303_715_884_105_728_f64;
+    if d >= limit {
+        return Some(Ordering::Greater);
+    }
+    if d < -limit {
+        return Some(Ordering::Less);
+    }
+    let whole = d.trunc();
+    // `whole` is integral and within (-2^127, 2^127): the cast is exact.
+    let integer = whole as i128;
+    Some(match integer.cmp(&n) {
+        Ordering::Equal if d > whole => Ordering::Greater,
+        Ordering::Equal if d < whole => Ordering::Less,
+        order => order,
+    })
+}
+
+/// How two numbers order, exactly (#261, ruling 2): an int, a uint and a
+/// double compare as the values they are, never through `i as f64`. `None`
+/// when either is NaN.
+fn compare_numbers(left: Number, right: Number) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (Number::Double(a), Number::Double(b)) => a.partial_cmp(&b),
+        (Number::Double(a), Number::Int(b)) => double_against_integer(a, i128::from(b)),
+        (Number::Double(a), Number::UInt(b)) => double_against_integer(a, i128::from(b)),
+        (Number::Int(_) | Number::UInt(_), Number::Double(_)) => {
+            compare_numbers(right, left).map(std::cmp::Ordering::reverse)
+        }
+        (Number::Int(a), Number::Int(b)) => Some(a.cmp(&b)),
+        (Number::UInt(a), Number::UInt(b)) => Some(a.cmp(&b)),
+        (Number::Int(a), Number::UInt(b)) => Some(i128::from(a).cmp(&i128::from(b))),
+        (Number::UInt(a), Number::Int(b)) => Some(i128::from(a).cmp(&i128::from(b))),
+    }
+}
+
+/// `left == right` with numbers compared exactly at every depth (#261,
+/// ruling 2): a double equals an int or uint only when it is finite,
+/// integral and the same integer. Lists are equal when their lengths are
+/// and their elements are, in order; maps when they have the same keys
+/// (compared the same way) and equal values under them. Anything else
+/// compares as CEL does. The caller has already checked that the two are
+/// [`comparable`].
+fn exactly_equal(left: &dyn Val, right: &dyn Val) -> bool {
+    if let (Some(a), Some(b)) = (number(left), number(right)) {
+        return compare_numbers(a, b) == Some(std::cmp::Ordering::Equal);
+    }
+    if let (Some(a), Some(b)) = (
+        left.downcast_ref::<CelList>(),
+        right.downcast_ref::<CelList>(),
+    ) {
+        let (a, b) = (a.inner(), b.inner());
+        return a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| exactly_equal(x.as_ref(), y.as_ref()));
+    }
+    if let (Some(a), Some(b)) = (
+        left.downcast_ref::<CelMap>(),
+        right.downcast_ref::<CelMap>(),
+    ) {
+        let (a, b) = (a.inner(), b.inner());
+        return a.len() == b.len()
+            && a.iter().all(|(key, x)| {
+                b.iter().any(|(other, y)| {
+                    exactly_equal(key.inner(), other.inner())
+                        && exactly_equal(x.as_ref(), y.as_ref())
+                })
+            });
+    }
+    left.equals(right)
+}
+
+/// `left < right` and the other orderings, with numbers compared exactly
+/// (#261, ruling 2). Values of different types, and NaN, cannot be ordered:
+/// an evaluation error, as CEL has it, so the condition fails closed.
+fn order(
+    operator: &str,
+    args: Vec<CowVal<'_, '_>>,
+    holds: fn(std::cmp::Ordering) -> bool,
+) -> Result<bool, ExecutionError> {
+    let [left, right] = operands(operator, args)?;
+    let (l, r) = (family(left.as_ref()), family(right.as_ref()));
+    if l != r {
+        return Err(mismatch(operator, l, r));
+    }
+    if let (Some(a), Some(b)) = (number(left.as_ref()), number(right.as_ref())) {
+        return compare_numbers(a, b)
+            .map(holds)
+            .ok_or_else(|| ExecutionError::function_error(operator, "cannot order NaN"));
+    }
+    let comparer = left
+        .as_comparer()
+        .ok_or_else(|| ExecutionError::function_error(operator, format!("cannot order {l}")))?;
+    Ok(holds(comparer.compare(right.as_ref())?))
+}
+
+fn typed_less<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    order("<", args, std::cmp::Ordering::is_lt).map(|b| CowVal::owned(CelBool::from(b)))
+}
+
+fn typed_less_equals<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    order("<=", args, std::cmp::Ordering::is_le).map(|b| CowVal::owned(CelBool::from(b)))
+}
+
+fn typed_greater<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    order(">", args, std::cmp::Ordering::is_gt).map(|b| CowVal::owned(CelBool::from(b)))
+}
+
+fn typed_greater_equals<'b, 'v>(
+    args: Vec<CowVal<'b, 'v>>,
+) -> Result<CowVal<'b, 'v>, ExecutionError> {
+    order(">=", args, std::cmp::Ordering::is_ge).map(|b| CowVal::owned(CelBool::from(b)))
 }
 
 fn typed_equals<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, ExecutionError> {
@@ -1628,10 +1871,19 @@ fn typed_in<'b, 'v>(args: Vec<CowVal<'b, 'v>>) -> Result<CowVal<'b, 'v>, Executi
             ),
         ));
     }
-    let found = container
-        .as_container()
-        .ok_or_else(|| ExecutionError::function_error("in", "the container cannot be searched"))?
-        .contains(item.as_ref())?;
+    // Exactly, as `==` (#261, ruling 2): an element of a list, or a key
+    // of a map.
+    let found = if let Some(list) = container.downcast_ref::<CelList>() {
+        list.inner()
+            .iter()
+            .any(|element| exactly_equal(item.as_ref(), element.as_ref()))
+    } else if let Some(map) = container.downcast_ref::<CelMap>() {
+        map.inner()
+            .keys()
+            .any(|key| exactly_equal(item.as_ref(), key.inner()))
+    } else {
+        false
+    };
     Ok(CowVal::owned(CelBool::from(found)))
 }
 
