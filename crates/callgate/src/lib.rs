@@ -46,6 +46,7 @@ mod outputs;
 mod passthrough;
 mod redaction;
 mod script;
+mod tool_labels;
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
