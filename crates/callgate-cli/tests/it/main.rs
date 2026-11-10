@@ -2,6 +2,7 @@
 //! crate, see docs/engineering/testing.md).
 
 mod approval_channels;
+mod approval_flows;
 mod approval_key;
 mod check;
 mod closed_output;
