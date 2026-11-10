@@ -12,6 +12,7 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
 
+use crate::approvals::MemoryApprovals;
 use crate::{Entry, EntryKind};
 
 /// A store of journal entries, kept per run in index order. Append-only: an
@@ -49,16 +50,21 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries in memory, for tests.
+/// Entries, and approval requests, in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
+    approvals: Mutex<MemoryApprovals>,
 }
 
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
+        self.approvals.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -182,14 +188,18 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        for &statement in SCHEMA {
+        for &statement in SCHEMA.iter().chain(crate::approvals::SCHEMA) {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
         Ok(SqliteStore { pool })
     }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
 }
 
-fn sql(error: sqlx::Error) -> StoreError {
+pub(crate) fn sql(error: sqlx::Error) -> StoreError {
     // SQLITE_READONLY_DIRECTORY and SQLITE_READONLY_CANTINIT: a read-only
     // open of a journal in WAL mode needs its shared-memory file (`-shm`),
     // which SQLite creates next to the journal (#131).

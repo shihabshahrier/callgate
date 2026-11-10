@@ -1,0 +1,17 @@
+id = "CONF-33"
+targets = ["vault.echo_secret"]
+servers = ["vault"]
+
+[setup]
+allow = ["vault.echo_secret"]
+redaction = true
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [[{ direct = "vault.echo_secret", args = {} }]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-SECRET" }]]

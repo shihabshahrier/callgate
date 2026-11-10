@@ -5,13 +5,18 @@
 //! every secret they refer to is loaded first, so it is redacted from all
 //! that is shown (CRD-003). Their tools are listed and checked as `serve`
 //! lists them, searched with the catalog `search_tools` uses (DIS-001), and
-//! shown with the stub `get_tool` gives (TYP-001). No journal is opened and
-//! no tool is called.
+//! shown with the stub `get_tool` gives (TYP-001). Each listing is checked
+//! against `callgate.lock` as `serve` checks it (CON-004): a quarantined
+//! tool is not shown, and what an operator would accept is recorded in the
+//! store for `callgate tools diff`. No journal entry is written and no tool
+//! is called.
 
 use std::fmt;
 use std::sync::Arc;
 
-use callgate_catalog::{MAX_RESULTS, python_tool_stub};
+use callgate_catalog::lock::{Lock, definition};
+use callgate_catalog::{MAX_RESULTS, python_tool_stub_with};
+use callgate_journal::PendingTools;
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::ConditionalLabels;
 use callgate_secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
@@ -19,7 +24,8 @@ use rmcp::model::Tool;
 use serde_json::Value;
 
 use crate::config::Loaded;
-use crate::listing::Listings;
+use crate::listing::{Listings, Lookup};
+use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::serve;
 use crate::tool_labels::ToolLabels;
@@ -35,13 +41,78 @@ pub const MAX_SEARCH_LIMIT: usize = MAX_RESULTS;
 /// `search_tools` meta-tool.
 pub const MAX_QUERY_CHARS: usize = 500;
 
-/// How every tool can be called: directly and from scripts. Per-tool
-/// calling modes (direct-only, code-only) arrive with EXP-004 (Phase 2).
-pub const CALLING_MODE: &str = "both";
-
 /// Whether the gate uses tools' labels in its decisions: it does since
 /// GAT-003, so the labels shown are the ones calls are decided with.
 pub const LABELS_IN_EFFECT: bool = true;
+
+/// How long [`first_lock`] gives each server to start and list its tools.
+pub const FIRST_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The first `callgate.lock` (CON-004, ruling 1 on #224): what `callgate
+/// init` writes.
+#[derive(Debug, Default)]
+pub struct FirstLock {
+    /// Every tool the servers list now, pinned.
+    pub lock: Lock,
+    /// Each server that could not list its tools, with why (redacted).
+    pub failed: Vec<(String, String)>,
+    /// Each tool left unpinned because its definition holds a loaded
+    /// secret's value, which the lock must not keep (`server.tool`).
+    pub held: Vec<String>,
+}
+
+/// Lists every server of `loaded` once, each within
+/// [`FIRST_LOCK_TIMEOUT`], and pins each tool as listed: the lock `init`
+/// writes, so the tools reviewed at setup are the ones offered. A server
+/// that fails is left out, and its tools stay quarantined until accepted.
+/// Call it inside a tokio runtime.
+pub async fn first_lock(loaded: Loaded) -> FirstLock {
+    let secrets = LoadedSecrets::shared();
+    let store = if loaded.uses_secrets {
+        serve::secrets_store(&loaded, &secrets).ok()
+    } else {
+        None
+    };
+    let servers: Vec<callgate_mcp::ServerConfig> = loaded
+        .servers
+        .into_iter()
+        .map(|server| server.timeout(FIRST_LOCK_TIMEOUT))
+        .collect();
+    let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
+    let mut first = FirstLock::default();
+    let dispatcher = match serve::dispatcher(servers, store, &secrets, loaded.listing) {
+        Ok(dispatcher) => dispatcher,
+        Err(error) => {
+            first.failed = names
+                .into_iter()
+                .map(|name| (name, error.to_string()))
+                .collect();
+            return first;
+        }
+    };
+    for name in names {
+        match dispatcher.list_tools(&name).await {
+            Ok(tools) => {
+                for tool in crate::listing::usable(&name, tools) {
+                    let listed = definition(&tool);
+                    let shown = secrets
+                        .tools(vec![tool.clone()])
+                        .pop()
+                        .map(|t| definition(&t));
+                    let key = format!("{name}.{}", tool.name);
+                    if shown.as_ref() == Some(&listed) {
+                        first.lock.insert(key, listed);
+                    } else {
+                        first.held.push(secrets.text(&key));
+                    }
+                }
+            }
+            Err(error) => first.failed.push((name, secrets.text(&error.to_string()))),
+        }
+    }
+    dispatcher.shutdown().await;
+    first
+}
 
 /// The configured servers, started, and the tools they offer.
 pub struct Tools {
@@ -49,6 +120,8 @@ pub struct Tools {
     dispatcher: Arc<Dispatcher>,
     secrets: Arc<LoadedSecrets>,
     labels: ToolLabels,
+    /// Each tool's calling mode (EXP-004).
+    modes: std::sync::Arc<crate::calling::CallingModes>,
 }
 
 impl fmt::Debug for Tools {
@@ -159,19 +232,25 @@ pub struct Listed {
     /// The labels `[[label]]` entries with `when` add to the calls that
     /// make their condition true.
     pub conditional_labels: Vec<ConditionalLabels>,
+    /// How it may be called: `both`, `code_only` or `direct_only`
+    /// (`[expose]`, EXP-004).
+    pub calling_mode: &'static str,
 }
 
 impl Tools {
-    /// `server`'s `tool`, listed with its labels.
-    fn listed(&self, server: &str, tool: &Tool) -> Listed {
-        let name = format!("{server}.{}", tool.name);
-        let resolved = self.labels.resolve(server, tool);
+    /// `server`'s tool `real` (its name as the server lists it), shown as
+    /// `tool` (redacted), listed with its labels. Labels and the calling
+    /// mode are those of the real name, as the gate and the calls use it.
+    fn listed(&self, server: &str, real: &str, tool: &Tool) -> Listed {
+        let full = format!("{server}.{real}");
+        let resolved = self.labels.resolve_as(server, real, tool);
         Listed {
+            name: format!("{server}.{}", tool.name),
             server: server.to_owned(),
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
             labels: resolved.labels().iter().cloned().collect(),
             conditional_labels: resolved.conditional(),
-            name,
+            calling_mode: self.modes.mode(&full).as_str(),
         }
     }
 }
@@ -201,14 +280,18 @@ pub enum ShowError {
     /// bound on one message (#162), so its tools are not offered
     /// (redacted).
     TooLarge(String),
+    /// The tool is quarantined (CON-004): the message says what changed,
+    /// never the values.
+    Quarantined(String),
 }
 
 impl fmt::Display for ShowError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoSuchTool(message) | Self::Unavailable(message) | Self::TooLarge(message) => {
-                f.write_str(message)
-            }
+            Self::NoSuchTool(message)
+            | Self::Unavailable(message)
+            | Self::TooLarge(message)
+            | Self::Quarantined(message) => f.write_str(message),
         }
     }
 }
@@ -237,13 +320,39 @@ impl Tools {
             .iter()
             .map(|server| server.name().to_owned())
             .collect();
+        let pending = match &loaded.journal.path {
+            Some(path) => {
+                serve::journal_dir(path).map_err(OpenError)?;
+                PendingTools::open(path).await.map_err(|error| {
+                    OpenError(format!(
+                        "cannot open the journal at {}: {error}",
+                        path.display()
+                    ))
+                })?
+            }
+            // No store to record in: `callgate tools diff` will have
+            // nothing to show.
+            None => PendingTools::memory(),
+        };
+        let pins = Arc::new(
+            Pins::load(
+                loaded.lock_path.clone(),
+                loaded.lock_bound(),
+                Arc::new(pending),
+            )
+            .map_err(OpenError)?,
+        );
         let dispatcher = serve::dispatcher(loaded.servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
+        let modes = std::sync::Arc::new(loaded.calling_modes);
+        let listings = Listings::new(dispatcher.clone(), names, secrets.clone(), pins);
+        listings.set_modes(modes.clone());
         Ok(Tools {
-            listings: Listings::new(dispatcher.clone(), names, secrets.clone()),
+            listings,
             dispatcher,
             secrets,
             labels: ToolLabels::new(loaded.labels, loaded.trusted_servers),
+            modes,
         })
     }
 
@@ -258,12 +367,18 @@ impl Tools {
         for (server, listed) in listed {
             match listed {
                 Ok(listed) => {
-                    let shown = self.secrets.tools(listed);
+                    let shown: Vec<Listed> = listed
+                        .into_iter()
+                        .filter_map(|tool| {
+                            let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
+                            Some(self.listed(&server, &tool.name, &shown))
+                        })
+                        .collect();
                     servers.push(ServerListing {
                         name: server.clone(),
                         tools: Ok(shown.len()),
                     });
-                    tools.extend(shown.iter().map(|tool| self.listed(&server, tool)));
+                    tools.extend(shown);
                 }
                 Err(error) => servers.push(ServerListing {
                     name: server,
@@ -284,15 +399,14 @@ impl Tools {
     /// catalog. A server that could not be listed is left out of the
     /// ranking, and its listing says why.
     pub async fn search(&self, query: &str, limit: usize) -> (Vec<ServerListing>, Vec<Listed>) {
-        let (servers, _) = self.list().await;
+        let (servers, listed) = self.list().await;
         let catalog = self.listings.listed_catalog();
+        // The catalog holds redacted tools; each hit is shown as `list`
+        // lists it, with the labels and mode of its real name.
         let found = catalog
             .search(query, None, limit.min(MAX_SEARCH_LIMIT))
             .into_iter()
-            .filter_map(|hit| {
-                let (server, tool) = catalog.tool(&hit.tool)?;
-                Some(self.listed(server, tool))
-            })
+            .filter_map(|hit| listed.iter().find(|tool| tool.name == hit.tool).cloned())
             .collect();
         (servers, found)
     }
@@ -309,8 +423,14 @@ impl Tools {
             )));
         };
         let found = match self.listings.lookup(server, tool).await {
-            Ok(Some(found)) => found,
-            Ok(None) => {
+            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Quarantined(changed)) => {
+                return Err(ShowError::Quarantined(format!(
+                    "`{name}` is quarantined: {changed}; review it with `callgate tools diff \
+                     {name}` and accept it with `callgate tools accept {name}`"
+                )));
+            }
+            Ok(Lookup::NotListed) => {
                 return Err(ShowError::NoSuchTool(format!(
                     "there is no tool `{name}`: server `{server}` does not list a tool `{tool}`"
                 )));
@@ -332,13 +452,18 @@ impl Tools {
             )));
         };
         Ok(Shown {
-            stub: python_tool_stub(server, &shown),
+            stub: python_tool_stub_with(
+                server,
+                &shown,
+                self.listings.note(server, tool).as_ref(),
+                self.listings.pins().hash().as_deref(),
+            ),
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema
                 .as_ref()
                 .map(|schema| Value::Object((**schema).clone())),
-            listed: self.listed(server, &shown),
+            listed: self.listed(server, tool, &shown),
         })
     }
 

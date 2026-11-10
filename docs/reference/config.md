@@ -33,6 +33,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 
 A config is at most 1 MiB of UTF-8.
 
+`callgate.lock`, beside the main config, pins each tool (CON-004; interface.md, "Pinning"). It is read as the config is: a regular file only, never a pipe or a device, and at most the number of servers (at least one) × `[limits] listing_mb` × 4, plus 1 MiB. With two servers at the default 16 MiB, that is 129 MiB. A lock pins whole tool definitions, pretty-printed, so it can grow to about four times a listing. A lock that pins more than every listing can return would pin tools that can never be listed, so the bound loses nothing. A larger lock is refused, naming the file and the bound.
+
 ## `[server.<name>]`
 
 One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
@@ -57,10 +59,12 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004 (Phase 2); until then `check` refuses it (#181). |
-| `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
+| `mode` | string | `"code"` | `code`, `passthrough`, `hybrid` | What the model sees: the four meta-tools, every downstream tool as `server__tool`, or the meta-tools plus the tools `direct` names ([interface.md](../architecture/interface.md#modes)). |
+| `direct` | array of tool patterns | none | | The tools `hybrid` lists directly, as `server__tool`, besides the meta-tools. A tool it does not name is still callable through `call_tool` and from scripts; its `server__tool` name is `unknown_tool`. |
+| `code_only` | array of tool patterns | none | | Tools callable only from scripts (EXP-004). They are in no direct listing, and a direct call (`call_tool`, passthrough, `hybrid`'s direct tools) is refused before the gate with `not_callable_directly`. |
+| `direct_only` | array of tool patterns | none | | Tools callable only directly (EXP-004). Their stubs stay, marked "direct only", and a script's call is refused before the gate with `not_callable_from_code`, which the script sees as `PermissionError`. |
 
-**Planned:** `code_only` and `direct_only`, lists of tool patterns that may be called only from scripts or only directly; `check` refuses a tool that both match (EXP-004, Phase 2; #227). `check` refuses both keys until then.
+Every tool neither list matches is `both`. `check` refuses a `code_only` pattern and a `direct_only` pattern that some tool name matches both, and a `direct` pattern that overlaps a `code_only` one, naming both patterns (rulings on #227). A calling mode only removes calls: every call it lets through is still decided by the gate. Modes come only from this config, never from a server's tool definition, annotations or `_meta` (a server's `allowed_callers` is never read).
 
 
 ## `[execute]`
@@ -170,7 +174,7 @@ The record of every run and call (data.md, "Journal").
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
 | `durability` | string | `"process"` | `process`, `fsync` | `fsync` makes every commit survive a power loss, at a cost per write. |
 
-When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
+When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`. When approvals are in use (the policy can ask and `[approvals] channels` names a channel), `serve` also needs the approval key, `callgate.approval-key`, by the same rules: 1 to 8 lines of a base64 key and an optional expiry (data.md, "Keys and cryptography").
 
 **Planned:** `record_results`, a boolean, default `false`: record every code-mode run's results for `callgate replay`, not only when approvals are in use (JRN-005, Phase 2; data.md, "Recorded results"; #221). `check` refuses it until then.
 

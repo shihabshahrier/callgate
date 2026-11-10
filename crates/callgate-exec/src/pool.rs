@@ -390,7 +390,11 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
-                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                // A direct-only tool's refusal is a denial too (EXP-004).
+                ErrorCode::Denied
+                | ErrorCode::ApprovalUnavailable
+                | ErrorCode::NotCallableFromCode => CallErrorKind::Denied,
+                ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,
             };
@@ -793,6 +797,30 @@ mod tests {
 
     use super::*;
     use crate::executor::DEFAULT_LIMITS;
+
+    /// Finding 12 on #241: `approval_expired` reaches the worker as its own
+    /// wire kind, as runtime.md lists it; the worker raises
+    /// `PermissionError` for it, as for `denied`.
+    #[test]
+    fn app_003_approval_expired_keeps_its_wire_kind() {
+        for (code, kind) in [
+            (ErrorCode::ApprovalExpired, CallErrorKind::ApprovalExpired),
+            (ErrorCode::Denied, CallErrorKind::Denied),
+            (ErrorCode::ApprovalUnavailable, CallErrorKind::Denied),
+            (ErrorCode::Timeout, CallErrorKind::Timeout),
+        ] {
+            let outcome = wire(ToolOutcome::Error(ModelError::new(
+                code,
+                "the call was refused",
+                "a reason",
+                "a next step",
+            )));
+            let CallOutcome::Error { kind: wired, .. } = outcome else {
+                panic!("{code:?} is an error on the wire");
+            };
+            assert_eq!(wired, kind, "{code:?}");
+        }
+    }
 
     /// The `callgate-worker` the nextest setup script `worker` built.
     fn worker_path() -> PathBuf {

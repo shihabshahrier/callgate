@@ -37,6 +37,14 @@ The policy asks for a person's approval, and approvals do not exist yet (Phase 2
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+### approval_expired
+
+The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.
+
+```text
+approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -81,6 +89,36 @@ No connected server offers a tool by that name.
 
 ```text
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
+```
+
+### not_callable_from_code
+
+The tool is direct only (`[expose] direct_only`, EXP-004), and a script called it. callgate refuses the call before the gate and sends nothing; the script sees `PermissionError`, which it can catch, and the run goes on.
+
+```text
+not_callable_from_code: `svc.ping` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`.
+```
+
+### not_callable_directly
+
+The tool is code only (`[expose] code_only`, EXP-004), and it was called directly: through `call_tool`, passthrough, or `hybrid`'s direct tools. callgate refuses the call before the gate and sends nothing.
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+```
+
+Passthrough offers no scripts, so there the next step says so instead:
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Scripts are not offered in this mode, so this tool cannot be called here; tell the user it needs a mode with scripts (`code` or `hybrid`).
+```
+
+### tool_quarantined
+
+The tool is new, or changed since an operator pinned it in `callgate.lock` (CON-004), so callgate hides it and refuses every call to it before the gate, until an operator reviews the change with `callgate tools diff` and runs `callgate tools accept`. The error names the tool and which of its pinned fields changed, never their new values.
+
+```text
+tool_quarantined: `weather.get_weather` is quarantined: its description changed. callgate offers a tool that is new, or changed since an operator pinned it, only after an operator reviews it, so the call was not made. Use another tool, or tell the user that an operator must review the change (`callgate tools diff`) and accept it (`callgate tools accept`).
 ```
 
 ### tool_error
@@ -198,12 +236,9 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | Code | When | Feature |
 |---|---|---|
 | `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
-| `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
-| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
-| `tool_quarantined` | The tool changed and waits for the operator to accept it | CON-004 (#224) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
 | `unknown_outcome` | A call was sent but its result was never recorded; the run stops and names it | JRN-004 (#221) |

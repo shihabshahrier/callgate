@@ -1,7 +1,12 @@
 //! Untrusted text (#131, #133): the characters a view of it must not let
 //! through raw, beyond control characters; and how text from outside
 //! callgate is cut (#146): redacted first, then cut, and never cut so that
-//! the start of a secret is left at the end.
+//! the start of a secret is left at the end. [`raw_chars`] is the
+//! fail-safe rule a view of untrusted text for a person follows (R7.3 on
+//! #241).
+
+use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory, GeneralCategoryGroup};
+use icu_properties::{CodePointMapData, CodePointSetData};
 
 /// What a failed task's `JoinError` is shown as (#43): "the task panicked"
 /// or "the task was cancelled", from `error.is_panic()`. Never its own
@@ -48,27 +53,70 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
+/// Most marks in a row a view of untrusted text shows raw: a fourth and
+/// later one is escaped, so a stack of marks cannot draw over the text
+/// around it (R7.3 on #241).
+pub const MAX_RAW_MARKS: usize = 3;
+
+/// Each character of `text`, and whether a view of untrusted text may show
+/// it raw (R7.3 on #241). The rule is fail-safe: only what is known to draw
+/// as itself is raw, and the view escapes everything else. A character is
+/// raw only when:
+///
+/// - its General Category is a letter, mark, number, punctuation or symbol
+///   (L, M, N, P or S), or it is U+0020;
+/// - it is not a Default_Ignorable_Code_Point;
+/// - for a mark, it is at most the [`MAX_RAW_MARKS`]th in a run of marks.
+///
+/// So controls, format characters, private-use and unassigned code points,
+/// line and paragraph separators, every space but U+0020, and every
+/// default-ignorable character whatever its category are escaped: a
+/// variation selector, a tag or a Hangul filler can carry text no one
+/// sees, and a bidi control can reorder it. A view that keeps `\n` raw
+/// decides that before this rule.
+pub fn raw_chars(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let mut marks = 0;
+    text.chars().map(move |c| {
+        let category = categories.get(c);
+        let mark = GeneralCategoryGroup::Mark.contains(category);
+        marks = if mark { marks + 1 } else { 0 };
+        let draws = c == ' '
+            || [
+                GeneralCategoryGroup::Letter,
+                GeneralCategoryGroup::Mark,
+                GeneralCategoryGroup::Number,
+                GeneralCategoryGroup::Punctuation,
+                GeneralCategoryGroup::Symbol,
+            ]
+            .iter()
+            .any(|group| group.contains(category));
+        let raw = draws && !ignorable.contains(c) && (!mark || marks <= MAX_RAW_MARKS);
+        (c, raw)
+    })
+}
+
 /// `text` for a person to read, as untrusted text (#131, #133): each
-/// control character written as an escape (`\t`, `\r`, `\n`, else
-/// `\u{…}` in lower-case hex, such as `\u{1b}`), and so each character
-/// [`is_invisible`] names (`\u{202e}`), so it can neither drive a terminal
-/// nor show other text than it holds. With `lines`, a `\n` stays a line
-/// break, for text shown on lines of its own. The CLI's views and the
-/// exported spans both write through it, so they write one form (ruling 2
-/// on #252).
+/// character the fail-safe rule does not show raw ([`raw_chars`]) written
+/// as an escape (`\t`, `\r`, `\n`, else `\u{…}` in lower-case hex, such
+/// as `\u{1b}` or `\u{202e}`), so it can neither drive a terminal nor show
+/// other text than it holds. With `lines`, a `\n` stays a line break, for
+/// text shown on lines of its own. The CLI's views and the exported spans
+/// both write through it, so they write one form (ruling 2 on #252).
 pub fn escape_untrusted(text: &str, lines: bool) -> String {
-    let shown_raw = |c: char| (lines && c == '\n') || !(c.is_control() || is_invisible(c));
-    if text.chars().all(shown_raw) {
+    if raw_chars(text).all(|(c, raw)| raw || (lines && c == '\n')) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
+    for (c, raw) in raw_chars(text) {
         match c {
-            c if shown_raw(c) => out.push(c),
+            '\n' if lines => out.push('\n'),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c if !raw => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
         }
     }
     out

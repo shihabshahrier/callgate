@@ -1,6 +1,8 @@
 //! End-to-end tests for the `callgate` binary (one integration-test binary per
 //! crate, see docs/engineering/testing.md).
 
+mod approval_key;
+mod calling_modes;
 mod check;
 mod closed_output;
 mod config_defaults;
@@ -13,6 +15,7 @@ mod headers;
 mod init;
 mod isolation;
 mod json_errors;
+mod label_literals;
 mod labels;
 mod listing_caps;
 mod message_bound;
@@ -20,6 +23,7 @@ mod meta_tools;
 mod model_errors;
 mod output;
 mod passthrough;
+mod pinning;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]

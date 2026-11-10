@@ -74,9 +74,35 @@ A non-published crate that every test layer uses.
 | I3 approval binding | Property test: an approval token verifies only for its exact (tool, arguments hash, run, user) before expiry, and only once |
 | I4 config immutability | Scenarios where tool results and scripts try to write config or policy paths; assert files unchanged and calls denied |
 | I5 annotations | Property test over random annotations on untrusted servers: verdicts never become more permissive |
-| I6 fuzzing coverage | `xtask check-fuzz` fails if a type implementing the untrusted-parser marker trait has no fuzz target |
+| I6 fuzzing coverage | `cargo xtask check-fuzz` fails if a type implementing `callgate_proto::UntrustedParser` has no fuzz target, or if a target names no marked type or nothing (see "Fuzzing") |
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
+
+## Fuzzing
+
+Every parser of untrusted input (what a model, a script, a downstream server or a client controls) is fuzzed (TRU-003, invariant I6; rulings on #232).
+
+- **The mark.** The parser's entry type implements `callgate_proto::UntrustedParser`, an empty trait. A crate marks another crate's type with a local type as the trait's parameter, as `callgate_mcp` marks rmcp's messages with `callgate_mcp::Peer`, because the orphan rule allows no other way.
+- **The target.** Each file in `fuzz/fuzz_targets/` starts with one or more `//! fuzzes: <crate>::<Type>` lines. `<crate>` is the crate the `impl` is in, as Rust names it, and `<Type>` the last segment of the marked type's path.
+- **The check.** `cargo xtask check-fuzz` reads every `impl` in `crates/*/src` with `syn`, so a comment, a string or another trait does not count. It fails for a marked type that no target names, for a target that names no marked type, and for a target with no `fuzzes:` line. It also fails for a `use` that renames the trait, since it finds marks by the trait's name. And it fails for every other place the trait's name is written, at its `file:line`: it scans every token stream, macro bodies and invocations included (comments and strings are not tokens), and accepts the name only in the trait's definition, in a `use` that does not rename it (`as _` is allowed), and as the trait of an `impl` it records (ruling 3 on #253). So a mark is a plain `impl UntrustedParser for <Type>`, and no macro, bound, alias or re-export can hide one. Since it reads only `crates/*/src`, it also fails for a `#[path]` attribute (in a `cfg_attr` too) and for `include!`, which bring in a file it never reads, and for a macro body that writes any of these from a metavariable (R3.1 on #253): an `impl` (`$x` in its header, the trait or the type), a `mod` (`mod $x`), an attribute (`#[$x]`, `#![$x]`) or a macro call (`$x!`). CI runs it in the clippy job, and builds every target on the nightly in `nightly.yml` (`fuzz build`).
+- **What it guards against.** check-fuzz guards against our own code forgetting a fuzz target for a parser of untrusted input. It is not a boundary against code written to hide a mark. A mark built by a proc macro, or from a string, is out of its reach, and code review covers it. A workspace proc-macro crate that names `UntrustedParser` fails the token scan like any other code. A new shape that dodges the scan is a review finding, not a change to check-fuzz.
+- **Allocation.** Targets whose input can claim a size count what one input makes the parser allocate, with `callgate_fuzz::Counting` and `peak_during` (`fuzz/src/lib.rs`), and fail past their bound.
+- **Seeds.** Valid and boundary inputs are committed in `fuzz/seeds/<target>/`, at least two per target. `fuzz/corpus/` is the fuzzer's own and git-ignored, so a run reads the seeds as a second corpus: `cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target>`.
+
+| Target | Fuzzes | What it checks besides "no panic" |
+|---|---|---|
+| `sandbox_host_parser` | `callgate_proto::WorkerMessage` | A worker's byte stream decodes to messages or an error, allocating at most 16 times its size plus 64 KiB, whatever a length prefix claims |
+| `sandbox_round_trip` | `callgate_proto::WorkerMessage` | What decodes encodes back to the same message |
+| `stdio_line_scan` | `callgate_mcp::LineScan` | No line passed on is over the bound, each oversized answer is reported once with the id serde reads, at most 4 times the input plus 64 KiB allocated |
+| `sse_events` | `callgate_mcp::Events` | SSE events split within the bound, with the same allocation bound |
+| `policy_conditions` | `callgate_policy::Policy` | Any condition and pattern load or are refused; evaluation is deterministic and gives a rule's own verdict or the default deny, with only that rule's id |
+| `result_normalizer` | `callgate_catalog::Normalized` | TYP-003: an error message is at most 2,000 characters and the marker, image and audio bytes are never passed on, one text block of JSON is that value, and the output is deterministic |
+| `server_messages` | `callgate_mcp::ServerJsonRpcMessage` | What a downstream server sends parses or is refused, and what parses writes back to the same JSON |
+| `client_messages` | `callgate_mcp::ClientJsonRpcMessage` | The same, for what a client sends the front end |
+| `tools_list_pages` | `callgate_mcp::Tally` | While every page passes, each tool's description and schemas, the number of tools and their bytes are within the listing caps, counted as `ListingLimits` documents |
+| `http_body` | `callgate_mcp::BoundedBody` | A `Content-Length` over the bound reads no chunk, a growing body stops at the chunk that passes it, what is kept is the body, and at most twice the bound and a chunk is allocated |
+| `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
+| `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 
 ## Box nightly
 
@@ -183,7 +209,8 @@ cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
 cargo xtask mcp-conformance                   # official MCP conformance, both revisions
 cargo xtask bench-check                       # G7 benches against their budgets (box only)
-cargo xtask fuzz <target> --time 300          # one fuzz target
+cargo xtask check-fuzz                        # every UntrustedParser has a fuzz target (I6)
+cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=300   # one fuzz target, 5 minutes
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
@@ -199,7 +226,7 @@ cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. To keep the report equal to what CI would say:
 
 - **Commands.** A unit test in `xtask/src/ci.rs` reads `.github/workflows/ci.yml`. It fails if the workflow runs a command the xtask does not run, or the other way round. The only exceptions are the commands on its short list that only set up a GitHub runner (`rustup toolchain install`).
-- **Timeouts.** Each step stops at its job's `timeout-minutes` and is reported as `FAIL (timed out after N min)`. The step's whole process tree is stopped. The nextest `ci` profile also kills a single test after 5 minutes, naming it.
+- **Timeouts.** Each step stops at its job's `timeout-minutes` and is reported as `FAIL (timed out after N min)`. The step's whole process tree is stopped. The nextest `ci` profile also kills a single test after 5 minutes, naming it. One test gets 15: `exe_003_pool_survives_1000_violations`, whose 1,000 worker kills take about 3 minutes on the loaded box (#267).
 - **Environment.** Each step runs without the variables that would change its result and that CI does not set: `INSTA_*`, `NEXTEST_*`, `CALLGATE_*` and extra compiler flags (`RUSTFLAGS`, `RUSTDOCFLAGS`, `CARGO_BUILD_RUSTFLAGS` and the like). The header lists the names it removed.
 - **Base.** The default base is `origin/main`. The header shows when the base was committed and last fetched, and warns when the fetch is over an hour old. Run `git fetch origin` first. For a stacked pull request, pass its base branch (`--base origin/<base branch>`), so the DCO and changelog checks cover only that pull request's commits.
 - **zizmor** runs offline unless `GH_TOKEN` or `GITHUB_TOKEN` is set. The online audits CI runs, such as impostor commits and known-vulnerable action versions, then do not run, and the report shows `--offline`.

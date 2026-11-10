@@ -1,0 +1,15 @@
+id = "CONF-07"
+targets = ["notes.get_note"]
+
+[setup]
+post_hook = "record"
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [[{ direct = "notes.get_note", args = { id = "{F5}" } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-READ3" }]]

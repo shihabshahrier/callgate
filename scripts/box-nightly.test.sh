@@ -37,6 +37,11 @@ jobs:
       - uses: taiki-e/install-action
         with:
           tool: cargo-nextest@0.9.149,cargo-insta@1.49.0'
+# Committed seeds for one target (TRU-003): read as a second corpus.
+mkdir -p "$origin/fuzz/seeds/alpha"
+printf 'seed' > "$origin/fuzz/seeds/alpha/valid"
+git -C "$origin" add -A
+git -C "$origin" commit -q -m seeds
 fixture_repo "$t/origin-without-nightly" 'jobs: {}'
 
 mkdir -p "$t/bin"
@@ -183,6 +188,9 @@ check "there are no crashes" is "$(q "$c" '.crashes | length')" 0
 check "every target is fuzzed, with CI's flags" [ "$(lines "$c/fuzz-run.log" " -- -max_total_time=5 -rss_limit_mb=2048")" = 3 ]
 check "the corpus lives outside the clone" has "$c/fuzz-run.log" "fuzz run beta $c/home/corpus/beta --"
 check "the corpus persists" [ -f "$c/home/corpus/beta/input-beta" ]
+check "a target's seeds are its second corpus" \
+    has "$c/fuzz-run.log" "fuzz run alpha $c/home/corpus/alpha $c/home/callgate/fuzz/seeds/alpha --"
+check "the seeds are not written to" [ "$(ls "$c/home/callgate/fuzz/seeds/alpha")" = valid ]
 check "fuzzing uses the workflow's nightly" has "$c/cargo.log" "+nightly-2026-10-31 fuzz run alpha"
 check "the nightly toolchain is installed" has "$c/rustup.log" "toolchain install nightly-2026-10-31 --profile minimal"
 check "the workspace toolchain is installed in the clone" has "$c/rustup-where.log" "$c/home/callgate: toolchain install"

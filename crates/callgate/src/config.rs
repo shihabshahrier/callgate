@@ -20,7 +20,7 @@ use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -84,10 +84,9 @@ const RESERVED_HEADERS: &[&str] = &[
 /// case: the protobuf's `content-type`, and the HTTP client's framing.
 const TELEMETRY_RESERVED_HEADERS: &[&str] =
     &["content-type", "host", "content-length", "connection"];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-/// `hybrid` is refused until EXP-004 (#181).
-const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
+const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
@@ -194,7 +193,6 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
@@ -552,13 +550,20 @@ fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 /// nobody writes to blocks forever, and a device such as `/dev/zero` never
 /// ends. The bound also covers a file that grows while it is read.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    read_file(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads at most `max` + 1 bytes of the regular file `path`, as
+/// [`read_config`] reads the config (the lock is read this way too, with its
+/// own bound).
+pub(crate) fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file (a directory, pipe or device)",
         ));
     }
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -749,11 +754,47 @@ pub struct Loaded {
     pub uses_secrets: bool,
     /// `[telemetry]`, when `otlp_endpoint` is set (JRN-006).
     pub telemetry: Option<TelemetrySettings>,
+    /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
+    pub calling_modes: crate::calling::CallingModes,
+    /// `[approvals] channels`, as written.
+    pub approval_channels: Vec<String>,
+    /// `callgate.lock`, next to the main config file: the pins of the
+    /// servers' tools (CON-004).
+    pub lock_path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
 
 impl Loaded {
+    /// Whether approvals are in use: the policy can ask and `[approvals]
+    /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
+    /// `doctor` and `check` agree without a listing (ruling 3 on #221).
+    pub fn approvals_in_use(&self) -> bool {
+        self.policy.can_ask() && !self.approval_channels.is_empty()
+    }
+
+    /// Whether `serve` needs the approval binding key,
+    /// `callgate.approval-key`: exactly when approvals are in use, so a
+    /// config without them starts with the secrets it has today (#206
+    /// ruling 4). `doctor` checks the key by the same rule.
+    pub fn needs_approval_key(&self) -> bool {
+        self.approvals_in_use()
+    }
+
+    /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
+    /// server's whole listing within its `listing_mb` cap, four times over
+    /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
+    /// longer file, like a pipe or a device, is refused, so reading the lock
+    /// never hangs or runs without end.
+    pub fn lock_bound(&self) -> usize {
+        self.servers
+            .len()
+            .max(1)
+            .saturating_mul(self.listing.listing_bytes)
+            .saturating_mul(4)
+            .saturating_add(MAX_CONFIG_BYTES)
+    }
+
     /// Whether `serve` needs the journal MAC key: when redaction can apply,
     /// that is, `[journal] redact` is set or a server refers to a secret
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
@@ -1082,6 +1123,15 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let calling_modes = {
+        let expose = table(root, "expose");
+        let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
+        crate::calling::CallingModes::new(
+            &patterns("code_only"),
+            &patterns("direct_only"),
+            &patterns("direct"),
+        )
+    };
     let section = table(root, "journal");
     let store = section.and_then(|t| text(t, "store"));
     let path = match store.as_deref() {
@@ -1173,6 +1223,14 @@ pub fn load_with(
                 .as_ref()
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
+        calling_modes,
+        approval_channels: table(root, "approvals")
+            .map(|t| strings(t, "channels"))
+            .unwrap_or_default(),
+        lock_path: main
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(callgate_catalog::lock::LOCK_FILE),
         warnings: summary.warnings,
     })
 }
@@ -1540,28 +1598,23 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if text == "hybrid" {
-                    // `serve` refuses it, so a config with it never starts
-                    // (#181, the ruling on #177).
-                    self.error(
-                        Some(mode.span()),
-                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
-                         EXP-004 (Phase 2)"
-                            .to_owned(),
-                        Some(format!("use {} for now", either(EXPOSE_MODES))),
-                    );
-                } else if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is {}", either(EXPOSE_MODES))),
+                );
+            }
+            for key in ["direct", "code_only", "direct_only"] {
+                if let Some(patterns) = table.get(key) {
+                    self.tool_patterns(patterns, &format!("`{key}` in [expose]"));
                 }
             }
-            if let Some(direct) = table.get("direct") {
-                self.tool_patterns(direct, "`direct` in [expose]");
-            }
+            // EXP-004, ruling 1 on #227: no tool may have two modes, and a
+            // code-only tool is never one `hybrid` lists directly.
+            self.mode_conflicts(table, "code_only", "direct_only");
+            self.mode_conflicts(table, "direct", "code_only");
         }
         if let Some(value) = root.get("execute") {
             self.execute(value);
@@ -2588,6 +2641,8 @@ impl Checker {
             let mut case_insensitive = Vec::new();
             // Labels the condition tests the absence of (R2 on #207).
             let mut absent: Vec<String> = Vec::new();
+            // Every label test's literal (#261, ruling 1).
+            let mut tested: Vec<LabelTested> = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -2612,6 +2667,7 @@ impl Checker {
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
                             absent = policy.labels_tested_absent("check").to_vec();
+                            tested = policy.labels_tested("check").to_vec();
                         }
                     }
                 }
@@ -2638,13 +2694,24 @@ impl Checker {
                     }
                 }
             }
+            // #261, ruling 1: a label test no tool can ever satisfy (a typo, a
+            // look-alike letter, or a label of the other kind) is refused,
+            // whatever the verdict: a deny on it would silently never apply.
+            let mut impossible = HashSet::new();
+            if let Some((_, span)) = &when {
+                for test in &tested {
+                    if !self.label_possible(test) {
+                        self.impossible_label_test(span.clone(), &ctx, test);
+                        impossible.insert(test.label.clone());
+                    }
+                }
+            }
             // R2 on #207: no default gives a custom label, so an allow rule
             // on its absence allows every tool the entries miss.
             if let (Some(Verdict::Allow), Some((_, span))) = (verdict, &when) {
-                for label in absent
-                    .iter()
-                    .filter(|label| !BUILT_IN_LABELS.contains(&label.as_str()))
-                {
+                for label in absent.iter().filter(|label| {
+                    !BUILT_IN_LABELS.contains(&label.as_str()) && !impossible.contains(*label)
+                }) {
                     self.custom_label_absent_warning(span.clone(), &ctx, label);
                 }
             }
@@ -2742,6 +2809,72 @@ impl Checker {
     }
 
     /// An allow rule that reads a custom label negated (R2 on #207).
+    /// Whether a tool can carry `test.label` in the list it is tested in:
+    /// a built-in label of that kind, or one declared in `[label_kinds]` as
+    /// that kind (#261, ruling 1).
+    fn label_possible(&self, test: &LabelTested) -> bool {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        built_in.contains(&test.label.as_str())
+            || self
+                .label_kinds
+                .get(&test.label)
+                .is_some_and(|(declared, _, _)| *declared == kind)
+    }
+
+    /// The built-in labels of a list's kind, and its `[label_kinds]` key.
+    fn label_kind(sinks: bool) -> (&'static [&'static str], &'static str) {
+        if sinks {
+            (&labels::BUILT_IN_SINKS, "sinks")
+        } else {
+            (&labels::BUILT_IN_SOURCES, "sources")
+        }
+    }
+
+    /// The error for a label test that can never be true (#261, ruling 1):
+    /// it names the rule, the literal, and the nearest label of the right
+    /// kind.
+    fn impossible_label_test(&mut self, span: Range<usize>, ctx: &str, test: &LabelTested) {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        let other = if test.sinks { "sources" } else { "sinks" };
+        let mut candidates: Vec<&str> = built_in.to_vec();
+        let mut declared: Vec<&str> = self
+            .label_kinds
+            .iter()
+            .filter(|(_, (k, _, _))| *k == kind)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        declared.sort_unstable();
+        candidates.extend(declared);
+        let label = &test.label;
+        let other_kind = labels::BUILT_IN_SOURCES
+            .iter()
+            .chain(labels::BUILT_IN_SINKS.iter())
+            .any(|l| l == label)
+            || self.label_kinds.contains_key(label);
+        let why = if other_kind {
+            format!("`{label}` is one of the {other}, never one of the {kind}")
+        } else {
+            format!("`{label}` is neither a built-in label nor declared in [label_kinds]")
+        };
+        let hint = match closest(label, &candidates) {
+            Some(nearest) => format!("did you mean `{nearest}`, one of the {kind}?"),
+            None if other_kind => format!("test it in `tool.{other}`"),
+            None => format!(
+                "declare it under [label_kinds] as `{kind} = [\"{label}\"]`, or test a label \
+                 tools carry: one of {}",
+                list(&candidates)
+            ),
+        };
+        self.error(
+            Some(span),
+            format!(
+                "{ctx} tests `\"{label}\" in tool.{kind}`, which can never be true: {why}, so \
+                 no tool carries it there"
+            ),
+            Some(hint),
+        );
+    }
+
     fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
@@ -2840,6 +2973,50 @@ impl Checker {
                 Some(format!("this callgate reads version {CONFIG_VERSION}")),
             ),
             _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    /// Refuses each pattern of `[expose] first` that some tool name matches
+    /// together with a pattern of `second`, naming both (EXP-004).
+    fn mode_conflicts(&mut self, table: &DeTable<'_>, first: &str, second: &str) {
+        let patterns = |key: &str| -> Vec<(String, Range<usize>)> {
+            table
+                .get(key)
+                .and_then(|v| v.get_ref().as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let text = item.get_ref().as_str()?;
+                            check_tool_pattern(text).ok()?;
+                            Some((text.to_owned(), item.span()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let others = patterns(second);
+        for (pattern, span) in patterns(first) {
+            for (other, _) in &others {
+                if callgate_policy::labels::patterns_overlap(&pattern, other) {
+                    let why = if first == "direct" {
+                        format!(
+                            "`{pattern}` in `direct` and `{other}` in `code_only` can match the \
+                             same tool, which `hybrid` would list directly though it is code only"
+                        )
+                    } else {
+                        format!(
+                            "`{pattern}` in `{first}` and `{other}` in `{second}` can match the \
+                             same tool, which would have two calling modes"
+                        )
+                    };
+                    self.error(
+                        Some(span.clone()),
+                        format!("{why} (in [expose])"),
+                        Some("narrow one of the patterns so that no tool name matches both".into()),
+                    );
+                }
+            }
         }
     }
 

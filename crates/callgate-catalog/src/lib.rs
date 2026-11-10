@@ -6,9 +6,12 @@
 //! them at a [`Detail`] and gives one tool's stub; and result normalization (TYP-003):
 //! [`normalize`] turns a downstream tool's result into what a script gets;
 //! and argument checks (#113): [`InputSchemas`] checks a call's arguments
-//! against its tool's input schema before the gate.
+//! against its tool's input schema before the gate; and tool pinning
+//! (CON-004): [`lock::Lock`] reads and writes `callgate.lock` and checks each
+//! listed tool against its pin.
 
 mod arguments;
+pub mod lock;
 mod normalize;
 mod search;
 mod stubs;
@@ -16,4 +19,8 @@ mod stubs;
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted};
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
-pub use stubs::{MAX_DEPTH, python_functions, python_stub, python_tool_stub};
+pub use stubs::{
+    MAX_DEPTH, Note, python_functions, python_noted_stub, python_noted_tool_stub, python_stub,
+    python_stub_pinned, python_stub_with, python_tool_stub, python_tool_stub_pinned,
+    python_tool_stub_with,
+};

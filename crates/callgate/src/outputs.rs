@@ -334,16 +334,22 @@ pub(crate) fn floor_boundary(text: &str, at: usize) -> usize {
 /// `out_` and 128 bits from the operating system's random source, in 26
 /// Crockford base32 digits.
 fn new_handle() -> Option<String> {
+    random_id(HANDLE_PREFIX)
+}
+
+/// `prefix` and 128 bits from the operating system's random source, in 26
+/// Crockford base32 digits: an output handle, an approval id.
+pub(crate) fn random_id(prefix: &str) -> Option<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).ok()?;
     let value = u128::from_be_bytes(bytes);
-    let mut handle = String::with_capacity(HANDLE_PREFIX.len() + 26);
-    handle.push_str(HANDLE_PREFIX);
+    let mut id = String::with_capacity(prefix.len() + 26);
+    id.push_str(prefix);
     for digit in (0..26).rev() {
         let index = ((value >> (digit * 5)) & 0x1f) as usize;
-        handle.push(char::from(CROCKFORD[index]));
+        id.push(char::from(CROCKFORD[index]));
     }
-    Some(handle)
+    Some(id)
 }
 
 #[cfg(test)]
