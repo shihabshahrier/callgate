@@ -26,6 +26,7 @@ use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
+use crate::tool_labels::ToolLabels;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -187,6 +188,7 @@ pub(crate) async fn open(
         .collect();
     let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
     let gate = Gate::new(loaded.policy, journal.clone());
+    let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
@@ -199,7 +201,8 @@ pub(crate) async fn open(
         names,
         run_ids,
         secrets_loaded,
-    );
+    )
+    .labels(labels);
     Ok((
         Arc::new(calls),
         Parts {

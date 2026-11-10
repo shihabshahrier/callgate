@@ -4,7 +4,14 @@
 //!
 //! The API these tests expect is listed in the pull request description.
 
+// The crate's clippy.toml keeps clocks and I/O out of the code that decides
+// (GAT-003, ruling 3 on #207); these tests read the files they check.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 mod args_hash;
 mod check;
+mod clippy_probe;
+mod clock_free;
 mod compile_fail;
+mod source_paths;
 mod support;
