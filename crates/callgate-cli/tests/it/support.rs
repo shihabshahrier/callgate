@@ -191,33 +191,6 @@ pub fn assert_valid_with_warnings_saying(run: &Run, file: &str, warnings: &[(&st
     }
 }
 
-/// A valid config whose warnings, at least one, all say that a label
-/// setting has no effect on decisions until GAT-003 (the ruling on #177).
-#[track_caller]
-pub fn assert_valid_with_label_warnings(run: &Run, file: &str) {
-    assert_no_panic(run);
-    assert_eq!(
-        run.code,
-        Some(0),
-        "expected exit code 0 (valid config); stderr:\n{}",
-        run.stderr
-    );
-    assert!(
-        run.stdout.contains(file),
-        "a valid config prints a line naming {file} on stdout; stdout:\n{}",
-        run.stdout
-    );
-    assert!(!run.stderr.is_empty(), "no label warning");
-    for line in run.stderr.lines() {
-        assert!(
-            line.contains(": warning: ")
-                && line.contains("has no effect on decisions until GAT-003"),
-            "not a label warning: {line}\nstderr:\n{}",
-            run.stderr
-        );
-    }
-}
-
 /// An invalid config: exit code 1, nothing on stdout, and stderr names the file
 /// and, when `line` is given, the position as `<file>:<line>:<column>`.
 #[track_caller]

@@ -2,7 +2,7 @@
 
 Every key of `callgate.toml`, by table. `callgate check` refuses any key not listed here, a value of the wrong type, and a value outside the bounds given; every command that reads the config refuses what `check` refuses. Where the design of a key is explained elsewhere, the last column links it.
 
-Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) shape only what `callgate tools` shows until GAT-003, so their warning says "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the labels it would give", once for each file that sets them. Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
+Some keys are accepted so that configs written for later phases load today, but have no effect yet. Their rows are marked **Not in effect yet**, with the requirement that gives them their effect and its phase. `check` warns once for each one a config sets, at its line: "`<key>` in [<table>] has no effect until <REQ-ID> (Phase N); it is accepted so configs written for later phases still load". Presets warn by name. One table in the checker gives both the warnings and these rows, and a test holds them together. A key whose missing effect would make every start fail is refused instead: `auth = "oauth"` and `mode = "hybrid"`.
 
 ## Values
 
@@ -20,8 +20,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `server` | table of tables | none | | `[server.<name>]`, below. |
 | `expose` | table | | | `[expose]`, below. |
 | `execute` | table | | | `[execute]`, below. |
-| `label` | array of tables | none | | `[[label]]`, below. **Not in effect yet**: GAT-003 (Phase 2). Labels shape what `callgate tools` shows, not decisions. |
-| `label_kinds` | table | | | `[label_kinds]`, below. **Not in effect yet**: GAT-003 (Phase 2), as `label`. |
+| `label` | array of tables | none | | `[[label]]`, below. Each call is decided with its tool's labels (GAT-003). |
+| `label_kinds` | table | | | `[label_kinds]`, below. |
 | `policy` | table | | | `[policy]`, below. |
 | `rule` | array of tables | none | | `[[rule]]`, below. With no rule, every tool call is denied. |
 | `budget` | array of tables | none | | `[[budget]]`, below. Main file only. |
@@ -47,7 +47,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `url` | string | | `http://` or `https://`, with a host, without user info | An HTTP server's endpoint. |
 | `auth` | string | none | `secret:<name>` | Sent as `Authorization: Bearer <value>`. HTTP servers only, and over `http://` only to a loopback host. `oauth` (per-user OAuth) arrives with CRD-004 (Phase 4); until then `check` refuses it (#181). ([interface.md](../architecture/interface.md#server-credentials)) |
 | `headers` | table of strings | `{}` | each value `secret:<name>` | Extra request headers, for an HTTP server. A name is an HTTP token, case-insensitive, once. `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and `Origin` are refused, and so is `Authorization` together with `auth`. |
-| `trust_annotations` | boolean | `false` | | **Not in effect yet**: GAT-003 (Phase 2), as `label`; only `true` warns, since `false` is the default. Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
+| `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
@@ -119,7 +119,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 |---|---|---|---|---|
 | `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
 | `tools` | array of tool patterns | every tool | non-empty | |
-| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). A condition that reads taint or labels is evaluated fail-closed until Phase 2, and `check` warns for it. |
+| `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). A condition that reads taint is evaluated fail-closed until GAT-004 and GAT-005 (Phase 2), and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
