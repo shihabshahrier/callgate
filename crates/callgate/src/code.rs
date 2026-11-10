@@ -19,7 +19,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub};
+use callgate_catalog::{
+    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_pinned,
+};
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
@@ -27,7 +29,8 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_listed, quarantined_tool, quotable, unknown_tool};
+use crate::listing::Lookup;
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -134,15 +137,20 @@ impl CodeMode {
         };
         match self.calls.lookup(server, tool).await {
             // The stub is written from the redacted tool (CRD-003).
-            Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub(server, &shown))),
+            Ok(Lookup::Offered(found)) => match self.calls.secrets().tools(vec![found]).pop() {
+                Some(shown) => Ok(text_result(python_tool_stub_pinned(
+                    server,
+                    &shown,
+                    self.calls.lock_hash().as_deref(),
+                ))),
                 None => Err(unknown_tool(
                     name,
                     &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
                     NEXT,
                 )),
             },
-            Ok(None) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -172,8 +180,12 @@ impl CodeMode {
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
         let found = match calls.lookup(server, tool).await {
-            Ok(Some(found)) => found,
-            Ok(None) => {
+            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Quarantined(changed)) => {
+                let error = quarantined_tool(server, tool, &changed);
+                return calls.reject(MODE, name, call_arguments, &error, from).await;
+            }
+            Ok(Lookup::NotListed) => {
                 let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }

@@ -42,8 +42,9 @@ jiff.workspace = true
 # The MCP types a passthrough surface lists and answers with; no features.
 rmcp.workspace = true
 serde_json.workspace = true
-# Listing every downstream server at once.
-tokio = { workspace = true, features = ["rt"] }
+# Listing every downstream server at once, one listing of a server at a
+# time (CON-004).
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 toml.workspace = true
 

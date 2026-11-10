@@ -50,6 +50,9 @@ pub enum ErrorCode {
     ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
+    /// The tool changed, or is new, since an operator pinned the server's
+    /// tools, and waits for an operator to accept it (CON-004).
+    ToolQuarantined,
     /// The tool ran and reported an error (`isError: true`).
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
@@ -91,6 +94,7 @@ impl ErrorCode {
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
+        ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
@@ -114,6 +118,7 @@ impl ErrorCode {
             ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",

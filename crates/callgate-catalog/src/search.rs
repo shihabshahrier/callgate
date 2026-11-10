@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{python_signature, python_tool_stub};
+use crate::stubs::{python_signature, python_tool_stub_pinned};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -96,6 +96,9 @@ pub struct Catalog {
     average: f64,
     /// Lowercased `server.tool` and tool names, to their documents.
     exact: HashMap<String, Vec<usize>>,
+    /// The hash of the `callgate.lock` that pins the tools, for stub
+    /// headers (CON-004).
+    lock: Option<String>,
 }
 
 impl Catalog {
@@ -142,6 +145,7 @@ impl Catalog {
             postings,
             average,
             exact,
+            lock: None,
         }
     }
 
@@ -224,7 +228,7 @@ impl Catalog {
                 .map(|(server, tool)| format!("{}\n", python_signature(server, tool)))
                 .collect(),
             Detail::Full => found
-                .map(|(server, tool)| python_tool_stub(server, tool))
+                .map(|(server, tool)| python_tool_stub_pinned(server, tool, self.lock.as_deref()))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
         }
@@ -234,7 +238,14 @@ impl Catalog {
     /// `None` when there is no such tool.
     pub fn get_tool(&self, full: &str) -> Option<String> {
         self.tool(full)
-            .map(|(server, tool)| python_tool_stub(server, tool))
+            .map(|(server, tool)| python_tool_stub_pinned(server, tool, self.lock.as_deref()))
+    }
+
+    /// The catalog, its stubs' headers carrying `lock`, the hash of the
+    /// `callgate.lock` that pins its tools (CON-004).
+    pub fn lock_hash(mut self, lock: Option<String>) -> Catalog {
+        self.lock = lock;
+        self
     }
 }
 

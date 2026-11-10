@@ -24,6 +24,7 @@
 //! `journal_error` ([`Journal::ensure_writable`]): no audit, no action.
 
 mod chain;
+mod pending;
 mod store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -43,6 +44,7 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
+pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use store::{
     DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
     RunRow, SqliteStore, Store, StoreError,
