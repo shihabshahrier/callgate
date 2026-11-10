@@ -475,6 +475,47 @@ fn jrn_004_the_result_key_is_needed_exactly_when_results_are_recorded() {
     );
 }
 
+/// Finding 3 of the review of #242: passthrough makes no code-mode run, so
+/// `record_results` records nothing there and `serve` needs no result key.
+/// The same config in code mode needs it.
+#[test]
+fn jrn_004_passthrough_records_nothing_and_needs_no_result_key() {
+    let dir = tempfile::tempdir().expect("dir");
+    let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
+    let write = |mode: &str| {
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\
+             record_results = true\n\n[secrets]\nbackend = \"env\"\n\n\
+             [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n"
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+    };
+    let mac = ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY);
+
+    write("passthrough");
+    let run = callgate_with_env(dir.path(), dir.path(), &[mac], &["serve", "--stdio"]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "passthrough asked for a result key it never uses: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("callgate.result-key"),
+        "{}",
+        run.stderr
+    );
+
+    write("code");
+    let run = callgate_with_env(dir.path(), dir.path(), &[mac], &["serve", "--stdio"]);
+    assert_ne!(
+        run.code,
+        Some(0),
+        "code mode started without the result key"
+    );
+    assert!(run.stderr.contains("callgate.result-key"), "{}", run.stderr);
+}
+
 /// `[journal] record_results` is a key `check` accepts, `false` by default.
 #[test]
 fn jrn_004_check_accepts_record_results() {

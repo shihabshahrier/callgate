@@ -29,6 +29,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+# The idempotency key's property test (JRN-004 criterion 3; review of #242).
+proptest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
