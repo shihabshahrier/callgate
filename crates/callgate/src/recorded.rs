@@ -256,7 +256,7 @@ mod tests {
             .await;
         let state = RunState::new(RUN).calls(seq - 1);
         let decided = gate
-            .check(&Call::new(tool, arguments.clone()), &state)
+            .check(&Call::new(tool, arguments.clone()).sequence(seq), &state)
             .await;
         assert!(matches!(decided, Outcome::Allowed(_)));
         if let Some(outcome) = outcome {

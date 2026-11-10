@@ -504,6 +504,7 @@ impl Calls {
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
         let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
         let call = Call::new(&namespaced, arguments)
+            .sequence(seq)
             .caller(caller)
             .labels(labels)
             .idempotency_key(key);

@@ -1281,15 +1281,16 @@ struct Writer {
     config: JournalConfig,
     /// Per run: the next index and the last hash, once known.
     chains: HashMap<String, (u64, Option<String>)>,
-    /// Per run: call records no decision has used yet, by tool and plain args
-    /// hash.
-    unmatched_calls: HashMap<String, HashMap<(String, String), Unmatched>>,
+    /// Per run: call records no decision has used yet, by sequence.
+    unmatched_calls: HashMap<String, HashMap<u64, Unmatched>>,
 }
 
-/// Call records with the same tool and arguments that wait for decisions,
-/// by their sequences, earliest first.
+/// A call record that waits for its decision: what the decision must be
+/// about, and how it refers to the call's arguments.
 struct Unmatched {
-    sequences: VecDeque<u64>,
+    tool: String,
+    /// The plain args hash.
+    args_hash: String,
     args: CallArgs,
 }
 
@@ -1550,8 +1551,11 @@ impl Writer {
             Body::Rejected(call) => (EntryKind::Call, self.rejected_data(&call, at_ms), None),
             Body::Decision(decision, done) => {
                 let Some((args, sequence)) = self.take_call(run_id, &decision) else {
+                    let at = decision
+                        .sequence
+                        .map_or_else(|| "with no sequence".to_owned(), |seq| format!("at #{seq}"));
                     let message = format!(
-                        "refused a decision about {} in run {run_id}: no call record before it",
+                        "refused a decision about {} {at} in run {run_id}: no call record before it",
                         decision.tool
                     );
                     self.fail(run_id, &message);
@@ -1685,19 +1689,20 @@ impl Writer {
         })
     }
 
-    /// Uses up the earliest call record that `decision` is about, and says
-    /// how the decision refers to the call's arguments, and the call's
-    /// sequence.
+    /// Uses up the call record `decision` is about: the one at the
+    /// decision's own sequence, with its tool and arguments (finding 1 of
+    /// the review of #242), never another call that looks the same. Says how
+    /// the decision refers to the call's arguments, and the sequence. A
+    /// decision with no sequence, or none waiting at it, is about no call.
     fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
+        let sequence = decision.sequence?;
         let calls = self.unmatched_calls.get_mut(run_id)?;
-        let key = (decision.tool.clone(), decision.args_hash.to_string());
-        let unmatched = calls.get_mut(&key)?;
-        let args = unmatched.args.clone();
-        let sequence = unmatched.sequences.pop_front()?;
-        if unmatched.sequences.is_empty() {
-            calls.remove(&key);
+        let waiting = calls.get(&sequence)?;
+        if waiting.tool != decision.tool || waiting.args_hash != decision.args_hash.to_string() {
+            return None;
         }
-        Some((args, sequence))
+        let taken = calls.remove(&sequence)?;
+        Some((taken.args, sequence))
     }
 
     /// `text` with the loaded secret values in it redacted.
@@ -1902,18 +1907,19 @@ impl Writer {
         Value::Object(data)
     }
 
-    /// Lets one decision about `call` follow it.
+    /// Lets one decision about `call`, at its sequence, follow it.
     fn admit_decision(&mut self, call: &CallRecord, hash: &ArgsHash, args: CallArgs) {
         self.unmatched_calls
             .entry(call.run_id.clone())
             .or_default()
-            .entry((call.tool.clone(), hash.to_string()))
-            .or_insert(Unmatched {
-                sequences: VecDeque::new(),
-                args,
-            })
-            .sequences
-            .push_back(call.sequence);
+            .insert(
+                call.sequence,
+                Unmatched {
+                    tool: call.tool.clone(),
+                    args_hash: hash.to_string(),
+                    args,
+                },
+            );
     }
 }
 
