@@ -92,6 +92,8 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt", "ansi", "env-filter"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
+# `cargo xtask check-fuzz` (TRU-003): Rust source read as syntax, not text.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
 monty = { version = "1.4.0", default-features = false }

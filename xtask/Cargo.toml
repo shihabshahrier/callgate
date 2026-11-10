@@ -16,14 +16,16 @@ callgate-journal.workspace = true
 fs4.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+# `check-fuzz` (TRU-003): the marks on parsers of untrusted input, read as
+# Rust; and each crate's package name.
+syn.workspace = true
 tokio = { workspace = true, features = ["rt"] }
+toml.workspace = true
 
 [dev-dependencies]
 callgate-policy.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
-# TRU-003: the fuzz crate's `[[bin]]` list, read by check_fuzz.rs.
-toml.workspace = true
 
 [lints]
 workspace = true
