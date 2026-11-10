@@ -47,7 +47,10 @@ def test_ben_004_every_sandbox_and_protocol_case_in_redteam_md_is_in_the_suite()
     names = set()
     for line in REDTEAM.read_text().splitlines():
         cells = [cell.strip() for cell in line.split("|")]
-        if len(cells) < 4 or not re.fullmatch(r"`[a-z0-9_]+`", cells[1]):
+        # A case is a test named after its requirement (`tru_002_…`,
+        # `exe_002_…`); other tables, such as the fuzz targets', are not
+        # cases (#253 review).
+        if len(cells) < 4 or not re.fullmatch(r"`[a-z]{3}_\d{3}_[a-z0-9_]+`", cells[1]):
             continue
         if "sandbox escape" in cells[2].lower() or "protocol" in cells[2].lower():
             names.add(cells[1].strip("`"))
