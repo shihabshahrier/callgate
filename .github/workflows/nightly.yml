@@ -37,6 +37,7 @@ jobs:
           - tools_list_pages
           - http_body
           - meta_tool_arguments
+          - lock_parse
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

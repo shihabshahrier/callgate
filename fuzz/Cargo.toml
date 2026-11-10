@@ -21,6 +21,7 @@ callgate-mcp = { path = "../crates/callgate-mcp" }
 callgate-proto = { path = "../crates/callgate-proto" }
 # TRU-003 (#232): the policy, the result normalizer and the meta-tools'
 # arguments; rmcp's messages, results and tool pages, as the workspace has it.
+# And `callgate.lock`'s reader (CON-004).
 callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
 callgate-policy = { path = "../crates/callgate-policy" }
@@ -105,6 +106,13 @@ bench = false
 [[bin]]
 name = "meta_tool_arguments"
 path = "fuzz_targets/meta_tool_arguments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_parse"
+path = "fuzz_targets/lock_parse.rs"
 test = false
 doc = false
 bench = false

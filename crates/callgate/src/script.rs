@@ -43,8 +43,9 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
+use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
 use crate::config::ExecuteLimits;
+use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::redaction::LoadedSecrets;
 
@@ -488,11 +489,20 @@ impl Host<'_> {
                 .lookup(server, name)
                 .await
                 .map(|found| (server, found)),
-            _ => Ok(("", None)),
+            _ => Ok(("", Lookup::NotListed)),
         };
         let (server, found) = match known {
-            Ok((server, Some(found))) => (server, found),
-            Ok((_, None)) => {
+            Ok((server, Lookup::Offered(found))) => (server, found),
+            Ok((server, Lookup::Quarantined(changed))) => {
+                let name = tool.split_once('.').map_or(tool, |(_, name)| name);
+                let error = quarantined_tool(server, name, &changed);
+                calls
+                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
+                    .await;
+                self.record(seq, tool, "rejected", Some(&error));
+                return ToolOutcome::Error(error);
+            }
+            Ok((_, Lookup::NotListed)) => {
                 let error = unknown_tool(tool, "No connected server offers it now.", NEXT_TOOL);
                 calls
                     .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
@@ -1047,6 +1057,15 @@ mod tests {
             Vec::new(),
             crate::calls::RunIds::new().expect("run ids"),
             Arc::new(crate::redaction::LoadedSecrets::default()),
+            // No servers, so nothing to pin: a lock that does not exist.
+            Arc::new(
+                crate::pins::Pins::load(
+                    PathBuf::from("no-such-directory/callgate.lock"),
+                    1024,
+                    Arc::new(callgate_journal::PendingTools::memory()),
+                )
+                .expect("no lock"),
+            ),
         );
         (calls, journal)
     }

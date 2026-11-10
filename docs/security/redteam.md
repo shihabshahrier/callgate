@@ -71,6 +71,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `tools_list_pages` | A2; "Resource exhaustion": `tools/list` pages against the listing caps (CON-003) |
 | `http_body` | A2; "Resource exhaustion": an HTTP answer body, whatever length it declares (CON-001) |
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
+| `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 
 ## Planned cases
 

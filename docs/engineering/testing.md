@@ -102,6 +102,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `tools_list_pages` | `callgate_mcp::Tally` | While every page passes, each tool's description and schemas, the number of tools and their bytes are within the listing caps, counted as `ListingLimits` documents |
 | `http_body` | `callgate_mcp::BoundedBody` | A `Content-Length` over the bound reads no chunk, a growing body stops at the chunk that passes it, what is kept is the body, and at most twice the bound and a chunk is allocated |
 | `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
+| `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 
 ## Box nightly
 

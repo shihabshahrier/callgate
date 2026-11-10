@@ -21,6 +21,7 @@ mod meta_tools;
 mod model_errors;
 mod output;
 mod passthrough;
+mod pinning;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]
