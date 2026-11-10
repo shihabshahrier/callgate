@@ -30,7 +30,10 @@ pub async fn sample_run(journal: &Arc<Journal>, run_id: &str) {
         .call(CallRecord::new(run_id, 1, "github.get_issue", args.clone()))
         .await;
     let outcome = gate
-        .check(&Call::new("github.get_issue", args), &RunState::new(run_id))
+        .check(
+            &Call::new("github.get_issue", args).sequence(1),
+            &RunState::new(run_id),
+        )
         .await;
     assert!(matches!(outcome, Outcome::Allowed(_)));
     journal

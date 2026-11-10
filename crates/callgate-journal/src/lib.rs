@@ -2071,7 +2071,7 @@ mod tests {
             .await;
         let outcome = gate
             .check(
-                &Call::new("admin.login", args.clone()),
+                &Call::new("admin.login", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
             .await;
@@ -2152,8 +2152,10 @@ mod tests {
                 )
                 .await;
         }
-        for _ in [1, 2] {
-            let call = Call::new("notes.add", json!({"n": 1})).caller(Caller::Code);
+        for seq in [1, 2] {
+            let call = Call::new("notes.add", json!({"n": 1}))
+                .sequence(seq)
+                .caller(Caller::Code);
             let outcome = gate.check(&call, &RunState::new("run_SHOW01")).await;
             assert!(matches!(outcome, Outcome::Allowed(_)), "{outcome:?}");
         }
@@ -2443,7 +2445,7 @@ mod tests {
             .await;
         let outcome = gate
             .check(
-                &Call::new("notes.add", args.clone()),
+                &Call::new("notes.add", args.clone()).sequence(1),
                 &RunState::new("run_1"),
             )
             .await;
