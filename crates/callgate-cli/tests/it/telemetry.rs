@@ -1529,3 +1529,52 @@ impl Raw {
         }
     }
 }
+
+// --- the architect's review of #252 ----------------------------------------------------------
+
+/// Finding 1: the exporter takes no proxy from the environment. With
+/// `HTTP_PROXY`, `http_proxy`, `ALL_PROXY` and the rest pointing at a
+/// second collector, every export, with its secret header, goes to the
+/// endpoint, and the would-be proxy receives nothing (ruling 1: a header
+/// never crosses a network unencrypted).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_spans_never_go_through_a_proxy() {
+    let collector = Collector::start().await;
+    let proxy = Collector::start().await;
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &telemetry(
+            &collector,
+            "headers = { \"x-api-key\" = \"secret:otel-key\" }\n",
+        ),
+    );
+    let via = proxy.endpoint().to_owned();
+    let mut env = vec![("CALLGATE_SECRET_OTEL_KEY", HEADER_SECRET)];
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        env.push((name, via.as_str()));
+    }
+    let serve = setup.serve(&[], &env, None).await;
+    script(&serve.client, "svc.echo(text='a')\n").await;
+    serve.stop().await;
+
+    spans(&collector, 1, 1).await;
+    assert!(!collector.exports().is_empty(), "the endpoint got nothing");
+    assert_eq!(
+        proxy.exports().len(),
+        0,
+        "the proxy got exports, with headers {:?}",
+        proxy
+            .exports()
+            .iter()
+            .map(|export| export.headers.clone())
+            .collect::<Vec<_>>()
+    );
+}

@@ -243,8 +243,13 @@ impl Telemetry {
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/x-protobuf"),
         );
+        // No proxy from the environment (`HTTP_PROXY`, `ALL_PROXY`, …): a
+        // proxy would get the spans and the headers, secrets among them, in
+        // the clear, where `check` allowed only loopback (finding 1 of the
+        // review of #252).
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .map_err(|error| format!("cannot set up the telemetry exporter: {error}"))?;
         let exporter = Arc::new(Exporter {

@@ -179,7 +179,7 @@ When redaction can apply (a `redact` path, or any secret loaded), the journal ne
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused. A build without the `telemetry` feature refuses a set endpoint. |
+| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused. Spans go to the endpoint directly: no proxy from the environment (`HTTP_PROXY`, `ALL_PROXY` and the like) is used, so the headers never pass through one. A build without the `telemetry` feature refuses a set endpoint. |
 | `headers` | table of strings | `{}` | names are HTTP tokens, case-insensitive, once; each value literal, with no control character, or `secret:<name>` | Sent with every export, such as a collector's API key. `Content-Type`, `Host`, `Content-Length` and `Connection` are refused: the exporter sets them. A secret is resolved when `serve` starts, redacted from logs and never exported. |
 
 
