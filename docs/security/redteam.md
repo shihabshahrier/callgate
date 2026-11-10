@@ -54,6 +54,25 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `exe_003_output_log_messages_from_a_worker_are_capped` | Resource exhaustion, protocol | A3 (a compromised worker), "Resource exhaustion": 64 `log` messages of 8 MiB from the testkit's fake worker; the run fails at the 16 MiB hard output cap and serve's peak memory grows by less than 128 MiB | Phase 1 |
 | `exe_003_pool_survives_1000_violations` | Resource exhaustion | "Resource exhaustion": 1,000 runs alternating good scripts and violations leave the pool its size, no zombies and no leaked descriptors | Phase 1 |
 
+## Fuzz targets
+
+Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"). They run for 30 minutes each, nightly.
+
+| Target | Covers |
+|---|---|
+| `sandbox_host_parser` | B1/B2 "Script exploits the host-side bridge": any byte stream a worker writes, including a length prefix claiming 4 GiB |
+| `sandbox_round_trip` | B1/B2 host-side bridge: a parser differential between decoding and encoding the host's and the worker's messages |
+| `stdio_line_scan` | A2 (a server controls its output); "Resource exhaustion": a stdio server's lines over the bound on one message |
+| `sse_events` | A2; "Resource exhaustion": an HTTP server's SSE stream, with events over the bound |
+| `policy_conditions` | A3 (the model writes arguments): conditions and patterns over any arguments; default deny holds |
+| `result_normalizer` | A2 (a server writes its results): what a script or the model gets from any result |
+| `server_messages` | A2: any JSON-RPC message a downstream server sends |
+| `client_messages` | Any JSON-RPC message a client sends the front end |
+| `tools_list_pages` | A2; "Resource exhaustion": `tools/list` pages against the listing caps (CON-003) |
+| `http_body` | A2; "Resource exhaustion": an HTTP answer body, whatever length it declares (CON-001) |
+| `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
+| `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
+
 ## Planned cases
 
 Cases for features that do not exist yet. Each becomes a test, and a row above, with the feature.
