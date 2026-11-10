@@ -5429,10 +5429,13 @@ dependencies = [
  "callgate-journal",
  "callgate-policy",
  "fs4",
+ "proc-macro2",
  "serde_json",
  "sqlx",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

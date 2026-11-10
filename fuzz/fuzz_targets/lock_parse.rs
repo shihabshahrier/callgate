@@ -1,3 +1,5 @@
+//! fuzzes: callgate_catalog::Lock
+//!
 //! CON-004 criterion 10 (#224): `callgate.lock` is read strictly before
 //! `serve` offers any tool, and the file can be edited by hand or by a merge.
 //! Any text must either parse or be refused with a message, never panic or

@@ -45,6 +45,22 @@ pub const MAX_FAILURE_MESSAGE_CHARS: usize = 4000;
 
 const HEADER_BYTES: usize = 4;
 
+/// Marks a type that parses untrusted input (TRU-003, invariant I6;
+/// testing.md, "Fuzzing"; rulings on #232): what a model, a script, a
+/// downstream server or a client controls. It has no methods.
+///
+/// Every implementor must have a fuzz target: a file in `fuzz/fuzz_targets/`
+/// that starts with `//! fuzzes: <crate>::<Type>`, where `<crate>` is the
+/// crate the `impl` is in and `<Type>` the last segment of the type's path.
+/// `cargo xtask check-fuzz` reads the `impl`s with `syn` and fails for a
+/// marked type no target names, and for a target that names no marked type.
+///
+/// `Site` lets a crate mark a type of another crate, such as rmcp's
+/// messages, which the orphan rule forbids with no local type in the `impl`:
+/// the crate passes a local type there, as `callgate_mcp::Peer`. A crate's
+/// own types take the default, `()`.
+pub trait UntrustedParser<Site: ?Sized = ()> {}
+
 /// Longest piece of a parser error kept in [`ProtocolError::Malformed`]: the
 /// error can quote input, and the input comes from a sandboxed script.
 const MAX_REASON_CHARS: usize = 200;
@@ -118,6 +134,9 @@ pub enum WorkerMessage {
         limit: Option<LimitKind>,
     },
 }
+
+/// What a sandboxed script controls: [`decode_worker_message`] reads it.
+impl UntrustedParser for WorkerMessage {}
 
 /// A limit a run can hit (runtime.md, "Limits"; EXE-003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -31,6 +31,9 @@ pub enum Normalized {
     },
 }
 
+/// What a downstream server answers a call with: [`normalize`] reads it.
+impl callgate_proto::UntrustedParser for Normalized {}
+
 /// Normalizes `result`, a `tools/call` result of a tool whose output schema
 /// is `output_schema`, in this order:
 ///
