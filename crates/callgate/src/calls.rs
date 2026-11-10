@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas};
+use callgate_exec::ToolOutcome;
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
@@ -55,6 +56,8 @@ pub(crate) struct Calls {
     schemas: InputSchemas,
     /// What gives each call its labels (GAT-003).
     labels: ToolLabels,
+    /// Whether scripts' outcomes are recorded, sealed (JRN-004).
+    recording: bool,
 }
 
 impl fmt::Debug for Calls {
@@ -84,6 +87,7 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(),
             labels: ToolLabels::default(),
+            recording: false,
         }
     }
 
@@ -92,6 +96,36 @@ impl Calls {
     pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
         self.labels = labels;
         self
+    }
+
+    /// Calls that record each script call's outcome when `recording`
+    /// (JRN-004; [`Loaded::records_results`](crate::config::Loaded::records_results)).
+    /// The journal needs the result key then.
+    pub(crate) fn recording(mut self, recording: bool) -> Self {
+        self.recording = recording;
+        self
+    }
+
+    /// Records `outcome`, what call `seq` of script run `run_id` gave the
+    /// script, when this records results (data.md, "Recorded results"):
+    /// a value or an error, as the script saw it. Direct and passthrough
+    /// calls record none.
+    pub(crate) async fn record_outcome(&self, run_id: &str, seq: u64, outcome: &ToolOutcome) {
+        if !self.recording {
+            return;
+        }
+        let recorded = match outcome {
+            ToolOutcome::Result(value) => json!({"result": value}),
+            ToolOutcome::Error(error) => json!({"error": error.structured()}),
+            other => {
+                // Not recorded: a resume finds the call with no recorded
+                // result and stops with `unknown_outcome`; it never sends
+                // the call again.
+                tracing::warn!(outcome = ?other, "a script call's outcome cannot be recorded");
+                return;
+            }
+        };
+        self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
     /// The server names, in config order.

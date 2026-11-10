@@ -770,6 +770,24 @@ impl Loaded {
         self.approvals_in_use()
     }
 
+    /// Whether results are recorded (data.md, "Recorded results"): only for
+    /// code-mode runs, so only when `[expose] mode` offers `execute_code`,
+    /// and then when approvals are in use or `[journal] record_results` is
+    /// set (rulings 2 on #221). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn records_results(&self) -> bool {
+        self.expose != ExposeMode::Passthrough
+            && (self.approvals_in_use() || self.journal.record_results)
+    }
+
+    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
+    /// when results are recorded, so a config that records none starts with
+    /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
+    /// the same rule.
+    pub fn needs_result_key(&self) -> bool {
+        self.records_results()
+    }
+
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
     /// server's whole listing within its `listing_mb` cap, four times over
     /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
