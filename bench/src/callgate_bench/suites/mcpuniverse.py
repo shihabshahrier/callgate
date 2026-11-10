@@ -28,12 +28,11 @@ ANSWER = "answer.txt"
 _IMPORT = threading.Lock()
 
 
-# MCP-Universe's own servers (its mcp/configs/server_list.json), each run as a
-# module of the package installed in the suite's image, and whether it needs
-# the internet.
+# MCP-Universe's servers, run as its mcp/configs/server_list.json runs them at
+# the pin (in the suite's image), and whether each needs the internet.
 SERVERS = {
-    "yfinance": (("python3", "-m", "mcpuniverse.mcp.servers.yfinance"), "egress"),
-    "calculator": (("python3", "-m", "mcpuniverse.mcp.servers.calculator"), "none"),
+    "yfinance": (("python3", "-m", "mcpuniverse.mcp.servers.yahoo_finance"), "egress"),
+    "calculator": (("python3", "-m", "mcp_server_calculator"), "none"),
 }
 
 
