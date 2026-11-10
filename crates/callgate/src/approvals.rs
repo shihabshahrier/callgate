@@ -888,7 +888,8 @@ mod tests {
     }
 
     /// A permit at or after the approval's expiry is `approval_expired`,
-    /// and spends nothing.
+    /// spends nothing, and is journaled as `approval_invalid` with reason
+    /// `expired` (finding 11 on #241).
     #[tokio::test]
     async fn app_003_a_permit_after_expiry_spends_nothing() {
         for (name, fixture) in fixtures().await {
@@ -911,13 +912,17 @@ mod tests {
                 Ok(true),
                 "{name}: the item was never spent"
             );
-            assert!(
-                fixture
-                    .records("run_1")
-                    .await
-                    .iter()
-                    .all(|(kind, _)| *kind != EntryKind::ApprovalInvalid),
-                "{name}"
+            let reasons: Vec<Value> = fixture
+                .records("run_1")
+                .await
+                .into_iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| data["reason"].clone())
+                .collect();
+            assert_eq!(
+                reasons,
+                [json!("expired"), json!("expired")],
+                "{name}: each late permit is journaled (finding 11 on #241)"
             );
         }
     }
