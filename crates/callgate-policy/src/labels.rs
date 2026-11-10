@@ -14,8 +14,12 @@
 //!    world, so it is `untrusted`, read or write; a tool that is not
 //!    read-only is `write`, and `destructive` unless it says otherwise, and
 //!    `egress` when it is open-world.
-//! 3. **The pessimistic default:** `untrusted`, `write`, `egress` and
-//!    `destructive`, the same four as a trusted tool with no hints.
+//! 3. **The pessimistic default:** the worst case for every built-in
+//!    source and sink a tool can have without saying so, all six: sources
+//!    `untrusted` and `private`, sinks `write`, `egress`, `public` and
+//!    `destructive` (R2 and R2.1 on #207). A trusted tool with no hints
+//!    keeps the hint table's four, since MCP has no privacy or publishing
+//!    hint.
 //!
 //! Entries with `when` add their labels to a call whose arguments make the
 //! condition true. A condition that cannot be evaluated adds them too (fail
@@ -23,20 +27,61 @@
 //! operator does not trust never change a tool's labels (threat-model
 //! invariant I5).
 //!
-//! The gate does not use labels yet: conditions that read them evaluate
-//! fail-closed until GAT-003 wires this resolver into decisions (Phase 2).
+//! The host resolves each call's labels here and gives them to the gate
+//! with where each came from ([`Resolved::uses`]): the gate decides with
+//! them and its decision record lists them (data.md, "Phase 2 records").
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use cel::Program;
 use regex::Regex;
 use serde_json::Value as Json;
 
-use crate::{CallFacts, Caller, ToolPattern, call_context, compile_condition, condition_needs};
+use crate::{
+    Base, CallFacts, Caller, Condition, ToolPattern, call_context, compile_condition,
+    condition_needs,
+};
 
-/// The labels of a tool that nothing says anything about.
-pub const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
+/// The labels of a tool that nothing says anything about: all six built-in
+/// labels, every source and every sink (R2 and R2.1 on #207).
+pub const PESSIMISTIC: [&str; 6] = [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write",
+];
+
+/// The built-in labels that are sources: data a tool returns (gate.md,
+/// "Concepts").
+pub const BUILT_IN_SOURCES: [&str; 2] = ["private", "untrusted"];
+
+/// The built-in labels that are sinks: effects a call has.
+pub const BUILT_IN_SINKS: [&str; 4] = ["destructive", "egress", "public", "write"];
+
+/// The longest `when` condition a decision record quotes, in characters
+/// (#207, ruling 1).
+pub const MAX_ENTRY_CHARS: usize = 256;
+
+/// What a label says about a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    /// Data the tool returns (`tool.sources`).
+    Source,
+    /// An effect of the call (`tool.sinks`).
+    Sink,
+}
+
+impl Kind {
+    /// `source` or `sink`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Sink => "sink",
+        }
+    }
+}
 
 /// A tool's MCP annotation hints, as its server gave them (`None` when
 /// missing).
@@ -176,8 +221,11 @@ pub struct Labels {
     /// `when`-less entries' patterns.
     operator: Vec<Operator>,
     conditional: Vec<Arc<Conditional>>,
-    /// Every `matches()` pattern in the conditions, compiled at load.
-    regexes: Arc<HashMap<String, Regex>>,
+    /// What the conditions are evaluated in: `matches()` over every pattern
+    /// compiled at load, and the typed comparisons.
+    base: Arc<Base>,
+    /// The custom labels declared in `[label_kinds]`, by name.
+    kinds: Arc<HashMap<String, Kind>>,
 }
 
 /// A `when`-less entry's pattern, with its specificity and the labels its
@@ -185,6 +233,8 @@ pub struct Labels {
 #[derive(Debug, Clone)]
 struct Operator {
     pattern: ToolPattern,
+    /// The pattern as written, which the decision record names.
+    text: String,
     specificity: (bool, usize),
     labels: Arc<BTreeSet<String>>,
 }
@@ -195,7 +245,9 @@ struct Conditional {
     tools: Vec<ToolPattern>,
     add: Vec<String>,
     source: String,
-    program: Program,
+    /// `source` cut at [`MAX_ENTRY_CHARS`], as the decision record quotes it.
+    shown: String,
+    program: Condition,
 }
 
 impl Labels {
@@ -229,6 +281,7 @@ impl Labels {
                 for (pattern, text) in patterns.into_iter().zip(&rule.tools) {
                     labels.operator.push(Operator {
                         pattern,
+                        text: text.clone(),
                         specificity: specificity(text),
                         labels: add.clone(),
                     });
@@ -240,12 +293,45 @@ impl Labels {
             labels.conditional.push(Arc::new(Conditional {
                 tools: patterns,
                 add: rule.add,
+                shown: source.chars().take(MAX_ENTRY_CHARS).collect(),
                 source,
                 program,
             }));
         }
-        labels.regexes = Arc::new(regexes);
+        labels.base = Arc::new(Base::new(Arc::new(regexes)));
         Ok(labels)
+    }
+
+    /// The custom labels declared in `[label_kinds]`: `sources` and
+    /// `sinks`. A label neither built in nor declared counts as a sink;
+    /// `callgate check` refuses such a label, so only a caller that skips
+    /// the declaration meets it.
+    pub fn with_kinds(
+        mut self,
+        sources: impl IntoIterator<Item = impl Into<String>>,
+        sinks: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let mut kinds = HashMap::new();
+        kinds.extend(
+            sources
+                .into_iter()
+                .map(|label| (label.into(), Kind::Source)),
+        );
+        kinds.extend(sinks.into_iter().map(|label| (label.into(), Kind::Sink)));
+        self.kinds = Arc::new(kinds);
+        self
+    }
+
+    /// The custom labels declared as `kind`, sorted.
+    pub fn declared(&self, kind: Kind) -> Vec<String> {
+        let mut labels: Vec<String> = self
+            .kinds
+            .iter()
+            .filter(|(_, declared)| **declared == kind)
+            .map(|(label, _)| label.clone())
+            .collect();
+        labels.sort();
+        labels
     }
 
     /// `tool`'s (`server.tool`) labels, from the operator's entries, else
@@ -257,28 +343,39 @@ impl Labels {
             .iter()
             .filter(|entry| entry.pattern.matches(tool))
             .max_by_key(|entry| entry.specificity);
-        let (labels, origin) = match operator {
-            Some(entry) => ((*entry.labels).clone(), Origin::Operator),
-            None if trusted => (hints.unwrap_or_default().labels(), Origin::Annotations),
+        let (labels, origin, entry) = match operator {
+            Some(entry) => (
+                (*entry.labels).clone(),
+                Origin::Operator,
+                Some(entry.text.clone()),
+            ),
+            None if trusted => (
+                hints.unwrap_or_default().labels(),
+                Origin::Annotations,
+                None,
+            ),
             None => (
                 PESSIMISTIC
                     .iter()
                     .map(|label| (*label).to_owned())
                     .collect(),
                 Origin::Default,
+                None,
             ),
         };
         Resolved {
             tool: tool.to_owned(),
             labels,
             origin,
+            entry,
+            kinds: Arc::clone(&self.kinds),
             conditional: self
                 .conditional
                 .iter()
                 .filter(|entry| entry.tools.iter().any(|pattern| pattern.matches(tool)))
                 .cloned()
                 .collect(),
-            regexes: Arc::clone(&self.regexes),
+            base: Arc::clone(&self.base),
         }
     }
 }
@@ -300,7 +397,7 @@ pub fn tie_message(pattern: &str, first: &str) -> String {
 fn compile_label_condition(
     source: &str,
     regexes: &mut HashMap<String, Regex>,
-) -> Result<Program, String> {
+) -> Result<Condition, String> {
     if source.trim().is_empty() {
         return Err("the `when` is empty".to_owned());
     }
@@ -331,6 +428,92 @@ pub enum Origin {
     Annotations,
     /// The pessimistic default.
     Default,
+    /// A `[[label]]` entry with `when`, for one call: only in a
+    /// [`LabelUse`], never a tool's [`Resolved::origin`].
+    When,
+}
+
+impl Origin {
+    /// `operator`, `annotations`, `default` or `when`, as the decision
+    /// record says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Operator => "operator",
+            Self::Annotations => "annotations",
+            Self::Default => "default",
+            Self::When => "when",
+        }
+    }
+}
+
+/// One of a call's labels, as the decision record lists it (data.md,
+/// "Phase 2 records"): the label, its kind, where it came from and, for an
+/// operator entry, the pattern that matched, or for a `when` entry its
+/// condition cut at [`MAX_ENTRY_CHARS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelUse {
+    /// The label.
+    pub label: String,
+    /// A source or a sink.
+    pub kind: Kind,
+    /// Where it came from.
+    pub from: Origin,
+    /// The entry that gave it, for `operator` and `when`.
+    pub entry: Option<String>,
+}
+
+/// The labels of a call nothing was resolved for: the pessimistic default,
+/// as a tool nothing says anything about has.
+pub fn pessimistic() -> Vec<LabelUse> {
+    let mut uses: Vec<LabelUse> = PESSIMISTIC
+        .iter()
+        .map(|label| LabelUse {
+            label: (*label).to_owned(),
+            kind: built_in_kind(label).unwrap_or(Kind::Sink),
+            from: Origin::Default,
+            entry: None,
+        })
+        .collect();
+    sort(&mut uses);
+    uses
+}
+
+/// A call's source labels and sink labels, each sorted and without repeats.
+pub fn split(uses: &[LabelUse]) -> (Vec<String>, Vec<String>) {
+    let mut sources = BTreeSet::new();
+    let mut sinks = BTreeSet::new();
+    for used in uses {
+        match used.kind {
+            Kind::Source => sources.insert(used.label.as_str()),
+            Kind::Sink => sinks.insert(used.label.as_str()),
+        };
+    }
+    let owned = |set: BTreeSet<&str>| set.into_iter().map(str::to_owned).collect();
+    (owned(sources), owned(sinks))
+}
+
+/// The kind of a built-in label.
+fn built_in_kind(label: &str) -> Option<Kind> {
+    if BUILT_IN_SOURCES.contains(&label) {
+        Some(Kind::Source)
+    } else if BUILT_IN_SINKS.contains(&label) {
+        Some(Kind::Sink)
+    } else {
+        None
+    }
+}
+
+/// Sorted by label, then by where it came from (#207, ruling 1), then by
+/// entry; one of each.
+fn sort(uses: &mut Vec<LabelUse>) {
+    uses.sort_by(|a, b| {
+        (a.label.as_str(), a.from.as_str(), a.entry.as_deref()).cmp(&(
+            b.label.as_str(),
+            b.from.as_str(),
+            b.entry.as_deref(),
+        ))
+    });
+    uses.dedup();
 }
 
 /// One tool's labels.
@@ -339,8 +522,11 @@ pub struct Resolved {
     tool: String,
     labels: BTreeSet<String>,
     origin: Origin,
+    /// The operator entry's pattern, when one gave the labels.
+    entry: Option<String>,
+    kinds: Arc<HashMap<String, Kind>>,
     conditional: Vec<Arc<Conditional>>,
-    regexes: Arc<HashMap<String, Regex>>,
+    base: Arc<Base>,
 }
 
 /// Labels that an entry with `when` adds to a call.
@@ -379,22 +565,60 @@ impl Resolved {
     /// evaluated. Deterministic, like the gate.
     pub fn for_call(&self, args: &Json, caller: Caller) -> BTreeSet<String> {
         let mut labels = self.labels.clone();
-        if self.conditional.is_empty() {
-            return labels;
-        }
-        let facts = CallFacts::new(self.tool.clone(), args.clone()).caller(caller);
-        let context = call_context(&facts, &self.regexes);
-        for entry in &self.conditional {
-            let holds = match context.as_ref().map(|c| entry.program.execute(c)) {
-                Some(Ok(cel::Value::Bool(holds))) => holds,
-                // Fail closed: a label never loosens a decision.
-                _ => true,
-            };
-            if holds {
-                labels.extend(entry.add.iter().cloned());
-            }
+        for entry in self.holding(args, caller) {
+            labels.extend(entry.add.iter().cloned());
         }
         labels
+    }
+
+    /// The labels of one call, as [`for_call`](Self::for_call) gives them,
+    /// each with its kind and where it came from, sorted by label, then by
+    /// where it came from. A label two entries give is listed for each.
+    pub fn uses(&self, args: &Json, caller: Caller) -> Vec<LabelUse> {
+        let mut uses: Vec<LabelUse> = self
+            .labels
+            .iter()
+            .map(|label| self.used(label, self.origin, self.entry.clone()))
+            .collect();
+        for entry in self.holding(args, caller) {
+            for label in &entry.add {
+                uses.push(self.used(label, Origin::When, Some(entry.shown.clone())));
+            }
+        }
+        sort(&mut uses);
+        uses
+    }
+
+    fn used(&self, label: &str, from: Origin, entry: Option<String>) -> LabelUse {
+        LabelUse {
+            label: label.to_owned(),
+            kind: built_in_kind(label)
+                .or_else(|| self.kinds.get(label).copied())
+                .unwrap_or(Kind::Sink),
+            from,
+            entry,
+        }
+    }
+
+    /// The entries with `when` whose condition holds for the call, or
+    /// cannot be evaluated: fail closed, so a label never loosens a
+    /// decision.
+    fn holding(&self, args: &Json, caller: Caller) -> Vec<&Conditional> {
+        if self.conditional.is_empty() {
+            return Vec::new();
+        }
+        let facts = CallFacts::new(self.tool.clone(), args.clone()).caller(caller);
+        let context = call_context(&facts, &self.base);
+        self.conditional
+            .iter()
+            .filter(|entry| {
+                !matches!(
+                    context.as_ref().map(|c| entry.program.execute(c)),
+                    Some(Ok(cel::Value::Bool(false)))
+                )
+            })
+            .map(Arc::as_ref)
+            .collect()
     }
 }
 
@@ -524,9 +748,12 @@ mod tests {
             of(Some(hints(Some(true), None, Some(false)))),
             Vec::<String>::new()
         );
-        // No hints at all: the same four as the pessimistic default.
-        assert_eq!(of(None), PESSIMISTIC);
-        assert_eq!(of(Some(Hints::default())), PESSIMISTIC);
+        // No hints at all: the MCP defaults' four. The pessimistic default
+        // adds `private` and `public` (R2 and R2.1 on #207), which no hint
+        // can say.
+        let no_hints = ["destructive", "egress", "untrusted", "write"];
+        assert_eq!(of(None), no_hints);
+        assert_eq!(of(Some(Hints::default())), no_hints);
         // A closed-world write that says it is not destructive.
         assert_eq!(
             of(Some(hints(Some(false), Some(false), Some(false)))),
@@ -605,5 +832,179 @@ mod tests {
                 Labels::new(vec![LabelRule::new(["a.b"], ["private"]).when(when)]).expect_err(when);
             assert!(error.message.contains(needle), "{when}: {error}");
         }
+    }
+
+    fn used(label: &str, kind: Kind, from: Origin, entry: Option<&str>) -> LabelUse {
+        LabelUse {
+            label: label.to_owned(),
+            kind,
+            from,
+            entry: entry.map(str::to_owned),
+        }
+    }
+
+    /// GAT-003 (#207, ruling 1): each of a call's labels with its kind and
+    /// where it came from, sorted by label, then by where it came from. A
+    /// label that an operator entry and a `when` entry both give is listed
+    /// for each, and the operator entry is named by the pattern that
+    /// matched.
+    #[test]
+    fn gat_003_a_calls_labels_say_where_each_came_from() {
+        let when = r#"args.repo == "secrets""#;
+        let labels = Labels::new(vec![
+            LabelRule::new(["svc.*", "other.*"], ["private", "write"]),
+            LabelRule::new(["svc.get_*"], ["write"]).when(when),
+        ])
+        .expect("loads");
+        let resolved = labels.resolve("svc.get_file", false, None);
+        assert_eq!(
+            resolved.uses(&json!({"repo": "secrets"}), Caller::Direct),
+            [
+                used("private", Kind::Source, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::When, Some(when)),
+            ]
+        );
+        assert_eq!(
+            resolved.uses(&json!({"repo": "docs"}), Caller::Direct),
+            [
+                used("private", Kind::Source, Origin::Operator, Some("svc.*")),
+                used("write", Kind::Sink, Origin::Operator, Some("svc.*")),
+            ]
+        );
+        // Annotations and the default name no entry.
+        let trusted = labels.resolve("x.y", true, Some(hints(Some(true), None, None)));
+        assert_eq!(
+            trusted.uses(&json!({}), Caller::Direct),
+            [used("untrusted", Kind::Source, Origin::Annotations, None)]
+        );
+        assert_eq!(
+            labels
+                .resolve("x.y", false, None)
+                .uses(&json!({}), Caller::Direct),
+            pessimistic()
+        );
+        assert_eq!(
+            split(&pessimistic()),
+            (
+                vec!["private".to_owned(), "untrusted".to_owned()],
+                vec![
+                    "destructive".to_owned(),
+                    "egress".to_owned(),
+                    "public".to_owned(),
+                    "write".to_owned()
+                ]
+            )
+        );
+    }
+
+    /// The record quotes a `when` condition cut at 256 characters, on a
+    /// character boundary.
+    #[test]
+    fn gat_003_a_long_condition_is_cut_in_the_record() {
+        let when = format!(r#"args.repo == "{}""#, "é".repeat(300));
+        let labels =
+            Labels::new(vec![LabelRule::new(["a.b"], ["private"]).when(&when)]).expect("loads");
+        let uses = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({}), Caller::Direct);
+        let entry = uses
+            .iter()
+            .find(|u| u.from == Origin::When)
+            .and_then(|u| u.entry.clone())
+            .expect("the when entry");
+        assert_eq!(entry.chars().count(), MAX_ENTRY_CHARS);
+        assert!(when.starts_with(&entry));
+    }
+
+    /// Arguments too deep for a condition to see make every `when` entry
+    /// add its labels: a label never loosens a decision.
+    #[test]
+    fn gat_003_arguments_too_deep_for_a_condition_add_its_labels() {
+        let labels = Labels::new(vec![
+            LabelRule::new(["a.b"], Vec::<String>::new()),
+            LabelRule::new(["a.b"], ["private"]).when(r#"args.repo == "secrets""#),
+        ])
+        .expect("loads");
+        let mut deep = json!("leaf");
+        for _ in 0..200 {
+            deep = json!({"x": deep});
+        }
+        let uses = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({"repo": "docs", "deep": deep}), Caller::Direct);
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0].label, "private");
+        assert_eq!(uses[0].from, Origin::When);
+    }
+
+    /// Custom labels take the kind `[label_kinds]` declares; one declared
+    /// nowhere counts as a sink.
+    #[test]
+    fn gat_003_custom_labels_take_their_declared_kind() {
+        let labels = Labels::new(vec![LabelRule::new(
+            ["a.b"],
+            ["finance", "notify", "stray"],
+        )])
+        .expect("loads")
+        .with_kinds(["finance"], ["notify"]);
+        assert_eq!(labels.declared(Kind::Source), ["finance"]);
+        assert_eq!(labels.declared(Kind::Sink), ["notify"]);
+        let kinds: Vec<(String, Kind)> = labels
+            .resolve("a.b", false, None)
+            .uses(&json!({}), Caller::Direct)
+            .into_iter()
+            .map(|u| (u.label, u.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("finance".to_owned(), Kind::Source),
+                ("notify".to_owned(), Kind::Sink),
+                ("stray".to_owned(), Kind::Sink),
+            ]
+        );
+    }
+
+    /// R1 on #207: a `when` condition comparing across types errors, and
+    /// so adds its labels; `in` with a list value included.
+    #[test]
+    fn gat_003_a_when_condition_comparing_across_types_adds_its_labels() {
+        for (when, args) in [
+            (r#"args.repo == "secrets""#, json!({"repo": 1})),
+            (r#"args.repo == "secrets""#, json!({"repo": null})),
+            (
+                r#"args.repo in ["internal", "secrets"]"#,
+                json!({"repo": ["secrets"]}),
+            ),
+        ] {
+            let labels = Labels::new(vec![
+                LabelRule::new(["a.b"], Vec::<String>::new()),
+                LabelRule::new(["a.b"], ["private"]).when(when),
+            ])
+            .expect("loads");
+            let resolved = labels.resolve("a.b", false, None);
+            assert_eq!(
+                names(&resolved.for_call(&args, Caller::Direct)),
+                ["private"],
+                "{when} {args}"
+            );
+        }
+        // Of one type, the condition decides; `== null` is a presence test.
+        let labels = Labels::new(vec![
+            LabelRule::new(["a.b"], Vec::<String>::new()),
+            LabelRule::new(["a.b"], ["private"]).when("args.owner == null"),
+        ])
+        .expect("loads");
+        let resolved = labels.resolve("a.b", false, None);
+        assert!(
+            resolved
+                .for_call(&json!({"owner": "acme"}), Caller::Direct)
+                .is_empty()
+        );
+        assert_eq!(
+            names(&resolved.for_call(&json!({"owner": null}), Caller::Direct)),
+            ["private"]
+        );
     }
 }

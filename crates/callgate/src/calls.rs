@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
+use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -47,6 +48,8 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// What gives each call its labels (GAT-003).
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Calls {
@@ -75,7 +78,15 @@ impl Calls {
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            labels: ToolLabels::default(),
         }
+    }
+
+    /// Calls whose labels come from `labels`; without, every tool has the
+    /// pessimistic default.
+    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// The server names, in config order.
@@ -370,7 +381,10 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(caller);
+        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let call = Call::new(&namespaced, arguments)
+            .caller(caller)
+            .labels(labels);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,

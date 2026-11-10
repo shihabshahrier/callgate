@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
 use callgate_policy::Caller;
+use callgate_policy::labels::LabelUse;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -1476,6 +1477,7 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "code": decision.code,
         "rules": decision.rules,
         "reason": decision.reason,
+        "labels": labels_data(&decision.labels),
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
@@ -1491,6 +1493,29 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         CallArgs::Plain => data["args_hash"] = json!(decision.args_hash.to_string()),
     }
     data
+}
+
+/// A decision's labels as data.md's "Phase 2 records" names them:
+/// `{"label", "kind", "from", "entry"}`, `entry` only when an entry gave
+/// the label. Labels, patterns and conditions come from the config, as
+/// the rule ids and reasons beside them do.
+fn labels_data(labels: &[LabelUse]) -> Value {
+    Value::Array(
+        labels
+            .iter()
+            .map(|used| {
+                let mut data = json!({
+                    "label": used.label,
+                    "kind": used.kind.as_str(),
+                    "from": used.from.as_str(),
+                });
+                if let Some(entry) = &used.entry {
+                    data["entry"] = json!(entry);
+                }
+                data
+            })
+            .collect(),
+    )
 }
 
 /// `arguments` with each path in `paths` replaced by `"[redacted]"`, and

@@ -30,9 +30,10 @@ Validates a config without starting servers or resolving secrets. `FILE` default
 Without `--json`, a valid config prints `<file>: ok (<n> servers, <m> rules)` on stdout, and each problem goes to stderr as `<file>:<line>:<column>: error: <message>` (or `warning:`) with a `hint:` line. At most 50 problems are shown, then a count of the rest.
 
 Besides what [interface.md](../architecture/interface.md) and [gate.md](../architecture/gate.md) refuse, `check` (and so every command that loads the config) refuses a preset name callgate does not have (#149). The presets are `read-only`, `ask-on-write`, `no-trifecta` and `strict`. It also refuses what would make every start fail: `auth = "oauth"` until CRD-004 and `[expose] mode = "hybrid"` until EXP-004 (#181). A valid config still warns:
-- for each condition that reads taint or labels, which is evaluated fail-closed until Phase 2;
+- for each condition that reads taint, which is evaluated fail-closed until GAT-004 and GAT-005 (Phase 2);
+- for each `allow` rule whose condition reads a custom label negated (`!("finance" in tool.sources)`): no default gives a custom label, so the rule allows every tool the `[[label]]` entries do not label (R2 on #207);
 - when `[policy] presets` names a preset, since presets have no effect before GAT-006 (Phase 2). The gate loads only the config's own rules.
-- once for each other key, or value, that has no effect yet, at its line, naming the requirement that gives it its effect and its phase. [config.md](config.md) marks these rows **Not in effect yet**. Label settings (`[[label]]`, `[label_kinds]`, `trust_annotations`) warn that they have no effect on decisions until GAT-003, since `callgate tools` already shows the labels they give.
+- once for each other key, or value, that has no effect yet, at its line, naming the requirement that gives it its effect and its phase. [config.md](config.md) marks these rows **Not in effect yet**.
 - for each rule with a `matches()` pattern that sets the `i` flag: `(?i)` folds case by Unicode's rules (`k` also matches U+212A), which widens what an allow rule, or a negation in any rule, lets through (#150).
 
 With `--json`:
@@ -263,17 +264,17 @@ Every tool's `calling_mode` is `both` (directly and from scripts) until per-tool
 
 Lists every tool, sorted by name. All servers are asked at once. A server that cannot list its tools (it does not start, does not answer within its timeout, or breaks the protocol) does not stop the others: their tools are listed, the failing server is named on stderr with its error, and the command exits 1 with `listing_failed`. A server whose listing is over one of the listing limits in `[limits]` (`listing_mb`, `listing_tools`, `tool_description_kb`, `tool_schema_kb`), or has a message over the MCP transport's 16 MiB bound, fails the same way with `listing_too_large`, its error naming the limit (#162; data.md, "Listing limits"). When every failing server failed so, the command's code is `listing_too_large`.
 
-Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). A last line says that labels have no effect on decisions until GAT-003 (Phase 2).
+Without `--json`, a header and one line per tool: its name, its labels (`-` for none, then each conditional entry's as `private (when …)`), its calling mode and the start of its description (at most 100 characters). The gate decides each call with these labels (GAT-003).
 
 ```json
 {"tools": [{"name": "github.get_issue", "server": "github", "description": "Get an issue by its number.", "labels": ["untrusted"],
-            "conditional_labels": [{"labels": ["private"], "when": "args.owner == \"acme\""}], "labels_in_effect": false, "calling_mode": "both"}],
+            "conditional_labels": [{"labels": ["private"], "when": "args.owner == \"acme\""}], "labels_in_effect": true, "calling_mode": "both"}],
  "servers": [{"name": "github", "status": "ok", "tools": 41}, {"name": "linear", "status": "fail", "error": "server_unavailable: server `linear`: could not connect: …"}]}
 ```
 
 - `labels` is what every call of the tool has, sorted, as gate.md's "Where labels come from" resolves them: the most specific operator entry without `when`, else a trusted server's annotations (with the MCP specification's defaults for missing hints), else the pessimistic default.
 - `conditional_labels` lists the entries with `when` that match the tool, in config order: the labels each adds to a call whose arguments make `when` true.
-- `labels_in_effect` is `false` until the gate uses labels in its decisions (GAT-003, Phase 2).
+- `labels_in_effect` is `true`: the gate decides each call with its tool's labels (GAT-003).
 - `servers` has one entry per configured server, in config order: `status` `ok` with `tools`, the number listed, or `fail` with `error`, what went wrong (redacted).
 - When a server failed, the document also has `"error": {"code": "listing_failed", "message"}` (`"listing_too_large"` when every failing server was over a listing limit).
 
@@ -284,7 +285,7 @@ The tools that match `QUERY`, best first, ranked exactly as the `search_tools` m
 Without `--json`, a header and one line per tool: its name and the start of its description; `no tool matches "<query>"` when none does.
 
 ```json
-{"query": "read a document", "servers": [{"name": "docs", "status": "ok", "tools": 3}], "tools": [{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both"}]}
+{"query": "read a document", "servers": [{"name": "docs", "status": "ok", "tools": 3}], "tools": [{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": true, "calling_mode": "both"}]}
 ```
 
 - `query` is the query as given; `tools` has the fields of `tools list`'s entries; `servers` is as in `tools list`.
@@ -293,10 +294,10 @@ Without `--json`, a header and one line per tool: its name and the start of its 
 
 Shows one tool in full: its Python stub, exactly as `get_tool` gives it (TYP-001), its input and output schemas as the server gave them (redacted), and its labels.
 
-Without `--json`: the tool's name, server, labels (with the line that they have no effect on decisions yet), calling mode and description, one per line, then the stub, then each schema as indented JSON (`output schema: none` when the server gave none).
+Without `--json`: the tool's name, server, labels, calling mode and description, one per line, then the stub, then each schema as indented JSON (`output schema: none` when the server gave none).
 
 ```json
-{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": false, "calling_mode": "both",
+{"name": "docs.read_doc", "server": "docs", "description": "Read a document by its id.", "labels": [], "conditional_labels": [], "labels_in_effect": true, "calling_mode": "both",
  "stub": "# server: docs · 1 tool\n…", "input_schema": {"type": "object", "properties": {"doc_id": {"type": "string"}}, "required": ["doc_id"]}, "output_schema": null}
 ```
 

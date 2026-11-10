@@ -46,6 +46,7 @@ mod passthrough;
 mod pins;
 mod redaction;
 mod script;
+mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {
