@@ -47,7 +47,8 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do `direct` and [approvals] (the rulings on #177). Its `[[label]]`
+    // So does `direct` (the rulings on #177); [approvals] does not since
+    // APP-005 (#217, criterion 7). Its `[[label]]`
     // entries and `trust_annotations` give none: labels decide calls since
     // GAT-003 (criterion 9).
     assert_valid_with_warnings_saying(
@@ -60,16 +61,6 @@ fn dx_001_check_accepts_full_example() {
                 "`direct` in [expose] has no effect until EXP-004",
             ),
             ("full.toml", 50, "`no-trifecta` has no effect yet"),
-            (
-                "full.toml",
-                54,
-                "`channels` in [approvals] has no effect until APP-005",
-            ),
-            (
-                "full.toml",
-                55,
-                "`timeout` in [approvals] has no effect until APP-005",
-            ),
         ],
     );
 }
