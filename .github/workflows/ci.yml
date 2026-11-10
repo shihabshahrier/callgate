@@ -65,6 +65,10 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/ci-target.sh
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # #43: a JoinError's text carries a panicked task's payload.
       - run: cargo xtask join-errors
@@ -109,6 +113,10 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/ci-target.sh
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
@@ -138,7 +146,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-${{ matrix.os }}
-          path: target/nextest/ci/junit.xml
+          # nextest keeps its report under the workspace's target/ even with
+          # CARGO_TARGET_DIR set (#264); the second path covers the other case.
+          path: |
+            target/nextest/ci/junit.xml
+            ${{ env.CARGO_TARGET_DIR }}/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
@@ -160,6 +172,10 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/ci-target.sh
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: cargo-deny@0.20.2
@@ -185,6 +201,10 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         if: hashFiles('bench/uv.lock') != ''
         run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted' && hashFiles('bench/uv.lock') != ''
+        run: .github/scripts/ci-target.sh
       # The callgate the real-run tests drive (#142): they fail under CI
       # without CALLGATE_BIN instead of skipping.
       - name: Build callgate for the real-run tests
@@ -200,7 +220,7 @@ jobs:
         working-directory: bench
         run: uv run --locked pytest -q
         env:
-          CALLGATE_BIN: ${{ github.workspace }}/target/debug/callgate
+          CALLGATE_BIN: ${{ env.CARGO_TARGET_DIR || format('{0}/target', github.workspace) }}/debug/callgate
       - name: Lint the harness
         if: hashFiles('bench/uv.lock') != ''
         run: uvx ruff@0.14.0 check bench
@@ -271,6 +291,10 @@ jobs:
           fetch-depth: 0
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
+      # #264: one target directory on the box runner, kept across jobs.
+      - name: Persistent target directory (box runner)
+        if: runner.environment == 'self-hosted'
+        run: .github/scripts/ci-target.sh
       - name: Every fragment is well formed
         run: cargo xtask changelog --check
       # Dependabot's pull requests change only lockfiles and pins, and add no fragment.

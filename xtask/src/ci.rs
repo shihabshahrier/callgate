@@ -607,6 +607,7 @@ mod tests {
     /// what they install (`rust-toolchain.toml` picks the toolchain).
     const RUNNER_SETUP: &[&str] = &[
         "rustup toolchain install",
+        ".github/scripts/ci-target.sh",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
     ];
