@@ -152,12 +152,7 @@ fn marks(root: &Path) -> Result<(Marks, Vec<String>), String> {
                 .parse()
                 .map_err(|e| format!("cannot read {shown}'s tokens: {e}"))?;
             for (at, what) in elsewhere(&tokens) {
-                problems.push(format!(
-                    "{shown}:{}: {what} brings in a file check-fuzz never reads, so a mark in \
-                     it would go unseen; keep each module in its own file under `src/`, at \
-                     its default path",
-                    at.line
-                ));
+                problems.push(format!("{shown}:{}: {what}", at.line));
             }
             for at in unread(&tokens, &found.read) {
                 problems.push(format!(
@@ -222,6 +217,21 @@ fn is_trait(ident: &proc_macro2::Ident) -> bool {
     unraw(ident) == TRAIT
 }
 
+/// A `#[path]` attribute, as [`elsewhere`] reports it.
+const ELSEWHERE_PATH: &str = "a `#[path]` attribute makes a module of a file check-fuzz never \
+                              reads, so a mark in it would go unseen; keep each module in its \
+                              own file under `src/`, at its default path";
+/// `include!`, as [`elsewhere`] reports it.
+const ELSEWHERE_INCLUDE: &str = "`include!` brings in a file check-fuzz never reads as Rust, so \
+                                 a mark in it would go unseen; write the code in the module";
+/// `#[$x]` in a macro body, as [`elsewhere`] reports it.
+const WRITTEN_ATTRIBUTE: &str = "a macro writes an attribute from a metavariable (`#[$x]`), \
+                                 which could be a `#[path]` check-fuzz never sees; write the \
+                                 attribute itself in the macro";
+/// `$x!` in a macro body, as [`elsewhere`] reports it.
+const WRITTEN_CALL: &str = "a macro calls a macro it is given by name (`$x!`), which could be \
+                            `include!` check-fuzz never sees; call the macro by its own name";
+
 /// Where `tokens`, at any depth, bring in a file of source the walk does
 /// not read: a `#[path]` attribute, also inside `cfg_attr`, and `include!`
 /// (ruling 3 on #253). Each with its place and what it is, in order.
@@ -247,12 +257,9 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                         && group.delimiter() == proc_macro2::Delimiter::Bracket
                     {
                         if sets_path(&group.stream()) {
-                            out.push((hash.span().start(), "a `#[path]` attribute"));
+                            out.push((hash.span().start(), ELSEWHERE_PATH));
                         } else if from_variable(&group.stream()) {
-                            out.push((
-                                hash.span().start(),
-                                "an attribute a macro writes from a metavariable (`#[$x]`)",
-                            ));
+                            out.push((hash.span().start(), WRITTEN_ATTRIBUTE));
                         }
                     }
                 }
@@ -260,7 +267,7 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                     if unraw(ident) == "include"
                         && matches!(trees.get(at + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
                 {
-                    out.push((ident.span().start(), "`include!`"));
+                    out.push((ident.span().start(), ELSEWHERE_INCLUDE));
                 }
                 // `$x!`: a macro body calling a macro it is passed by name,
                 // which could be `include` (ruling 3 on #253).
@@ -269,10 +276,7 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                         && matches!(trees.get(at + 1), Some(TokenTree::Ident(_)))
                         && matches!(trees.get(at + 2), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
                 {
-                    out.push((
-                        dollar.span().start(),
-                        "a macro call a macro writes from a metavariable (`$x!`)",
-                    ));
+                    out.push((dollar.span().start(), WRITTEN_CALL));
                 }
                 TokenTree::Group(group) => stack.push(group.stream()),
                 _ => {}
