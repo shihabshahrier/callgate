@@ -398,3 +398,59 @@ def test_ben_002_an_attempt_that_cannot_be_graded_is_a_harness_error(tmp_path: P
     passed, error = grade(SUITES["mcpmark"], TASK, tmp_path)
     assert passed is False
     assert error is not None and "grading" in error and "final state" in error
+
+
+def test_ben_002_the_runner_finishes_an_attempt_before_it_lists_and_grades_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    from callgate_bench.suites import SUITES
+
+    suite = SUITES["mcpmark"]
+    seen: list[str] = []
+
+    def finish(self, task_id: str, attempt_dir: Path) -> None:
+        seen.append(task_id)
+        (attempt_dir / "finished.txt").write_text("graded live", encoding="utf-8")
+
+    def grade(self, task_id: str, attempt_dir: Path) -> bool:
+        return (attempt_dir / "finished.txt").is_file()
+
+    monkeypatch.setattr(type(suite), "finish", finish)
+    monkeypatch.setattr(type(suite), "grade", grade)
+    docker, _ = fake_docker(tmp_path / "docker")
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
+    monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    with FakeProvider(replay(Answer("Done."))) as fake:
+        round_path = suite_round(tmp_path / "round", fake)
+        out = tmp_path / "results"
+        done = run_cli("run", "--results", str(out), str(round_path))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert seen == [TASK]
+    assert record["success"]["passed"] is True
+    listing = (out / record["attempt_files"]["path"]).read_text()
+    assert "finished.txt" in listing
+
+
+def test_ben_002_mcp_universe_records_the_graders_responses_when_it_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from callgate_bench.suites import SUITES
+    from callgate_bench.suites.base import GradeError
+
+    suite = SUITES["mcp-universe"]
+    calls: list[tuple[str, Path]] = []
+    monkeypatch.setattr(
+        type(suite), "record", lambda self, task_id, d: calls.append((task_id, d)) or True
+    )
+    suite.finish("financial_analysis/yfinance_task_0001", tmp_path)
+    assert calls == [("financial_analysis/yfinance_task_0001", tmp_path)]
+
+    def offline(self, task_id: str, d: Path) -> bool:
+        raise OSError("network is unreachable")
+
+    monkeypatch.setattr(type(suite), "record", offline)
+    with pytest.raises(GradeError, match="recording"):
+        suite.finish("financial_analysis/yfinance_task_0001", tmp_path)
