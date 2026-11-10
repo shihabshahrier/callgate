@@ -121,14 +121,16 @@ pub enum Target<'a> {
 #[derive(Debug)]
 pub struct Review {
     lock_path: PathBuf,
+    /// The most bytes the lock may hold ([`crate::config::Loaded::lock_bound`]).
+    lock_bound: usize,
     journal: Option<PathBuf>,
 }
 
 /// The lock at `path`, read strictly, and as `serve` reads it (a regular
 /// file, within the bound; [`crate::pins::lock_bytes`]); no file is a lock
 /// that pins nothing.
-fn read_lock(path: &Path) -> Result<Lock, ReviewError> {
-    let Some(bytes) = crate::pins::lock_bytes(path).map_err(ReviewError::Io)? else {
+fn read_lock(path: &Path, bound: usize) -> Result<Lock, ReviewError> {
+    let Some(bytes) = crate::pins::lock_bytes(path, bound).map_err(ReviewError::Io)? else {
         return Ok(Lock::new());
     };
     let text = std::str::from_utf8(&bytes)
@@ -166,6 +168,7 @@ impl Review {
     pub fn new(loaded: &Loaded) -> Review {
         Review {
             lock_path: loaded.lock_path.clone(),
+            lock_bound: loaded.lock_bound(),
             journal: loaded.journal.path.clone(),
         }
     }
@@ -198,7 +201,7 @@ impl Review {
     /// Every pending tool the lock does not already pin as recorded, sorted
     /// by name; with `only`, just that tool.
     pub async fn changes(&self, only: Option<&str>) -> Result<Vec<Change>, ReviewError> {
-        let lock = read_lock(&self.lock_path)?;
+        let lock = read_lock(&self.lock_path, self.lock_bound)?;
         let (store, pending) = self.pending().await?;
         if let Some(store) = store {
             store.close().await;
@@ -219,7 +222,7 @@ impl Review {
     /// Accepts `target` (module docs), writing the lock once, and drops each
     /// accepted tool's pending record.
     pub async fn accept(&self, target: Target<'_>) -> Result<Vec<Accepted>, ReviewError> {
-        let mut lock = read_lock(&self.lock_path)?;
+        let mut lock = read_lock(&self.lock_path, self.lock_bound)?;
         let (store, pending) = self.pending().await?;
         let open: Vec<(&PendingTool, Change)> = pending
             .iter()
@@ -372,7 +375,7 @@ mod tests {
             .status()
             .expect("mkfifo");
         assert!(made.success(), "mkfifo");
-        match read_lock(&path) {
+        match read_lock(&path, 1 << 20) {
             Err(ReviewError::Io(message)) => {
                 assert!(message.contains("not a regular file"), "{message}");
             }

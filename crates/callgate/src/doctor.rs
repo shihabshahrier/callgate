@@ -231,7 +231,7 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 ));
             }
             // `serve` refuses to start on a lock that does not parse (CON-004).
-            if let Err(error) = crate::pins::read_lock(&loaded.lock_path) {
+            if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
                 let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
                 check.status = Status::Fail;
                 check = check.fix(format!(
@@ -738,7 +738,7 @@ async fn servers_check(
     dispatcher.shutdown().await;
     // CON-004: each tool listed is checked against `callgate.lock` as `serve`
     // checks it. A lock that does not read is the config check's to report.
-    let lock = crate::pins::read_lock(&loaded.lock_path).ok();
+    let lock = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()).ok();
     let mut reports = Vec::new();
     let mut lines = Vec::new();
     let mut failed = Vec::new();

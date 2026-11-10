@@ -1061,6 +1061,7 @@ mod tests {
             Arc::new(
                 crate::pins::Pins::load(
                     PathBuf::from("no-such-directory/callgate.lock"),
+                    1024,
                     Arc::new(callgate_journal::PendingTools::memory()),
                 )
                 .expect("no lock"),

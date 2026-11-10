@@ -531,7 +531,8 @@ mod tests {
         pinned.insert("svc.t", definition(&clean));
         std::fs::write(dir.path().join("callgate.lock"), pinned.text()).expect("write");
         let pending = Arc::new(PendingTools::memory());
-        let pins = Pins::load(dir.path().join("callgate.lock"), pending.clone()).expect("pins");
+        let pins =
+            Pins::load(dir.path().join("callgate.lock"), 1 << 20, pending.clone()).expect("pins");
         let listings = Arc::new(Listings::new(
             Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher")),
             vec!["svc".to_owned()],

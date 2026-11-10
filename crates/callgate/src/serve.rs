@@ -206,8 +206,14 @@ pub(crate) async fn open(
             path.display()
         ))
     })?;
-    let pins =
-        Arc::new(Pins::load(loaded.lock_path.clone(), Arc::new(pending)).map_err(ServeError)?);
+    let pins = Arc::new(
+        Pins::load(
+            loaded.lock_path.clone(),
+            loaded.lock_bound(),
+            Arc::new(pending),
+        )
+        .map_err(ServeError)?,
+    );
 
     let names = loaded
         .servers

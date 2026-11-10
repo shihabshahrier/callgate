@@ -14,7 +14,6 @@ use std::time::SystemTime;
 
 use callgate_catalog::lock::{Lock, file_hash};
 
-use crate::config::MAX_CONFIG_BYTES;
 use callgate_journal::PendingTools;
 
 /// What a file's metadata says about its content: when it differs, the file
@@ -49,19 +48,21 @@ struct Read {
 }
 
 /// The bytes of the lock file at `path`, or `None` when there is none. It
-/// is read as the config is ([`crate::config::read_config`]): a regular
-/// file only, so a pipe or a device can neither hang a command nor feed it
-/// without end, and no more than [`MAX_CONFIG_BYTES`] (#243 review).
-pub(crate) fn lock_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// is read as the config is ([`crate::config::read_file`]): a regular file
+/// only, so a pipe or a device can neither hang a command nor feed it
+/// without end, and no more than `bound` bytes ([`crate::config::Loaded::lock_bound`],
+/// #243 review).
+pub(crate) fn lock_bytes(path: &Path, bound: usize) -> Result<Option<Vec<u8>>, String> {
     let shown = path.display();
-    let bytes = match crate::config::read_config(path) {
+    let bytes = match crate::config::read_file(path, bound) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot read {shown}: {error}")),
     };
-    if bytes.len() > MAX_CONFIG_BYTES {
+    if bytes.len() > bound {
         return Err(format!(
-            "{shown} is larger than the 1 MiB limit ({MAX_CONFIG_BYTES} bytes)"
+            "{shown} is larger than the {bound} bytes the config's listing caps allow a lock \
+             (`listing_mb` in [limits], for each server)"
         ));
     }
     Ok(Some(bytes))
@@ -70,7 +71,7 @@ pub(crate) fn lock_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// The lock at `path`: an empty one when there is no file. A file that
 /// cannot be read or parsed is an error naming it and, for a parse error,
 /// the place.
-fn read(path: &Path) -> Result<Read, String> {
+fn read(path: &Path, bound: usize) -> Result<Read, String> {
     let shown = path.display();
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -83,7 +84,7 @@ fn read(path: &Path) -> Result<Read, String> {
         }
         Err(error) => return Err(format!("cannot read {shown}: {error}")),
     };
-    let Some(bytes) = lock_bytes(path)? else {
+    let Some(bytes) = lock_bytes(path, bound)? else {
         return Ok(Read {
             lock: Arc::new(Lock::new()),
             hash: None,
@@ -101,8 +102,8 @@ fn read(path: &Path) -> Result<Read, String> {
 
 /// The lock at `path`, read strictly: no file is a lock that pins nothing
 /// (for `callgate doctor`, which reports, and pins nothing itself).
-pub(crate) fn read_lock(path: &Path) -> Result<Arc<Lock>, String> {
-    read(path).map(|read| read.lock)
+pub(crate) fn read_lock(path: &Path, bound: usize) -> Result<Arc<Lock>, String> {
+    read(path, bound).map(|read| read.lock)
 }
 
 /// The lock's stamp now: `None` when there is no file, `Err` when its
@@ -119,6 +120,8 @@ fn stamp(path: &Path) -> Result<Option<Stamp>, ()> {
 /// tools in.
 pub(crate) struct Pins {
     path: PathBuf,
+    /// The most bytes the lock may hold ([`crate::config::Loaded::lock_bound`]).
+    bound: usize,
     state: Mutex<State>,
     pending: Arc<PendingTools>,
 }
@@ -141,10 +144,15 @@ impl std::fmt::Debug for Pins {
 impl Pins {
     /// Reads the lock at `path` (no file: a lock that pins nothing). Listings
     /// record their pending tools in `pending`.
-    pub(crate) fn load(path: PathBuf, pending: Arc<PendingTools>) -> Result<Pins, String> {
-        let read = read(&path)?;
+    pub(crate) fn load(
+        path: PathBuf,
+        bound: usize,
+        pending: Arc<PendingTools>,
+    ) -> Result<Pins, String> {
+        let read = read(&path, bound)?;
         Ok(Pins {
             path,
+            bound,
             state: Mutex::new(State {
                 read,
                 refused: None,
@@ -174,7 +182,7 @@ impl Pins {
                 "{} is gone; the pins read before stay in force until it is back",
                 self.path.display()
             )),
-            Ok(Some(_)) => read(&self.path),
+            Ok(Some(_)) => read(&self.path, self.bound),
             Err(()) => Err(format!("cannot read {}", self.path.display())),
         };
         let mut state = self.state();
@@ -227,8 +235,16 @@ impl Pins {
 mod tests {
     use super::*;
 
+    /// The lock's bound in these tests.
+    const BOUND: usize = 1 << 20;
+
     fn pins(dir: &Path) -> Pins {
-        Pins::load(dir.join("callgate.lock"), Arc::new(PendingTools::memory())).expect("loads")
+        Pins::load(
+            dir.join("callgate.lock"),
+            BOUND,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("loads")
     }
 
     #[test]
@@ -246,6 +262,7 @@ mod tests {
         std::fs::write(dir.path().join("callgate.lock"), "{\n oops").expect("write");
         let error = Pins::load(
             dir.path().join("callgate.lock"),
+            BOUND,
             Arc::new(PendingTools::memory()),
         )
         .expect_err("refused");
@@ -299,7 +316,7 @@ mod tests {
                 std::os::unix::fs::symlink("/dev/zero", path).expect("symlink");
             }),
             ("too large", |path| {
-                std::fs::write(path, vec![b' '; MAX_CONFIG_BYTES + 1]).expect("write");
+                std::fs::write(path, vec![b' '; BOUND + 1]).expect("write");
             }),
         ];
         let tool: rmcp::model::Tool =
@@ -310,7 +327,8 @@ mod tests {
             let dir = tempfile::tempdir().expect("dir");
             let path = dir.path().join("callgate.lock");
             make(&path);
-            let error = Pins::load(path.clone(), Arc::new(PendingTools::memory())).expect_err(kind);
+            let error =
+                Pins::load(path.clone(), BOUND, Arc::new(PendingTools::memory())).expect_err(kind);
             assert!(error.contains("callgate.lock"), "{kind}: {error}");
             assert!(
                 error.contains("not a regular file") || error.contains("larger than"),

@@ -339,8 +339,14 @@ impl Tools {
             // nothing to show.
             None => PendingTools::memory(),
         };
-        let pins =
-            Arc::new(Pins::load(loaded.lock_path.clone(), Arc::new(pending)).map_err(OpenError)?);
+        let pins = Arc::new(
+            Pins::load(
+                loaded.lock_path.clone(),
+                loaded.lock_bound(),
+                Arc::new(pending),
+            )
+            .map_err(OpenError)?,
+        );
         let dispatcher = serve::dispatcher(loaded.servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
         Ok(Tools {
