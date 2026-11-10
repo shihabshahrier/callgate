@@ -398,7 +398,7 @@ pub struct Item {
     pub why: Vec<Taint>,
 }
 
-/// A label of the run's or the conversation's taint, and the tool whose
+/// A label of the run's or the conversation's taint, and the call whose
 /// result first added it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taint {
@@ -406,6 +406,9 @@ pub struct Taint {
     pub label: String,
     /// The tool, as `server.tool`.
     pub tool: String,
+    /// The run whose call added it, when that is another run of the
+    /// conversation; `None` for the run asking (finding 13 on #241).
+    pub run_id: Option<String>,
 }
 
 /// The request as a person sees it, in gate.md's layout, at `now_ms`:
@@ -455,7 +458,7 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             .as_deref()
             .map_or_else(|| "-".to_owned(), line_text);
         let _ = writeln!(out, "     reason: {reason}");
-        let _ = writeln!(out, "     why: {}", why_text(&item.why));
+        let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
         let _ = writeln!(out, "     arguments: sha256 {}", item.args_hash);
     }
     out.push_str("  [approve] [deny]\n");
@@ -481,23 +484,44 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 }
 
 /// "this run read untrusted content (github.get_issue) and private content
-/// (github.get_file)".
-fn why_text(why: &[Taint]) -> String {
-    let parts: Vec<String> = why
-        .iter()
-        .map(|taint| {
-            format!(
-                "{} content ({})",
-                line_text(&taint.label),
-                line_text(&taint.tool)
-            )
-        })
-        .collect();
-    match parts.as_slice() {
-        [] => "the policy asks for this call".to_owned(),
-        [only] => format!("this run read {only}"),
-        [rest @ .., last] => format!("this run read {} and {last}", rest.join(", ")),
+/// (github.get_file)"; a label another run of the conversation added is
+/// "run r_7 in this conversation read private content (github.get_file)"
+/// (finding 13 on #241). This run's labels come first, then each other
+/// run's in the order they appear, joined by "; ".
+fn why_text(why: &[Taint], run_id: &str) -> String {
+    let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
+    for taint in why {
+        let run = taint.run_id.as_deref().filter(|run| *run != run_id);
+        let part = format!(
+            "{} content ({})",
+            line_text(&taint.label),
+            line_text(&taint.tool)
+        );
+        match runs.iter_mut().find(|(seen, _)| *seen == run) {
+            Some((_, parts)) => parts.push(part),
+            None => runs.push((run, vec![part])),
+        }
     }
+    if runs.is_empty() {
+        return "the policy asks for this call".to_owned();
+    }
+    runs.sort_by_key(|(run, _)| run.is_some());
+    runs.iter()
+        .map(|(run, parts)| {
+            let who = match run {
+                None => "this run".to_owned(),
+                Some(run) => format!("run {} in this conversation", line_text(run)),
+            };
+            let read = match parts.as_slice() {
+                [rest @ .., last] if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => parts.concat(),
+            };
+            format!("{who} read {read}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The arguments on one line (R7.4 on #241): `key=value` for at most

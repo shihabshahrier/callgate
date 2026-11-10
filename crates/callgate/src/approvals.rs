@@ -438,7 +438,7 @@ fn detail(asked: &Asked) -> Value {
         "rules": asked.rules,
         "rule": asked.rule,
         "reason": asked.reason,
-        "why": asked.why.iter().map(|taint| json!({"label": taint.label, "tool": taint.tool})).collect::<Vec<_>>(),
+        "why": asked.why.iter().map(|taint| json!({"label": taint.label, "tool": taint.tool, "run_id": taint.run_id})).collect::<Vec<_>>(),
         "sequence": asked.sequence,
     })
 }
@@ -475,10 +475,11 @@ fn record(row: &ApprovalRow, now_ms: u64) -> ApprovalRecord {
                     .map(|why| {
                         why.iter()
                             .filter_map(|taint| {
-                                Some((
-                                    taint["label"].as_str()?.to_owned(),
-                                    taint["tool"].as_str()?.to_owned(),
-                                ))
+                                Some(Taint {
+                                    label: taint["label"].as_str()?.to_owned(),
+                                    tool: taint["tool"].as_str()?.to_owned(),
+                                    run_id: taint["run_id"].as_str().map(str::to_owned),
+                                })
                             })
                             .collect()
                     })
@@ -619,6 +620,7 @@ mod tests {
             why: vec![Taint {
                 label: "untrusted".to_owned(),
                 tool: "github.get_issue".to_owned(),
+                run_id: None,
             }],
             sequence: Some(3),
         }
@@ -945,6 +947,53 @@ mod tests {
                 .map(|(_, data)| data["approval_id"].clone())
                 .collect();
             assert_eq!(expired, [json!(pending)], "{name}");
+        }
+    }
+
+    /// Finding 13 on #241: a label another run of the conversation added
+    /// names that run, in the request and in the `approval` record.
+    #[tokio::test]
+    async fn app_003_the_record_names_the_run_that_read_a_label() {
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.why.push(Taint {
+                label: "private".to_owned(),
+                tool: "github.get_file".to_owned(),
+                run_id: Some("run_0".to_owned()),
+            });
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            assert!(
+                pending.text.contains(
+                    "why: this run read untrusted content (github.get_issue); run run_0 in this \
+                     conversation read private content (github.get_file)"
+                ),
+                "{name}: {}",
+                pending.text
+            );
+            fixture
+                .engine
+                .answer(
+                    &pending.approval_id,
+                    Answer::Deny,
+                    "local",
+                    "terminal",
+                    NOW_MS,
+                )
+                .await
+                .expect("denied");
+            let records = fixture.records("run_1").await;
+            assert_eq!(
+                records[0].1["items"][0]["why"],
+                json!([
+                    {"label": "untrusted", "tool": "github.get_issue"},
+                    {"label": "private", "tool": "github.get_file", "run_id": "run_0"},
+                ]),
+                "{name}"
+            );
         }
     }
 

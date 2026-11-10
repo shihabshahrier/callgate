@@ -4,7 +4,7 @@
 //! most 50 arguments, so no argument can pass for another or push one out
 //! of sight.
 
-use callgate_gate::approvals::{Item, MAX_SHOWN_ARGUMENTS, Request, render};
+use callgate_gate::approvals::{Item, MAX_SHOWN_ARGUMENTS, Request, Taint, render};
 use callgate_gate::args_hash;
 use serde_json::{Map, Value, json};
 
@@ -123,5 +123,47 @@ fn app_003_an_item_line_shows_at_most_50_arguments() {
     let one_more: Map<String, Value> = (0..51).map(|n| (format!("a{n:02}"), json!(n))).collect();
     assert!(
         arguments_line(Value::Object(one_more)).ends_with("a49=49 … 1 more argument not shown")
+    );
+}
+
+fn taint(label: &str, tool: &str, run_id: Option<&str>) -> Taint {
+    Taint {
+        label: label.to_owned(),
+        tool: tool.to_owned(),
+        run_id: run_id.map(str::to_owned),
+    }
+}
+
+/// Finding 13 on #241: `why` names the run that read each label. This
+/// run's come first, then each other run of the conversation's, in order.
+#[test]
+fn app_003_why_names_the_run_that_read_it() {
+    let mut request = request(json!({"repo": "docs"}));
+    request.items[0].why = vec![
+        taint("private", "github.get_file", Some("run_7")),
+        taint("untrusted", "github.get_issue", None),
+        taint("secret", "vault.read", Some("run_7")),
+        taint("public", "web.fetch", Some("run_8f2c")),
+        taint("untrusted", "mail.read", Some("run_\u{202e}9")),
+    ];
+    let text = render(&request, NOW_MS);
+    let why = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("why: "))
+        .unwrap_or_else(|| panic!("a why line: {text}"));
+    assert_eq!(
+        why,
+        "this run read untrusted content (github.get_issue) and public content (web.fetch); \
+         run run_7 in this conversation read private content (github.get_file) and secret \
+         content (vault.read); run run_\\u{202e}9 in this conversation read untrusted content \
+         (mail.read)"
+    );
+    request.items[0].why = vec![taint("untrusted", "github.get_issue", Some("run_7"))];
+    let text = render(&request, NOW_MS);
+    assert!(
+        text.contains(
+            "     why: run run_7 in this conversation read untrusted content (github.get_issue)\n"
+        ),
+        "{text}"
     );
 }

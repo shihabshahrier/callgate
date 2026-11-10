@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use callgate_gate::approvals::Taint;
 use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
 use callgate_policy::Caller;
 use hmac::{Hmac, KeyInit, Mac};
@@ -464,8 +465,9 @@ pub struct ApprovalRecordItem {
     pub verdict: String,
     /// The rules that matched.
     pub rules: Vec<String>,
-    /// For each label of the taint, the tool that first added it.
-    pub why: Vec<(String, String)>,
+    /// For each label of the taint, the call that first added it, and its
+    /// run when that is another run of the conversation.
+    pub why: Vec<Taint>,
     /// The call's sequence in the run, for a call's request.
     pub sequence: Option<u64>,
 }
@@ -1459,8 +1461,12 @@ impl Writer {
                     "arguments": arguments,
                     "verdict": item.verdict,
                     "rules": item.rules,
-                    "why": item.why.iter().map(|(label, tool)| {
-                        json!({"label": label, "tool": tool})
+                    "why": item.why.iter().map(|taint| {
+                        let mut why = json!({"label": taint.label, "tool": taint.tool});
+                        if let Some(run_id) = &taint.run_id {
+                            why["run_id"] = json!(run_id);
+                        }
+                        why
                     }).collect::<Vec<_>>(),
                 });
                 if redacted {
