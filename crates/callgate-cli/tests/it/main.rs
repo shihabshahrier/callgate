@@ -32,6 +32,7 @@ mod serve;
 mod serve_logs;
 mod serve_secrets;
 mod server_processes;
+mod size_controls;
 mod smoke;
 mod support;
 mod tool_error_cuts;

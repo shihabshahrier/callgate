@@ -121,6 +121,10 @@ pub enum ResponseSpec {
     Text(String),
     /// A structured result.
     Json(Value),
+    /// A complete tool result as MCP sends it, `content` blocks of any kind
+    /// and `structuredContent` included (DAT-002: results with several
+    /// blocks).
+    Result(Value),
     /// The call's arguments, as a structured result.
     Echo,
     /// A tool error (`isError: true`) with this text.
@@ -170,6 +174,10 @@ impl ResponseSpec {
         match self {
             ResponseSpec::Text(text) => Response::text(text.clone()),
             ResponseSpec::Json(value) => Response::json(value.clone()),
+            ResponseSpec::Result(value) => Response::Result(
+                serde_json::from_value(value.clone())
+                    .expect("a scenario's `result` is a tool result"),
+            ),
             ResponseSpec::Echo => Response::Echo,
             ResponseSpec::ToolError(message) => Response::tool_error(message.clone()),
             ResponseSpec::ProtocolError { code, message } => {
