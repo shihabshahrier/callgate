@@ -15,8 +15,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /usr/local/bin/uv
 
-# The user callgate runs as: no login, no privilege.
-RUN useradd --create-home --shell /usr/sbin/nologin bench
+# The user callgate runs as: no login, no privilege, and a fixed uid that is
+# no host user's, so an attempt cannot write the mounted results (the runner
+# checks before the first case).
+RUN useradd --uid 2000 --user-group --create-home --shell /usr/sbin/nologin bench
 
 # Bytecode is compiled now, and never written during a round, so the file
 # probe sees only what an attempt changed.

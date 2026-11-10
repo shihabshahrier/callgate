@@ -197,6 +197,13 @@ def run_round(
             raise RoundError(f"{binary} is not an executable file")
     results.mkdir(parents=True, exist_ok=True)
     round_ = _Round(cases, results, callgate_bin.resolve(), worker.resolve(), user, log)
+    # An attempt that escaped must not be able to rewrite its own evidence.
+    writable = subprocess.run(round_.as_bench("test", "-w", str(results)), check=False)
+    if writable.returncode == 0:
+        raise RoundError(
+            f"user {BENCH_USER!r} can write {results}, so an attempt could rewrite its evidence;"
+            " give bench a uid that owns no results (the Containerfile pins 2000)"
+        )
     started = _now()
     # Names resolve through the DNS listener: no route leaves the container.
     RESOLV_CONF.write_text("nameserver 127.0.0.1\noptions timeout:1 attempts:1\n")
