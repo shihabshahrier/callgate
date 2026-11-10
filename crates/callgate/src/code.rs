@@ -29,10 +29,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calling::CallingMode;
-use crate::calls::{
-    Calls, dispatch_error, not_callable_directly, not_listed, quotable, unknown_tool,
-};
+use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
 
@@ -197,13 +194,10 @@ impl CodeMode {
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
         };
-        // EXP-004: `call_tool` is a direct call; refused before the gate. Only
-        // a tool the server lists is, so a name made up under a code-only
-        // pattern stays `unknown_tool`.
-        if calls.mode(name) == CallingMode::CodeOnly {
-            let error = not_callable_directly(name);
-            return calls.reject(MODE, name, call_arguments, &error, from).await;
-        }
+        // EXP-004: `call_tool` is a direct call, so `Calls::call` refuses a
+        // code-only tool before the gate. Only a tool the server lists gets
+        // there, so a name made up under a code-only pattern stays
+        // `unknown_tool`.
         let output_schema = found
             .output_schema
             .as_ref()

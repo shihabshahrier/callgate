@@ -99,6 +99,12 @@ The tool is code only (`[expose] code_only`, EXP-004), and it was called directl
 not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
 ```
 
+Passthrough offers no scripts, so there the next step says so instead:
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Scripts are not offered in this mode, so this tool cannot be called here; tell the user it needs a mode with scripts (`code` or `hybrid`).
+```
+
 ### tool_error
 
 The tool ran and reported an error (`isError: true`). The reason is the tool's own message, at most 2,000 characters before the 1,024-byte bound.

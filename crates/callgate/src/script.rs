@@ -43,10 +43,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::calling::CallingMode;
-use crate::calls::{
-    CallEnd, Calls, Dispatch, dispatch_error, not_callable_from_code, unknown_tool,
-};
+use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
 use crate::config::ExecuteLimits;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::redaction::LoadedSecrets;
@@ -494,16 +491,8 @@ impl Host<'_> {
             _ => Ok(("", None)),
         };
         let (server, found) = match known {
-            // EXP-004: a direct-only tool is refused before the gate; the
-            // script sees `PermissionError`.
-            Ok((_, Some(_))) if calls.mode(tool) == CallingMode::DirectOnly => {
-                let error = not_callable_from_code(tool);
-                calls
-                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
-                    .await;
-                self.record(seq, tool, "rejected", Some(&error));
-                return ToolOutcome::Error(error);
-            }
+            // EXP-004: `Calls::call` refuses a direct-only tool before the
+            // gate; the script sees `PermissionError`.
             Ok((server, Some(found))) => (server, found),
             Ok((_, None)) => {
                 let error = unknown_tool(tool, "No connected server offers it now.", NEXT_TOOL);

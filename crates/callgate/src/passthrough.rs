@@ -12,9 +12,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
 use crate::calling::CallingMode;
-use crate::calls::{
-    Calls, dispatch_error, not_callable_directly, not_listed, quotable, unknown_tool,
-};
+use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -24,6 +22,11 @@ const MODE: &str = "passthrough";
 
 /// What to do instead of naming a tool that is not offered.
 const NEXT: &str = "Use a tool from tools/list.";
+
+/// What to do instead, in `hybrid`, of naming a tool `[expose] direct`
+/// does not list (ruling 2 of the review of #248).
+const NEXT_HYBRID: &str = "Call it with `call_tool` as `<server>.<tool>`, or from a script \
+                           with `execute_code`; tools/list shows the direct tools.";
 
 /// The passthrough surface.
 pub(crate) struct Passthrough {
@@ -122,6 +125,24 @@ impl Passthrough {
             let error = unknown_tool(name, &reason, NEXT);
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
+        // Ruling 2 of the review of #248: in `hybrid`, a direct name that
+        // `[expose] direct` does not list is unknown, whatever the server
+        // offers, so tools/list is the whole set of direct names. A
+        // code-only tool goes on, for `Calls::call` to refuse with
+        // `not_callable_directly`, which points to `execute_code`.
+        let full = format!("{server}.{tool}");
+        if self.hybrid
+            && !calls.modes().named_direct(&full)
+            && calls.mode(&full) != CallingMode::CodeOnly
+        {
+            let error = unknown_tool(
+                name,
+                "In hybrid mode only the tools `[expose] direct` names are called by their \
+                 direct name.",
+                NEXT_HYBRID,
+            );
+            return calls.reject(MODE, name, arguments, &error, from).await;
+        }
         let found = match calls.lookup(server, tool).await {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -134,14 +155,10 @@ impl Passthrough {
                 return calls.reject(MODE, name, arguments, &error, from).await;
             }
         };
-        // EXP-004: a tool the server lists, so a name made up under a
-        // code-only pattern stays `unknown_tool`. Refused before the gate,
-        // nothing sent; journaled under the tool's own name.
-        let full = format!("{server}.{tool}");
-        if calls.mode(&full) == CallingMode::CodeOnly {
-            let error = not_callable_directly(&full);
-            return calls.reject(MODE, &full, arguments, &error, from).await;
-        }
+        // EXP-004: `Calls::call` refuses a code-only tool before the gate,
+        // journaled under the tool's own name, nothing sent. Only a tool the
+        // server lists gets there, so a name made up under a code-only
+        // pattern stays `unknown_tool`.
         // The result goes back unchanged, and so does the server's progress,
         // when the client asked for it (decision on #19).
         calls

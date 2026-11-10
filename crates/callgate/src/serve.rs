@@ -202,7 +202,9 @@ pub(crate) async fn open(
         run_ids,
         secrets_loaded,
     )
-    .calling_modes(loaded.calling_modes);
+    .calling_modes(loaded.calling_modes)
+    // Passthrough offers no scripts, so no refusal points to one.
+    .offering_scripts(loaded.expose != ExposeMode::Passthrough);
     Ok((
         Arc::new(calls),
         Parts {

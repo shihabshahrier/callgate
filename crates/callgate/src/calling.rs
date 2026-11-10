@@ -108,8 +108,12 @@ impl CallingModes {
     /// Whether a direct listing may show `tool`: any but a code-only tool,
     /// and in `hybrid`, only those `[expose] direct` names.
     pub(crate) fn listed_directly(&self, tool: &str, hybrid: bool) -> bool {
-        self.mode(tool) != CallingMode::CodeOnly
-            && (!hybrid || self.direct.iter().any(|pattern| pattern.matches(tool)))
+        self.mode(tool) != CallingMode::CodeOnly && (!hybrid || self.named_direct(tool))
+    }
+
+    /// Whether `[expose] direct` names `tool`.
+    pub(crate) fn named_direct(&self, tool: &str) -> bool {
+        self.direct.iter().any(|pattern| pattern.matches(tool))
     }
 }
 

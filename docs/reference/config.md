@@ -58,7 +58,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `mode` | string | `"code"` | `code`, `passthrough`, `hybrid` | What the model sees: the four meta-tools, every downstream tool as `server__tool`, or the meta-tools plus the tools `direct` names ([interface.md](../architecture/interface.md#modes)). |
-| `direct` | array of tool patterns | none | | The tools `hybrid` lists directly, as `server__tool`, besides the meta-tools. A tool it does not name is still callable through `call_tool` and from scripts. |
+| `direct` | array of tool patterns | none | | The tools `hybrid` lists directly, as `server__tool`, besides the meta-tools. A tool it does not name is still callable through `call_tool` and from scripts; its `server__tool` name is `unknown_tool`. |
 | `code_only` | array of tool patterns | none | | Tools callable only from scripts (EXP-004). They are in no direct listing, and a direct call (`call_tool`, passthrough, `hybrid`'s direct tools) is refused before the gate with `not_callable_directly`. |
 | `direct_only` | array of tool patterns | none | | Tools callable only directly (EXP-004). Their stubs stay, marked "direct only", and a script's call is refused before the gate with `not_callable_from_code`, which the script sees as `PermissionError`. |
 

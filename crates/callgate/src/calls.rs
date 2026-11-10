@@ -49,6 +49,9 @@ pub(crate) struct Calls {
     schemas: InputSchemas,
     /// Each tool's calling mode (EXP-004).
     modes: Arc<CallingModes>,
+    /// Whether the surface offers scripts (`execute_code`): not in
+    /// passthrough. A refusal's next step depends on it.
+    scripts: bool,
 }
 
 impl fmt::Debug for Calls {
@@ -77,7 +80,14 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(),
             modes: Arc::new(CallingModes::default()),
+            scripts: true,
         }
+    }
+
+    /// The calls of a surface that offers scripts, or not (passthrough).
+    pub(crate) fn offering_scripts(mut self, scripts: bool) -> Self {
+        self.scripts = scripts;
+        self
     }
 
     /// The calls, with each tool's calling mode from `modes` (EXP-004).
@@ -352,7 +362,16 @@ impl Calls {
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
         };
+        let rejected = end == RunEnd::Rejected;
         self.finish(&run_id, end, &shown).await;
+        if rejected {
+            // A call refused before the gate is stored before the model
+            // hears of it, as in `reject`: it has no decision record that
+            // the gate would have written first.
+            if let Err(error) = self.journal.flush().await {
+                tracing::warn!(error = %error, "a rejected call could not be stored");
+            }
+        }
         shown
     }
 
@@ -373,6 +392,35 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
+        // EXP-004: the calling mode, in the one place every call passes,
+        // after the lookup and before the gate (ruling 3 of the review of
+        // #248). A code-only tool is refused to any caller but a script,
+        // and a direct-only one to a script. Refused like a schema
+        // refusal: journaled under the tool's own name, nothing sent.
+        let refused = match self.mode(&namespaced) {
+            CallingMode::CodeOnly if caller != Caller::Code => {
+                Some(not_callable_directly(&namespaced, self.scripts))
+            }
+            CallingMode::DirectOnly if caller == Caller::Code => {
+                Some(not_callable_from_code(&namespaced))
+            }
+            _ => None,
+        };
+        if let Some(error) = refused {
+            let call =
+                RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
+                    .caller(caller);
+            self.journal.rejected(call).await;
+            log_call(
+                run_id,
+                &namespaced,
+                "rejected",
+                &[],
+                begun,
+                error.code().as_str(),
+            );
+            return CallEnd::Rejected(error);
+        }
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -598,19 +646,27 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
 }
 
 /// A direct call to `tool` (`server.tool`), which is code only (EXP-004).
-/// The name is a listed tool's, not the model's text.
-pub(crate) fn not_callable_directly(tool: &str) -> ModelError {
+/// The name is a listed tool's, not the model's text. The next step names
+/// `execute_code` only where the surface offers `scripts` (finding 1 of the
+/// review of #248).
+fn not_callable_directly(tool: &str, scripts: bool) -> ModelError {
+    let next = if scripts {
+        "Call it in a script with `execute_code`."
+    } else {
+        "Scripts are not offered in this mode, so this tool cannot be called here; tell the \
+         user it needs a mode with scripts (`code` or `hybrid`)."
+    };
     ModelError::new(
         ErrorCode::NotCallableDirectly,
         format!("`{tool}` can be called only from a script."),
         "The operator made it code only, so a direct call is refused and nothing was sent.",
-        "Call it in a script with `execute_code`.",
+        next,
     )
 }
 
 /// A script's call to `tool` (`server.tool`), which is direct only
 /// (EXP-004). The script sees `PermissionError`.
-pub(crate) fn not_callable_from_code(tool: &str) -> ModelError {
+fn not_callable_from_code(tool: &str) -> ModelError {
     ModelError::new(
         ErrorCode::NotCallableFromCode,
         format!("`{tool}` cannot be called from a script."),
