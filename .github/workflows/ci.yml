@@ -68,6 +68,28 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # #43: a JoinError's text carries a panicked task's payload.
       - run: cargo xtask join-errors
+      # TRU-003 (I6): every parser marked UntrustedParser has a fuzz target.
+      - run: cargo xtask check-fuzz
+
+  # TRU-003: every fuzz target builds, on the nightly that nightly.yml fuzzes
+  # with (the fuzz crate is outside the workspace, so no other job builds it).
+  fuzz-build:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    name: fuzz build
+    runs-on: [self-hosted, letx-devbox]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the nightly toolchain and cargo-fuzz
+        run: |
+          rustup toolchain install nightly-2026-10-31 --profile minimal
+          cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2
+      - name: Build every fuzz target
+        run: cargo +nightly-2026-10-31 fuzz build
 
   test:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
