@@ -19,6 +19,7 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
 use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
@@ -47,6 +48,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "label_kinds",
     "policy",
     "rule",
+    "budget",
     "taint",
     "limits",
     "approvals",
@@ -55,6 +57,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secrets",
 ];
 const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[[budget]]` keys (GAT-007, rulings on #211).
+const BUDGET_KEYS: &[&str] = &["id", "scope", "tools", "max_calls", "per"];
 /// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
 pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &[
@@ -1229,6 +1233,10 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
+    budgets: Vec<Budget>,
+    /// Where each budget id is first defined.
+    budget_ids: HashMap<String, String>,
     /// The compiled policy, once [`Checker::policy`] has built it.
     compiled: Option<Policy>,
     /// The compiled labels, once [`Checker::policy`] has built them.
@@ -1251,6 +1259,8 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            budgets: Vec::new(),
+            budget_ids: HashMap::new(),
             compiled: None,
             compiled_labels: None,
             warnings: Vec::new(),
@@ -1483,6 +1493,9 @@ impl Checker {
         }
         if let Some(value) = root.get("rule") {
             summary.rules = self.rules(value);
+        }
+        if let Some(value) = root.get("budget") {
+            self.budgets(value);
         }
         if let Some(value) = root.get("taint")
             && let Some(table) = self.table(value, "`taint`")
@@ -2573,11 +2586,193 @@ impl Checker {
     /// Compiles every rule together with the gate's `Policy::new`, so a
     /// config `check` accepts is one the gate loads (#31). Each rule already
     /// compiled on its own; this catches anything only the whole set shows.
+    /// `[[budget]]` (GAT-007, rulings on #211): a required, unique `id`; a
+    /// `scope` of `run`, `user` or `tool`; optional `tools` patterns (none:
+    /// every tool); and one limit of the scope's shape: `max_calls` for
+    /// `run`, `per` (`"<N>/<unit>"`) for `user` and `tool`.
+    fn budgets(&mut self, value: &Value<'_>) {
+        let Some(entries) = self.array(value, "`budget`") else {
+            return;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let number = index + 1;
+            let Some(table) = self.table(entry, &format!("[[budget]] number {number}")) else {
+                continue;
+            };
+            let ctx = match table.get("id").and_then(|v| v.get_ref().as_str()) {
+                Some(id) => format!("[[budget]] `{id}`"),
+                None => format!("[[budget]] number {number}"),
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), BUDGET_KEYS);
+            let errors_before = self.diagnostics.len();
+            let id = self.optional_string(table, "id", &ctx);
+            match &id {
+                None if !table.contains_key("id") => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `id`"),
+                    Some("give every budget a unique `id`; a refusal names it".into()),
+                ),
+                Some((id, span)) => match self.budget_ids.get(id).cloned() {
+                    Some(first) => self.error(
+                        Some(span.clone()),
+                        format!("duplicate budget id `{id}`; it is first defined at {first}"),
+                        Some("budget ids must be unique".into()),
+                    ),
+                    None => {
+                        let at = self.location(span);
+                        self.budget_ids.insert(id.clone(), at);
+                    }
+                },
+                _ => {}
+            }
+            let scope = match table.get("scope") {
+                None => {
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `scope`"),
+                        Some("`scope` is one of `run`, `user` or `tool`".into()),
+                    );
+                    None
+                }
+                Some(value) => match self.string(value, &format!("`scope` in {ctx}")) {
+                    None => None,
+                    Some(text) => {
+                        let scope = BudgetScope::parse(text);
+                        if scope.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown `scope` {text:?} in {ctx}"),
+                                Some("`scope` is one of `run`, `user` or `tool`".into()),
+                            );
+                        }
+                        scope
+                    }
+                },
+            };
+            let mut tools = Vec::new();
+            if let Some(value) = table.get("tools") {
+                let what = format!("`tools` in {ctx}");
+                if let Some(items) = self.array(value, &what) {
+                    if items.is_empty() {
+                        self.error(
+                            Some(value.span()),
+                            format!("{what} is empty, so the budget counts no call"),
+                            Some("leave `tools` out to count every tool".into()),
+                        );
+                    }
+                    tools = items
+                        .iter()
+                        .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                        .collect();
+                }
+                self.tool_patterns(value, &what);
+            }
+            let limit = self.budget_limit(entry, table, &ctx, scope);
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(scope), Some(limit)) = (id, scope, limit)
+            {
+                match Budget::new(id, scope, tools, limit) {
+                    Ok(budget) => self.budgets.push(budget),
+                    Err(why) => self.error(Some(entry.span()), format!("{ctx}: {why}"), None),
+                }
+            }
+        }
+    }
+
+    /// The limit of a `[[budget]]`: `max_calls` for a `run` budget, `per`
+    /// for a `user` or `tool` one, and never both (rulings 2 and 3 on #211).
+    fn budget_limit(
+        &mut self,
+        entry: &Value<'_>,
+        table: &DeTable<'_>,
+        ctx: &str,
+        scope: Option<BudgetScope>,
+    ) -> Option<BudgetLimit> {
+        let max_calls = table.get("max_calls");
+        let per = table.get("per");
+        let wants_per = matches!(scope, Some(BudgetScope::User | BudgetScope::Tool));
+        let wants_max = matches!(scope, Some(BudgetScope::Run));
+        let shape = |scope: BudgetScope| {
+            if scope == BudgetScope::Run {
+                "a `run` budget takes `max_calls`, the calls one run may make".to_owned()
+            } else {
+                format!(
+                    "a `{}` budget takes `per`, a rate such as \"100/h\"",
+                    scope.as_str()
+                )
+            }
+        };
+        match (max_calls, per) {
+            (None, None) => {
+                if let Some(scope) = scope {
+                    let key = if wants_per { "per" } else { "max_calls" };
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `{key}`"),
+                        Some(shape(scope)),
+                    );
+                }
+                None
+            }
+            (Some(_), Some(per)) => {
+                self.error(
+                    Some(per.span()),
+                    format!("{ctx} has both `max_calls` and `per`; one budget is one limit"),
+                    Some("write two budgets for two limits".into()),
+                );
+                None
+            }
+            (Some(max), None) => {
+                if wants_per {
+                    self.error(
+                        Some(max.span()),
+                        format!("`max_calls` in {ctx} is for `run` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let what = format!("`max_calls` in {ctx}");
+                let before = self.diagnostics.len();
+                self.bounded(max, &what, 1, budgets::MAX_CALLS as i64);
+                if self.diagnostics.len() != before {
+                    return None;
+                }
+                match max.get_ref() {
+                    DeValue::Integer(i) => integer(i)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .map(BudgetLimit::MaxCalls),
+                    _ => None,
+                }
+            }
+            (None, Some(per)) => {
+                if wants_max {
+                    self.error(
+                        Some(per.span()),
+                        format!("`per` in {ctx} is for `user` and `tool` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let text = self.string(per, &format!("`per` in {ctx}"))?;
+                match budgets::parse_rate(text) {
+                    Ok((calls, seconds)) => Some(BudgetLimit::Per { calls, seconds }),
+                    Err(why) => {
+                        self.error(Some(per.span()), format!("`per` in {ctx}: {why}"), None);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn policy(&mut self) {
         if !self.diagnostics.is_empty() {
             return;
         }
-        match Policy::new(std::mem::take(&mut self.policy_rules)) {
+        let budgets = std::mem::take(&mut self.budgets);
+        match Policy::new(std::mem::take(&mut self.policy_rules))
+            .and_then(|policy| policy.with_budgets(budgets))
+        {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }

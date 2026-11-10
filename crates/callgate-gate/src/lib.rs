@@ -7,6 +7,7 @@
 //! written. A `Permit` cannot be built, cloned or defaulted outside this crate
 //! (threat-model invariant I1); the dispatcher will take one per call.
 
+mod budgets;
 mod canonical;
 
 use std::fmt;
@@ -19,6 +20,7 @@ use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
@@ -164,7 +166,7 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable` or `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded` or `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -177,6 +179,9 @@ pub struct Decision {
     pub args_hash: ArgsHash,
     /// The hash of the policy that decided.
     pub policy_hash: PolicyHash,
+    /// Every budget that applied to the call, sorted by id, with the count
+    /// it had before the call (GAT-007); empty when none did.
+    pub budgets: Vec<BudgetUse>,
 }
 
 /// Proof that the gate allowed one exact call (its tool and its arguments),
@@ -315,6 +320,7 @@ pub struct Gate {
     policy: Policy,
     policy_hash: PolicyHash,
     log: Arc<dyn DecisionLog>,
+    ledger: Option<Arc<dyn BudgetLedger>>,
     next_id: AtomicU64,
 }
 
@@ -334,8 +340,17 @@ impl Gate {
             policy,
             policy_hash,
             log,
+            ledger: None,
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// The gate, counting budgets in `ledger` (GAT-007). A policy with
+    /// budgets and no ledger refuses every call they apply to: they cannot
+    /// be counted, and an uncounted budget must not let calls through.
+    pub fn with_ledger(mut self, ledger: Arc<dyn BudgetLedger>) -> Gate {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Decides on `call`. The decision record is written before this returns;
@@ -365,7 +380,14 @@ impl Gate {
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,
+            budgets: Vec::new(),
         };
+        // Step 5: an allowed call, or an ask before anyone is asked (ruling
+        // 7 on #211), is checked against its budgets; only an allowed call
+        // takes from them (ruling 6). A deny takes nothing and names none.
+        if matches!(decision.verdict, Verdict::Allow | Verdict::Ask) {
+            self.budgets(&mut decision).await;
+        }
 
         if self.log.record(&decision).await.is_err() {
             // I1: no record, no permit.
@@ -381,6 +403,48 @@ impl Gate {
                 rules: decision.rules,
             }),
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
+        }
+    }
+}
+
+impl Gate {
+    /// Step 5 on `decision`: records every budget that applies, and turns
+    /// the decision into a `budget_exceeded` deny when one is spent, or a
+    /// `decision_log_unavailable` deny when the counters cannot be read.
+    async fn budgets(&self, decision: &mut Decision) {
+        let applicable = self.policy.budgets_for(&decision.tool);
+        if applicable.is_empty() {
+            return;
+        }
+        let charges: Vec<Charge> = applicable
+            .iter()
+            .map(|budget| Charge::of(budget, &decision.run_id, &decision.tool))
+            .collect();
+        let take = decision.verdict == Verdict::Allow;
+        let used = match &self.ledger {
+            Some(ledger) => ledger.charge(&charges, take).await,
+            None => Err(LedgerError::new("no budget store")),
+        };
+        match used {
+            Ok(used) => {
+                let spent = used
+                    .iter()
+                    .zip(&applicable)
+                    .find(|(used, _)| used.spent())
+                    .map(|(used, budget)| budgets::refusal_reason(used, budget));
+                decision.budgets = used;
+                if let Some(reason) = spent {
+                    decision.verdict = Verdict::Deny;
+                    decision.code = Some("budget_exceeded".to_owned());
+                    decision.reason = Some(reason);
+                    decision.rule = None;
+                }
+            }
+            Err(_) => {
+                // Uncounted, a budget must not let a call through.
+                decision.verdict = Verdict::Deny;
+                decision.code = Some("decision_log_unavailable".to_owned());
+            }
         }
     }
 }

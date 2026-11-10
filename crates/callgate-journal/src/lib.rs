@@ -43,8 +43,8 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use store::{
-    DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
-    RunRow, SqliteStore, Store, StoreError,
+    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -1477,6 +1477,24 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // Every budget that applied, sorted by id (GAT-007; data.md, "Phase 2
+    // records"); no field when none did.
+    if !decision.budgets.is_empty() {
+        data["budgets"] = Value::Array(
+            decision
+                .budgets
+                .iter()
+                .map(|used| {
+                    let mut entry =
+                        json!({"id": used.id, "limit": used.limit, "count": used.count});
+                    if let Some(at) = used.resets_at_ms {
+                        entry["resets_at_ms"] = json!(at);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
     match args {

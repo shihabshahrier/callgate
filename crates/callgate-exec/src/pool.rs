@@ -390,7 +390,11 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
-                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                // A refusal by the gate: a script catches it as
+                // `PermissionError` (a budget too, GAT-007).
+                ErrorCode::Denied | ErrorCode::ApprovalUnavailable | ErrorCode::BudgetExceeded => {
+                    CallErrorKind::Denied
+                }
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,
             };

@@ -619,6 +619,29 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
             }),
             "Do not retry this call; ask the user to make it, or to change the policy.",
         ),
+        Some("budget_exceeded") => {
+            // GAT-007: the reason names the first spent budget and, for a
+            // rate, when its window resets.
+            let windowed = decision
+                .budgets
+                .iter()
+                .any(|b| b.spent() && b.resets_at.is_some());
+            ModelError::new(
+                ErrorCode::BudgetExceeded,
+                format!("`{name}` is over a budget."),
+                decision
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "A budget in the policy is spent.".to_owned()),
+                if windowed {
+                    "Do not retry this call before the window resets; tell the user if the task \
+                     cannot wait."
+                } else {
+                    "Do not retry this call in this run; finish the task with the calls already \
+                     made, or tell the user."
+                },
+            )
+        }
         Some("no_matching_rule") => ModelError::new(
             ErrorCode::Denied,
             format!("`{name}` is not allowed."),

@@ -24,6 +24,7 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `label_kinds` | table | | | `[label_kinds]`, below. **Not in effect yet**: GAT-003 (Phase 2), as `label`. |
 | `policy` | table | | | `[policy]`, below. |
 | `rule` | array of tables | none | | `[[rule]]`, below. With no rule, every tool call is denied. |
+| `budget` | array of tables | none | | `[[budget]]`, below. Main file only. |
 | `taint` | table | | | `[taint]`, below. |
 | `limits` | table | | | `[limits]`, below. |
 | `approvals` | table | | | `[approvals]`, below. |
@@ -122,6 +123,36 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
+## `[[budget]]`
+
+A budget or rate limit (GAT-007; gate.md, "How a decision is made", step 5). It applies after the rules: a call the rules allow, or would ask about, is refused with `budget_exceeded` when a budget that counts it is spent, before anyone is asked, and no approval or grant lifts it. Only main-file entries count; an included file holds no budgets.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `id` | string | required | non-empty, unique among budgets | Names the budget in decisions and in the `budget_exceeded` error. |
+| `scope` | string | required | `run`, `user`, `tool` | What one counter counts. `run`: one run's matching calls. `user`: the user's matching calls across runs and direct calls (in Phase 2, the one local user). `tool`: one counter for each matching tool, across runs and users. For `run` and `user`, every matching tool shares one counter. |
+| `tools` | array of tool patterns | none | non-empty | The calls the budget counts; without it, every tool's. |
+| `max_calls` | integer | none | 1 to 1,000,000 | `run` budgets only: the calls one run may make. |
+| `per` | string | none | `"<N>/<unit>"`: N from 1 to 1,000,000, the unit `s`, `min`, `h` or `d` | `user` and `tool` budgets only: a rate, such as `"100/h"`. The window is fixed: it starts at the first counted call, and resets `<unit>` later. |
+
+A `run` budget takes `max_calls` and a `user` or `tool` budget takes `per`; `check` refuses any other pairing, both keys, or neither. A call counts when the gate permits it, whether allowed or an approved ask, even if it then fails downstream; a denied call, a call refused before the gate, and the `budget_exceeded` refusal itself take nothing. Counters live in the journal's store, so a restart keeps them, and the check and the take are one transaction, so concurrent calls, in one `serve` or several on one store, take exactly the limit. Each decision records every budget that applied as `budgets`: `[{"id", "limit", "count", "resets_at"}]`, with the count before the call and, for a rate, when its window resets.
+
+`calls_per_run` in `[limits]` is a different limit: the executor's hard cap on one script, which ends the run with `limit_exceeded`. A budget is a gate denial a script can catch (`PermissionError`).
+
+```toml
+[[budget]]
+id = "writes-per-run"
+scope = "run"
+tools = ["github.create_*"]
+max_calls = 10
+
+[[budget]]
+id = "mail-rate"
+scope = "user"
+tools = ["gmail.send"]
+per = "20/h"
+```
+
 ## `[taint]`
 
 | Key | Type | Default | Values | Notes |
@@ -145,7 +176,6 @@ A server over a listing limit is left out: its tools are not offered, and a call
 **Planned**, each refused by `check` until its feature lands with its row:
 - `listing_ttl_max`, a duration from `1m` to `7d`, default `"24h"`: the longest a server's listing is cached (CON-005, Phase 2; #225).
 - `result_kb` and `run_results_mb` (DAT-002, Phase 2; #231). `result_kb` is the most of one direct or passthrough result the client gets; where `execute_code` is offered, the rest is kept behind a handle. `run_results_mb` is the most all of a script's results may add up to; past it, the run ends with `limit_exceeded`.
-- `[[budget]]`, budgets and rate limits per run, per user or per tool, separate from `calls_per_run` (GAT-007, Phase 2; gate.md, "How a decision is made"; #211).
 
 ## `[approvals]`
 

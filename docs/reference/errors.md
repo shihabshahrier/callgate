@@ -37,6 +37,18 @@ The policy asks for a person's approval, and approvals do not exist yet (Phase 2
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+### budget_exceeded
+
+A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
+
+```text
+budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h and is spent; its window resets at 2026-11-10T13:00:00.000Z. Do not retry this call before the window resets; tell the user if the task cannot wait.
+```
+
+```text
+budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -200,7 +212,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
 | `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
-| `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
 | `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |

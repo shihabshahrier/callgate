@@ -37,6 +37,9 @@ pub enum ErrorCode {
     /// The policy asks for a person's approval, and approvals are not
     /// available yet, so the call is refused.
     ApprovalUnavailable,
+    /// A budget or rate limit refused the call (GAT-007): the message names
+    /// the first refusing budget and, for a rate, when its window resets.
+    BudgetExceeded,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -86,6 +89,7 @@ impl ErrorCode {
     pub const ALL: &[ErrorCode] = &[
         ErrorCode::Denied,
         ErrorCode::ApprovalUnavailable,
+        ErrorCode::BudgetExceeded,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::InvalidArguments,
@@ -109,6 +113,7 @@ impl ErrorCode {
         match self {
             ErrorCode::Denied => "denied",
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
+            ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::InvalidArguments => "invalid_arguments",

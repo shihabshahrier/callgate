@@ -22,6 +22,7 @@ use cel::{Context, Env, ExecutionError, Program};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value as Json;
 
+pub mod budgets;
 pub mod labels;
 
 /// A rule's or a decision's verdict.
@@ -227,6 +228,8 @@ pub struct Policy {
     rules: Vec<Compiled>,
     /// Every `matches()` pattern in the conditions, compiled at load.
     regexes: Arc<HashMap<String, Regex>>,
+    /// The budgets (GAT-007), sorted by id.
+    budgets: Vec<budgets::Budget>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +320,7 @@ impl Policy {
         Ok(Policy {
             rules: compiled,
             regexes: Arc::new(regexes),
+            budgets: Vec::new(),
         })
     }
 
@@ -340,7 +344,38 @@ impl Policy {
                 })
             })
             .collect();
-        Json::Array(rules).to_string()
+        if self.budgets.is_empty() {
+            return Json::Array(rules).to_string();
+        }
+        // Budgets decide calls too (step 5), so they are part of the hash;
+        // a policy without them hashes as before.
+        let budgets: Vec<Json> = self
+            .budgets
+            .iter()
+            .map(budgets::Budget::canonical)
+            .collect();
+        serde_json::json!({"rules": rules, "budgets": budgets}).to_string()
+    }
+
+    /// The policy with `budgets` (GAT-007), which must have unique ids.
+    pub fn with_budgets(
+        mut self,
+        mut budgets: Vec<budgets::Budget>,
+    ) -> Result<Policy, PolicyError> {
+        budgets.sort_by(|a, b| a.id().cmp(b.id()));
+        if let Some(pair) = budgets.windows(2).find(|pair| pair[0].id() == pair[1].id()) {
+            return Err(PolicyError {
+                rule: pair[0].id().to_owned(),
+                message: "another budget has the same id".into(),
+            });
+        }
+        self.budgets = budgets;
+        Ok(self)
+    }
+
+    /// The budgets that count calls to `tool`, sorted by id.
+    pub fn budgets_for(&self, tool: &str) -> Vec<&budgets::Budget> {
+        self.budgets.iter().filter(|b| b.applies_to(tool)).collect()
     }
 
     /// The policy with no rules: it denies every call.

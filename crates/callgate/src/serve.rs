@@ -177,8 +177,8 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = open_store(path, loaded.journal.durability).await?;
-    let journal = Arc::new(Journal::new(Arc::new(store), config));
+    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let journal = Arc::new(Journal::new(store.clone(), config));
 
     let names = loaded
         .servers
@@ -186,7 +186,9 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
-    let gate = Gate::new(loaded.policy, journal.clone());
+    // Budgets count in the journal's store, at the host's clock (GAT-007).
+    let ledger = crate::budgets::StoreLedger::new(store, crate::clock::from_env());
+    let gate = Gate::new(loaded.policy, journal.clone()).with_ledger(Arc::new(ledger));
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
