@@ -69,6 +69,44 @@ def test_ben_002_mcpmarks_filesystem_image_is_pinned() -> None:
     assert all("integrity" in p for name, p in lock["packages"].items() if name)
 
 
+def test_ben_002_mcp_universes_server_image_is_pinned() -> None:
+    import hashlib
+    import tomllib
+
+    definition = CONTAINERS / "mcp-universe" / "servers"
+    dockerfile = (definition / "Dockerfile").read_text()
+    froms = re.findall(r"^FROM\s+(\S+)", dockerfile, re.MULTILINE)
+    assert froms and all(re.search(r"@sha256:[0-9a-f]{64}$", f) for f in froms), froms
+    assert "--require-hashes" in dockerfile
+    lock = (definition / "requirements.txt").read_text()
+    pins = dict(re.findall(r"^([a-z0-9-]+)==(\S+) \\$", lock, re.MULTILINE))
+    # MCP-Universe 0df6c42's requirements.txt.
+    for name, version in {
+        "mcp": "1.13.1",
+        "click": "8.1.8",
+        "yfinance": "0.2.61",
+        "mcp-server-calculator": "0.1.1",
+    }.items():
+        assert pins.get(name) == version, (name, pins.get(name))
+    assert lock.count("--hash=sha256:") >= len(pins)
+    # The server and the grader (bench's own environment) read Yahoo alike.
+    locked = tomllib.loads((CONTAINERS.parent / "uv.lock").read_text())
+    bench = {p["name"]: p["version"] for p in locked["package"]}
+    for name in ("pandas", "yfinance", "curl-cffi"):
+        assert pins[name] == bench[name], (name, pins[name], bench[name])
+    pin = tomllib.loads((definition / "PIN.toml").read_text())
+    assert pin["commit"] == "0df6c42717f2a618d34f5b271efd05be462b9e4d"
+    listed = {f["path"]: f["sha256"] for f in pin["file"]}
+    present = {
+        p.relative_to(definition).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in (definition / "src").rglob("*")
+        if p.is_file()
+    }
+    assert present == listed
+    assert "src/mcpuniverse/mcp/servers/yahoo_finance/server.py" in listed
+    assert pin["commit"] in (definition / "NOTICE").read_text()
+
+
 def test_ben_002_an_images_reference_changes_with_its_definition(tmp_path: Path) -> None:
     from callgate_bench.containers import definition_digest
     from callgate_bench.suites import SUITES
@@ -96,7 +134,7 @@ def test_ben_002_bench_images_lists_each_image_and_whether_it_is_built(
     assert result.code == 0, result.err
     lines = result.out.splitlines()
     assert any(built in line and "built" in line and "not built" not in line for line in lines)
-    assert any("mcp-universe" in line and "no definition" in line for line in lines), lines
+    assert any("livemcpbench" in line and "no definition" in line for line in lines), lines
     # The egress proxy (ruled on #259) is listed with the suites' images.
     assert any(line.startswith("egress proxy: callgate-bench/egress-proxy:") for line in lines)
 
@@ -128,8 +166,8 @@ def test_ben_002_a_part_with_no_definition_is_named_not_built(
 
     docker, log = fake_docker(tmp_path, [])
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
-    config = SimpleNamespace(suites=("mcp-universe",), task_ids=None)
+    config = SimpleNamespace(suites=("livemcpbench",), task_ids=None)
     problems = unbuilt_images(config)
     assert problems and all("no definition" in p for p in problems), problems
-    assert "bench/containers/mcp-universe/servers" in problems[0]
+    assert "bench/containers/livemcpbench/servers" in problems[0]
     assert not [c for c in calls(log) if c[:2] == ["image", "inspect"]]

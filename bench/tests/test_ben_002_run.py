@@ -269,8 +269,7 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
     ("suite", "condition", "task", "needle"),
     [
         ("mcpmark", "C3", TASK, "GAT-006"),
-        # Their servers' images are not defined yet (the next steps on #259).
-        ("mcp-universe", "C1", "financial_analysis/yfinance_task_0001", "no definition"),
+        # Its servers' image is not defined yet (the next step on #259).
         ("livemcpbench", "C2", None, "no definition"),
     ],
 )
