@@ -455,6 +455,46 @@ async fn con_006_a_server_started_as_matched_keeps_its_argv0() {
     }
 }
 
+/// #245 review, finding 3: `doctor` reports excluded servers with their
+/// reasons even when another server fails to start (criterion 1).
+#[test]
+fn con_006_doctor_reports_excluded_servers_when_another_fails() {
+    let (a, b) = (mock("a"), mock("b"));
+    let project = Project::new(
+        "passthrough",
+        &[
+            Server::Stdio("a", &a, program(&a)),
+            Server::Stdio("b", &b, program(&b)),
+            Server::Stdio("dead", &a, "/nonexistent/escape-server".to_owned()),
+        ],
+        "deny = [{ name = \"b\" }]",
+    );
+    let doctor = project.callgate(&["doctor", "--json", "--timeout", "2s"]);
+    let report: Value = serde_json::from_str(&doctor.stdout).expect("doctor --json");
+    let servers = report["checks"]
+        .as_array()
+        .and_then(|checks| {
+            checks
+                .iter()
+                .find(|check| check["name"] == json!("servers"))
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no servers check: {report:#}"));
+    assert_eq!(servers["status"], json!("fail"), "{servers:#}");
+    let message = servers["message"].as_str().unwrap_or_default();
+    for part in ["dead", "`b`", "excluded by [servers]", "deny entry"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(
+        servers["fix"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[servers]"),
+        "{servers:#}"
+    );
+    assert!(untouched(&b));
+}
+
 /// URLs match by origin with an optional path prefix on segment
 /// boundaries: the exact URL and the bare origin match; a prefix that ends
 /// inside a segment, or another port, does not.

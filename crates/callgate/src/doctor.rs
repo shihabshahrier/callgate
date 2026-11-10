@@ -795,21 +795,30 @@ async fn servers_check(
         )
         .details(details);
     }
-    Check::new(
-        "servers",
-        Status::Fail,
-        format!(
-            "{} of {} did not answer: {}",
-            failed.len(),
-            count(names.len(), "server"),
-            failed.join("; ")
-        ),
-    )
-    .fix(
-        "check each failing server's command or URL and that it runs on its own; \
-         `--timeout` gives slow servers longer",
-    )
-    .details(details)
+    let mut message = format!(
+        "{} of {} did not answer: {}",
+        failed.len(),
+        count(names.len(), "server"),
+        failed.join("; ")
+    );
+    let mut fix = "check each failing server's command or URL and that it runs on its own; \
+                   `--timeout` gives slow servers longer"
+        .to_owned();
+    // Excluded servers are reported with their reasons whatever else
+    // failed (criterion 1).
+    if !excluded.is_empty() {
+        message.push_str(&format!(
+            "; {} excluded by [servers] and not started: {excluded_text}",
+            count(excluded.len(), "server")
+        ));
+        fix.push_str(
+            "; change [servers] in the config if an excluded server should run, or remove the \
+             server",
+        );
+    }
+    Check::new("servers", Status::Fail, message)
+        .fix(&fix)
+        .details(details)
 }
 
 /// Every `secret:` reference of a server is in the configured backend, by
