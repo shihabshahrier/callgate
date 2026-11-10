@@ -114,16 +114,11 @@ impl Calls {
         if !self.recording {
             return;
         }
-        let recorded = match outcome {
-            ToolOutcome::Result(value) => json!({"result": value}),
-            ToolOutcome::Error(error) => json!({"error": error.structured()}),
-            other => {
-                // Not recorded: a resume finds the call with no recorded
-                // result and stops with `unknown_outcome`; it never sends
-                // the call again.
-                tracing::warn!(outcome = ?other, "a script call's outcome cannot be recorded");
-                return;
-            }
+        let Some(recorded) = crate::recorded::outcome_value(outcome) else {
+            // Not recorded: a resume finds the call with no recorded result
+            // and stops with `unknown_outcome`; it never sends it again.
+            tracing::warn!(outcome = ?outcome, "a script call's outcome cannot be recorded");
+            return;
         };
         self.journal.record_outcome(run_id, seq, recorded).await;
     }

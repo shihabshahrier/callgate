@@ -61,6 +61,20 @@ The journal could not store a record of the run, so the call was not made: no au
 journal_error: callgate could not record the call to `repo__list_issues`, so it did not make it. No call is made without its record in the journal. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A resumed run's recorded result that does not open (changed, moved from another call, or sealed under another `callgate.result-key`) also stops the run with `journal_error`, naming the call; nothing is served or sent (data.md, "Recorded results"). `details` is `{"run_id", "seq"}`.
+
+```text
+journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
+```
+
+### unknown_outcome
+
+A resumed run's call was sent before callgate stopped, and its result was never recorded (a crash in between). What the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.
+
+```text
+unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
+```
+
 ## Tools
 
 ### invalid_arguments
@@ -220,4 +234,3 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
-| `unknown_outcome` | A call was sent but its result was never recorded; the run stops and names it | JRN-004 (#221) |

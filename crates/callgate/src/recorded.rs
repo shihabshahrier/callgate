@@ -1,0 +1,539 @@
+//! Recorded results (JRN-004; data.md, "Idempotency" and "Recorded
+//! results"; rulings on #221). A code-mode run that records results keeps
+//! each call's outcome, as the script saw it, sealed in the store's
+//! `results` table ([`outcome_value`]). Before a resumed run's call is
+//! dispatched, the run manager looks the call up by run and sequence
+//! ([`Recorded::serve`]):
+//!
+//! - **Recorded, and the same call.** The recorded outcome is the answer,
+//!   byte for byte what the script saw the first time. Nothing is sent and
+//!   nothing is decided (invariant I1 counts sent requests); one `replayed`
+//!   record says it was served. The same call means the journal's call
+//!   record at that sequence holds this call's idempotency key, or the
+//!   key's MAC for a redacted call (ruling 2 on #221).
+//! - **Recorded, another call.** The script did not repeat its calls: the
+//!   run stops with `internal_error`, cause `replay_diverged` (#218).
+//! - **Recorded, and the row does not open** (changed, moved from another
+//!   call, or sealed under another key): the run stops with
+//!   `journal_error`, naming the run and the sequence, and nothing is sent
+//!   (ruling 3 on #221).
+//! - **Sent, never recorded** (a crash in between): what the call did is
+//!   unknown, and it is never sent again. The run stops with
+//!   `unknown_outcome`, naming the call, and a `result` record with status
+//!   `unknown` marks it for `callgate runs show`.
+//! - **Neither.** The call is made as any call is.
+//!
+//! The lookup is complete but not called yet: APP-006 (#218) resumes runs
+//! through it (ruling 1 on #221's builder questions).
+#![allow(
+    dead_code,
+    reason = "APP-006 (#218) resumes runs through the lookup (ruling 1 on #221)"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use callgate_exec::ToolOutcome;
+use callgate_journal::{Entry, EntryKind, Journal, JournalError, Replayed, ResultRecord};
+use callgate_proto::errors::{ErrorCode, ModelError};
+use serde_json::{Value, json};
+
+/// `outcome` as its recorded value: `{"result": <value>}` or `{"error":
+/// <the error's structured form>}`. `None` for an outcome this build cannot
+/// record; a resume then finds the call sent with no recorded result, and
+/// never sends it again.
+pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
+    match outcome {
+        ToolOutcome::Result(value) => Some(json!({"result": value})),
+        ToolOutcome::Error(error) => Some(json!({"error": error.structured()})),
+        _ => None,
+    }
+}
+
+/// The outcome `value` records ([`outcome_value`]), if it is one.
+fn outcome_of(value: &Value) -> Option<ToolOutcome> {
+    if let Some(result) = value.get("result") {
+        return Some(ToolOutcome::Result(result.clone()));
+    }
+    let error = value.get("error")?;
+    let text = |key: &str| error[key].as_str();
+    let code = text("code")?.parse::<ErrorCode>().ok()?;
+    let mut shown = ModelError::new(code, text("message")?, text("reason")?, text("next")?);
+    if let Some(details) = error.get("details") {
+        shown = shown.details(details.clone());
+    }
+    Some(ToolOutcome::Error(shown))
+}
+
+/// What the journal holds of a run being resumed: per sequence, its call
+/// entry, and the sequences the gate allowed, which were or may have been
+/// sent.
+#[derive(Debug)]
+pub(crate) struct Recorded {
+    run_id: String,
+    calls: BTreeMap<u64, Entry>,
+    sent: BTreeSet<u64>,
+}
+
+/// How [`Recorded::serve`] answers a call.
+#[derive(Debug)]
+pub(crate) enum Served {
+    /// Nothing is recorded and nothing was sent: make the call.
+    Send,
+    /// The recorded outcome: the call's answer.
+    Answer(ToolOutcome),
+    /// The run stops with this error; the call is not sent.
+    Stop(ModelError),
+}
+
+impl Recorded {
+    /// What `journal` holds of run `run_id`.
+    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, JournalError> {
+        let mut calls = BTreeMap::new();
+        let mut sent = BTreeSet::new();
+        for entry in journal.entries(run_id).await? {
+            let Some(seq) = entry.data["sequence"].as_u64() else {
+                continue;
+            };
+            match entry.kind {
+                EntryKind::Call => {
+                    calls.entry(seq).or_insert(entry);
+                }
+                EntryKind::Decision if entry.data["verdict"] == "allow" => {
+                    sent.insert(seq);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            run_id: run_id.to_owned(),
+            calls,
+            sent,
+        })
+    }
+
+    /// The answer to call `seq` of the run, to `tool` (`server.tool`) with
+    /// `arguments`, before it is dispatched (see the module's docs).
+    pub(crate) async fn serve(
+        &self,
+        journal: &Journal,
+        seq: u64,
+        tool: &str,
+        arguments: &Value,
+    ) -> Served {
+        let run_id = &self.run_id;
+        let recorded = match journal.recorded_outcome(run_id, seq).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, seq, error = %error, "a recorded result does not open");
+                return Served::Stop(unreadable(run_id, seq));
+            }
+        };
+        let Some(recorded) = recorded else {
+            if self.sent.contains(&seq) {
+                journal
+                    .result(ResultRecord::unknown_outcome(run_id, seq))
+                    .await;
+                return Served::Stop(unknown_outcome(run_id, seq, tool));
+            }
+            return Served::Send;
+        };
+        let same_call = self
+            .calls
+            .get(&seq)
+            .is_some_and(|entry| journal.records_call(entry, run_id, seq, tool, arguments));
+        if !same_call {
+            return Served::Stop(diverged(run_id, seq, tool));
+        }
+        let Some(answer) = outcome_of(&recorded) else {
+            tracing::warn!(run_id = %run_id, seq, "a recorded result is not an outcome");
+            return Served::Stop(unreadable(run_id, seq));
+        };
+        journal
+            .replayed(Replayed::new(
+                run_id,
+                seq,
+                tool,
+                arguments.clone(),
+                recorded,
+            ))
+            .await;
+        Served::Answer(answer)
+    }
+}
+
+/// `unknown_outcome`: call `seq` to `tool` was sent and its result never
+/// recorded.
+fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::UnknownOutcome,
+        format!(
+            "`{tool}` (call #{seq}) was sent before callgate stopped, and its result was never \
+             recorded, so the run stopped."
+        ),
+        "callgate never sends a call twice: the server may already have done what it asked.",
+        format!(
+            "Ask the user to check whether `{tool}` took effect before you run the script again."
+        ),
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "tool": tool}))
+}
+
+/// `journal_error`: the recorded result of call `seq` does not open.
+fn unreadable(run_id: &str, seq: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        format!("callgate could not read the recorded result of call #{seq}, so the run stopped."),
+        "A recorded result that does not open is never served, and its call is not sent again.",
+        "Tell the user the recorded results of this run cannot be read.",
+    )
+    .details(json!({"run_id": run_id, "seq": seq}))
+}
+
+/// `internal_error`, cause `replay_diverged`: call `seq` is not the call
+/// recorded at that sequence.
+fn diverged(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!("The resumed run's call #{seq} (`{tool}`) is not the call it made the first time, so the run stopped."),
+        "A resumed script must make the same calls, with the same arguments, in the same order.",
+        "Tell the user; submitting the script again starts a new run.",
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "cause": "replay_diverged"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use callgate_gate::{Call, Gate, Outcome, RunState, args_hash, canonical_json};
+    use callgate_journal::{
+        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey,
+        idempotency_key,
+    };
+    use callgate_policy::{Policy, Rule, Verdict};
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    const RUN: &str = "run_jrn004";
+    const TOOL: &str = "repo.list_issues";
+
+    /// A journal over `store` with the result key `key` and a MAC key,
+    /// `[journal] redact` set to `args.password`.
+    fn journal_over(store: Arc<MemoryStore>, key: [u8; 32]) -> Arc<Journal> {
+        Arc::new(Journal::new(
+            store,
+            JournalConfig::default()
+                .redact(["args.password"])
+                .mac_key([3; 32])
+                .result_key(ResultKey::new(key)),
+        ))
+    }
+
+    /// A journal over a new store, and a gate on it that allows every call.
+    fn journal() -> (Arc<Journal>, Gate) {
+        let journal = journal_over(Arc::new(MemoryStore::new()), [5; 32]);
+        (journal.clone(), allowing(&journal))
+    }
+
+    fn allowing(journal: &Arc<Journal>) -> Gate {
+        let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+        Gate::new(policy, journal.clone())
+    }
+
+    /// Call `seq` to `tool` with `arguments`, journaled and allowed; its
+    /// result journaled and its outcome recorded when `outcome` is given.
+    async fn sent(
+        journal: &Journal,
+        gate: &Gate,
+        seq: u64,
+        tool: &str,
+        arguments: &Value,
+        outcome: Option<&ToolOutcome>,
+    ) {
+        journal
+            .call(CallRecord::new(RUN, seq, tool, arguments.clone()))
+            .await;
+        let state = RunState::new(RUN).calls(seq - 1);
+        let decided = gate
+            .check(&Call::new(tool, arguments.clone()), &state)
+            .await;
+        assert!(matches!(decided, Outcome::Allowed(_)));
+        if let Some(outcome) = outcome {
+            journal
+                .result(ResultRecord::new(RUN, seq, CallStatus::Ok, json!({})))
+                .await;
+            journal
+                .record_outcome(RUN, seq, outcome_value(outcome).expect("recordable"))
+                .await;
+        }
+    }
+
+    async fn recorded(journal: &Journal) -> Recorded {
+        journal.flush().await.expect("stored");
+        Recorded::read(journal, RUN).await.expect("read")
+    }
+
+    async fn entries_of(journal: &Journal, kind: EntryKind) -> Vec<Value> {
+        journal.flush().await.expect("stored");
+        let entries = journal.entries(RUN).await.expect("entries");
+        entries
+            .into_iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| e.data)
+            .collect()
+    }
+
+    fn hex_sha256(text: &str) -> String {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[track_caller]
+    fn stopped(served: Served, code: ErrorCode) -> ModelError {
+        match served {
+            Served::Stop(error) if error.code() == code => error,
+            other => panic!("expected a stop with {code}: {other:?}"),
+        }
+    }
+
+    /// Criteria 4 and 7 at the run-manager level: a recorded call is
+    /// answered with what the script saw, byte for byte, and gets one
+    /// `replayed` record with its key and the result's hash; nothing is
+    /// decided.
+    #[tokio::test]
+    async fn jrn_004_a_recorded_call_is_served_with_what_the_script_saw() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme", "n": 12_345_678_901_234_567_u64});
+        let outcome = ToolOutcome::Result(json!({"issues": [{"title": "Crash", "n": 1.5}]}));
+        sent(&journal, &gate, 1, TOOL, &args, Some(&outcome)).await;
+        let decisions = entries_of(&journal, EntryKind::Decision).await.len();
+
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, TOOL, &args)
+            .await;
+        let Served::Answer(answer) = served else {
+            panic!("served: {served:?}")
+        };
+        assert_eq!(answer, outcome);
+        let replayed = entries_of(&journal, EntryKind::Replayed).await;
+        assert_eq!(replayed.len(), 1, "{replayed:?}");
+        let key = idempotency_key(RUN, 1, TOOL, &args_hash(&args));
+        assert_eq!(replayed[0]["sequence"], 1);
+        assert_eq!(replayed[0]["idempotency_key"], key.as_str());
+        let value = outcome_value(&outcome).expect("recordable");
+        assert_eq!(
+            replayed[0]["result_hash"],
+            hex_sha256(&canonical_json(&value)).as_str()
+        );
+        assert_eq!(
+            entries_of(&journal, EntryKind::Decision).await.len(),
+            decisions,
+            "a served call is not decided"
+        );
+    }
+
+    /// A recorded error, a call refused before the gate included, is served
+    /// as the script saw it, not decided again.
+    #[tokio::test]
+    async fn jrn_004_a_recorded_refusal_is_served_again() {
+        let (journal, _) = journal();
+        let args = json!({"q": 1});
+        let error = ModelError::new(
+            ErrorCode::UnknownTool,
+            "`repo.nope` is not a tool.",
+            "No connected server offers it now.",
+            "Use `search_tools`.",
+        );
+        journal
+            .rejected(RejectedCall::new(
+                RUN,
+                1,
+                "repo.nope",
+                args.clone(),
+                "unknown_tool",
+            ))
+            .await;
+        let outcome = ToolOutcome::Error(error);
+        journal
+            .record_outcome(RUN, 1, outcome_value(&outcome).expect("recordable"))
+            .await;
+
+        let recorded = recorded(&journal).await;
+        let served = recorded.serve(&journal, 1, "repo.nope", &args).await;
+        assert!(
+            matches!(&served, Served::Answer(answer) if *answer == outcome),
+            "{served:?}"
+        );
+        let other = recorded
+            .serve(&journal, 1, "repo.nope", &json!({"q": 2}))
+            .await;
+        stopped(other, ErrorCode::InternalError);
+    }
+
+    /// Criterion 5: a redacted call is verified by `idempotency_key_mac`,
+    /// and its `replayed` record keeps the MAC, never the plain key.
+    #[tokio::test]
+    async fn jrn_004_a_redacted_call_is_verified_by_its_key_mac() {
+        let (journal, gate) = journal();
+        let args = json!({"user": "a", "password": "hunter2"});
+        let outcome = ToolOutcome::Result(json!("ok"));
+        sent(&journal, &gate, 1, "admin.login", &args, Some(&outcome)).await;
+
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, "admin.login", &args)
+            .await;
+        assert!(matches!(served, Served::Answer(_)), "{served:?}");
+        let replayed = entries_of(&journal, EntryKind::Replayed).await;
+        let plain = idempotency_key(RUN, 1, "admin.login", &args_hash(&args));
+        assert!(
+            replayed[0]["idempotency_key_mac"].is_string(),
+            "{replayed:?}"
+        );
+        assert!(!format!("{replayed:?}").contains(&plain));
+
+        let other = json!({"user": "a", "password": "hunter3"});
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, "admin.login", &other)
+            .await;
+        stopped(served, ErrorCode::InternalError);
+    }
+
+    /// Criterion 6 at the run-manager level: a call the gate allowed whose
+    /// outcome was never recorded is not sent again. The run stops with
+    /// `unknown_outcome`, naming the call, and a `result` record with
+    /// status `unknown` marks it.
+    #[tokio::test]
+    async fn jrn_004_a_sent_call_with_no_recorded_result_stops_the_run() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        sent(&journal, &gate, 1, TOOL, &args, None).await;
+
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, TOOL, &args)
+            .await;
+        let error = stopped(served, ErrorCode::UnknownOutcome);
+        assert_eq!(
+            error.text(),
+            "unknown_outcome: `repo.list_issues` (call #1) was sent before callgate stopped, \
+             and its result was never recorded, so the run stopped. callgate never sends a call \
+             twice: the server may already have done what it asked. Ask the user to check \
+             whether `repo.list_issues` took effect before you run the script again."
+        );
+        assert_eq!(
+            error.details_value(),
+            Some(&json!({"run_id": RUN, "seq": 1, "tool": TOOL}))
+        );
+        let results = entries_of(&journal, EntryKind::Result).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0]["status"], "unknown");
+        assert_eq!(results[0]["error_code"], "unknown_outcome");
+        assert!(results[0].get("size").is_none() && results[0].get("result_hash").is_none());
+    }
+
+    /// A call with nothing recorded and nothing sent is made; so is one
+    /// past the run's last call.
+    #[tokio::test]
+    async fn jrn_004_a_call_never_sent_is_made() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        sent(
+            &journal,
+            &gate,
+            1,
+            TOOL,
+            &args,
+            Some(&ToolOutcome::Result(json!(1))),
+        )
+        .await;
+        journal
+            .rejected(RejectedCall::new(
+                RUN,
+                2,
+                TOOL,
+                json!({}),
+                "invalid_arguments",
+            ))
+            .await;
+        let recorded = recorded(&journal).await;
+        assert!(matches!(
+            recorded.serve(&journal, 2, TOOL, &json!({})).await,
+            Served::Send
+        ));
+        assert!(matches!(
+            recorded.serve(&journal, 3, TOOL, &args).await,
+            Served::Send
+        ));
+    }
+
+    /// Ruling 3 on #221: a row that does not open, here sealed under
+    /// another key (the erase path), stops the run with `journal_error`
+    /// naming the sequence, and nothing is served.
+    #[tokio::test]
+    async fn jrn_004_a_row_that_does_not_open_stops_the_run() {
+        let store = Arc::new(MemoryStore::new());
+        let first = journal_over(store.clone(), [5; 32]);
+        let args = json!({"owner": "acme"});
+        let outcome = ToolOutcome::Result(json!(1));
+        sent(&first, &allowing(&first), 1, TOOL, &args, Some(&outcome)).await;
+        first.flush().await.expect("stored");
+
+        let rekeyed = journal_over(store, [6; 32]);
+        let served = Recorded::read(&rekeyed, RUN)
+            .await
+            .expect("read")
+            .serve(&rekeyed, 1, TOOL, &args)
+            .await;
+        let error = stopped(served, ErrorCode::JournalError);
+        assert!(error.message().contains("call #1"), "{error}");
+        assert!(entries_of(&rekeyed, EntryKind::Replayed).await.is_empty());
+    }
+
+    /// The errors the lookup stops a run with are the ones errors.md shows,
+    /// word for word: its examples are their golden texts until a resume
+    /// can return them end to end (#218).
+    #[test]
+    fn jrn_004_errors_md_shows_the_errors_a_lookup_stops_with() {
+        let catalog = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+        )
+        .expect("docs/reference/errors.md");
+        for error in [
+            unknown_outcome(RUN, 4, "shop.refunds_issue"),
+            unreadable(RUN, 3),
+        ] {
+            let text = error.text();
+            assert!(
+                catalog.lines().any(|line| line == text),
+                "errors.md does not show {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn jrn_004_an_outcome_reads_back_as_it_was_recorded() {
+        let error = ModelError::new(ErrorCode::Denied, "a.", "b.", "c.").details(json!({"x": 1}));
+        for outcome in [
+            ToolOutcome::Result(json!({"a": [1, "two", null]})),
+            ToolOutcome::Result(Value::Null),
+            ToolOutcome::Error(error),
+        ] {
+            let value = outcome_value(&outcome).expect("recordable");
+            assert_eq!(outcome_of(&value), Some(outcome));
+        }
+        for broken in [
+            json!(null),
+            json!({}),
+            json!({"error": {"code": "no_such_code", "message": "", "reason": "", "next": ""}}),
+            json!({"error": {"code": "denied"}}),
+        ] {
+            assert_eq!(outcome_of(&broken), None, "{broken}");
+        }
+    }
+}

@@ -287,16 +287,22 @@ pub enum CallStatus {
     /// The run ended while the call was in flight (its wall time ran out):
     /// no result was received, and a late one is never recorded.
     Abandoned,
+    /// A resume found the call sent and its result never recorded (a crash
+    /// in between): what it did is unknown, and it is never sent again
+    /// (JRN-004).
+    Unknown,
 }
 
 impl CallStatus {
-    /// `ok`, `tool_error` or `failed`, as the journal records it.
+    /// `ok`, `tool_error`, `failed`, `abandoned` or `unknown`, as the
+    /// journal records it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::ToolError => "tool_error",
             Self::Failed => "failed",
             Self::Abandoned => "abandoned",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -346,6 +352,17 @@ impl ResultRecord {
         }
     }
 
+    /// The end of call `sequence` of `run_id`, which a resume found sent
+    /// with no recorded result (data.md, "Idempotency"): status `unknown`
+    /// and code `unknown_outcome`, with no size, hash or MAC, since there is
+    /// no result. The run stops; the call is never sent again.
+    pub fn unknown_outcome(run_id: impl Into<String>, sequence: u64) -> Self {
+        Self {
+            error_code: Some("unknown_outcome".to_owned()),
+            ..Self::new(run_id, sequence, CallStatus::Unknown, Value::Null)
+        }
+    }
+
     /// Source labels the result added to the run's taint.
     pub fn labels_added(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.labels_added = labels.into_iter().map(Into::into).collect();
@@ -363,6 +380,41 @@ impl ResultRecord {
     pub fn error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
         self
+    }
+}
+
+/// A call of a resumed run answered from its recorded result (JRN-004;
+/// data.md, "Idempotency"). Nothing was sent, so it gets no decision (I1
+/// counts sent requests), only this record.
+#[derive(Debug, Clone)]
+pub struct Replayed {
+    run_id: String,
+    sequence: u64,
+    tool: String,
+    arguments: Value,
+    result: Value,
+}
+
+impl Replayed {
+    /// Call `sequence` of `run_id`, to `tool` (`server.tool`) with
+    /// `arguments`, answered with `result`, its recorded outcome. The record
+    /// keeps the call's idempotency key, or the key's MAC when anything in
+    /// the arguments is redacted, and the result's hash, or its MAC, never
+    /// the arguments or the result.
+    pub fn new(
+        run_id: impl Into<String>,
+        sequence: u64,
+        tool: impl Into<String>,
+        arguments: Value,
+        result: Value,
+    ) -> Self {
+        Self {
+            run_id: run_id.into(),
+            sequence,
+            tool: tool.into(),
+            arguments,
+            result,
+        }
     }
 }
 
@@ -611,11 +663,14 @@ pub enum EntryKind {
     Approval,
     /// An answer whose token authorized nothing (APP-003).
     ApprovalInvalid,
+    /// A call of a resumed run served from its recorded result (JRN-004).
+    Replayed,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
-    /// `run_finished`, `read_output`, `approval` or `approval_invalid`.
+    /// `run_finished`, `read_output`, `approval`, `approval_invalid` or
+    /// `replayed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -626,6 +681,7 @@ impl EntryKind {
             Self::ReadOutput => "read_output",
             Self::Approval => "approval",
             Self::ApprovalInvalid => "approval_invalid",
+            Self::Replayed => "replayed",
         }
     }
 }
@@ -643,6 +699,7 @@ impl FromStr for EntryKind {
             "read_output" => Self::ReadOutput,
             "approval" => Self::Approval,
             "approval_invalid" => Self::ApprovalInvalid,
+            "replayed" => Self::Replayed,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -858,6 +915,7 @@ enum Body {
         sequence: u64,
         outcome: Value,
     },
+    Replayed(Box<Replayed>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1023,6 +1081,61 @@ impl Journal {
                 "the recorded result of call #{sequence} of run {run_id} is not JSON"
             ))
         })
+    }
+
+    /// Records that a call of a resumed run was answered from its recorded
+    /// result. Does not wait for the store; waits only while the queue is
+    /// full.
+    pub async fn replayed(&self, replayed: Replayed) {
+        let run_id = replayed.run_id.clone();
+        self.enqueue(run_id, Body::Replayed(Box::new(replayed)))
+            .await;
+    }
+
+    /// Whether `entry`, a `call` entry of run `run_id`, records call
+    /// `sequence` to `tool` with `arguments` (ruling 2 on #221): a call
+    /// record by its idempotency key, or by the key's MAC when its arguments
+    /// were redacted; a call refused before the gate by its tool and its
+    /// arguments' hash, or their MAC. What decides whether a recorded result
+    /// may answer a resumed run's call.
+    pub fn records_call(
+        &self,
+        entry: &Entry,
+        run_id: &str,
+        sequence: u64,
+        tool: &str,
+        arguments: &Value,
+    ) -> bool {
+        let data = &entry.data;
+        if entry.kind != EntryKind::Call
+            || entry.run_id != run_id
+            || data["sequence"].as_u64() != Some(sequence)
+        {
+            return false;
+        }
+        let hash = args_hash(arguments);
+        let (_, redacted) = redact_arguments(&self.config, arguments);
+        if data["status"] == "rejected" {
+            let same_args = if redacted {
+                self.config.mac_key.is_some_and(|key| {
+                    data["args_mac"].as_str()
+                        == Some(&mac(&key, canonical_json(arguments).as_bytes()))
+                })
+            } else {
+                data["args_hash"].as_str() == Some(&hash.to_string())
+            };
+            let shown = shown(&self.config, tool, MAX_REJECTED_TOOL_CHARS);
+            return same_args && data["tool"].as_str() == Some(&shown);
+        }
+        if redacted {
+            self.config.mac_key.is_some_and(|key| {
+                let input = key_input(run_id, sequence, tool, &hash);
+                data["idempotency_key_mac"].as_str() == Some(&mac(&key, input.as_bytes()))
+            })
+        } else {
+            data["idempotency_key"].as_str()
+                == Some(&idempotency_key(run_id, sequence, tool, &hash))
+        }
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1451,6 +1564,20 @@ impl Writer {
                     Some(done),
                 )
             }
+            Body::Result(result) if result.status == CallStatus::Unknown => {
+                let data = json!({
+                    "sequence": result.sequence,
+                    "status": result.status.as_str(),
+                    "error_code": result.error_code,
+                    "at_ms": at_ms,
+                });
+                (EntryKind::Result, data, None)
+            }
+            Body::Replayed(replayed) => (
+                EntryKind::Replayed,
+                self.replayed_data(&replayed, at_ms),
+                None,
+            ),
             Body::Result(result) if result.status == CallStatus::Abandoned => {
                 let data = json!({
                     "sequence": result.sequence,
@@ -1575,13 +1702,7 @@ impl Writer {
 
     /// `text` with the loaded secret values in it redacted.
     fn redact_text(&self, text: &str) -> String {
-        match &self.config.values {
-            Some(values) => match values.redact(&Value::String(text.to_owned())) {
-                Value::String(redacted) => redacted,
-                other => other.to_string(),
-            },
-            None => text.to_owned(),
-        }
+        redact_text(&self.config, text)
     }
 
     /// `arguments` with the configured paths and the loaded secret values
@@ -1692,20 +1813,53 @@ impl Writer {
     /// `text` redacted, then cut at `max` characters ending with `…`, the
     /// start of a secret at the cut dropped (#146).
     fn shown(&self, text: &str, max: usize) -> String {
-        let redacted = self.redact_text(text);
-        if redacted.chars().count() <= max {
-            return redacted;
+        shown(&self.config, text, max)
+    }
+
+    /// A `replayed` record's data: the call's key, or the key's MAC when
+    /// anything in its arguments is redacted, and the served result's hash,
+    /// or its MAC when it holds a loaded secret, as a call's and a result's
+    /// records keep them.
+    fn replayed_data(&self, replayed: &Replayed, at_ms: u64) -> Value {
+        let Replayed {
+            run_id,
+            sequence,
+            tool,
+            arguments,
+            result,
+        } = replayed;
+        let mut data = Map::new();
+        data.insert("sequence".into(), json!(sequence));
+        let hash = args_hash(arguments);
+        let (_, redacted) = self.redact_arguments(arguments);
+        if !redacted {
+            data.insert(
+                "idempotency_key".into(),
+                json!(idempotency_key(run_id, *sequence, tool, &hash)),
+            );
+        } else if let Some(key) = self.config.mac_key {
+            let input = key_input(run_id, *sequence, tool, &hash);
+            data.insert(
+                "idempotency_key_mac".into(),
+                json!(mac(&key, input.as_bytes())),
+            );
         }
-        let mut kept: String = redacted.chars().take(max - 1).collect();
-        if let Some(values) = &self.config.values {
-            let mut end = kept.len().saturating_sub(values.partial_suffix(&kept));
-            while !kept.is_char_boundary(end) {
-                end -= 1;
-            }
-            kept.truncate(end);
+        let canonical = canonical_json(result);
+        let holds_secret = self
+            .config
+            .values
+            .as_ref()
+            .is_some_and(|values| values.redact(result) != *result);
+        if !holds_secret {
+            data.insert(
+                "result_hash".into(),
+                json!(hex_sha256(canonical.as_bytes())),
+            );
+        } else if let Some(key) = self.config.mac_key {
+            data.insert("result_mac".into(), json!(mac(&key, canonical.as_bytes())));
         }
-        kept.push('…');
-        kept
+        data.insert("at_ms".into(), json!(at_ms));
+        Value::Object(data)
     }
 
     /// The data of a call refused before the gate: no arguments, and the
@@ -1819,6 +1973,36 @@ fn labels_data(labels: &[LabelUse]) -> Value {
 /// whether anything was replaced.
 /// `arguments` with `config`'s paths and loaded secret values redacted,
 /// and whether anything was.
+/// `text` with the loaded secret values in it redacted.
+fn redact_text(config: &JournalConfig, text: &str) -> String {
+    match &config.values {
+        Some(values) => match values.redact(&Value::String(text.to_owned())) {
+            Value::String(redacted) => redacted,
+            other => other.to_string(),
+        },
+        None => text.to_owned(),
+    }
+}
+
+/// `text` redacted, then cut at `max` characters ending with `…`, the
+/// start of a secret at the cut dropped (#146).
+fn shown(config: &JournalConfig, text: &str, max: usize) -> String {
+    let redacted = redact_text(config, text);
+    if redacted.chars().count() <= max {
+        return redacted;
+    }
+    let mut kept: String = redacted.chars().take(max - 1).collect();
+    if let Some(values) = &config.values {
+        let mut end = kept.len().saturating_sub(values.partial_suffix(&kept));
+        while !kept.is_char_boundary(end) {
+            end -= 1;
+        }
+        kept.truncate(end);
+    }
+    kept.push('…');
+    kept
+}
+
 fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {
     let (by_path, mut redacted) = redact(arguments, &config.redact);
     let shown = match &config.values {
