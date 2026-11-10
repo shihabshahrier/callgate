@@ -13,3 +13,14 @@
   never recorded is not sent again, and the run stops. Resuming runs comes with APP-006.
 - `runs show` gives each result `replayed`, how many times a resume served it from the
   recorded results, and shows a call of unknown outcome with status `unknown`.
+
+### Fixed
+
+- The journal writes each decision at its own call's sequence, which the gate's call now
+  carries, instead of pairing it with the earliest waiting call of the same tool and
+  arguments, so two identical calls in flight cannot have their decisions swapped.
+
+### Security
+
+- A resume reads a run's journal only once its chain verifies: a decision deleted or
+  edited in the store refuses the resume with `journal_error`, and nothing is sent.
