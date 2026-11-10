@@ -3548,7 +3548,7 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 15] = [
+        let tables: [(&str, &[&str]); 16] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
             ("`[expose]`", EXPOSE_KEYS),
@@ -3561,6 +3561,7 @@ mod tests {
             ("`[taint]`", TAINT_KEYS),
             ("`[limits]`", LIMITS_KEYS),
             ("`[approvals]`", APPROVALS_KEYS),
+            ("`[approvals.callback]`", CALLBACK_KEYS),
             ("`[journal]`", JOURNAL_KEYS),
             ("`[telemetry]`", TELEMETRY_KEYS),
             ("`[secrets]`", SECRETS_KEYS),
@@ -3804,7 +3805,13 @@ mod tests {
             for verdict in ["deny", "ask"] {
                 let text = config(verdict, pattern);
                 let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
-                assert_eq!(summary.warnings.len(), 1, "{verdict} {pattern}");
+                // An ask with no approval channel also warns (APP-005).
+                let flagged = summary
+                    .warnings
+                    .iter()
+                    .filter(|w| w.message.contains("`i` flag"))
+                    .count();
+                assert_eq!(flagged, 1, "{verdict} {pattern}");
             }
         }
         for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
