@@ -477,6 +477,57 @@ mod tests {
     use super::*;
     use callgate_policy::Rule;
 
+    /// GAT-007 (#260, the tester's Low finding): when the budget counters
+    /// cannot be read, the deny says so. It keeps neither the matching
+    /// rule's id nor its reason, which would read like an allow.
+    #[tokio::test]
+    async fn gat_007_a_ledger_failure_names_the_counters_not_the_rule() {
+        struct Failing;
+
+        #[async_trait]
+        impl BudgetLedger for Failing {
+            async fn charge(
+                &self,
+                _: &[Charge],
+                _: bool,
+            ) -> Result<Vec<BudgetUse>, LedgerError> {
+                Err(LedgerError::new("the store is gone"))
+            }
+        }
+
+        let budget = callgate_policy::budgets::Budget::new(
+            "calls",
+            callgate_policy::budgets::BudgetScope::Run,
+            ["svc.*"],
+            callgate_policy::budgets::BudgetLimit::MaxCalls(5),
+        )
+        .expect("a valid budget");
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow)
+                .tools(["svc.echo"])
+                .reason("echo is harmless"),
+        ])
+        .expect("policy")
+        .with_budgets(vec![budget])
+        .expect("unique budget ids");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Failing));
+
+        let outcome = gate
+            .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+            .await;
+
+        assert!(matches!(outcome, Outcome::Denied(_)));
+        let records = log.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].code.as_deref(), Some("decision_log_unavailable"));
+        assert_eq!(
+            records[0].reason.as_deref(),
+            Some("the budget counters could not be read")
+        );
+        assert_eq!(records[0].rule, None);
+    }
+
     /// #30: a permit names the namespaced tool it was issued for, next to the
     /// arguments' hash, so the dispatcher can refuse any other tool.
     #[tokio::test]

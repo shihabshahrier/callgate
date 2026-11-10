@@ -61,3 +61,88 @@ impl BudgetLedger for StoreLedger {
             .collect())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    use callgate_journal::{CounterState, StoreError};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now(&self) -> Result<SystemTime, String> {
+            Ok(SystemTime::UNIX_EPOCH)
+        }
+    }
+
+    struct Broken;
+
+    #[async_trait]
+    impl Counters for Broken {
+        async fn charge(
+            &self,
+            _: &[CounterCharge],
+            _: bool,
+            _: i64,
+        ) -> Result<Vec<CounterState>, StoreError> {
+            Err(StoreError::new("database is locked"))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// GAT-007 (#260, the tester's Low finding): counters that cannot be read
+    /// are logged at `warn`, with the budgets' ids and the store's error and
+    /// never a call's arguments, so an operator can tell why calls are refused.
+    #[test]
+    fn gat_007_a_ledger_failure_is_logged_with_the_budget_ids() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let ledger = StoreLedger::new(Arc::new(Broken), Arc::new(Fixed));
+        let charges = [Charge {
+            id: "per-run".to_owned(),
+            counter: "per-run/run/run_1".to_owned(),
+            limit: 3,
+            window_seconds: None,
+        }];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+
+        let result = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(ledger.charge(&charges, true))
+        });
+
+        assert!(result.is_err(), "a broken store gave counts");
+        let text = String::from_utf8(lines.0.lock().expect("lines").clone()).expect("UTF-8");
+        assert!(text.contains("WARN"), "no warning: {text:?}");
+        assert!(text.contains("per-run"), "the warning names no budget: {text:?}");
+        assert!(
+            text.contains("database is locked"),
+            "the warning hides the store's error: {text:?}"
+        );
+    }
+}
