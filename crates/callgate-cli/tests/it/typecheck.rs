@@ -430,9 +430,13 @@ async fn exe_005_concurrent_checks_give_the_same_diagnostics() {
 // --- criterion 5: no false refusals (the Phase 1 corpus) --------------------------------------
 
 /// Scripts of the kinds the Phase 1 end-to-end suite runs, and the shapes
-/// models write, pass the check: none is a `type_error`. The dogfood and
-/// BikroyBuddy corpora join this test when their scripts are committed
-/// (asked on #228).
+/// models write, pass the check: none is a `type_error`. Criterion 5's
+/// corpus is the end-to-end suite's scripts and the bench dogfood corpus
+/// (ruling on #228 under D6). The suite's own scripts all run through the
+/// check, so a false `type_error` fails the test that runs it. The dogfood
+/// corpus joins this test when the O7 round's `execute_code` scripts are
+/// committed (asked on #228). BikroyBuddy's rendered scripts are checked
+/// at the integration gate, not here.
 #[tokio::test(flavor = "multi_thread")]
 async fn exe_005_the_corpus_passes_the_check() {
     let project = Project::new("code");
