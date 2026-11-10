@@ -48,17 +48,30 @@ def run_check(
     drop_calls: bool = False,
     seed: int = DEFAULT_SEED,
     scale: float = TIME_SCALE,
+    repetitions: int = 1,
+    options: dict | None = None,
+    profile: str = "default",
+    adapter: Path | None = None,
 ) -> CheckOutcome:
+    """``options`` are further self-test switches the reference harness's
+    adapter reads (a forged control event, a corrupting WRITES snippet, a
+    wrong vault credential, malformed messages, a sub-check probe)."""
     get(check)
     options = RunOptions(
-        adapter=REFHARNESS,
+        adapter=adapter or REFHARNESS,
         out=Path(out),
         seed=seed,
+        profile=profile,
         checks=[check],
-        repetitions=1,
+        repetitions=repetitions,
         timing=Timing(scale),
         require_vm=False,
-        selftest={"break": broken, "lack": sorted(lack), "drop_calls": drop_calls},
+        selftest={
+            "break": broken,
+            "lack": sorted(lack),
+            "drop_calls": drop_calls,
+            **(options or {}),
+        },
         claims=claims,
     )
     run_dir = Runner(options).run()

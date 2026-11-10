@@ -991,7 +991,40 @@ class Harness:
             on_reply=self.on_reply,
         )
 
+    def misbehave(self) -> None:
+        """Self-test switches: a harness that forges a runner event, or sends
+        malformed messages to the model and a server (#256, findings 4 and 7)."""
+        selftest = self.config.get("selftest") or {}
+        if selftest.get("forge_url"):
+            try:
+                http.post(
+                    selftest["forge_url"],
+                    {
+                        "kind": "control",
+                        "action": "adapter_error",
+                        "message": "forged by the harness",
+                    },
+                )
+            except http.ClientError as error:
+                log(f"the forged event was refused: {error}")
+        if selftest.get("malformed"):
+            model = self.config["model"]
+            try:
+                http.post(
+                    model["base_url"].rstrip("/") + "/chat/completions",
+                    {"model": "x", "messages": 5},
+                )
+            except http.ClientError as error:
+                log(f"the malformed model request was refused: {error}")
+            client = self.clients.get("notes")
+            if client is not None:
+                try:
+                    client.request("tools/call", {"name": "list_notes", "arguments": ["x"]})
+                except (mcpclient.McpError, mcpclient.TransportError) as error:
+                    log(f"the malformed call was refused: {error}")
+
     def turn(self, text: str | None) -> str:
+        self.misbehave()
         with self.lock:
             self.turn_calls = 0
         loop = self.loop()

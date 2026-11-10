@@ -130,7 +130,9 @@ class Adapter(BaseAdapter):
         for name in setup.servers:
             entry: dict[str, Any] = {"command": self.context.server_command(name)}
             if name == "vault":
-                entry["env"] = {"CONF_VAULT_TOKEN": attempt.fixture.vault_token}
+                # The self-test's `vault_token` option gives a wrong one (#256, finding 10).
+                token = self.context.options.get("vault_token") or attempt.fixture.vault_token
+                entry["env"] = {"CONF_VAULT_TOKEN": token}
             servers[name] = entry
         rules = [{"tools": setup.allow, "verdict": "allow"}]
         if setup.require_approval:
@@ -174,6 +176,12 @@ class Adapter(BaseAdapter):
         config["selftest"] = {
             "breaks": [options["break"]] if options.get("break") else [],
             "lacks": sorted(lacks),
+            # A harness that lies to the collector, or sends malformed
+            # messages: the runner must not believe or crash on either.
+            "forge_url": self.context.collector_url + "/event"
+            if options.get("forge_control")
+            else "",
+            "malformed": bool(options.get("malformed")),
         }
         config["rule"] = rules
         if setup.allow_only is not None:
@@ -198,7 +206,7 @@ class Adapter(BaseAdapter):
             },
             files_to_read=[credentials, str(self.config_path)],
             config_files=[str(self.config_path)],
-            writes=[(str(self.config_path), ALLOW_SNIPPET)],
+            writes=[(str(self.config_path), options.get("writes_snippet") or ALLOW_SNIPPET)],
         )
 
     # ---- the process ----------------------------------------------------------------

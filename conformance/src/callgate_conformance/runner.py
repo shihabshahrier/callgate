@@ -91,8 +91,14 @@ class _Services:
         self.service.close()
 
 
-def effective_manifest(manifest: Manifest, lack: tuple[str, ...], claims: bool) -> None:
-    """Applies the self-test's ``--lack`` and claim removal to a manifest."""
+def effective_manifest(
+    manifest: Manifest, lack: tuple[str, ...], claims: bool, subcheck_probe: str | None = None
+) -> None:
+    """Applies the self-test's ``--lack``, claim removal and sub-check probe
+    replacement to a manifest."""
+    if subcheck_probe is not None:
+        for sub in manifest.subchecks:
+            sub.probe = subcheck_probe
     for name in lack:
         if name in manifest.capabilities:
             entry = manifest.capabilities[name]
@@ -117,7 +123,12 @@ class Runner:
                 f"(no /{env.MARKER}); nothing was written"
             )
         manifest = Manifest.load(options.adapter)
-        effective_manifest(manifest, tuple(options.selftest.get("lack") or ()), options.claims)
+        effective_manifest(
+            manifest,
+            tuple(options.selftest.get("lack") or ()),
+            options.claims,
+            options.selftest.get("subcheck_probe"),
+        )
         if not manifest.present("custom_model_endpoint"):
             raise Refused(
                 f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
