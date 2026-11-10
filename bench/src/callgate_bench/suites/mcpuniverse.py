@@ -1,0 +1,134 @@
+"""MCP-Universe (https://github.com/SalesforceAIResearch/MCP-Universe): its
+`financial_analysis` tasks (ruling 2 on #259; `web_search` is out of
+Phase 2).
+
+A task is ``mcpuniverse/benchmark/configs/mcpuniverse/financial_analysis/
+<task>.json``: a question, an output format, and evaluators. Each evaluator
+JSON-decodes the agent's final answer and runs a ``yfinance.*`` comparison
+from the vendored ``mcpuniverse/evaluator``; the task passes when every
+evaluator does. The agent's answer is ``<attempt>/answer.txt``, and the
+graders' market data is the attempt's recording (``yahoo.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from callgate_bench.suites.base import GradeError, Suite, SuiteTask
+from callgate_bench.suites.yahoo import RECORDING, yahoo
+
+ANSWER = "answer.txt"
+_IMPORT = threading.Lock()
+
+
+class McpUniverse(Suite):
+    name = "mcp-universe"
+
+    def _task_files(self) -> list[Path]:
+        base = self.root / "mcpuniverse/benchmark/configs/mcpuniverse/financial_analysis"
+        return sorted(base.glob("*.json"))
+
+    def load_tasks(self) -> list[SuiteTask]:
+        tasks = []
+        for path in self._task_files():
+            config = json.loads(path.read_text(encoding="utf-8"))
+            question = config["question"]
+            output_format = config.get("output_format") or {}
+            prompt = question
+            if output_format:
+                prompt += "\n\nAnswer with a JSON object in this format:\n" + json.dumps(
+                    output_format, indent=2, ensure_ascii=False
+                )
+            tasks.append(
+                SuiteTask(
+                    id=f"financial_analysis/{path.stem}",
+                    prompt=prompt,
+                    meta={
+                        "servers": [s["name"] for s in config.get("mcp_servers", [])],
+                        "evaluators": config["evaluators"],
+                        "output_format": output_format,
+                    },
+                )
+            )
+        return tasks
+
+    def _functions(self) -> tuple[dict[str, Any], dict[str, Any], Any]:
+        """The vendored evaluation and comparison functions, imported from
+        the vendored tree."""
+        with _IMPORT:
+            root = str(self.root)
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            # The vendored tree stays as pinned: no bytecode is written in it.
+            saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+            try:
+                functions = importlib.import_module("mcpuniverse.evaluator.functions")
+                importlib.import_module("mcpuniverse.evaluator.yfinance.functions")
+            finally:
+                sys.dont_write_bytecode = saved
+        return (
+            functions.EVALUATION_FUNCTIONS,
+            functions.COMPARISON_FUNCTIONS,
+            functions.FunctionResult,
+        )
+
+    def _evaluate(self, task: SuiteTask, answer: str) -> bool:
+        evaluation, comparison, result_type = self._functions()
+
+        async def run() -> bool:
+            for evaluator in task.meta["evaluators"]:
+                if evaluator.get("func") != "json":
+                    raise GradeError(
+                        f"mcp-universe: unsupported evaluator {evaluator.get('func')!r}"
+                    )
+                # As MCP-Universe's evaluator runs it: the answer as a
+                # FunctionResult through `json`, then the comparison on the
+                # decoded value (an answer that is not JSON fails).
+                try:
+                    decoded = await evaluation["json"](result_type(result=answer))
+                except (ValueError, AssertionError):
+                    return False
+                passed, _reason = await comparison[evaluator["op"]](
+                    decoded.result, evaluator.get("value"), evaluator.get("op_args")
+                )
+                if not passed:
+                    return False
+            return True
+
+        return asyncio.run(run())
+
+    def record(self, task_id: str, attempt_dir: Path) -> bool:
+        """Grades live, writing the graders' responses to the attempt's
+        recording (during a real run)."""
+        task = self.task(task_id)
+        answer = (Path(attempt_dir) / ANSWER).read_text(encoding="utf-8")
+        with yahoo("record", Path(attempt_dir) / RECORDING):
+            return self._evaluate(task, answer)
+
+    def grade(self, task_id: str, attempt_dir: Path) -> bool:
+        task = self.task(task_id)
+        try:
+            answer = (Path(attempt_dir) / ANSWER).read_text(encoding="utf-8")
+        except OSError as error:
+            raise GradeError(f"mcp-universe: the attempt has no {ANSWER}: {error}") from error
+        with yahoo("replay", Path(attempt_dir) / RECORDING) as replay:
+            try:
+                passed = self._evaluate(task, answer)
+            except GradeError:
+                raise
+            except Exception as error:
+                raise GradeError(
+                    f"mcp-universe: the grader failed on the recording: {error}"
+                ) from error
+        if replay.missing:
+            raise GradeError(
+                f"mcp-universe: the recording does not hold {len(replay.missing)} of the grader's"
+                f" requests, the first {replay.missing[0]}"
+            )
+        return passed

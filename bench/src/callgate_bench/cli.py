@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -26,6 +27,15 @@ MISMATCH = 6  # a real run in which a server's calls did not match callgate's jo
 def main(argv: list[str] | None = None) -> int:
     """Run the ``bench`` command and return its exit code."""
     args = _parser().parse_args(argv)
+    if args.command == "vendor":
+        from callgate_bench.vendor import VendorError, vendor
+
+        try:
+            print(vendor(args.suite, args.commit))
+        except (VendorError, OSError, subprocess.SubprocessError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        return OK
     if args.command == "report":
         return _report(Path(args.directory), as_json=args.json)
     try:
@@ -149,6 +159,11 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="where a real run writes results.jsonl and raw/ (a new directory)",
     )
+    vendor = commands.add_parser(
+        "vendor", help="pin a utility suite under bench/suites/ at a commit (fetches)"
+    )
+    vendor.add_argument("suite", metavar="SUITE", help="mcpmark, mcp-universe or livemcpbench")
+    vendor.add_argument("commit", metavar="COMMIT", help="the full 40-hex commit to pin")
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )

@@ -1,0 +1,5 @@
+This directory holds parts of https://github.com/eval-sys/mcpmark
+at commit cd45b7f57923b9b3985467f5139927575f83141c, retrieved 2026-11-10, under the Apache License 2.0
+(LICENSE). Only what callgate-bench needs to load and grade the suite's
+tasks is kept; PIN.toml lists every file. callgate-bench runs this code
+only in its harness, never in callgate's binary.

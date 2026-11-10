@@ -104,6 +104,27 @@ C2 = { input_tokens = 30000, output_tokens = 4000 }
 
 Without `prices` or `estimates`, the harness uses the tables in `src/callgate_bench/data/`, which are empty. A committed round keeps its own next to it, as `rounds/` does.
 
+## The utility suites (BEN-002)
+
+MCPMark, MCP-Universe and LiveMCPBench are vendored under `suites/<suite>/` at a pinned commit (ruling 1 on #259), with only what loading and grading need, the suite's LICENSE, a NOTICE naming the source and commit, and `PIN.toml` with every file's SHA-256. All three are Apache-2.0. The vendored total stays under 10 MB, and a test checks each tree against its pin.
+
+```sh
+uv run bench vendor <suite> <commit>     # re-pin (fetches); prints the change summary for the PR body
+```
+
+A re-pin is its own pull request. Vendored code runs only in the harness, never in callgate's binary.
+
+| Suite | Pin | Run in Phase 2 | Graded by |
+|---|---|---|---|
+| `mcpmark` | `cd45b7f` | `filesystem`, 33 tasks in 8 categories, from the vendored initial-state zips | each task's `verify.py`, run in-process on the attempt's final state |
+| `mcp-universe` | `0df6c42` | `financial_analysis`, 40 tasks | the vendored `yfinance` evaluators, replaying the attempt's recorded Yahoo responses (`grader-http.jsonl`); a recording that is missing or does not hold a request is a `harness_error`, never a pass |
+| `livemcpbench` | `36a51a1` | 86 of the 95 tasks: those whose tools are all on the 69 verified LiveMCPTool servers, which need no account, and whose fixture files are vendored | the vendored judge prompt; the runner records the judge's request and answer in `judge.json`, and grading reads only that. `bench regrade` is the only way to judge again |
+
+Not run, with the reason:
+- **MCPMark** `notion`, `github`, `supabase`, `insforge`: need accounts. `playwright_webarena`: needs WebArena's images. `filesystem`'s `file_property` (31 MB) and `threestudio` (18 MB) categories: their state is over the vendoring limit (pending #259). `postgres`: next, with a fresh database per attempt on the round's Postgres URL.
+- **MCP-Universe** `web_search` (too thin without keys, ruling 2 on #259), `location_navigation` (Google Maps key), `repository_management` (GitHub account), `browser_automation`, `3d_design` and `multi_server` (accounts, Blender or a browser).
+- **LiveMCPBench**: 5 tasks whose tools are not on the verified servers, and 4 that need the `pdf` and `music` fixtures (17 MB, over the limit).
+
 ## The dogfood routing suite
 
 `src/callgate_bench/dogfood/`: 33 single-call tasks, each needing one named tool with arguments the message gives, and 11 multi-call controls, each needing three or more calls that depend on what earlier ones return. They run against three fixture MCP servers built with the MCP SDK pinned in `uv.lock`:
