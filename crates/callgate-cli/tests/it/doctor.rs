@@ -560,6 +560,12 @@ async fn app_003_doctor_checks_the_approval_key_when_approvals_are_in_use() {
 
     let mut with_key = base.to_vec();
     with_key.push(("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY));
+    // Approvals in use record results in code mode, so the result key is
+    // needed too (JRN-004; ruling 2 on #221's testability review).
+    with_key.push((
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+    ));
     let (code, secrets) = secrets_check_with(&setup, &with_key);
     assert_eq!(secrets["status"], "ok", "{secrets}");
     assert!(!secrets.to_string().contains(APPROVAL_KEY), "{secrets}");
