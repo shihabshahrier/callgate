@@ -123,6 +123,20 @@ class McpUniverse(Suite):
             specs[name] = ServerSpec(image=self.image("servers"), argv=argv, network=network)
         return specs
 
+    def finish(self, task_id: str, attempt_dir: Path) -> None:
+        """Grades live once, recording the Yahoo responses the evaluators read
+        (``grader-http.jsonl``), so ``grade`` and ``bench regrade`` replay them
+        offline. It runs in the harness on the host, as MCP-Universe's own
+        evaluators do, not in the servers' containers."""
+        try:
+            self.record(task_id, attempt_dir)
+        except GradeError:
+            raise
+        except Exception as error:  # the grader's own code, live: say what broke
+            raise GradeError(
+                f"mcp-universe: the graders' recording failed: {type(error).__name__}: {error}"
+            ) from error
+
     def record(self, task_id: str, attempt_dir: Path) -> bool:
         """Grades live, writing the graders' responses to the attempt's
         recording (during a real run)."""

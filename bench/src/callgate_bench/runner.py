@@ -729,6 +729,7 @@ class Runner:
                     fail(problem)
                     mismatch = True
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            suite.finish(task.id, kept)
             listing = attempt_listing(self.results, kept)
             passed, grade_error = grade(suite, task.id, kept)
             if grade_error is not None:

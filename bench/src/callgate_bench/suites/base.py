@@ -82,5 +82,11 @@ class Suite:
     def prepare(self, task_id: str, attempt_dir: Path) -> None:
         """Writes the task's initial state into ``attempt_dir``; nothing by default."""
 
+    def finish(self, task_id: str, attempt_dir: Path) -> None:
+        """After the attempt, before it is listed and graded: writes what
+        grading needs that only a live source gives (a recording), so
+        ``grade`` reads the directory alone. Nothing by default; raises
+        ``GradeError`` when it cannot."""
+
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         raise NotImplementedError
