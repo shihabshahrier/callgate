@@ -1,6 +1,7 @@
 //! End-to-end tests for the `callgate` binary (one integration-test binary per
 //! crate, see docs/engineering/testing.md).
 
+mod budgets;
 mod check;
 mod closed_output;
 mod config_defaults;
