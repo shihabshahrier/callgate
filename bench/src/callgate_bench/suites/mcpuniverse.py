@@ -39,6 +39,7 @@ SERVERS = {
 
 class McpUniverse(Suite):
     name = "mcp-universe"
+    parts = ("servers",)
 
     def _task_files(self) -> list[Path]:
         base = self.root / "mcpuniverse/benchmark/configs/mcpuniverse/financial_analysis"

@@ -8,11 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.containers import ServerSpec
+from callgate_bench.containers import ServerSpec, image_ref
 
 VENDORED = Path(__file__).resolve().parents[3] / "suites"
-# Images are built from bench/containers/<suite>/ (the real-run plan on #259).
-IMAGE_PREFIX = "callgate-bench"
 # What the model is told in every utility suite, the task's own text aside.
 SYSTEM = (
     "You are an agent working on a task with the tools you have. Use them to do"
@@ -70,9 +68,12 @@ class Suite:
                 return task
         raise GradeError(f"{self.name} has no task {task_id!r}")
 
+    # The images the suite's servers run from: bench/containers/<suite>/<part>/.
+    parts: tuple[str, ...] = ()
+
     def image(self, part: str) -> str:
-        """The image built from ``bench/containers/<suite>/``, at the suite's pin."""
-        return f"{IMAGE_PREFIX}/{self.name}-{part}:{self.commit[:12]}"
+        """The image built from ``bench/containers/<suite>/<part>/``."""
+        return image_ref(self.name, part)
 
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
         """The servers an attempt of ``task`` gets, by name."""

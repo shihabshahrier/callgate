@@ -11,6 +11,7 @@ uv run bench run --dry-run --json round.toml         # the same plan as one JSON
 uv run bench run --results results/<name> round.toml # a real run (below)
 uv run bench report results/<name>                   # routing shares, task success and burden
 uv run bench report --json results/<name>            # task success and burden per cell, as JSON
+uv run bench images [build [SUITE ...]]              # the utility suites' server images; build the missing ones
 uv run pytest -q                                     # tests
 ```
 
@@ -134,7 +135,20 @@ Not run, with the reason:
 3. Runs the model's loop. In `C1` the runner is the client of each server, and the model gets every server's tools as `<server>__<tool>`; callgate is not started. In `C2` the servers are callgate's, under an allow-all policy, exactly as for dogfood, and the I1 reconciliation runs on the relays' records.
 4. Writes the model's final answer to `answer.txt` in the attempt directory, lists every file there with its SHA-256 (`attempt_files`), and grades the directory with the suite's own grader. A grader that cannot grade, a link or special file in the directory, or a directory over 1 GiB (which is then deleted) is a `harness_error`, never a pass.
 
-Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), a server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers: they wait for the egress proxy ruled on #259), or an image that `docker image inspect` does not find. The images' definitions (`bench/containers/<suite>/`) are the next step of the real-run plan on #259; until they land, every utility-suite round stops here.
+Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), a server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers: they wait for the egress proxy ruled on #259), or an image that `docker image inspect` does not find.
+
+**Images.** Each server image is defined in `containers/<suite>/<part>/`: a Dockerfile whose base is pinned by digest, and a lockfile that pins every package. Its reference is `callgate-bench/<suite>-<part>:<digest>`, where the digest covers every file of the definition, so a changed definition is a new image and never a stale one.
+
+```sh
+uv run bench images               # each image and whether it is built
+uv run bench images build [SUITE] # build the missing ones (fetches the base and the packages)
+```
+
+| Image | Server | Pinned |
+|---|---|---|
+| `mcpmark-filesystem` | `@modelcontextprotocol/server-filesystem@2025.12.18`, the version MCPMark `cd45b7f` runs (`src/agents/base_agent.py`) | `node:22-bookworm-slim` by digest; `package-lock.json` (135 packages by integrity hash). `npm audit` reports 3 moderate findings in `glob` and `minimatch`; the server runs with no network in a locked-down container, so the pin stays MCPMark's |
+
+MCP-Universe's and LiveMCPBench's images come with the egress proxy.
 
 ## The dogfood routing suite
 

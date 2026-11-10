@@ -31,6 +31,7 @@ JUDGE_PATTERN = re.compile(r"Status:\s*([\S]+)", re.DOTALL)
 
 class LiveMcpBench(Suite):
     name = "livemcpbench"
+    parts = ("servers",)
 
     @cache  # noqa: B019 - one adapter per process, never collected
     def _verified_tools(self) -> frozenset[str]:

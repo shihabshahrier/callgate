@@ -58,7 +58,14 @@ import httpx2
 from callgate_bench import dogfood
 from callgate_bench.canonical import args_hash
 from callgate_bench.config import Model, RoundConfig
-from callgate_bench.containers import Unrunnable, docker_argv, docker_command, missing_images
+from callgate_bench.containers import (
+    Unrunnable,
+    defined,
+    definition,
+    docker_argv,
+    docker_command,
+    missing_images,
+)
 from callgate_bench.keys import Key
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
@@ -66,6 +73,7 @@ from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites.base import GradeError
 
+BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
 RUNNABLE = frozenset(
     {("dogfood", "C2"), ("dogfood", "C3")}
@@ -140,25 +148,29 @@ def suite_tasks(config: RoundConfig, suite: str) -> list[SuiteTask]:
     return tasks
 
 
-def unbuilt_images(config: RoundConfig) -> list[str]:
-    """Each image the round's utility suites need that is not on this machine, one line each."""
-    images = sorted(
-        {
-            spec.image
-            for suite in config.suites
-            if suite in UTILITY
-            for task in suite_tasks(config, suite)
-            for spec in UTILITY[suite].servers(task).values()
-        }
-    )
-    if not images:
-        return []
+def unbuilt_images(config: Any) -> list[str]:
+    """Each image the round's utility suites need that is not on this machine,
+    or has no definition yet, one line each."""
+    wanted = [
+        (suite, part, UTILITY[suite].image(part))
+        for suite in config.suites
+        if suite in UTILITY
+        for part in UTILITY[suite].parts
+    ]
+    problems = [
+        f"{suite} {part}: no definition at {definition(suite, part).relative_to(BENCH.parent)} yet"
+        for suite, part, image in wanted
+        if not defined(image)
+    ]
+    images = [image for _, _, image in wanted if defined(image)]
+    if problems or not images:
+        return problems
     try:
         docker = docker_command()
     except Unrunnable as err:
         return [str(err)]
     return [
-        f"image {image} is not built: build it from bench/containers/ before the round"
+        f"image {image} is not built: run `bench images build` (bench/containers/) before the round"
         for image in missing_images(docker, images)
     ]
 

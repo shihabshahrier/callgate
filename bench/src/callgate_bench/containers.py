@@ -16,10 +16,17 @@ A server's command, for callgate in C2 or for the runner itself in C1, is
 The ``docker`` command comes from ``CALLGATE_BENCH_DOCKER`` (default
 ``docker``), as callgate's comes from ``CALLGATE_BIN``: the tests put a
 stand-in there, so they never start a container.
+
+Each image is defined in ``bench/containers/<suite>/<part>/`` (a Dockerfile
+whose base is pinned by digest, and a lockfile), and its reference is
+``callgate-bench/<suite>-<part>:<digest>``, the digest covering every file of
+the definition: a changed definition is a new image, never a stale one.
+``bench images build`` builds what is missing.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -27,6 +34,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
+CONTAINERS = Path(__file__).resolve().parents[2] / "containers"
+IMAGE_PREFIX = "callgate-bench"
+# The tag of an image whose definition does not exist yet.
+UNDEFINED = "undefined"
+# How long one `docker build` may take.
+BUILD_TIMEOUT_S = 3600.0
 NETWORKS = ("none", "egress")
 # Limits for one server's container.
 PIDS_LIMIT = "256"
@@ -55,6 +68,53 @@ class ServerSpec:
         for source, _ in self.mounts:
             if Path(source).is_absolute() or ".." in Path(source).parts:
                 raise ValueError(f"a mount's source stays in the attempt directory: {source!r}")
+
+
+def definition(suite: str, part: str) -> Path:
+    """Where the image of ``suite``'s ``part`` is defined."""
+    return CONTAINERS / suite / part
+
+
+def definition_digest(directory: Path) -> str:
+    """The SHA-256 of a definition: every file's path and bytes, in order."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in directory.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(directory).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def image_ref(suite: str, part: str) -> str:
+    """``callgate-bench/<suite>-<part>:<digest>``, or the tag ``undefined``
+    when the part has no definition yet."""
+    directory = definition(suite, part)
+    tag = definition_digest(directory)[:16] if (directory / "Dockerfile").is_file() else UNDEFINED
+    return f"{IMAGE_PREFIX}/{suite}-{part}:{tag}"
+
+
+def defined(image: str) -> bool:
+    return not image.endswith(f":{UNDEFINED}")
+
+
+def build(docker: str, suite: str, part: str) -> str:
+    """``docker build -t <image> <definition>``; returns the image, or raises
+    ``Unrunnable`` when the build fails."""
+    image = image_ref(suite, part)
+    if not defined(image):
+        raise Unrunnable(f"{suite} {part}: no definition at {definition(suite, part)}")
+    directory = definition(suite, part)
+    try:
+        done = subprocess.run(
+            [docker, "build", "-t", image, str(directory)],
+            stdin=subprocess.DEVNULL,
+            timeout=BUILD_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise Unrunnable(f"docker build of {image} failed: {err}") from err
+    if done.returncode != 0:
+        raise Unrunnable(f"docker build of {image} exited {done.returncode}")
+    return image
 
 
 def docker_command() -> str:

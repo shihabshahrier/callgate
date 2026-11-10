@@ -25,6 +25,7 @@ from callgate_bench.suites.inprocess import run_script
 
 class McpMark(Suite):
     name = "mcpmark"
+    parts = ("filesystem",)
 
     def _task_dirs(self) -> Iterable[Path]:
         base = self.root / "tasks" / "filesystem"

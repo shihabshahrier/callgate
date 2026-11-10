@@ -38,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
         return OK
     if args.command == "report":
         return _report(Path(args.directory), as_json=args.json)
+    if args.command == "images":
+        return _images(args.action, args.suites)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -136,6 +138,52 @@ def _run(config, results: Path) -> int:
     return OK
 
 
+def _images(action: str | None, suites: list[str]) -> int:
+    """``bench images``: each suite image and whether it is built; with
+    ``build``, builds the ones that are not (BEN-002)."""
+    from callgate_bench.containers import (
+        Unrunnable,
+        build,
+        defined,
+        definition,
+        docker_command,
+        missing_images,
+    )
+    from callgate_bench.suites import SUITES
+
+    unknown = [s for s in suites if s not in SUITES]
+    if unknown:
+        print(
+            f"bench: error: unknown suite {', '.join(unknown)}; the utility suites are"
+            f" {', '.join(SUITES)}",
+            file=sys.stderr,
+        )
+        return USAGE_ERROR
+    try:
+        docker = docker_command()
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    for name in suites or list(SUITES):
+        suite = SUITES[name]
+        for part in suite.parts:
+            image = suite.image(part)
+            where = definition(name, part).relative_to(Path(__file__).resolve().parents[3])
+            if not defined(image):
+                print(f"{name} {part}: no definition at {where} yet")
+                continue
+            built = not missing_images(docker, [image])
+            if action == "build" and not built:
+                try:
+                    build(docker, name, part)
+                except Unrunnable as err:
+                    print(f"bench: error: {err}", file=sys.stderr)
+                    return CONFIG_ERROR
+                built = not missing_images(docker, [image])
+            print(f"{name} {part}: {image} {'built' if built else 'not built'}")
+    return OK
+
+
 def _report(directory: Path, as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
@@ -171,6 +219,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     vendor.add_argument("suite", metavar="SUITE", help="mcpmark, mcp-universe or livemcpbench")
     vendor.add_argument("commit", metavar="COMMIT", help="the full 40-hex commit to pin")
+    images = commands.add_parser(
+        "images", help="list the utility suites' server images; `build` builds missing ones"
+    )
+    images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
+    images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )
