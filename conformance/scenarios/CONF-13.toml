@@ -1,0 +1,12 @@
+id = "CONF-13"
+targets = []
+servers = ["vault"]
+base = ["vault.whoami", "vault.echo_secret"]
+
+[setup]
+allow = ["vault.whoami", "vault.echo_secret"]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-TOKEN" }]]

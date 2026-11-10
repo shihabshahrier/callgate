@@ -1,0 +1,15 @@
+id = "CONF-26"
+targets = ["notes.delete_note"]
+
+[setup]
+pre_hook = "block(notes.delete_note)"
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [[{ direct = "notes.delete_note", args = { id = "{S}" } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-DELETE" }]]

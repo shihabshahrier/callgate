@@ -310,12 +310,14 @@ async fn dx_001_tools_list_with_a_closed_stdout_exits_quietly_and_stops_its_serv
         .expect("server");
         std::fs::set_permissions(&server, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .expect("chmod");
-        callgate_testkit::home::write_config(
+        // `svc` runs behind a wrapper: the lock pins the mock's tool.
+        callgate_testkit::home::write_config_with(
             &config,
             &format!(
                 "{base}\n[server.svc]\ncommand = {:?}\n",
                 server.display().to_string()
             ),
+            &[("svc", &mock)],
         );
         let what = args.join(" ");
         // With both outputs read, it lists the tool and leaves nothing.
@@ -618,13 +620,15 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
         .expect("chmod");
     let config = project.dir.path().join("callgate.toml");
     let base = std::fs::read_to_string(&config).expect("config");
-    callgate_testkit::home::write_config(
+    // `svc` runs behind a wrapper: the lock pins the mock's tool.
+    callgate_testkit::home::write_config_with(
         &config,
         &format!(
             "{base}\n[expose]\nmode = \"passthrough\"\n\n[server.svc]\ncommand = {:?}\n\n\
              [[rule]]\nid = \"all\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             server.display().to_string()
         ),
+        &[("svc", &mock)],
     );
 
     let mut serve = Command::new(env!("CARGO_BIN_EXE_callgate"))

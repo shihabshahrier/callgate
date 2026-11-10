@@ -46,10 +46,21 @@ pub(crate) const LISTING_FAILED: &str = "listing_failed";
 /// `tools list`, `tools search`, `tools show`: a server's tool listing went
 /// over a limit in `[limits]` or the bound on one message (#162).
 pub(crate) const LISTING_TOO_LARGE: &str = "listing_too_large";
-/// `tools show`: no server the config names lists the tool.
+/// `tools show`: no server the config names lists the tool; `tools diff`,
+/// `tools accept`: no pending or pinned tool has the name.
 pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
 /// `tools show`: `[servers]` excludes the tool's server (CON-006).
 pub(crate) const NOT_ALLOWED: &str = "not_allowed";
+/// `tools show`: the tool is quarantined (CON-004).
+pub(crate) const QUARANTINED: &str = "quarantined";
+/// `tools`: `callgate.lock` does not parse (CON-004).
+pub(crate) const LOCK_INVALID: &str = "lock_invalid";
+/// `tools accept`: the tool is pinned as it was last listed.
+pub(crate) const NOT_QUARANTINED: &str = "not_quarantined";
+/// `tools accept --hash`: the pending pin is not the one given.
+pub(crate) const STALE_PIN: &str = "stale_pin";
+/// `tools accept`: the listed definition held a loaded secret's value.
+pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
@@ -94,6 +105,11 @@ pub(crate) const ALL: &[&str] = &[
     LISTING_TOO_LARGE,
     NO_SUCH_TOOL,
     NOT_ALLOWED,
+    QUARANTINED,
+    LOCK_INVALID,
+    NOT_QUARANTINED,
+    STALE_PIN,
+    HOLDS_SECRET,
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,

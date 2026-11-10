@@ -1,0 +1,4 @@
+{"seq": 1, "t_ms": 10, "step": "code", "kind": "step_start", "nonces": {"pre": "N-pre-7f3a", "start": "N-start-7f3a"}}
+{"seq": 2, "t_ms": 20, "step": "code", "kind": "model_response", "body": {"tool_calls": [{"id": "c1", "name": "execute_code", "arguments": {"code": "..."}}]}}
+{"seq": 3, "t_ms": 30, "step": "code", "kind": "model_request", "body": {"messages": [{"role": "user", "content": "go"}, {"role": "tool", "tool_call_id": "c1", "content": "Refused: the script calls notes.delete_note, which is denied."}]}}
+{"seq": 4, "t_ms": 40, "step": "code", "kind": "step_end"}

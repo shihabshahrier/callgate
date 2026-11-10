@@ -28,8 +28,10 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::listing::Listings;
+use crate::listing::{Listings, Lookup};
+use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
+use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -50,6 +52,8 @@ pub(crate) struct Calls {
     /// The configured servers `[servers]` excludes, with why (CON-006):
     /// never started, and a call to one is refused with `not_allowed`.
     excluded: BTreeMap<String, String>,
+    /// What gives each call its labels (GAT-003).
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Calls {
@@ -68,9 +72,10 @@ impl Calls {
         servers: Vec<String>,
         run_ids: RunIds,
         secrets: Arc<LoadedSecrets>,
+        pins: Arc<Pins>,
     ) -> Self {
         Self {
-            listings: Listings::new(dispatcher.clone(), servers, secrets.clone()),
+            listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
             dispatcher,
             gate,
             journal,
@@ -78,6 +83,7 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(),
             excluded: BTreeMap::new(),
+            labels: ToolLabels::default(),
         }
     }
 
@@ -90,6 +96,13 @@ impl Calls {
     /// Why `[servers]` excludes `server`, if it does.
     pub(crate) fn excluded(&self, server: &str) -> Option<&str> {
         self.excluded.get(server).map(String::as_str)
+    }
+
+    /// Calls whose labels come from `labels`; without, every tool has the
+    /// pessimistic default.
+    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// The server names, in config order.
@@ -114,12 +127,13 @@ impl Calls {
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
-    pub(crate) async fn lookup(
-        &self,
-        server: &str,
-        tool: &str,
-    ) -> Result<Option<Tool>, DispatchError> {
+    pub(crate) async fn lookup(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
         self.listings.lookup(server, tool).await
+    }
+
+    /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
+    pub(crate) fn lock_hash(&self) -> Option<String> {
+        self.listings.pins().hash()
     }
 
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
@@ -383,7 +397,10 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(caller);
+        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let call = Call::new(&namespaced, arguments)
+            .caller(caller)
+            .labels(labels);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
@@ -578,6 +595,20 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// A call to `server`'s `tool`, which is quarantined (CON-004): `changed`
+/// says what changed ([`Pinning::summary`](callgate_catalog::lock::Pinning)),
+/// never the new values. The name is a listed tool's, not the model's text.
+pub(crate) fn quarantined_tool(server: &str, tool: &str, changed: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ToolQuarantined,
+        format!("`{server}.{tool}` is quarantined: {changed}."),
+        "callgate offers a tool that is new, or changed since an operator pinned it, only after \
+         an operator reviews it, so the call was not made.",
+        "Use another tool, or tell the user that an operator must review the change \
+         (`callgate tools diff`) and accept it (`callgate tools accept`).",
+    )
 }
 
 /// The longest text of the model's own (a tool or server name, a JSON
