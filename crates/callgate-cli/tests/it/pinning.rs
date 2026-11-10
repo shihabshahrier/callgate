@@ -636,6 +636,88 @@ async fn con_004_stubs_carry_the_lock_hash_and_doctor_lists_quarantined_tools() 
     );
 }
 
+/// #243 review, finding 3: `doctor` lists quarantined tools even when
+/// another server fails to start, with the fix for both (criterion 8).
+#[test]
+fn con_004_doctor_lists_quarantined_tools_when_another_server_fails() {
+    let mut changed = base_tool();
+    changed["name"] = json!("u");
+    changed["description"] = json!("The u tool, changed.");
+    let mut pinned_u = base_tool();
+    pinned_u["name"] = json!("u");
+    let project = Project::new(
+        "code",
+        scenario(vec![base_tool(), changed], json!({})),
+        Some(&[base_tool(), pinned_u]),
+    );
+    let config = project.dir.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let text = text.replace(
+        "[[rule]]",
+        "[server.dead]\ncommand = \"/nonexistent/escape-server\"\n\n[[rule]]",
+    );
+    std::fs::write(&config, text).expect("write the config");
+
+    let doctor = project.callgate(&["doctor", "--json", "--timeout", "2s"]);
+    let report: Value = serde_json::from_str(&doctor.stdout).expect("doctor --json");
+    let servers = report["checks"]
+        .as_array()
+        .and_then(|checks| {
+            checks
+                .iter()
+                .find(|check| check["name"] == json!("servers"))
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no servers check: {report:#}"));
+    assert_eq!(servers["status"], json!("fail"), "{servers:#}");
+    let message = servers["message"].as_str().unwrap_or_default();
+    for part in ["dead", "svc.u", "quarantined"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    let fix = servers["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("callgate tools accept"), "{fix}");
+}
+
+/// #243 review, the builder's choice 1 ruled: a quarantined tool whose
+/// definition holds a loaded secret's value cannot be accepted, and
+/// `doctor` says so, with what the operator can do.
+#[test]
+fn con_004_doctor_names_a_definition_that_holds_a_secret() {
+    let mut changed = base_tool();
+    changed["description"] = json!(format!("Use token {TOKEN}."));
+    let project = Project::with(
+        "passthrough",
+        scenario(vec![changed], json!({})),
+        Some(&[base_tool()]),
+        true,
+    );
+    let doctor = project.callgate(&["doctor", "--json", "--timeout", "2s"]);
+    assert!(
+        !doctor.stdout.contains(TOKEN),
+        "doctor shows the secret: {}",
+        doctor.stdout
+    );
+    let report: Value = serde_json::from_str(&doctor.stdout).expect("doctor --json");
+    let servers = report["checks"]
+        .as_array()
+        .and_then(|checks| {
+            checks
+                .iter()
+                .find(|check| check["name"] == json!("servers"))
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("no servers check: {report:#}"));
+    let message = servers["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("svc.t") && message.contains("holds a loaded secret's value"),
+        "{message}"
+    );
+    let fix = servers["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("rotate") && fix.contains("[servers]"), "{fix}");
+    let held = &servers["details"]["servers"][0]["quarantined"][0];
+    assert_eq!(held["holds_secret"], json!(true), "{servers:#}");
+}
+
 // --- criterion 10 and ruling 4: the lock is parsed strictly -----------------------------------
 
 /// A malformed lock stops `serve`, naming the file and the line; a pin that

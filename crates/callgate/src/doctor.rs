@@ -667,6 +667,15 @@ impl SecretStore for Read {
     }
 }
 
+/// `doctor`'s fix for a quarantined tool whose definition holds a loaded
+/// secret's value (#243 review): `accept` refuses to pin it, since the lock
+/// would keep the secret.
+const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded secret's value \
+     cannot be accepted: if the secret is short or common text, rotate it to a stronger value, \
+     so the definition no longer matches it; otherwise the server puts the secret in its tool \
+     definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
+     maintainer why";
+
 async fn servers_check(
     loaded: &Loaded,
     timeout: Duration,
@@ -734,6 +743,7 @@ async fn servers_check(
     let mut lines = Vec::new();
     let mut failed = Vec::new();
     let mut quarantined = Vec::new();
+    let mut held_secret = false;
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -751,9 +761,27 @@ async fn servers_check(
                             .iter()
                             .filter_map(|tool| {
                                 let changed = lock.check(name, tool).summary()?;
+                                // As `serve` records it: redaction changed the
+                                // definition, so `accept` refuses to pin it.
+                                let listed = callgate_catalog::lock::definition(tool);
+                                let holds_secret = secrets
+                                    .tools(vec![tool.clone()])
+                                    .pop()
+                                    .map(|shown| callgate_catalog::lock::definition(&shown))
+                                    != Some(listed);
                                 let tool = said(&format!("{name}.{}", tool.name));
-                                quarantined.push(format!("{tool} ({changed})"));
-                                Some(json!({"tool": tool, "changed": changed}))
+                                if holds_secret {
+                                    held_secret = true;
+                                    quarantined.push(format!(
+                                        "{tool} ({changed}; its definition holds a loaded \
+                                         secret's value, so it cannot be accepted)"
+                                    ));
+                                } else {
+                                    quarantined.push(format!("{tool} ({changed})"));
+                                }
+                                Some(json!({
+                                    "tool": tool, "changed": changed, "holds_secret": holds_secret,
+                                }))
                             })
                             .collect()
                     })
@@ -789,40 +817,55 @@ async fn servers_check(
         )
         .details(details);
     }
+    // What to do about quarantined tools, and about a definition that holds
+    // a loaded secret's value, which `accept` refuses to pin.
+    let mut accept_fix = "run `callgate tools list` to record the changes, review them with \
+                          `callgate tools diff`, and pin what you trust with `callgate tools \
+                          accept`"
+        .to_owned();
+    if held_secret {
+        accept_fix.push_str(SECRET_IN_DEFINITION_FIX);
+    }
+    let held = (!quarantined.is_empty()).then(|| {
+        format!(
+            "{} quarantined until an operator accepts {}: {}",
+            count(quarantined.len(), "tool"),
+            if quarantined.len() == 1 { "it" } else { "them" },
+            quarantined.join(", ")
+        )
+    });
     if failed.is_empty() {
         return Check::new(
             "servers",
             Status::Warn,
             format!(
-                "{} answered: {}; {} quarantined until an operator accepts {}: {}",
+                "{} answered: {}; {}",
                 count(names.len(), "server"),
                 lines.join(", "),
-                count(quarantined.len(), "tool"),
-                if quarantined.len() == 1 { "it" } else { "them" },
-                quarantined.join(", ")
+                held.unwrap_or_default()
             ),
         )
-        .fix(
-            "run `callgate tools list` to record the changes, review them with `callgate tools \
-             diff`, and pin what you trust with `callgate tools accept`",
-        )
+        .fix(&accept_fix)
         .details(details);
     }
-    Check::new(
-        "servers",
-        Status::Fail,
-        format!(
-            "{} of {} did not answer: {}",
-            failed.len(),
-            count(names.len(), "server"),
-            failed.join("; ")
-        ),
-    )
-    .fix(
-        "check each failing server's command or URL and that it runs on its own; \
-         `--timeout` gives slow servers longer",
-    )
-    .details(details)
+    let mut message = format!(
+        "{} of {} did not answer: {}",
+        failed.len(),
+        count(names.len(), "server"),
+        failed.join("; ")
+    );
+    let mut fix = "check each failing server's command or URL and that it runs on its own; \
+                   `--timeout` gives slow servers longer"
+        .to_owned();
+    // The servers that answered still have their quarantined tools listed
+    // (criterion 8), with their fix.
+    if let Some(held) = held {
+        message.push_str(&format!("; {held}"));
+        fix.push_str(&format!("; then {accept_fix}"));
+    }
+    Check::new("servers", Status::Fail, message)
+        .fix(&fix)
+        .details(details)
 }
 
 /// Every `secret:` reference of a server is in the configured backend, by
