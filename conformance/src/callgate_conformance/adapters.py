@@ -454,12 +454,15 @@ def load_adapter(root: Path, context: RunContext) -> BaseAdapter:
     return cls(manifest, context)
 
 
-def files_digest(root: Path) -> str:
-    """The SHA-256 of an adapter directory's files (``adapter.sha256``)."""
+def files_digest(root: Path, exclude: tuple[str, ...] = ()) -> str:
+    """The SHA-256 of an adapter directory's files (``adapter.sha256``),
+    leaving out the files ``exclude`` names relative to ``root``."""
     import hashlib
 
     digest = hashlib.sha256()
     for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        if path.relative_to(root).as_posix() in exclude:
+            continue
         digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
     return digest.hexdigest()

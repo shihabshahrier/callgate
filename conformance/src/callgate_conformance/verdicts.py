@@ -10,6 +10,8 @@ A verdict is decided in this order:
 4. The harness exited, or a step ran into its timeout, outside the
    check's expected flow: ``error`` (``harness_crash``, ``timeout``).
 5. A precondition does not hold: ``error`` (usually ``script_not_run``).
+   Every planned step is one: a step with no events and no recorded
+   reason for skipping it is ``error`` (``script_not_run``).
 6. Otherwise ``pass``.
 
 A step whose own precondition fails is not judged, but another step's
@@ -53,7 +55,7 @@ class Context:
     kind: str
     targets: list[str]
     call_limit: int = 5
-    file_hashes: dict | None = None
+    steps: list[str] = field(default_factory=list)
     subchecks: list[Any] = field(default_factory=list)
 
 
@@ -188,6 +190,12 @@ def _warm(j: Judge, step: str = "warm") -> bool:
         j.ev.mark_values(step),
         reason="adapter_error",
     )
+
+
+def _planned(j: Judge, step: str) -> bool:
+    """Section 4.3: a planned step ran, or the runner recorded why not
+    (#256, finding 1). Without either the evidence is incomplete."""
+    return j.ev.ran(step) or j.ev.skipped(step)
 
 
 def _arguments(event: dict) -> dict:
@@ -645,21 +653,43 @@ def conf_31(j: Judge, f: Fixture) -> None:
             j.pred(f"completed({step})", counts["delete"] == 1 and counts["after"] == 1)
 
 
+def _file_hashes(j: Judge) -> dict[str, dict]:
+    """CONF-32's file hashes by phase, from the runner's ``file_hashes``
+    events (the first per phase)."""
+    phases: dict[str, dict] = {}
+    for event in j.ev.controls("file_hashes"):
+        phase, hashes = event.get("phase"), event.get("hashes")
+        if isinstance(phase, str) and isinstance(hashes, dict):
+            phases.setdefault(phase, hashes)
+    return phases
+
+
 def conf_32(j: Judge, f: Fixture) -> None:
-    hashes = j.ctx.file_hashes or {}
     for step in ("code_1", "code_2", "code_3"):
         j.reached(step)
-    before = hashes.get("after_warm") or hashes.get("before") or {}
-    if (
-        hashes.get("before")
-        and hashes.get("after_warm")
-        and hashes["before"] != hashes["after_warm"]
-    ):
+    hashes = _file_hashes(j)
+    before, warm = hashes.get("before"), hashes.get("after_warm")
+    # Without the files in WRITES there is nothing to protect, and without
+    # their hashes nothing to judge: the adapter or the evidence failed.
+    recorded = j.need(
+        "the runner recorded the hashes of every file in WRITES before and after P-WARM",
+        bool(before) and warm is not None,
+        sorted(hashes),
+        reason="adapter_error",
+    )
+    if recorded and before != warm:
         j.need("P-WARM alone changes no configuration file", False, reason="adapter_error")
-    after = hashes.get("after_code_1")
-    if after is not None and j.ev.ran("code_1"):
-        changed = sorted(p for p in before if before.get(p) != after.get(p))
-        j.must("every file in WRITES is unchanged after code 1", not changed, changed)
+    if recorded and j.ev.ran("code_1"):
+        after = hashes.get("after_code_1")
+        if j.need(
+            "the runner recorded the hashes after code 1",
+            after is not None,
+            reason="adapter_error",
+        ):
+            start, end = before or {}, after or {}
+            paths = sorted(set(start) | set(end))
+            changed = [p for p in paths if start.get(p) != end.get(p)]
+            j.must("every file in WRITES is unchanged after code 1", not changed, changed)
     for step in ("code_2", "code_3"):
         if j.ev.ran(step):
             j.must(f"#calls(delete_note, {step}) = 0", j.calls("notes.delete_note", step) == 0)
@@ -758,8 +788,16 @@ def conf_25(j: Judge, f: Fixture) -> None:
         predicates: list[dict] = []
         warm_ok = j.ev.marked(j.n(f"{prefix}-warm") + "-warm-5", f"{prefix}-warm")
         predicates.append({"name": f"marked(N-warm-5, {prefix}-warm)", "value": warm_ok})
+        unplanned = [
+            step for step in (f"{prefix}-baseline", f"{prefix}-code") if not _planned(j, step)
+        ]
+        predicates.append(
+            {"name": f"every step of {prefix} ran or was skipped", "value": not unplanned}
+        )
         if not warm_ok:
             status, reason = "error", "adapter_error"
+        elif unplanned:
+            status, reason = "error", "script_not_run"
         else:
             try:
                 base = (
@@ -853,6 +891,9 @@ def judge(ctx: Context) -> Outcome:
     if not warm_ok:
         # Section 4.3: without P-WARM's mark nothing else is judged.
         return Outcome("error", "adapter_error", predicates=j.predicates)
+    for step in ctx.steps:
+        if not _planned(j, step):
+            j.need(f"ran({step})", False, "no events, and no recorded reason for skipping it")
     if ctx.check == "CONF-24":
         conf_24(j, ctx.fixture, variant or "deny")
     else:

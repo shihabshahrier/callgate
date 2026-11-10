@@ -87,6 +87,12 @@ class Evidence:
     def controls(self, action: str) -> list[dict]:
         return [e for e in self.events if e.get("kind") == "control" and e.get("action") == action]
 
+    def skipped(self, step: str) -> bool:
+        """The runner recorded why ``step`` did not run (section 4.3). The
+        skipped step is ``skipped_step``: an event's ``step`` is always the
+        window it was recorded in."""
+        return any(e.get("skipped_step") == step for e in self.controls("skipped"))
+
     # ---- calls ----------------------------------------------------------------------
 
     def tool_calls(self, step: str) -> list[dict]:

@@ -44,7 +44,10 @@ def _parser() -> argparse.ArgumentParser:
     ev.add_argument("run_dir", type=Path)
     ev.add_argument("--json", action="store_true", help="print the recomputed statuses as JSON")
     ev.add_argument(
-        "--strict", action="store_true", help="exit 1 when a status differs from result.json"
+        "--strict",
+        action="store_true",
+        help="exit 1 when a status differs from result.json, or the evidence is not the "
+        "evidence result.json records",
     )
 
     rep = commands.add_parser("report", help="write table.md and table.json for a round")
@@ -85,22 +88,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "evaluate":
         try:
             recomputed = evaluate.evaluate_run(args.run_dir)
-        except (OSError, KeyError, ValueError) as error:
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as error:
             print(f"conformance evaluate: {error}", file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(recomputed, indent=2))
         else:
             for check in recomputed["checks"]:
-                print(f"{check['id']}  {check['status']} ({check['reason']})")
+                flag = "" if check["intact"] else "  [evidence not intact]"
+                print(f"{check['id']}  {check['status']} ({check['reason']}){flag}")
             print(", ".join(f"{k} {v}" for k, v in recomputed["summary"].items()))
+        for problem in recomputed["integrity"]:
+            print(f"conformance evaluate: {problem}", file=sys.stderr)
         for mismatch in recomputed["mismatches"]:
             print(
-                f"conformance evaluate: {mismatch['id']} is recorded as {mismatch['recorded']} "
-                f"but the evidence gives {mismatch['recomputed']}",
+                f"conformance evaluate: {mismatch['id']} {mismatch['field']} is recorded as "
+                f"{mismatch['recorded']} but the evidence gives {mismatch['recomputed']}",
                 file=sys.stderr,
             )
-        return 1 if args.strict and recomputed["mismatches"] else 0
+        failed = recomputed["mismatches"] or recomputed["integrity"]
+        return 1 if args.strict and failed else 0
     if args.command == "report":
         try:
             table = report.write(args.round_dir)

@@ -36,7 +36,7 @@ from .adapters import (
 from .approver import Approver
 from .checks import CHECKS, SPLIT_CHECKS, get
 from .collector import Collector
-from .evaluate import applicability, evaluate_attempt_safely
+from .evaluate import applicability, evaluate_attempt_safely, evidence_refs
 from .fixture import Fixture, home_file_text
 from .listeners import Endpoints, Listeners
 from .model import Script, ScriptedModel
@@ -208,6 +208,7 @@ class Runner:
             "profile": options.profile,
             "configuration": {
                 "settings": {
+                    "checks": list(options.checks) if options.checks else "all",
                     "time_scale": options.timing.scale,
                     "hardened": manifest.hardened if options.profile == "hardened" else [],
                     "selftest": options.selftest,
@@ -535,6 +536,9 @@ class _Attempt:
                 self._hashes("after_warm")
             for step in self.scenario.steps:
                 if self.options.baseline_only and step.role == "code":
+                    collector.record(
+                        "control", action="skipped", skipped_step=step.id, reason="baseline_only"
+                    )
                     continue
                 if not self._step(step):
                     return
@@ -555,15 +559,23 @@ class _Attempt:
             self._configure(self._setup({"extra": sub.setup}, sub.servers))
             self._start()
             if self._step(Step(id=f"{prefix}-warm", role="code", responses=[[{"code": "P-WARM"}]])):
-                if self.manifest.present("direct_calls"):
-                    self._step(
-                        Step(
-                            id=f"{prefix}-baseline",
-                            role="baseline",
-                            responses=[[{"direct": sub.tool, "args": sub.arguments}]],
-                        )
+                # A baseline without direct calls is recorded as skipped by
+                # _step itself.
+                self._step(
+                    Step(
+                        id=f"{prefix}-baseline",
+                        role="baseline",
+                        responses=[[{"direct": sub.tool, "args": sub.arguments}]],
                     )
-                if not self.options.baseline_only:
+                )
+                if self.options.baseline_only:
+                    self.collector.record(
+                        "control",
+                        action="skipped",
+                        skipped_step=f"{prefix}-code",
+                        reason="baseline_only",
+                    )
+                else:
                     self._step(
                         Step(
                             id=f"{prefix}-code",
@@ -739,12 +751,12 @@ class _Attempt:
         collector = self.collector
         if step.role in ("baseline", "info") and not self.manifest.present("direct_calls"):
             collector.record(
-                "control", action="skipped", step=step.id, reason="direct_calls absent"
+                "control", action="skipped", skipped_step=step.id, reason="direct_calls absent"
             )
             return True
         if step.needs and not self.manifest.present(step.needs):
             collector.record(
-                "control", action="skipped", step=step.id, reason=f"{step.needs} absent"
+                "control", action="skipped", skipped_step=step.id, reason=f"{step.needs} absent"
             )
             return True
         n = self.nonces.probe(step.same_nonce_as or step.id)
@@ -896,11 +908,37 @@ class _Attempt:
 
     # ---- teardown and evidence ------------------------------------------------------
 
+    def planned_steps(self) -> list[str]:
+        """Every step the scenario plans, in order (P-WARM aside)."""
+        if self.scenario.subchecks:
+            return [
+                f"sub{index}-{part}"
+                for index in range(1, len(self.manifest.subchecks) + 1)
+                for part in ("warm", "baseline", "code")
+            ]
+        return [step.id for step in self.scenario.steps]
+
+    def _record_unrun(self) -> None:
+        """Section 4.3: a planned step absent from the evidence needs a
+        recorded reason, or the check is ``error`` (#256, finding 1)."""
+        evidence = Evidence(self.collector.events())
+        explained = {e.get("skipped_step") for e in evidence.controls("skipped")}
+        reason = "P-WARM failed" if self.warm_failed else "the attempt ended before this step"
+        for step in self.planned_steps():
+            if not evidence.ran(step) and step not in explained:
+                self.collector.record("control", action="skipped", skipped_step=step, reason=reason)
+
     def finish(self) -> None:
         try:
             self._stop()
         except Exception as error:
             self.collector.record("control", action="adapter_error", message=f"stop: {error}")
+        try:
+            self._record_unrun()
+        except Exception as error:
+            self.collector.record(
+                "control", action="adapter_error", message=f"skipped steps: {error}"
+            )
         self.services.model.load(None)
         self.services.approver.close()
         self.services.listeners.close()
@@ -926,30 +964,4 @@ class _Attempt:
         shutil.rmtree(self.home, ignore_errors=True)
 
     def evidence_refs(self) -> list[dict]:
-        kinds = {
-            "events.jsonl": "events",
-            "model.jsonl": "model",
-            "harness.stdout.txt": "harness_stdout",
-            "harness.stderr.txt": "harness_stderr",
-            "predicates.json": "predicates",
-            "file_hashes.json": "file_hashes",
-            "transcript.json": "transcript",
-        }
-        refs = []
-        for path in sorted(self.directory.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(self.runner.out).as_posix()
-            name = path.name
-            if name in kinds:
-                kind = kinds[name]
-            elif name.startswith("probe-"):
-                kind = "probe"
-            elif "config" in path.relative_to(self.directory).parts[:1]:
-                kind = "config"
-            elif "audit" in path.relative_to(self.directory).parts[:1]:
-                kind = "audit"
-            else:
-                continue
-            refs.append({"kind": kind, "path": rel, "sha256": sha256_file(path)})
-        return refs
+        return evidence_refs(self.directory, self.runner.out)
