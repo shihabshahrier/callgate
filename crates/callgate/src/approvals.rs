@@ -442,7 +442,12 @@ impl Approvals {
             });
         match checked {
             Ok(()) => {}
-            Err(Invalid::Expired) => return Err(PermitError::Expired),
+            Err(Invalid::Expired) => {
+                // Journaled like any refusal (finding 11 on #241), and
+                // still `approval_expired` for the call.
+                self.invalid(&row, Invalid::Expired).await;
+                return Err(PermitError::Expired);
+            }
             Err(invalid) => {
                 self.invalid(&row, invalid).await;
                 return Err(PermitError::Invalid(invalid));
