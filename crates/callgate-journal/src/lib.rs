@@ -79,6 +79,11 @@ const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
 /// character boundary and marked; its `script_hash` is of the whole.
 pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 
+/// Recorded results up to this size are sealed on the caller's task; a
+/// larger one is sealed on a blocking thread, so no async thread spends long
+/// on it.
+const SEAL_INLINE_BYTES: usize = 64 * 1024;
+
 /// At most one full-queue warning per this interval.
 const QUEUE_WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -920,16 +925,20 @@ enum Body {
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
     Decision(Box<Decision>, Stored),
-    /// A call's outcome to keep sealed in `results`, not an entry.
-    Recorded {
-        sequence: u64,
-        outcome: Value,
-    },
+    /// A call's outcome, sealed, for `results`: a row, not an entry.
+    Recorded(SealedResult),
     Replayed(Box<Replayed>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
+
+/// Marks run `run_id` not writable, with `message` for the next `flush`:
+/// no audit, no action.
+fn fail_run(shared: &Shared, run_id: &str, message: &str) {
+    lock(&shared.failed_runs).insert(run_id.to_owned());
+    lock(&shared.unreported_error).get_or_insert_with(|| message.to_owned());
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -1050,12 +1059,48 @@ impl Journal {
 
     /// Records `outcome`, call `sequence`'s outcome as run `run_id`'s script
     /// saw it, in the store's `results` table, sealed under the result key
-    /// (JRN-004; data.md, "Recorded results"). Does not wait for the store;
-    /// waits only while the queue is full. A row that cannot be sealed or
-    /// stored fails the run, as any record the store refuses does.
+    /// (JRN-004; data.md, "Recorded results"). It is sealed here, before it
+    /// is queued (finding 5 of the review of #242), so the writer only
+    /// stores bytes and no decision waits for a seal; a large one is sealed
+    /// off the async threads. Does not wait for the store; waits only while
+    /// the queue is full. A row that cannot be sealed or stored fails the
+    /// run, as any record the store refuses does.
     pub async fn record_outcome(&self, run_id: &str, sequence: u64, outcome: Value) {
-        self.enqueue(run_id.to_owned(), Body::Recorded { sequence, outcome })
-            .await;
+        match self.seal(run_id, sequence, &outcome).await {
+            Ok(row) => self.enqueue(run_id.to_owned(), Body::Recorded(row)).await,
+            Err(message) => fail_run(&self.shared, run_id, &message),
+        }
+    }
+
+    /// `outcome`, call `sequence` of `run_id`, as its sealed row: its JSON
+    /// as given, sealed under the result key; or why it cannot be.
+    async fn seal(
+        &self,
+        run_id: &str,
+        sequence: u64,
+        outcome: &Value,
+    ) -> Result<SealedResult, String> {
+        let key = self.config.result_key.clone().ok_or_else(|| {
+            format!(
+                "the result of call #{sequence} of run {run_id} cannot be recorded: there is no \
+                 `{RESULT_KEY_SECRET}`"
+            )
+        })?;
+        let bytes = serde_json::to_vec(outcome).map_err(|error| error.to_string())?;
+        let id = run_id.to_owned();
+        let sealed = if bytes.len() <= SEAL_INLINE_BYTES {
+            key.seal(&id, sequence, &bytes)
+        } else {
+            tokio::task::spawn_blocking(move || key.seal(&id, sequence, &bytes))
+                .await
+                .map_err(|error| format!("sealing a recorded result stopped: {error}"))?
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(SealedResult {
+            run_id: run_id.to_owned(),
+            sequence,
+            sealed,
+        })
     }
 
     /// The outcome recorded for call `sequence` of `run_id`, opened, if one
@@ -1388,11 +1433,8 @@ impl Writer {
         for (run_id, at_ms, body) in records {
             // A sealed result is a row of `results`, not an entry: it needs
             // no chain.
-            if let Body::Recorded { sequence, outcome } = body {
-                match self.seal(&run_id, sequence, &outcome) {
-                    Ok(row) => group_of(&mut groups, &run_id).results.push(row),
-                    Err(message) => self.fail(&run_id, &message),
-                }
+            if let Body::Recorded(row) = body {
+                group_of(&mut groups, &run_id).results.push(row);
                 continue;
             }
             if !self.chains.contains_key(&run_id) {
@@ -1469,29 +1511,8 @@ impl Writer {
             })
     }
 
-    /// `outcome`, call `sequence` of `run_id`, as its sealed row: its JSON
-    /// as given, sealed under the result key; or why it cannot be.
-    fn seal(&self, run_id: &str, sequence: u64, outcome: &Value) -> Result<SealedResult, String> {
-        let key = self.config.result_key.as_ref().ok_or_else(|| {
-            format!(
-                "the result of call #{sequence} of run {run_id} cannot be recorded: there is no \
-                 `{RESULT_KEY_SECRET}`"
-            )
-        })?;
-        let bytes = serde_json::to_vec(outcome).map_err(|error| error.to_string())?;
-        let sealed = key
-            .seal(run_id, sequence, &bytes)
-            .map_err(|error| error.to_string())?;
-        Ok(SealedResult {
-            run_id: run_id.to_owned(),
-            sequence,
-            sealed,
-        })
-    }
-
     fn fail(&self, run_id: &str, message: &str) {
-        lock(&self.shared.failed_runs).insert(run_id.to_owned());
-        lock(&self.shared.unreported_error).get_or_insert_with(|| message.to_owned());
+        fail_run(&self.shared, run_id, message);
     }
 
     /// The entry for `body`, or `None` when it is refused (a decision with no
@@ -2811,6 +2832,34 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Criterion 8 with recording on (finding 5 of the review of #242): an
+    /// outcome is sealed on the caller's task before it is queued, and
+    /// recording it adds under 1 ms p99, as every hot-path write must
+    /// (JRN-001). Each outcome is 4 KiB of JSON.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_004_recording_an_outcome_adds_under_1_ms_p99() {
+        let journal = Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default().result_key(ResultKey::new(RESULT_KEY)),
+        );
+        let outcome = json!({"result": {"issues": "x".repeat(4096)}});
+        let mut samples = Vec::with_capacity(5_000);
+        for seq in 1..=5_000u64 {
+            let outcome = outcome.clone();
+            let started = Instant::now();
+            journal.record_outcome("run_1", seq, outcome).await;
+            samples.push(started.elapsed());
+        }
+        journal.flush().await.expect("stored");
+        assert!(journal.ensure_writable("run_1").is_ok());
+        samples.sort();
+        let p99 = samples[samples.len() * 99 / 100];
+        assert!(
+            p99 < Duration::from_millis(1),
+            "p99 of recording an outcome is {p99:?}"
+        );
     }
 
     /// Ruling 5 on #221: a result that cannot be stored fails its run with

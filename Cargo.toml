@@ -156,3 +156,18 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = false
+
+# The journal and the cipher that seals recorded results (JRN-004) are
+# optimized in test builds too. Sealing in a debug build is about a hundred
+# times slower than in a release build, so the journal's p99 tests (JRN-001
+# and criterion 8 of JRN-004 with recording on; finding 5 of the review of
+# #242) would measure the debug code generation, not the journal. The cipher's
+# generic code is compiled in callgate-journal, the rest in its own crates.
+[profile.dev.package.callgate-journal]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
