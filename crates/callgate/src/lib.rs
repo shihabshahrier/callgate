@@ -35,6 +35,9 @@ pub mod bench;
 
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
+// TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
+#[doc(hidden)]
+pub use code::MetaToolCall;
 
 mod calls;
 mod code;

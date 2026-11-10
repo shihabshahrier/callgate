@@ -68,7 +68,7 @@ impl Default for ListingLimits {
 
 /// The cap a listing went over.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Over {
+pub enum Over {
     /// More tools than `listing_tools`.
     Tools,
     /// More bytes of tools than `listing_mb`.
@@ -127,16 +127,22 @@ impl Over {
     }
 }
 
-/// A listing's tools so far, counted against its limits.
+/// A listing's tools so far, counted against its limits. What a server
+/// lists is its own text, so each page is counted before the next is
+/// asked for.
 #[derive(Debug)]
-pub(crate) struct Tally {
+pub struct Tally {
     limits: ListingLimits,
     tools: usize,
     bytes: usize,
 }
 
+/// A server's `tools/list` pages, counted as they arrive.
+impl callgate_proto::UntrustedParser for Tally {}
+
 impl Tally {
-    pub(crate) fn new(limits: ListingLimits) -> Self {
+    /// No tools yet, against `limits`.
+    pub fn new(limits: ListingLimits) -> Self {
         Self {
             limits,
             tools: 0,
@@ -146,7 +152,7 @@ impl Tally {
 
     /// Counts the tools of one page, in order; the first cap one of them
     /// passes is the error.
-    pub(crate) fn page(&mut self, tools: &[Tool]) -> Result<(), Over> {
+    pub fn page(&mut self, tools: &[Tool]) -> Result<(), Over> {
         for tool in tools {
             self.tool(tool)?;
         }
