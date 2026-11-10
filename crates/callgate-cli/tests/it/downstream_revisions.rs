@@ -139,17 +139,22 @@ impl Svc {
     }
 }
 
-/// `callgate.toml` in `dir`, in `mode`, with `svc` and every tool allowed.
+/// `callgate.toml` in `dir`, in `mode`, with `svc` and every tool allowed,
+/// and the lock that pins `svc`'s tools as callgate reads them (CON-004).
 fn config(dir: &Path, mode: &str, svc: &Svc) {
-    callgate_testkit::home::write_config(
-        &dir.join("callgate.toml"),
-        &format!(
-            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n{}\n\
-             [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
-            format!("sqlite:{}", dir.join("journal.db").display()),
-            svc.table()
-        ),
+    let path = dir.join("callgate.toml");
+    let text = format!(
+        "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n{}\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+        format!("sqlite:{}", dir.join("journal.db").display()),
+        svc.table()
     );
+    match svc {
+        Svc::Http(server, _) => {
+            callgate_testkit::home::write_config_with(&path, &text, &[("svc", server)]);
+        }
+        Svc::Stdio(_) => callgate_testkit::home::write_config(&path, &text),
+    }
 }
 
 /// `callgate serve --stdio` in `dir`, and a client of it.

@@ -665,6 +665,12 @@ impl MockServer {
         &self.inner.recorder
     }
 
+    /// The one revision this server answers `initialize` with, when it was
+    /// built with one ([`MockServerBuilder::revision`]).
+    pub fn revision(&self) -> Option<&ProtocolVersion> {
+        self.inner.revision.as_ref()
+    }
+
     /// Every tool a `tools/list` gives now, in listing order: the server's
     /// own, then its generated ones.
     pub fn listed_tools(&self) -> Vec<Tool> {
