@@ -37,7 +37,12 @@ line-length = 100
 target-version = "py312"
 # Probes are SPEC.md's text verbatim, and preludes run with names the harness
 # injects (`call`, `N`, `__harness__`), so neither is linted as a module.
-extend-exclude = ["probes", "refharness/prelude.py", "refharness/prelude_drop.py"]
+extend-exclude = [
+    "probes",
+    "refharness/prelude.py",
+    "refharness/prelude_drop.py",
+    "refharness/prelude_refuse.py",
+]
 
 [tool.ruff.lint]
 extend-select = ["I", "B", "UP", "RUF"]

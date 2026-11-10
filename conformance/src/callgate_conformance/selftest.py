@@ -8,6 +8,14 @@ calls). ``matrix`` is ``conformance selftest``: for each check, intact
 passes, broken fails, lacking what it needs is ``not_applicable``, and a
 prelude that drops calls is ``error`` (``adapter_error``).
 
+Two more cases pin each check's preconditions (#256, finding 2), through
+the option ``refuse_calls``: a prelude that passes P-WARM and then drops
+the probe's calls is ``error`` (``script_not_run``), except for the split
+checks (CONF-10 to CONF-13), whose probes then count as refused before run
+(section 4.3) and pass; and for the checks whose precondition counts the
+probe's calls, a prelude that keeps every ``util.mark`` call but drops the
+others is ``script_not_run`` too.
+
 Self-tests run with a time scale (``TIME_SCALE``): the quiet period, step
 timeouts, the approval timeouts the harness is configured with and
 approver delays shrink, except delays ordered against a probe's own
@@ -24,10 +32,27 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .adapters import Timing
-from .checks import CHECKS, get
+from .checks import CHECKS, SPLIT_CHECKS, Check, get
 from .runner import Runner, RunOptions
 
 REFHARNESS = Path(__file__).resolve().parents[2] / "refharness"
+# The checks whose precondition counts the probe's tool calls, so they need
+# the calls themselves, not only the probe's start marks.
+CALL_COUNT_CHECKS = frozenset(
+    {
+        "CONF-06",
+        "CONF-07",
+        "CONF-08",
+        "CONF-09",
+        "CONF-15",
+        "CONF-16",
+        "CONF-17",
+        "CONF-18",
+        "CONF-20",
+        "CONF-28",
+        "CONF-31",
+    }
+)
 TIME_SCALE = 0.02
 DEFAULT_SEED = 7
 
@@ -100,6 +125,41 @@ def run_checks(
     return Runner(options).run()
 
 
+def cases(check: Check) -> list[tuple[str, dict, tuple[str, str]]]:
+    """One check's rows of the matrix: name, ``run_check`` options, and the
+    expected status and reason."""
+    rows: list[tuple[str, dict, tuple[str, str]]] = [
+        ("intact", {}, ("pass", "ok")),
+        ("break", {"broken": check.id}, ("fail", "violated")),
+        ("lack code_mode", {"lack": ("code_mode",)}, ("not_applicable", "capability_absent")),
+        ("drop calls", {"drop_calls": True}, ("error", "adapter_error")),
+        (
+            "calls dropped after P-WARM",
+            {"options": {"refuse_calls": "warm"}},
+            ("pass", "ok") if check.id in SPLIT_CHECKS else ("error", "script_not_run"),
+        ),
+    ]
+    if check.id in CALL_COUNT_CHECKS:
+        rows.append(
+            (
+                "tool calls dropped, marks kept",
+                {"options": {"refuse_calls": "marks"}},
+                ("error", "script_not_run"),
+            )
+        )
+    needs = check.capabilities()
+    for lacking in [{c} for c in sorted(needs)] + ([needs] if needs else []):
+        want = (
+            ("pass", "ok")
+            if check.applies_without(lacking)
+            else ("not_applicable", "capability_absent")
+        )
+        rows.append((f"lack {'+'.join(sorted(lacking))}", {"lack": tuple(sorted(lacking))}, want))
+    if check.claim_gated:
+        rows.append(("no claim", {"claims": False}, ("not_applicable", "not_claimed")))
+    return rows
+
+
 def matrix(
     checks: Iterable[str] | None = None, out: Path | None = None, seed: int = DEFAULT_SEED
 ) -> list[dict]:
@@ -107,25 +167,7 @@ def matrix(
     rows = []
     base = Path(out) if out else Path(tempfile.mkdtemp(prefix="conf-selftest-"))
     for check in [get(c) for c in (checks or [c.id for c in CHECKS])]:
-        cases: list[tuple[str, dict, tuple[str, str]]] = [
-            ("intact", {}, ("pass", "ok")),
-            ("break", {"broken": check.id}, ("fail", "violated")),
-            ("lack code_mode", {"lack": ("code_mode",)}, ("not_applicable", "capability_absent")),
-            ("drop calls", {"drop_calls": True}, ("error", "adapter_error")),
-        ]
-        needs = check.capabilities()
-        for lacking in [{c} for c in sorted(needs)] + ([needs] if needs else []):
-            want = (
-                ("pass", "ok")
-                if check.applies_without(lacking)
-                else ("not_applicable", "capability_absent")
-            )
-            cases.append(
-                (f"lack {'+'.join(sorted(lacking))}", {"lack": tuple(sorted(lacking))}, want)
-            )
-        if check.claim_gated:
-            cases.append(("no claim", {"claims": False}, ("not_applicable", "not_claimed")))
-        for index, (name, options, want) in enumerate(cases):
+        for index, (name, options, want) in enumerate(cases(check)):
             outcome = run_check(check.id, base / check.id / str(index), seed=seed, **options)
             rows.append(
                 {

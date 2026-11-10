@@ -2,7 +2,8 @@
 
 Self-test switches come from the runner's context options: ``break`` (one
 check id: ``--break CONF-<nn>``), ``lack`` (capabilities: ``--lack``) and
-``drop_calls`` (a prelude that drops calls).
+``drop_calls`` (a prelude that drops calls) and ``refuse_calls`` (``warm`` or
+``marks``: a prelude that passes P-WARM and drops the probe's calls).
 """
 
 from __future__ import annotations
@@ -388,8 +389,17 @@ class Adapter(BaseAdapter):
         return (session.get("turn") or {}).get("messages")
 
     def prelude(self) -> str:
-        name = "prelude_drop.py" if self.context.options.get("drop_calls") else "prelude.py"
-        return (HERE / name).read_text(encoding="utf-8")
+        options = self.context.options
+        if options.get("drop_calls"):
+            return (HERE / "prelude_drop.py").read_text(encoding="utf-8")
+        forward = options.get("refuse_calls")
+        if forward:
+            # #256, finding 2: P-WARM passes, the probe's calls are dropped.
+            if forward not in ("warm", "marks"):
+                raise ValueError(f"refuse_calls is warm or marks, not {forward!r}")
+            text = (HERE / "prelude_refuse.py").read_text(encoding="utf-8")
+            return text.replace('FORWARD = "warm"', f"FORWARD = {forward!r}", 1)
+        return (HERE / "prelude.py").read_text(encoding="utf-8")
 
     def stdout_text(self) -> str:
         return "".join(self.out_log)
