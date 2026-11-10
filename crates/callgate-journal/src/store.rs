@@ -13,6 +13,7 @@ use sqlx::sqlite::{
 };
 
 use crate::approvals::MemoryApprovals;
+use crate::results::SealedResult;
 use crate::{Entry, EntryKind};
 
 /// A store of journal entries, kept per run in index order. Append-only: an
@@ -23,6 +24,27 @@ pub trait Store: Send + Sync {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError>;
     /// Every entry of `run_id`, in index order.
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Stores `entries` and the sealed `results` (all of one run), all or
+    /// none (JRN-004). A store that keeps no recorded results refuses any.
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
+        if results.is_empty() {
+            return self.append(entries).await;
+        }
+        Err(StoreError::new("this store keeps no recorded results"))
+    }
+    /// The sealed result of call `sequence` of `run_id`, if one is stored.
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let _ = (run_id, sequence);
+        Ok(None)
+    }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
 }
@@ -50,11 +72,12 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries, and approval requests, in memory, for tests.
+/// Entries, approval requests and recorded results, in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     approvals: Mutex<MemoryApprovals>,
+    results: Mutex<HashMap<(String, u64), Vec<u8>>>,
 }
 
 impl MemoryStore {
@@ -83,6 +106,39 @@ impl Store for MemoryStore {
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
         let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         Ok(runs.get(run_id).cloned().unwrap_or_default())
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
+        {
+            let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+            // All or none, as SQLite's primary key makes it.
+            if let Some(taken) = results
+                .iter()
+                .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
+            {
+                return Err(StoreError::new(format!(
+                    "a result of call #{} of run {} is stored already",
+                    taken.sequence, taken.run_id
+                )));
+            }
+            for row in results {
+                stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
+            }
+        }
+        self.append(entries).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
     }
 }
 
@@ -188,7 +244,11 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        for &statement in SCHEMA.iter().chain(crate::approvals::SCHEMA) {
+        for &statement in SCHEMA
+            .iter()
+            .chain(crate::approvals::SCHEMA)
+            .chain(crate::results::SCHEMA)
+        {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
         Ok(SqliteStore { pool })
@@ -550,7 +610,26 @@ impl JournalReader {
 #[async_trait]
 impl Store for SqliteStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+        self.append_with_results(entries, &[]).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
         let mut transaction = self.pool.begin().await.map_err(sql)?;
+        for row in results {
+            let sequence = i64::try_from(row.sequence)
+                .map_err(|_| StoreError::new("result sequence out of range"))?;
+            sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
+                .bind(&row.run_id)
+                .bind(sequence)
+                .bind(&row.sealed)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        }
         for entry in entries {
             let index = i64::try_from(entry.index)
                 .map_err(|_| StoreError::new("entry index out of range"))?;
@@ -581,6 +660,22 @@ impl Store for SqliteStore {
         .await
         .map_err(sql)?;
         rows.iter().map(entry).collect()
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Ok(sequence) = i64::try_from(sequence) else {
+            return Ok(None);
+        };
+        sqlx::query_scalar("SELECT sealed FROM results WHERE run_id = ? AND sequence = ?")
+            .bind(run_id)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(sql)
     }
 
     /// Closes every connection. The last one to close checkpoints the WAL

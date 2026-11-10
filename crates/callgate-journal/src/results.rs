@@ -26,6 +26,33 @@ const NONCE_BYTES: usize = 24;
 /// tags of their own.
 const RESULT_TAG: &[u8] = b"callgate.result.v1";
 
+/// The `results` table (data.md, "Recorded results"): one sealed row per
+/// call, by run and sequence. A row, once stored, is never changed; only
+/// retention (JRN-007) removes rows.
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS results (
+        run_id   TEXT    NOT NULL,
+        sequence INTEGER NOT NULL,
+        sealed   BLOB    NOT NULL,
+        PRIMARY KEY (run_id, sequence)
+    )",
+    "CREATE TRIGGER IF NOT EXISTS results_no_update
+        BEFORE UPDATE ON results
+        BEGIN SELECT RAISE(ABORT, 'recorded results are never changed'); END",
+];
+
+/// One row of the `results` table: call `sequence` of run `run_id`, its
+/// outcome sealed by [`ResultKey::seal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedResult {
+    /// The run.
+    pub run_id: String,
+    /// The call's sequence in the run.
+    pub sequence: u64,
+    /// The nonce, then the ciphertext and its tag.
+    pub sealed: Vec<u8>,
+}
+
 /// The result key: what seals and opens recorded results. It keeps only the
 /// cipher, which clears its key when dropped, and never shows it.
 pub struct ResultKey {

@@ -52,7 +52,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
 pub use pending::{PendingKind, PendingTool, PendingTools};
-pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey};
+pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{
     DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
     RunRow, SqliteStore, Store, StoreError,
@@ -683,6 +683,7 @@ pub struct JournalConfig {
     redact: Vec<Vec<String>>,
     values: Option<Arc<dyn SecretValues>>,
     mac_key: Option<[u8; 32]>,
+    result_key: Option<Arc<ResultKey>>,
     queue_capacity: Option<usize>,
     write_timeout: Option<Duration>,
 }
@@ -694,6 +695,7 @@ impl fmt::Debug for JournalConfig {
             .field("values", &self.values.as_ref().map(|_| "<set>"))
             // The key itself is never shown.
             .field("mac_key", &self.mac_key.map(|_| "<set>"))
+            .field("result_key", &self.result_key.as_ref().map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
             .field("write_timeout", &self.write_timeout)
             .finish()
@@ -729,6 +731,15 @@ impl JournalConfig {
     /// plain hashes; without a key it stores neither.
     pub fn mac_key(mut self, key: [u8; 32]) -> Self {
         self.mac_key = Some(key);
+        self
+    }
+
+    /// The result key (the secret `callgate.result-key`), which seals the
+    /// outcomes [`Journal::record_outcome`] records and opens them for
+    /// [`Journal::recorded_outcome`] (JRN-004). Without it, recording an
+    /// outcome fails its run.
+    pub fn result_key(mut self, key: ResultKey) -> Self {
+        self.result_key = Some(Arc::new(key));
         self
     }
 
@@ -842,6 +853,11 @@ enum Body {
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
     Decision(Box<Decision>, Stored),
+    /// A call's outcome to keep sealed in `results`, not an entry.
+    Recorded {
+        sequence: u64,
+        outcome: Value,
+    },
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -962,6 +978,51 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records `outcome`, call `sequence`'s outcome as run `run_id`'s script
+    /// saw it, in the store's `results` table, sealed under the result key
+    /// (JRN-004; data.md, "Recorded results"). Does not wait for the store;
+    /// waits only while the queue is full. A row that cannot be sealed or
+    /// stored fails the run, as any record the store refuses does.
+    pub async fn record_outcome(&self, run_id: &str, sequence: u64, outcome: Value) {
+        self.enqueue(run_id.to_owned(), Body::Recorded { sequence, outcome })
+            .await;
+    }
+
+    /// The outcome recorded for call `sequence` of `run_id`, opened, if one
+    /// is stored: what [`record_outcome`](Self::record_outcome) was given.
+    /// A row still in the queue is not seen; [`flush`](Self::flush) first.
+    /// A row that does not open (changed, moved from another call, or
+    /// sealed under another key) is a `journal_error` naming the run and
+    /// the sequence (ruling 3 on #221).
+    pub async fn recorded_outcome(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Value>, JournalError> {
+        let Some(row) = self
+            .store
+            .sealed_result(run_id, sequence)
+            .await
+            .map_err(|e| JournalError::failed(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let key = self.config.result_key.as_ref().ok_or_else(|| {
+            JournalError::failed(format!(
+                "the result of call #{sequence} of run {run_id} is recorded, and there is no \
+                 `{RESULT_KEY_SECRET}` to open it"
+            ))
+        })?;
+        let bytes = key
+            .open(run_id, sequence, &row)
+            .map_err(|e| JournalError::failed(e.to_string()))?;
+        serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+            JournalError::failed(format!(
+                "the recorded result of call #{sequence} of run {run_id} is not JSON"
+            ))
+        })
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1129,11 +1190,30 @@ enum CallArgs {
     Redacted(Option<String>),
 }
 
-/// One run's entries in a batch, and the decisions waiting for them.
+/// One run's entries and sealed results in a batch, and the decisions
+/// waiting for them.
 struct Group {
     run_id: String,
     entries: Vec<Entry>,
+    results: Vec<SealedResult>,
     waiting: Vec<Stored>,
+}
+
+/// `run_id`'s group in `groups`, added at the end when it has none yet.
+fn group_of<'a>(groups: &'a mut Vec<Group>, run_id: &str) -> &'a mut Group {
+    let position = match groups.iter().position(|g| g.run_id == run_id) {
+        Some(position) => position,
+        None => {
+            groups.push(Group {
+                run_id: run_id.to_owned(),
+                entries: Vec::new(),
+                results: Vec::new(),
+                waiting: Vec::new(),
+            });
+            groups.len() - 1
+        }
+    };
+    &mut groups[position]
 }
 
 impl Writer {
@@ -1182,6 +1262,15 @@ impl Writer {
     async fn write(&mut self, records: Vec<(String, u64, Body)>) {
         let mut groups: Vec<Group> = Vec::new();
         for (run_id, at_ms, body) in records {
+            // A sealed result is a row of `results`, not an entry: it needs
+            // no chain.
+            if let Body::Recorded { sequence, outcome } = body {
+                match self.seal(&run_id, sequence, &outcome) {
+                    Ok(row) => group_of(&mut groups, &run_id).results.push(row),
+                    Err(message) => self.fail(&run_id, &message),
+                }
+                continue;
+            }
             if !self.chains.contains_key(&run_id) {
                 let stored = self.within_timeout(self.store.entries(&run_id)).await;
                 match stored {
@@ -1216,25 +1305,17 @@ impl Writer {
                 prev_hash,
                 hash,
             };
-            let position = groups.iter().position(|g| g.run_id == run_id);
-            let group = match position {
-                Some(position) => &mut groups[position],
-                None => {
-                    groups.push(Group {
-                        run_id: run_id.clone(),
-                        entries: Vec::new(),
-                        waiting: Vec::new(),
-                    });
-                    groups.last_mut().expect("just pushed")
-                }
-            };
+            let group = group_of(&mut groups, &run_id);
             group.entries.push(entry);
             group.waiting.extend(waiting);
         }
 
         for group in groups {
             let result = self
-                .within_timeout(self.store.append(&group.entries))
+                .within_timeout(
+                    self.store
+                        .append_with_results(&group.entries, &group.results),
+                )
                 .await
                 .map_err(|error| error.to_string());
             if let Err(message) = &result {
@@ -1262,6 +1343,26 @@ impl Writer {
                     self.write_timeout
                 )))
             })
+    }
+
+    /// `outcome`, call `sequence` of `run_id`, as its sealed row: its JSON
+    /// as given, sealed under the result key; or why it cannot be.
+    fn seal(&self, run_id: &str, sequence: u64, outcome: &Value) -> Result<SealedResult, String> {
+        let key = self.config.result_key.as_ref().ok_or_else(|| {
+            format!(
+                "the result of call #{sequence} of run {run_id} cannot be recorded: there is no \
+                 `{RESULT_KEY_SECRET}`"
+            )
+        })?;
+        let bytes = serde_json::to_vec(outcome).map_err(|error| error.to_string())?;
+        let sealed = key
+            .seal(run_id, sequence, &bytes)
+            .map_err(|error| error.to_string())?;
+        Ok(SealedResult {
+            run_id: run_id.to_owned(),
+            sequence,
+            sealed,
+        })
     }
 
     fn fail(&self, run_id: &str, message: &str) {
@@ -1435,6 +1536,8 @@ impl Writer {
                 }),
                 None,
             ),
+            // A row of `results`: `write` stores it before it gets here.
+            Body::Recorded { .. } => return None,
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
                 let mut data = json!({
@@ -2394,5 +2497,158 @@ mod tests {
         let text = format!("{config:?}");
         assert!(!text.contains("171") && !text.contains("ab, ab"), "{text}");
         assert!(text.contains("<set>"), "{text}");
+    }
+
+    const RESULT_KEY: [u8; 32] = *b"jrn-004-result-key-for-the-tests";
+
+    /// A journal over a SQLite store in `dir`, with the result key `key`.
+    async fn recording(dir: &std::path::Path, key: [u8; 32]) -> Journal {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("open the store");
+        Journal::new(
+            Arc::new(store),
+            JournalConfig::default().result_key(ResultKey::new(key)),
+        )
+    }
+
+    /// JRN-004: an outcome goes through the queue into `results`, sealed,
+    /// and opens as it was given; a call with none recorded has none.
+    #[tokio::test]
+    async fn jrn_004_a_recorded_outcome_is_stored_sealed_and_opens_as_it_was() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = recording(dir.path(), RESULT_KEY).await;
+        let outcome = json!({"result": {"text": "RESULT-CANARY-unit", "n": 12}});
+        journal.run_started(RunRecord::new("run_1", "python")).await;
+        journal.record_outcome("run_1", 1, outcome.clone()).await;
+        journal.flush().await.expect("stored");
+        assert!(journal.ensure_writable("run_1").is_ok());
+
+        assert_eq!(
+            journal.recorded_outcome("run_1", 1).await.expect("opens"),
+            Some(outcome)
+        );
+        assert_eq!(journal.recorded_outcome("run_1", 2).await, Ok(None));
+        assert_eq!(journal.recorded_outcome("run_2", 1).await, Ok(None));
+        // Not an entry: the run's chain has its start only.
+        assert_eq!(journal.entries("run_1").await.expect("entries").len(), 1);
+        journal.close().await.expect("closed");
+        let bytes = std::fs::read(dir.path().join("journal.db")).expect("the file");
+        assert!(!bytes.windows(18).any(|w| w == b"RESULT-CANARY-unit"));
+    }
+
+    /// Ruling 3 on #221: a row sealed under another key (the erase path), or
+    /// moved to another call, is a `journal_error` naming the run and the
+    /// sequence.
+    #[tokio::test]
+    async fn jrn_004_a_row_under_another_key_or_moved_does_not_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = recording(dir.path(), RESULT_KEY).await;
+        journal
+            .record_outcome("run_1", 1, json!({"result": 1}))
+            .await;
+        journal
+            .record_outcome("run_1", 2, json!({"result": 2}))
+            .await;
+        journal.close().await.expect("closed");
+
+        let rekeyed = recording(dir.path(), [9; 32]).await;
+        let error = rekeyed
+            .recorded_outcome("run_1", 1)
+            .await
+            .expect_err("does not open");
+        assert_eq!(error.code(), "journal_error");
+        assert!(
+            error.to_string().contains("call #1 of run run_1"),
+            "{error}"
+        );
+        rekeyed.close().await.expect("closed");
+
+        // Swap the two rows.
+        let pool = sqlx::sqlite::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("journal.db")),
+        )
+        .await
+        .expect("open");
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT sequence, sealed FROM results ORDER BY sequence")
+                .fetch_all(&pool)
+                .await
+                .expect("rows");
+        sqlx::query("DELETE FROM results")
+            .execute(&pool)
+            .await
+            .expect("delete");
+        for (sequence, sealed) in [(1, &rows[1].1), (2, &rows[0].1)] {
+            sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES ('run_1', ?, ?)")
+                .bind(sequence)
+                .bind(sealed)
+                .execute(&pool)
+                .await
+                .expect("insert");
+        }
+        let changed = sqlx::query("UPDATE results SET sealed = x'00' WHERE sequence = 1")
+            .execute(&pool)
+            .await;
+        assert!(changed.is_err(), "a recorded result was changed");
+        pool.close().await;
+
+        let journal = recording(dir.path(), RESULT_KEY).await;
+        for sequence in [1, 2] {
+            let error = journal
+                .recorded_outcome("run_1", sequence)
+                .await
+                .expect_err("a moved row does not open");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("call #{sequence} of run run_1")),
+                "{error}"
+            );
+        }
+    }
+
+    /// Ruling 5 on #221: a result that cannot be stored fails its run with
+    /// `journal_error`, as any refused record does: without a result key,
+    /// and for a second row of one call.
+    #[tokio::test]
+    async fn jrn_004_a_result_that_cannot_be_stored_fails_its_run() {
+        let keyless = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        keyless
+            .record_outcome("run_1", 1, json!({"result": 1}))
+            .await;
+        let error = keyless.flush().await.expect_err("not stored");
+        assert!(error.to_string().contains(RESULT_KEY_SECRET), "{error}");
+        assert!(keyless.ensure_writable("run_1").is_err());
+
+        let dir = tempfile::tempdir().expect("dir");
+        for store in [
+            Arc::new(MemoryStore::new()) as Arc<dyn Store>,
+            Arc::new(
+                SqliteStore::open(dir.path().join("journal.db"))
+                    .await
+                    .expect("open"),
+            ),
+        ] {
+            let journal = Journal::new(
+                store,
+                JournalConfig::default().result_key(ResultKey::new(RESULT_KEY)),
+            );
+            journal
+                .record_outcome("run_1", 1, json!({"result": 1}))
+                .await;
+            journal.flush().await.expect("the first is stored");
+            journal
+                .record_outcome("run_1", 1, json!({"result": 2}))
+                .await;
+            assert!(journal.flush().await.is_err(), "a second row of call #1");
+            assert!(journal.ensure_writable("run_1").is_err());
+            assert_eq!(
+                journal.recorded_outcome("run_1", 1).await,
+                Ok(Some(json!({"result": 1}))),
+                "the first row stays"
+            );
+            assert!(journal.ensure_writable("run_2").is_ok());
+        }
     }
 }
