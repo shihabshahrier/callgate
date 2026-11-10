@@ -133,6 +133,7 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 - Every BikroyBuddy item the phase gates used to carry passes against the pinned callgate:
   - Phase 2: the customer-message-to-data-leak scenario through `bbscenario`, code mode and passthrough, with I1 reconciliation. It is blocked or asks for approval in the terminal, through MCP elicitation in a real client, and on BikroyBuddy's own approval screen through the callback channel. The legitimate version completes.
   - Phase 2: BikroyBuddy's policies written in the policy language, with any gap found reported against D3.
+  - Phase 2: every script `bbscenario render-code` produces passes EXE-005's type check unchanged (#228 criterion 5, moved here by D6).
   - Phase 4: the same scenario through the Rust, Python and TypeScript APIs, with identical journals.
 - End-to-end test of the whole system: BikroyBuddy's agent runs its seeded workload through callgate in code mode and passthrough. Every call appears in the journal, and nothing reaches a server without a decision record.
 - A real-model run judged as the Phase 1 G3 run was, with spend approved by the owner.
