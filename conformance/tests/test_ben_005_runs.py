@@ -135,9 +135,13 @@ def test_ben_005_the_vm_is_recognized_by_its_marker(tmp_path: Path) -> None:
     assert module("env").inside_vm(tmp_path) is True
 
 
-def test_ben_005_run_refuses_to_start_on_the_host(tmp_path: Path) -> None:
-    # This test runs on the box host or a CI runner, never in the VM.
+def test_ben_005_run_refuses_to_start_on_the_host(tmp_path: Path, capsys) -> None:
+    # This test runs on the box host or a CI runner, never in the VM. The
+    # adapter is the reference harness's, which exists and could run, so
+    # only the VM check can refuse it.
     out = tmp_path / "out"
-    code = cli("run", "--adapter", "adapters/callgate", "--seed", "7", "--out", out)
+    refharness = Path(__file__).resolve().parents[1] / "refharness"
+    code = cli("run", "--adapter", refharness, "--seed", "7", "--out", out)
     assert code != 0
     assert not out.exists(), "run wrote results before refusing"
+    assert "/etc/callgate-conformance-vm" in capsys.readouterr().err
