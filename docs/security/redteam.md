@@ -61,7 +61,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | Target | Covers |
 |---|---|
 | `sandbox_host_parser` | B1/B2 "Script exploits the host-side bridge": any byte stream a worker writes, including a length prefix claiming 4 GiB |
-| `sandbox_round_trip` | B1/B2 host-side bridge: a parser differential between decoding and encoding the sandbox protocol |
+| `sandbox_round_trip` | B1/B2 host-side bridge: a parser differential between decoding and encoding the host's and the worker's messages |
 | `stdio_line_scan` | A2 (a server controls its output); "Resource exhaustion": a stdio server's lines over the bound on one message |
 | `sse_events` | A2; "Resource exhaustion": an HTTP server's SSE stream, with events over the bound |
 | `policy_conditions` | A3 (the model writes arguments): conditions and patterns over any arguments; default deny holds |
