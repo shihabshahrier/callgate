@@ -233,6 +233,10 @@ pub struct Policy {
     base: Arc<Base>,
 }
 
+/// A rule's condition and patterns are compiled from config, and its
+/// evaluation reads a call's arguments, which the model writes.
+impl callgate_proto::UntrustedParser for Policy {}
+
 #[derive(Debug, Clone)]
 struct Compiled {
     id: String,
