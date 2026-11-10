@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
 use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
+use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -49,6 +50,8 @@ pub(crate) struct Calls {
     schemas: InputSchemas,
     /// The spans of runs and calls, when telemetry is on (JRN-006).
     telemetry: Telemetry,
+    /// What gives each call its labels (GAT-003).
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Calls {
@@ -77,6 +80,7 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(),
             telemetry: Telemetry::off(),
+            labels: ToolLabels::default(),
         }
     }
 
@@ -84,6 +88,13 @@ impl Calls {
     /// (JRN-006).
     pub(crate) fn telemetry(mut self, telemetry: Telemetry) -> Self {
         self.telemetry = telemetry;
+        self
+    }
+
+    /// Calls whose labels come from `labels`; without, every tool has the
+    /// pessimistic default.
+    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
+        self.labels = labels;
         self
     }
 
@@ -394,7 +405,10 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let mut call = Call::new(&namespaced, arguments).caller(caller);
+        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let mut call = Call::new(&namespaced, arguments)
+            .caller(caller)
+            .labels(labels);
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
         }

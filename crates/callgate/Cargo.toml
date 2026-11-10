@@ -75,6 +75,10 @@ harness = false
 name = "tier0_latency"
 harness = false
 
+[[bench]]
+name = "gate_check"
+harness = false
+
 [features]
 # OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
 # Without it, `check` refuses a set `[telemetry] otlp_endpoint`.

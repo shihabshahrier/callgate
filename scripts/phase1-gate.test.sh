@@ -98,6 +98,10 @@ report = {
          "budget": None, "pass": None, "measured": {}},
         {"name": "tier0_latency", "p50_ms": 1.2, "p99_ms": None,
          "budget": {"p50_ms": 50.0, "p99_ms": None}, "pass": True, "measured": {}},
+        {"name": "gate_check", "p50_ms": 0.012, "p99_ms": 0.03,
+         "budget": {"p50_ms": 0.1, "p99_ms": 0.1}, "pass": True, "measured": {}},
+        {"name": "label_resolution", "p50_ms": 0.008, "p99_ms": 0.011,
+         "budget": {"p50_ms": 0.05, "p99_ms": 0.05}, "pass": True, "measured": {}},
     ],
     "pass": not over and not traced_over,
 }
@@ -187,7 +191,7 @@ bench_report "$d" "$(git -C "$d" rev-parse HEAD)" false within
 gate "$d"
 [[ $status == 0 ]] || fail "a run with G7 within budget exits $status: $(cat "$d.gate.out")"
 [[ $(item G7) == pass ]] || fail "G7 is $(item G7): $(evidence G7)"
-for part in gate_overhead 0.600 gate_overhead_fsync 10.100 "reported, no budget" tier0_latency 1.200 "$commit"; do
+for part in gate_overhead 0.600 gate_overhead_fsync 10.100 "reported, no budget" tier0_latency 1.200 gate_check 0.012 0.030 label_resolution 0.008 0.011 "$commit"; do
     [[ $(evidence G7) == *"$part"* ]] || fail "G7's evidence lacks '$part': $(evidence G7)"
 done
 grep -q '0 failed, 6 not run here.' "$out/report.md" || fail "the report's count: $(tail -1 "$out/report.md")"

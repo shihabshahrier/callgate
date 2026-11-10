@@ -128,8 +128,9 @@ def invalid(why):
     print("invalid\t" + why)
     sys.exit()
 
-# The budgeted entries of G7, and whether each has a p99 budget.
-BUDGETED = {"gate_overhead": True, "tier0_latency": False}
+# The budgeted entries G7 needs, and whether each has a p99 budget. Any
+# other budgeted entry in the report is judged the same way.
+BUDGETED = {"gate_overhead": True, "tier0_latency": False, "gate_check": True, "label_resolution": True}
 try:
     try:
         text = open(sys.argv[1], encoding="utf-8").read()

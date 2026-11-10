@@ -21,6 +21,11 @@ ignore = [
     # vulnerability is reported. Approved on #104. Remove when monty moves to
     # postcard 2 or to heapless 0.8 or later, or drops postcard (#110).
     { id = "RUSTSEC-2023-0089", reason = "atomic-polyfill, unmaintained; via heapless 0.7 in postcard 1.1 (monty 1.4, the worker); #110" },
+    # The bundled SQLite before 3.54.0 returns uninitialized page-cache memory
+    # for a database opened with a crafted `-wal` file. sqlx 0.9.0, the newest,
+    # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
+    # #249). Remove when sqlx takes libsqlite3-sys 0.39 (#258).
+    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite < 3.54.0 via sqlx 0.9; only `runs --store` opens a journal someone else wrote, and its memory holds no server secret; #258" },
 ]
 
 [licenses]
