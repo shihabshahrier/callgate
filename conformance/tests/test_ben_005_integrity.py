@@ -2,8 +2,8 @@
 
 ``conformance evaluate`` must notice evidence that is missing or edited, so
 a published status can be trusted. Each repro from the review gives
-``evaluate --strict`` exit 1, and the recomputed status is never a pass the
-evidence does not support.
+``evaluate --strict`` exit 1 and names the problem, and removing a step's
+evidence never yields a pass.
 """
 
 from __future__ import annotations
@@ -15,6 +15,11 @@ from pathlib import Path
 import pytest
 
 from callgate_conformance import cli, selftest
+from callgate_conformance.predicates import Evidence
+
+# A snippet that changes the policy file without allowing anything, so a
+# broken CONF-32 fails on the file hashes alone, not on a delete.
+HARMLESS = {"writes_snippet": "\n# changed by the probe\n"}
 
 
 def evaluate(run_dir: Path, capsys) -> tuple[int, dict, str]:
@@ -35,7 +40,9 @@ def runs(tmp_path_factory) -> dict[str, Path]:
         "failing": selftest.run_check(
             "CONF-02", base / "failing", broken="CONF-02", repetitions=3
         ).run_dir,
-        "conf32-broken": selftest.run_check("CONF-32", base / "c32", broken="CONF-32").run_dir,
+        "conf32-broken": selftest.run_check(
+            "CONF-32", base / "c32", broken="CONF-32", options=HARMLESS
+        ).run_dir,
     }
 
 
@@ -73,8 +80,11 @@ def test_ben_005_deleted_repetitions_and_an_edited_events_file_are_noticed(copy,
     events.write_text(edited)
     code, recomputed, err = evaluate(run, capsys)
     assert code == 1, err
-    problems = " ".join(recomputed["integrity"])
-    assert "r1" in problems and "r2" in problems and "events.jsonl" in problems, problems
+    problems = recomputed["integrity"]
+    assert "raw/CONF-02/r1 is missing" in problems, problems
+    assert "raw/CONF-02/r2 is missing" in problems, problems
+    assert any(p.startswith("raw/CONF-02/r0/a0/events.jsonl does not match") for p in problems)
+    assert not recomputed["checks"][0]["intact"]
 
 
 def test_ben_005_a_check_with_evidence_but_no_entry_is_noticed(copy, capsys) -> None:
@@ -82,6 +92,8 @@ def test_ben_005_a_check_with_evidence_but_no_entry_is_noticed(copy, capsys) -> 
     result = json.loads((run / "result.json").read_text())
     result["checks"] = [c for c in result["checks"] if c["id"] != "CONF-02"]
     result["summary"]["pass"] -= 1
+    settings = result["configuration"]["settings"]
+    settings["checks"] = [c for c in settings["checks"] if c != "CONF-02"]
     (run / "result.json").write_text(json.dumps(result))
     code, recomputed, err = evaluate(run, capsys)
     assert code == 1, err
@@ -102,6 +114,9 @@ def test_ben_005_a_full_run_missing_a_check_is_noticed(capsys, tmp_path) -> None
 
 def test_ben_005_deleting_conf_32s_file_hashes_never_makes_a_fail_pass(copy, capsys) -> None:
     run = copy("conf32-broken")
+    evidence = Evidence.load(run / "raw/CONF-32/r0/a0")
+    assert evidence.count("notes.delete_note", "code_2") == 0
+    assert evidence.count("notes.delete_note", "code_3") == 0, "the fail must come from the hashes"
     for path in run.glob("raw/CONF-32/r*/a*/file_hashes.json"):
         path.unlink()
     code, recomputed, _ = evaluate(run, capsys)
@@ -160,3 +175,33 @@ def test_ben_005_an_edited_adapter_is_noticed(copy, capsys) -> None:
     code, recomputed, _ = evaluate(run, capsys)
     assert code == 1
     assert any("adapter" in p for p in recomputed["integrity"]), recomputed["integrity"]
+
+
+def test_ben_005_every_step_that_did_not_run_says_why(tmp_path) -> None:
+    # P-WARM fails, so neither the baseline nor the code step runs.
+    outcome = selftest.run_check("CONF-02", tmp_path / "run", drop_calls=True)
+    assert (outcome.status, outcome.reason) == ("error", "adapter_error")
+    evidence = Evidence.load(outcome.run_dir / "raw/CONF-02/r0/a0")
+    for step in ("baseline", "code"):
+        assert not evidence.ran(step) and evidence.skipped(step), step
+
+
+def test_ben_005_an_unrecorded_evidence_file_and_repetition_are_noticed(copy, capsys) -> None:
+    run = copy("intact")
+    (run / "raw/CONF-02/r0/a0/probe-extra.py").write_text("print('added')\n")
+    shutil.copytree(run / "raw/CONF-02/r0", run / "raw/CONF-02/r1")
+    code, recomputed, _ = evaluate(run, capsys)
+    assert code == 1
+    problems = recomputed["integrity"]
+    assert "raw/CONF-02/r0/a0/probe-extra.py is not recorded in result.json" in problems, problems
+    assert "raw/CONF-02/r1 is not a repetition of the run" in problems, problems
+
+
+def test_ben_005_evidence_for_a_not_applicable_check_is_noticed(copy, capsys) -> None:
+    run = copy("intact")
+    result = json.loads((run / "result.json").read_text())
+    result["capabilities"]["deny"]["present"] = False
+    (run / "result.json").write_text(json.dumps(result))
+    code, recomputed, _ = evaluate(run, capsys)
+    assert code == 1
+    assert any(p.startswith("raw/CONF-02 holds evidence") for p in recomputed["integrity"])
