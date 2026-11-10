@@ -65,6 +65,10 @@ pub struct Scenario {
     /// Speak only the 2025-era protocol ([`MockServerBuilder::legacy_only`](crate::MockServerBuilder::legacy_only)).
     #[serde(default)]
     pub legacy_only: bool,
+    /// Answer `initialize` with this revision and support no other
+    /// ([`MockServerBuilder::revision`](crate::MockServerBuilder::revision)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// Stop reading stdin when a call arrives after this many calls
     /// ([`MockServerBuilder::freeze_after_calls`](crate::MockServerBuilder::freeze_after_calls)):
     /// a hung server, as opposed to a hung tool. Over stdio only.
@@ -268,6 +272,11 @@ impl Scenario {
             .map_err(|e| format!("scenario: tools: {e}"))?;
         if self.legacy_only {
             builder = builder.legacy_only();
+        }
+        if let Some(revision) = &self.revision {
+            let revision = serde_json::from_value(Value::String(revision.clone()))
+                .map_err(|e| format!("scenario: revision: {e}"))?;
+            builder = builder.revision(revision);
         }
         if let Some(calls) = self.freeze_after_calls {
             builder = builder.freeze_after_calls(calls);
