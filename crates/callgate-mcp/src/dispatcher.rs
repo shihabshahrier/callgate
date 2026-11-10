@@ -219,7 +219,17 @@ impl Dispatcher {
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(tools),
+                None => {
+                    // #269: before 2025-06-18 a tool has no `outputSchema`,
+                    // whatever the server sends, so its stub types the
+                    // result as unknown.
+                    if !structured(&lease.peer) {
+                        for tool in &mut tools {
+                            tool.output_schema = None;
+                        }
+                    }
+                    return Ok(tools);
+                }
             }
         }
         Err(DispatchError::new(
@@ -355,7 +365,14 @@ impl Dispatcher {
             }
         };
         match response {
-            CallToolResponse::Complete(result) => Ok(result),
+            CallToolResponse::Complete(mut result) => {
+                // #269: before 2025-06-18 a result is read from its
+                // `content` only, whatever the server sends.
+                if !structured(&lease.peer) {
+                    result.structured_content = None;
+                }
+                Ok(result)
+            }
             CallToolResponse::InputRequired(_) => Err(unsupported_response(
                 server_name,
                 "the server asked for input during the call",
@@ -520,6 +537,14 @@ async fn health_checks(inner: Weak<Inner>) {
 /// [`Dispatcher::call_reporting`] says, and how many of them were dropped.
 /// Dropped before its answer (the timeout), it sends
 /// `notifications/cancelled`, as `call_tool_once` does.
+/// Whether `peer`'s revision has structured output (2025-06-18 on): a
+/// connection callgate accepted always has a revision.
+fn structured(peer: &Peer<RoleClient>) -> bool {
+    peer.peer_info()
+        .and_then(|info| Revision::of(&info.protocol_version))
+        .is_none_or(Revision::has_structured_output)
+}
+
 async fn call_followed(
     peer: &Peer<RoleClient>,
     routes: &Arc<Routes>,

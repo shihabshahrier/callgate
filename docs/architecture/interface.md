@@ -11,7 +11,9 @@ callgate is an MCP server to its clients and an MCP client to downstream servers
 | Side | Transports | Protocol revisions |
 |---|---|---|
 | Upstream (clients → callgate) | stdio; Streamable HTTP, stateless | 2026-07-28 preferred; 2025-11-25 supported until at least 2027-07-28 |
-| Downstream (callgate → servers) | stdio (child processes); Streamable HTTP | 2026-07-28 and 2025-era (session-based) |
+| Downstream (callgate → servers) | stdio (child processes); Streamable HTTP | 2026-07-28, and the 2025-era revisions 2025-11-25, 2025-06-18 and 2025-03-26 (session-based) |
+
+A downstream server's revision is used conservatively (#269). Before 2025-06-18 there is no structured output, so a 2025-03-26 server's tools have no `outputSchema` and its results no `structuredContent`, even when it sends them. A result is read from its `content` only, and a stub types it as unknown. callgate offers no downstream server any client capability (no elicitation, sampling or roots), whatever its revision.
 
 For 2025-era sessions in stateless deployments, the session state is encrypted into the identifier the client holds, so replicas need no shared session store ([overview.md](overview.md#scaling-model)).
 
