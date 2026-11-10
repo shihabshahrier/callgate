@@ -26,7 +26,10 @@
 //! and strings not. So a mark inside `macro_rules!`, a supertrait bound, a
 //! re-export or an import under another name, or a type alias fails,
 //! naming its `file:line`, instead of hiding a mark. Marks are plain
-//! `impl`s.
+//! `impl`s. And since only `crates/*/src` is read, a `#[path]` attribute
+//! (in a `cfg_attr` too) and `include!` (bare, or under `std`, `core` or
+//! `alloc`), which bring in a file the walk never reads, fail as well, at
+//! their `file:line`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -146,6 +149,14 @@ fn marks(root: &Path) -> Result<(Marks, Vec<String>), String> {
             let tokens: TokenStream = text
                 .parse()
                 .map_err(|e| format!("cannot read {shown}'s tokens: {e}"))?;
+            for (at, what) in elsewhere(&tokens) {
+                problems.push(format!(
+                    "{shown}:{}: {what} brings in a file check-fuzz never reads, so a mark in \
+                     it would go unseen; keep each module in its own file under `src/`, at \
+                     its default path",
+                    at.line
+                ));
+            }
             for at in unread(&tokens, &found.read) {
                 problems.push(format!(
                     "{shown}:{}: `{TRAIT}` is written where check-fuzz cannot tell whether \
@@ -206,8 +217,78 @@ impl Found {
 
 /// Whether `ident` is the trait's name, written plain or raw (`r#…`).
 fn is_trait(ident: &proc_macro2::Ident) -> bool {
+    unraw(ident) == TRAIT
+}
+
+/// Where `tokens`, at any depth, bring in a file of source the walk does
+/// not read: a `#[path]` attribute, also inside `cfg_attr`, and `include!`
+/// (ruling 3 on #253). Each with its place and what it is, in order.
+fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
+    let mut out = Vec::new();
+    let mut stack = vec![tokens.clone()];
+    while let Some(stream) = stack.pop() {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (at, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Punct(hash) if hash.as_char() == '#' => {
+                    // `#[…]`, or an inner `#![…]`.
+                    let group = match (trees.get(at + 1), trees.get(at + 2)) {
+                        (Some(TokenTree::Group(group)), _) => Some(group),
+                        (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(group)))
+                            if bang.as_char() == '!' =>
+                        {
+                            Some(group)
+                        }
+                        _ => None,
+                    };
+                    if let Some(group) = group
+                        && group.delimiter() == proc_macro2::Delimiter::Bracket
+                        && sets_path(&group.stream())
+                    {
+                        out.push((hash.span().start(), "a `#[path]` attribute"));
+                    }
+                }
+                TokenTree::Ident(ident)
+                    if unraw(ident) == "include"
+                        && matches!(trees.get(at + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
+                {
+                    out.push((ident.span().start(), "`include!`"));
+                }
+                TokenTree::Group(group) => stack.push(group.stream()),
+                _ => {}
+            }
+        }
+    }
+    out.sort_by_key(|(at, _)| (at.line, at.column));
+    out
+}
+
+/// Whether an attribute's tokens set a module's path: `path = …`, or a
+/// `cfg_attr` (at any depth) whose attributes do.
+fn sets_path(attribute: &TokenStream) -> bool {
+    let trees: Vec<TokenTree> = attribute.clone().into_iter().collect();
+    match trees.first() {
+        Some(TokenTree::Ident(ident)) if unraw(ident) == "path" => true,
+        Some(TokenTree::Ident(ident)) if unraw(ident) == "cfg_attr" => {
+            let Some(TokenTree::Group(list)) = trees.get(1) else {
+                return false;
+            };
+            // `cfg_attr(<predicate>, <attribute>, …)`: each attribute after
+            // a top-level comma.
+            let inner: Vec<TokenTree> = list.stream().into_iter().collect();
+            inner
+                .split(|tree| matches!(tree, TokenTree::Punct(p) if p.as_char() == ','))
+                .skip(1)
+                .any(|part| sets_path(&part.iter().cloned().collect()))
+        }
+        _ => false,
+    }
+}
+
+/// `ident`'s name without a raw `r#`.
+fn unraw(ident: &proc_macro2::Ident) -> String {
     let name = ident.to_string();
-    name.strip_prefix("r#").unwrap_or(&name) == TRAIT
+    name.strip_prefix("r#").map(str::to_owned).unwrap_or(name)
 }
 
 /// Where `tokens` write the trait's name as an identifier, at any depth,
@@ -460,6 +541,37 @@ mod tests {
                        impl !UntrustedParser for E {}\n\
                        mark!(UntrustedParser);\n";
         assert_eq!(unread_lines(refused), [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    /// The lines where `source` brings in a file the walk does not read.
+    fn elsewhere_lines(source: &str) -> Vec<usize> {
+        let tokens: TokenStream = source.parse().expect("tokens");
+        elsewhere(&tokens)
+            .into_iter()
+            .map(|(at, _)| at.line)
+            .collect()
+    }
+
+    /// Ruling 3 on #253: a `#[path]` attribute, in a `cfg_attr` at any
+    /// depth or as an inner attribute, and `include!`, under any path, are
+    /// refused; other attributes and macros are not.
+    #[test]
+    fn tru_003_a_file_the_walk_does_not_read_is_refused() {
+        let refused = "#[path = \"../hidden.rs\"] mod hidden;\n\
+                       #[cfg_attr(unix, path = \"u.rs\")] mod u;\n\
+                       #[cfg_attr(unix, cfg_attr(test, path = \"t.rs\"))] mod t;\n\
+                       mod m { #![path = \"x\"] }\n\
+                       include!(\"marks.in\");\n\
+                       fn f() { std::include!(\"a.in\"); }\n\
+                       const C: () = core::include!(\"b.in\");\n";
+        assert_eq!(elsewhere_lines(refused), [1, 2, 3, 4, 5, 6, 7]);
+        let read = "#[doc = \"path = x\"] mod a;\n\
+                    #[cfg_attr(unix, derive(Debug))] struct B;\n\
+                    #[serde(rename = \"path\")] struct C;\n\
+                    const D: &str = include_str!(\"d.txt\");\n\
+                    // include!(\"e.in\");\n\
+                    fn include() {}\n";
+        assert_eq!(elsewhere_lines(read), Vec::<usize>::new());
     }
 
     #[test]
