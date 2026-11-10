@@ -625,6 +625,130 @@ async fn con_006_a_redirect_after_the_start_fails_only_that_call() {
     );
 }
 
+/// #245 review, R1: another spelling of a denied origin does not reach the
+/// server. An IPv4-mapped IPv6 address is its IPv4 address, and one
+/// trailing dot of a host name goes, so the server is excluded and never
+/// contacted.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_another_spelling_of_a_denied_origin_is_excluded() {
+    for (spelled, denied) in [
+        ("[::ffff:127.0.0.1]", "127.0.0.1"),
+        ("localhost.", "localhost"),
+    ] {
+        let web = mock("web");
+        let (_process, url) = http_server(&web).await;
+        let port = origin(&url).rsplit(':').next().expect("a port").to_owned();
+        let spelled_url = url.replacen("127.0.0.1", spelled, 1);
+        let project = Project::new(
+            "passthrough",
+            &[Server::Http("web", spelled_url.clone())],
+            &format!("deny = [{{ url = \"http://{denied}:{port}\" }}]"),
+        );
+        let (_serve, client) = project.serve().await;
+        let listed = names(&client).await;
+        assert!(
+            !listed.contains(&"web__ping".to_owned()),
+            "{spelled_url}: {listed:?}"
+        );
+        assert_not_allowed(&call(&client, "web__ping", json!({})).await);
+        let reached: Vec<_> = web
+            .requests()
+            .into_iter()
+            .filter(|request| request.method != "process/start")
+            .collect();
+        assert!(
+            reached.is_empty(),
+            "{spelled_url} reached the server: {reached:?}"
+        );
+    }
+}
+
+/// A server on `/mcp` that answers every request with a 307 to `location`
+/// on its own origin, and records the path of each request for anything
+/// else. Its URL, and the paths it saw elsewhere.
+async fn same_origin_redirector(
+    location: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let elsewhere = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = elsewhere.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 8192];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let answer = if path == "/mcp" {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    seen.lock().unwrap_or_else(|p| p.into_inner()).push(path);
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    (format!("{origin}/mcp"), elsewhere)
+}
+
+/// #245 review, R1 and finding 4: a same-origin 307 is checked as any
+/// redirect is. One to a path outside the allowed prefix is refused, and
+/// so is one to an encoded spelling of a denied path (`/%61dmin` is
+/// `/admin`). Nothing is sent to the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_a_same_origin_redirect_out_of_bounds_is_refused() {
+    for (location, lists) in [
+        ("/other/mcp", "allow = [{ url = \"ORIGIN/mcp\" }]"),
+        ("/%61dmin/mcp", "deny = [{ url = \"ORIGIN/admin\" }]"),
+    ] {
+        let (url, elsewhere) = same_origin_redirector(location).await;
+        let origin = origin(&url);
+        let project = Project::new(
+            "passthrough",
+            &[Server::Http("web", url.clone())],
+            &lists.replace("ORIGIN", &origin),
+        );
+        let (_serve, client) = project.serve().await;
+        assert!(names(&client).await.is_empty(), "{location}");
+        assert_not_allowed(&call(&client, "web__ping", json!({})).await);
+        let seen = elsewhere.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(seen.is_empty(), "{location}: the target got {seen:?}");
+    }
+}
+
+/// #245 review, finding 4: in code mode, an excluded server's tools are
+/// neither described nor found: `get_tool` refuses with `not_allowed`, and
+/// `search_tools` leaves them out.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_get_tool_and_search_tools_leave_an_excluded_server_out() {
+    let (a, b) = (mock("a"), mock("b"));
+    let project = Project::new(
+        "code",
+        &[
+            Server::Stdio("a", &a, program(&a)),
+            Server::Stdio("b", &b, program(&b)),
+        ],
+        "deny = [{ name = \"b\" }]",
+    );
+    let (_serve, client) = project.serve().await;
+    assert_not_allowed(&call(&client, "get_tool", json!({"name": "b.ping"})).await);
+    let found = call(&client, "search_tools", json!({"query": "ping"})).await;
+    let text = serde_json::to_string(&found.content).expect("json");
+    assert!(text.contains("a.ping"), "{text}");
+    assert!(!text.contains("b.ping"), "{text}");
+    assert!(untouched(&b));
+}
+
 // --- criteria 5 and 6: `check`, `tools` and no lists ------------------------------------------
 
 /// `check` validates the lists: an entry with two kinds or none, a relative

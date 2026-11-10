@@ -11,7 +11,14 @@
 //! - `{url = "<url>"}` matches an HTTP server by origin (scheme, host and
 //!   port, the default port filled in), and by the entry's path as a prefix
 //!   on segment boundaries (`/mcp` matches `/mcp` and `/mcp/x`, not
-//!   `/mcpx`). The query and fragment are ignored.
+//!   `/mcpx`). The query and fragment are ignored. Both sides are
+//!   normalized first (#245 review, R1): one trailing dot is stripped from
+//!   the host, an IPv4-mapped IPv6 address is its IPv4 address, and
+//!   percent-encoded unreserved characters are decoded. A path segment that
+//!   still holds an encoded `/` or `\`, or that decodes to a dot segment,
+//!   is ambiguous: it matches every deny entry and no allow entry. Another
+//!   DNS name or address for the same host is out of reach, so only an
+//!   allow list confines a server.
 //!
 //! A server that a deny entry matches is excluded, even when an allow entry
 //! matches too. With an allow list, a server that no allow entry matches is
@@ -45,10 +52,20 @@ pub enum Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UrlEntry {
     text: String,
+    parts: Parts,
+}
+
+/// A URL as the lists compare it, normalized (module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts {
     scheme: String,
     host: String,
     port: u16,
+    /// The non-empty path segments.
     segments: Vec<String>,
+    /// A segment still holds an encoded `/` or `\`, or decodes to `.` or
+    /// `..`.
+    ambiguous: bool,
 }
 
 impl Entry {
@@ -90,12 +107,15 @@ impl Entry {
                 "a `url` entry must be an `http://` or `https://` URL with a host, not `{text}`"
             )
         })?;
+        if parts.ambiguous {
+            return Err(format!(
+                "a `url` entry's path must not hold an encoded `/` or `\\`, or an encoded dot \
+                 segment, as `{text}` does: write the path plainly"
+            ));
+        }
         Ok(Entry::Url(UrlEntry {
             text: text.to_owned(),
-            scheme: parts.0,
-            host: parts.1,
-            port: parts.2,
-            segments: parts.3,
+            parts,
         }))
     }
 }
@@ -131,24 +151,94 @@ impl fmt::Display for Entry {
 }
 
 /// A URL's scheme, host, port (the default filled in) and non-empty path
-/// segments; `None` for a URL that is not `http` or `https` with a host.
-fn url_parts(url: &Url) -> Option<(String, String, u16, Vec<String>)> {
+/// segments, normalized (module docs); `None` for a URL that is not `http`
+/// or `https` with a host.
+fn url_parts(url: &Url) -> Option<Parts> {
     let scheme = url.scheme();
     if !matches!(scheme, "http" | "https") {
         return None;
     }
-    let host = url.host_str()?.to_ascii_lowercase();
+    // The parser gives an IPv6 host in brackets, an IPv4 one in dotted
+    // decimal (whatever its spelling) and a domain in lower case.
+    let shown = url.host_str()?;
+    let host = match shown
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        Some(inner) => match inner.parse::<std::net::Ipv6Addr>().ok()?.to_ipv4_mapped() {
+            Some(mapped) => mapped.to_string(),
+            None => shown.to_owned(),
+        },
+        None => {
+            let domain = shown.to_ascii_lowercase();
+            match domain.strip_suffix('.') {
+                Some(stripped) => stripped.to_owned(),
+                None => domain,
+            }
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
     let port = url.port_or_known_default()?;
+    let mut ambiguous = false;
     let segments = url
         .path_segments()
         .map(|segments| {
             segments
                 .filter(|segment| !segment.is_empty())
-                .map(str::to_owned)
+                .map(|segment| {
+                    let (segment, unclear) = normalized_segment(segment);
+                    ambiguous |= unclear;
+                    segment
+                })
                 .collect()
         })
         .unwrap_or_default();
-    Some((scheme.to_owned(), host, port, segments))
+    Some(Parts {
+        scheme: scheme.to_owned(),
+        host,
+        port,
+        segments,
+        ambiguous,
+    })
+}
+
+/// `segment` with its percent-encoded unreserved characters decoded and
+/// every other escape in upper case, and whether it is ambiguous: it still
+/// holds an encoded `/` or `\`, or it decodes to `.` or `..`, a dot segment
+/// the URL parser did not see.
+fn normalized_segment(segment: &str) -> (String, bool) {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut ambiguous = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = bytes.get(at + 1..at + 3).and_then(|hex| {
+            std::str::from_utf8(hex)
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        });
+        match (bytes[at], escape) {
+            (b'%', Some(byte)) if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) => {
+                out.push(byte);
+                at += 3;
+            }
+            (b'%', Some(byte)) => {
+                ambiguous |= matches!(byte, b'/' | b'\\');
+                out.extend_from_slice(format!("%{byte:02X}").as_bytes());
+                at += 3;
+            }
+            (byte, _) => {
+                ambiguous |= byte == b'\\';
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    let segment = String::from_utf8_lossy(&out).into_owned();
+    ambiguous |= segment == "." || segment == "..";
+    (segment, ambiguous)
 }
 
 /// Whether `glob` matches all of `text`: `*` any run, `?` one character.
@@ -203,11 +293,11 @@ pub struct ServerLists {
 }
 
 /// What a server is, for matching: its name, and its canonical program or
-/// its URL.
+/// its URL's normalized parts.
 struct Facts {
     name: String,
     program: Option<PathBuf>,
-    url: Option<Url>,
+    url: Option<Parts>,
 }
 
 impl ServerLists {
@@ -243,8 +333,17 @@ impl ServerLists {
             .any(|entry| matches!(entry, Entry::Command(_)))
     }
 
-    /// The decision for `facts`: `Err` names why it is excluded.
+    /// The decision for `facts`: `Err` names why it is excluded. An
+    /// ambiguous URL matches every deny entry and no allow entry.
     fn decide(&self, facts: &Facts) -> Result<(), String> {
+        let ambiguous = facts.url.as_ref().is_some_and(|parts| parts.ambiguous);
+        if ambiguous && (!self.deny.is_empty() || self.allow.is_some()) {
+            return Err(
+                "its URL's path holds an encoded `/` or `\\`, or an encoded dot segment, which \
+                 matches every deny entry in [servers] and no allow entry"
+                    .to_owned(),
+            );
+        }
         if let Some(entry) = self.deny.iter().find(|entry| matches(entry, facts)) {
             return Err(format!("the deny entry {entry} in [servers] matches it"));
         }
@@ -284,7 +383,9 @@ impl ServerLists {
                     ));
                 }
             }
-            Transport::Http { url, .. } => facts.url = Url::parse(url).ok(),
+            Transport::Http { url, .. } => {
+                facts.url = Url::parse(url).ok().as_ref().and_then(url_parts);
+            }
         }
         if let Err(reason) = self.decide(&facts) {
             return excluded(reason);
@@ -306,7 +407,7 @@ impl ServerLists {
         let facts = Facts {
             name: server.to_owned(),
             program: None,
-            url: Url::parse(url).ok(),
+            url: Url::parse(url).ok().as_ref().and_then(url_parts),
         };
         facts.url.is_some() && self.decide(&facts).is_ok()
     }
@@ -320,18 +421,13 @@ fn matches(entry: &Entry, facts: &Facts) -> bool {
             let wanted = path.canonicalize().unwrap_or_else(|_| path.clone());
             *program == wanted
         }),
-        Entry::Url(entry) => {
-            facts
-                .url
-                .as_ref()
-                .and_then(url_parts)
-                .is_some_and(|(scheme, host, port, segments)| {
-                    scheme == entry.scheme
-                        && host == entry.host
-                        && port == entry.port
-                        && segments.starts_with(&entry.segments)
-                })
-        }
+        Entry::Url(entry) => facts.url.as_ref().is_some_and(|parts| {
+            let wanted = &entry.parts;
+            parts.scheme == wanted.scheme
+                && parts.host == wanted.host
+                && parts.port == wanted.port
+                && parts.segments.starts_with(&wanted.segments)
+        }),
     }
 }
 
@@ -442,6 +538,59 @@ mod tests {
         assert!(Entry::url("not a url").is_err());
         assert!(Entry::url("ftp://example.test/").is_err());
         assert!(Entry::command("bin/true").is_err());
+    }
+
+    /// #245 review, R1: another spelling of the same origin or path does
+    /// not dodge an entry. Both sides are normalized; a segment still
+    /// holding an encoded `/` or `\\`, or decoding to a dot segment, matches
+    /// every deny entry and no allow entry.
+    #[test]
+    fn con_006_another_spelling_of_a_url_dodges_no_entry() {
+        let entry = |text: &str| Entry::url(text).expect("a url");
+        let denies = |deny: &str, url: &str| !lists(None, vec![entry(deny)]).admits_url("web", url);
+        let admits = |allow: &str, url: &str| {
+            lists(Some(vec![entry(allow)]), Vec::new()).admits_url("web", url)
+        };
+        // An IPv4-mapped IPv6 address is its IPv4 address.
+        assert!(denies(
+            "http://127.0.0.1:7/",
+            "http://[::ffff:127.0.0.1]:7/mcp"
+        ));
+        assert!(denies(
+            "http://[::ffff:127.0.0.1]:7/",
+            "http://127.0.0.1:7/mcp"
+        ));
+        // One trailing dot of the host goes.
+        assert!(denies("http://localhost:7/", "http://localhost.:7/mcp"));
+        assert!(denies("http://h.test./", "http://h.test/mcp"));
+        // Percent-encoded unreserved characters are decoded, in any case.
+        assert!(denies("https://h.test/admin", "https://h.test/%61dmin/mcp"));
+        // Paths keep their case: `%41` is `A`.
+        assert!(!denies(
+            "https://h.test/admin",
+            "https://h.test/%41dmin/mcp"
+        ));
+        assert!(admits(
+            "https://h.test/a-b_c.d~e",
+            "https://h.test/%61%2Db%5Fc%2ed%7ee/x"
+        ));
+        // An encoded `/` or `\\`, or an encoded dot segment, is ambiguous:
+        // every deny entry matches, and no allow entry.
+        for url in [
+            "https://h.test/api/..%2Fadmin",
+            "https://h.test/api/..%2fadmin",
+            "https://h.test/api/..%5Cadmin",
+            "https://h.test/api/%2e%2e%2Fadmin",
+        ] {
+            assert!(!admits("https://h.test/api", url), "{url} is admitted");
+            assert!(denies("https://other.test/", url), "{url} is not denied");
+        }
+        // An entry with such a path is refused.
+        for text in ["https://h.test/a%2Fb", "https://h.test/a%5cb"] {
+            assert!(Entry::url(text).is_err(), "{text}");
+        }
+        // Other escapes compare in either case.
+        assert!(admits("https://h.test/a%c3%a9", "https://h.test/a%C3%A9/x"));
     }
 
     #[cfg(unix)]
