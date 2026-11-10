@@ -32,8 +32,9 @@ const LIMIT: Duration = Duration::from_secs(30);
 enum Server<'a> {
     /// `command` with the mock's arguments.
     Stdio(&'a str, &'a StdioMock, String),
-    /// `url`.
-    Http(&'a str, String),
+    /// `url`, and the mock behind it, whose tools the lock pins (CON-004)
+    /// for a test that lists or calls them.
+    Http(&'a str, String, Option<&'a StdioMock>),
 }
 
 /// A project serving `servers` in `mode` with `lists` (the `[servers]`
@@ -64,8 +65,11 @@ impl Project {
                     ));
                     mocks.push((name, *mock));
                 }
-                Server::Http(name, url) => {
+                Server::Http(name, url, mock) => {
                     config.push_str(&format!("[server.{name}]\nurl = {url:?}\n\n"));
+                    if let Some(mock) = mock {
+                        mocks.push((name, *mock));
+                    }
                 }
             }
         }
@@ -516,7 +520,7 @@ async fn con_006_urls_match_by_origin_and_path_segments() {
     ] {
         let project = Project::new(
             "passthrough",
-            &[Server::Http("web", url.clone())],
+            &[Server::Http("web", url.clone(), Some(&web))],
             &format!("allow = [{{ url = {entry:?} }}]"),
         );
         let (_serve, client) = project.serve().await;
@@ -561,7 +565,7 @@ async fn con_006_a_redirect_to_an_excluded_url_is_refused() {
     });
     let project = Project::new(
         "passthrough",
-        &[Server::Http("web", redirect_url.clone())],
+        &[Server::Http("web", redirect_url.clone(), None)],
         &format!("allow = [{{ url = {redirect_url:?} }}]"),
     );
     let (_serve, client) = project.serve().await;
@@ -673,7 +677,7 @@ async fn con_006_a_redirect_after_the_start_fails_only_that_call() {
     let (front_url, redirect) = switching_front(web_url, target_url).await;
     let project = Project::new(
         "passthrough",
-        &[Server::Http("web", front_url.clone())],
+        &[Server::Http("web", front_url.clone(), Some(&web))],
         &format!("allow = [{{ url = {front_url:?} }}]"),
     );
     let (_serve, client) = project.serve().await;
@@ -726,7 +730,7 @@ async fn con_006_another_spelling_of_a_denied_origin_is_excluded() {
         let spelled_url = url.replacen("127.0.0.1", spelled, 1);
         let project = Project::new(
             "passthrough",
-            &[Server::Http("web", spelled_url.clone())],
+            &[Server::Http("web", spelled_url.clone(), None)],
             &format!("deny = [{{ url = \"http://{denied}:{port}\" }}]"),
         );
         let (_serve, client) = project.serve().await;
@@ -800,7 +804,7 @@ async fn con_006_a_same_origin_redirect_out_of_bounds_is_refused() {
         let origin = origin(&url);
         let project = Project::new(
             "passthrough",
-            &[Server::Http("web", url.clone())],
+            &[Server::Http("web", url.clone(), None)],
             &lists.replace("ORIGIN", &origin),
         );
         let (_serve, client) = project.serve().await;
