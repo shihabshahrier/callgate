@@ -145,11 +145,162 @@ async fn app_005_a_2026_client_answers_input_required_and_the_call_is_made_once(
         "the request is not APP-003's text: {message}"
     );
     assert_eq!(setup.received("refund"), 0, "made before its answer");
+    let run_id = setup.one_pending().await["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
 
     let result = complete(once(&client, retry(refund(), &state, approve())).await);
     assert_ne!(result.is_error, Some(true), "{result:?}");
     assert_eq!(texts(&result), "refunded");
     assert_eq!(setup.received("refund"), 1, "made once");
+    stop(child, client).await;
+
+    // Ruling 5 of 2026-11-10 on #217: the channel is `mcp`, and the approver
+    // the local user until team mode.
+    let approvals = setup.approvals_of(&run_id);
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0]["channel"], "mcp", "{approvals:?}");
+    assert_eq!(approvals[0]["approver"], "local", "{approvals:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_the_mcp_request_asks_for_the_answer_in_a_flat_form() {
+    // Ruling 2 of 2026-11-10 on #217: `requestedSchema` is interface.md's
+    // answer form. MCP allows an elicitation schema only flat, primitive
+    // properties (string, number, integer, boolean, enum): a client refuses
+    // anything else. `answer` is required and offers approve, deny and grant.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let asked = input_required(once(&client, refund()).await);
+    let requests =
+        serde_json::to_value(asked.input_requests.as_ref().expect("input requests")).expect("json");
+    let keys: Vec<&String> = requests.as_object().expect("an object").keys().collect();
+    assert_eq!(keys, ["approval"], "one input request: {requests}");
+    let schema = &requests["approval"]["params"]["requestedSchema"];
+    assert_eq!(schema["type"], "object", "{schema}");
+    let properties = schema["properties"].as_object().expect("properties");
+    for (name, property) in properties {
+        let kind = property["type"].as_str().unwrap_or_default();
+        assert!(
+            ["string", "number", "integer", "boolean"].contains(&kind),
+            "{name} is not a primitive property: {schema}"
+        );
+    }
+    // An enum is `enum`, or `oneOf` with a `const` and a `title` each.
+    let answer = &properties["answer"];
+    let mut answers: Vec<&str> = match (answer["enum"].as_array(), answer["oneOf"].as_array()) {
+        (Some(values), _) => values.iter().filter_map(Value::as_str).collect(),
+        (None, Some(options)) => options.iter().filter_map(|o| o["const"].as_str()).collect(),
+        (None, None) => panic!("`answer` is not an enum: {schema}"),
+    };
+    answers.sort_unstable();
+    assert_eq!(answers, ["approve", "deny", "grant"], "{schema}");
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|r| r.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(required, ["answer"], "{schema}");
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_mcp_answer_is_parsed_strictly() {
+    // Ruling 2 of 2026-11-10 on #217: answer content is untrusted, parsed
+    // strictly and bounded, and an unknown field is refused. Each refusal
+    // is `invalid_answer`, as for a tampered `requestState` (ruling 3): the
+    // request stays pending and the same `requestState` still answers it.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let (_, state) = the_request(&input_required(once(&client, refund()).await));
+    for (what, response) in [
+        (
+            "an unknown field",
+            json!({"action": "accept", "content": {"answer": "approve", "note": "fine"}}),
+        ),
+        (
+            "an answer not in the form",
+            json!({"action": "accept", "content": {"answer": "maybe"}}),
+        ),
+        ("accept with no content", json!({"action": "accept"})),
+        (
+            "an answer of 70 KiB",
+            json!({"action": "accept", "content": {"answer": "x".repeat(70 * 1024)}}),
+        ),
+        (
+            "an action MCP does not have",
+            json!({"action": "approve", "content": {"answer": "approve"}}),
+        ),
+    ] {
+        let result = complete(once(&client, retry(refund(), &state, response)).await);
+        assert_eq!(
+            code(&result).as_deref(),
+            Some("invalid_answer"),
+            "{what}: {result:?}"
+        );
+        assert_eq!(setup.received("refund"), 0, "{what}");
+        assert_eq!(setup.pending().len(), 1, "{what} decided the request");
+    }
+    let result = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_eq!(texts(&result), "refunded", "{result:?}");
+    assert_eq!(setup.received("refund"), 1);
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_cancelled_mcp_answer_leaves_the_request_to_other_channels() {
+    // Ruling 2 of 2026-11-10 on #217: `cancel` leaves the request pending
+    // until `timeout`, so another channel can still answer. A 2025-era
+    // client's call waits on; a 2026-07-28 client's retry with `cancel`
+    // waits live too, as for a client that cannot answer (the tester's
+    // proposal of 2026-11-10 on #217). The terminal then decides.
+    let setup = Setup::new("channels = [\"mcp\", \"terminal\"]\ntimeout = \"60s\"", "");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let elicitor = Elicitor {
+        action: "cancel",
+        seen: seen.clone(),
+    };
+    let (child, client) = setup.serve_with(elicitor, Revision::V2025_11_25).await;
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move { peer.call_tool_once(refund()).await });
+    let id = setup.one_pending().await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while seen.lock().expect("lock").is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.lock().expect("lock").len(), 1, "never elicited");
+    assert_eq!(setup.pending().len(), 1, "cancel decided the request");
+    assert_eq!(setup.callgate(&["approvals", "approve", &id]).code, Some(0));
+    let result = complete(call.await.expect("task").expect("tools/call"));
+    assert_eq!(texts(&result), "refunded", "2025: {result:?}");
+    assert_eq!(setup.received("refund"), 1);
+    stop(child, client).await;
+
+    let setup = Setup::new("channels = [\"mcp\", \"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let (_, state) = the_request(&input_required(once(&client, refund()).await));
+    let peer = client.peer().clone();
+    let cancelled = retry(refund(), &state, json!({"action": "cancel"}));
+    let call = tokio::spawn(async move { peer.call_tool_once(cancelled).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!call.is_finished(), "the cancelled retry did not wait");
+    let id = setup.one_pending().await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    assert_eq!(setup.callgate(&["approvals", "approve", &id]).code, Some(0));
+    let result = complete(call.await.expect("task").expect("tools/call"));
+    assert_eq!(texts(&result), "refunded", "2026: {result:?}");
+    assert_eq!(setup.received("refund"), 1);
     stop(child, client).await;
 }
 

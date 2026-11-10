@@ -207,6 +207,26 @@ impl Setup {
         shown["approvals"].as_array().cloned().unwrap_or_default()
     }
 
+    /// `callgate approvals watch <args>`, its stdin and stdout piped.
+    fn watch(&self, args: &[&str]) -> Child {
+        let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        watch
+            .args(["approvals", "watch"])
+            .args(args)
+            .current_dir(self.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        for (key, value) in Setup::env() {
+            watch.env(key, value);
+        }
+        watch.spawn().expect("start approvals watch")
+    }
+
     fn journal_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         for entry in std::fs::read_dir(self.path()).expect("dir").flatten() {
@@ -236,9 +256,17 @@ pub(crate) async fn stop<H: ClientHandler>(
 /// `call_tool` of `svc.<tool>` on a task of its own, so the test can answer
 /// the approval while it waits.
 fn call_in_background(client: &Client, tool: &str) -> tokio::task::JoinHandle<Answer> {
+    call_in_background_with(client, tool, json!({"order": "o-1"}))
+}
+
+/// [`call_in_background`] with the tool's `arguments`.
+fn call_in_background_with(
+    client: &Client,
+    tool: &str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<Answer> {
     let peer = client.peer().clone();
-    let Value::Object(arguments) =
-        json!({"tool": format!("svc.{tool}"), "arguments": {"order": "o-1"}})
+    let Value::Object(arguments) = json!({"tool": format!("svc.{tool}"), "arguments": arguments})
     else {
         unreachable!()
     };
@@ -353,7 +381,8 @@ async fn app_005_the_terminal_approves_a_waiting_call_and_it_is_made_once() {
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(approvals[0]["channel"], "terminal", "{approvals:?}");
     assert_eq!(approvals[0]["response"], "approved", "{approvals:?}");
-    assert!(approvals[0].get("approver").is_some(), "{approvals:?}");
+    // Ruling 5 of 2026-11-10 on #217: the local user until team mode.
+    assert_eq!(approvals[0]["approver"], "local", "{approvals:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -478,21 +507,7 @@ async fn app_005_approvals_watch_json_shows_a_request_and_takes_its_answer() {
     // body) and reads answers in the same form on stdin.
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
     let (child, client) = setup.serve().await;
-    let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
-    watch
-        .args(["approvals", "watch", "--json"])
-        .current_dir(setup.path())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", setup.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    for (key, value) in Setup::env() {
-        watch.env(key, value);
-    }
-    let mut watch = watch.spawn().expect("start approvals watch");
+    let mut watch = setup.watch(&["--json"]);
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let mut stdin = watch.stdin.take().expect("stdin");
 
@@ -522,6 +537,110 @@ async fn app_005_approvals_watch_json_shows_a_request_and_takes_its_answer() {
     let _ = watch.start_kill();
     let _ = watch.wait().await;
     stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_approvals_watch_json_refuses_what_the_callback_refuses() {
+    // Ruling 4 of 2026-11-10 on #217: an answer line on stdin is parsed
+    // exactly as the callback's answer is. Each line below is one the
+    // listener refuses with `invalid_answer`; each leaves the request
+    // pending, and `watch` reads on, so the last line, a deny, decides.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let mut stdin = watch.stdin.take().expect("stdin");
+
+    let call = call_in_background(&client, "refund");
+    let line = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    let id = request["id"].as_str().expect("id").to_owned();
+    for refused in [
+        json!({"id": id, "answer": "approve", "note": "fine"}),
+        json!({"answer": "approve"}),
+        json!({"id": "apr_other", "answer": "approve"}),
+        json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+               "constraints": {"order": "o-2"}}),
+    ] {
+        stdin
+            .write_all(format!("{refused}\n").as_bytes())
+            .await
+            .expect("a refused line");
+    }
+    stdin
+        .write_all(format!("{}\n", json!({"id": id, "answer": "deny"})).as_bytes())
+        .await
+        .expect("the deny");
+    let answer = call.await.expect("task");
+    assert_eq!(
+        answer.error_code().as_deref(),
+        Some("approval_denied"),
+        "a refused line decided the request: {}",
+        text(&answer)
+    );
+    assert_eq!(setup.received("refund"), 0);
+    drop(stdin);
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_the_interactive_watch_escapes_what_it_shows() {
+    // Ruling 4 of 2026-11-10 on #217: the interactive `watch` shows APP-003's
+    // text through `callgate_proto::text`. An argument the model chose holds
+    // a terminal escape that clears the screen and a bell; the approver's
+    // terminal must get them escaped (`\u{1b}`), never raw.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve().await;
+    let mut watch = setup.watch(&[]);
+    let mut stdout = watch.stdout.take().expect("stdout");
+    let _stdin = watch.stdin.take().expect("stdin");
+
+    let call = call_in_background_with(&client, "refund", json!({"order": "o-1\u{1b}[2J\u{7}"}));
+    let mut shown = Vec::new();
+    let deadline = Instant::now() + LIMIT;
+    let mut chunk = [0u8; 4096];
+    while !(contains(&shown, "svc.refund") && contains(&shown, "\\u{1b}[2J"))
+        && Instant::now() < deadline
+    {
+        match tokio::time::timeout(Duration::from_millis(500), stdout.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => shown.extend_from_slice(&chunk[..n]),
+            Err(_) => {}
+        }
+    }
+    let printed = String::from_utf8_lossy(&shown).into_owned();
+    assert!(
+        contains(&shown, "svc.refund"),
+        "watch showed no request: {printed:?}"
+    );
+    assert!(
+        contains(&shown, "\\u{1b}[2J") && contains(&shown, "\\u{7}"),
+        "the escape is not shown escaped: {printed:?}"
+    );
+    assert!(
+        !shown.contains(&0x1b) && !shown.contains(&0x07),
+        "watch wrote a raw control character: {printed:?}"
+    );
+
+    let id = id_of(&setup.one_pending().await);
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let answer = call.await.expect("task");
+    assert_eq!(answer.error_code().as_deref(), Some("approval_denied"));
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+}
+
+fn contains(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
 }
 
 // --- the local callback ------------------------------------------------------------------------
@@ -808,6 +927,9 @@ async fn app_005_the_callback_gets_a_signed_request_and_its_answer_decides() {
     stop(child, client).await;
     let approvals = setup.approvals_of(&run_id);
     assert_eq!(approvals[0]["channel"], "callback", "{approvals:?}");
+    // Ruling 5 of 2026-11-10 on #217: the callback is the operator's own
+    // screen, so its approver is `callback`.
+    assert_eq!(approvals[0]["approver"], "callback", "{approvals:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -898,6 +1020,21 @@ async fn app_005_the_callback_listener_refuses_what_it_must() {
     )
     .await;
     refusals.push(("a constraint value not offered", s, b));
+    // An answer is untrusted, so it is parsed strictly: a field the answer
+    // form does not have is refused, not ignored (ruling 2 of 2026-11-10 on
+    // #217, which ruling 4 gives the callback's parser too).
+    let unknown_field = json!({"id": id, "answer": "approve", "note": "fine"})
+        .to_string()
+        .into_bytes();
+    let (s, b) = post(
+        &listen,
+        &path,
+        None,
+        &signed("answer", now_s(), &unknown_field),
+        &unknown_field,
+    )
+    .await;
+    refusals.push(("a field the answer form does not have", s, b));
     for (what, status, body) in &refusals {
         assert_eq!(
             (*status, body["code"].clone()),
