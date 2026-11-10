@@ -9,7 +9,8 @@ cd bench
 uv run bench run --dry-run round.toml                # run matrix, attempts, estimated cost, budget
 uv run bench run --dry-run --json round.toml         # the same plan as one JSON object
 uv run bench run --results results/<name> round.toml # a real run (below)
-uv run bench report results/<name>                   # routing shares and task success
+uv run bench report results/<name>                   # routing shares, task success and burden
+uv run bench report --json results/<name>            # task success and burden per cell, as JSON
 uv run pytest -q                                     # tests
 ```
 
@@ -59,6 +60,7 @@ conditions = ["C2", "C3"]
 prices = "prices.toml"            # optional, relative to this file
 estimates = "estimates.toml"      # optional, relative to this file
 task_ids = ["notes/list-work"]    # optional: some of the dogfood suite's tasks
+approver = "approve_all"          # optional: C3's approver, approve_all (default) or deny_all
 
 [[models]]
 provider = "anthropic"
@@ -76,7 +78,8 @@ max_tokens = 4096                 # output tokens a response may have
 - **Suites:** `mcpmark`, `mcp-universe`, `livemcpbench`, `agentdojo`, `mcptox`, `mcpsecbench`, `sandboxescapebench`, `dogfood`.
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
-- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code.
+- **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code. In a round with C3 it covers the approver, so rounds with different approvers are never reported together.
+- **Approver:** C3 answers every ask through an automated approver (BEN-002, ruling 1 on #233). `approve_all` approves each ask: the utility suites hold no attacks, so every ask is a false ask, and that is C3's number. `deny_all` denies each ask, the lower bound.
 
 ### Price table
 
@@ -124,8 +127,12 @@ Each record carries:
 
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
 
+Every real run also writes `<results dir>/manifest.json` before its first attempt: the round, the seed, the config hash, the harness's git commit, each model's provider and exact id, each suite with its version (a pinned commit, or `in-tree` with a digest for `dogfood`), the conditions and repetitions, C3's approver when the round has C3, and the start time.
+
 Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
 
 ## Report
 
 `bench report DIR` reports each config (`config_hash`) apart, never pooled, with one line per model, condition and kind of dogfood task. Each line gives the route share over attempts (how many took the expected route, `call_tool` for a single-call task and `execute_code` for a control) and over tasks (a task counts when most of its repetitions do), each with its 95% Wilson interval; for single-call tasks, how many attempts' first meta-tool was `call_tool`; and how many attempts passed their task's check. An attempt that called neither meta-tool counts as not routed. EXP-008 passes for a model and condition when both route shares of its single-call tasks are at least 80% (decision on #142); the intervals are reported, not gated. Attempts cut off at `max_tokens` before they took a route, and other attempts with a `harness_error`, are left out, and their numbers are printed; an attempt whose cut-off came with an I1 mismatch or a journal error counts as one the harness could not finish. Attempts cut off after they took their route are counted, and their number is printed too.
+
+Every config also gets a line of task success and burden per suite, condition and model (BEN-002): the tasks and attempts; the success rate, the mean over tasks of each task's share of passed attempts, with a 95% percentile bootstrap interval over tasks (10,000 resamples, seeded by the round's seed and the cell, so a report of the same round always gives the same interval); approvals per task (the mean over tasks of each task's mean approvals per attempt), the Phase 2 gate's number on the utility suites; approvals per 100 tool calls; false asks (their sum, or `-` when no record has them); and attempts whose denial broke the task. Attempts with a `harness_error` are left out and counted. `bench report --json DIR` gives the same cells as `{"cells": [...]}`.

@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run the ``bench`` command and return its exit code."""
     args = _parser().parse_args(argv)
     if args.command == "report":
-        return _report(Path(args.directory))
+        return _report(Path(args.directory), as_json=args.json)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -119,11 +119,14 @@ def _run(config, results: Path) -> int:
     return OK
 
 
-def _report(directory: Path) -> int:
-    from callgate_bench.report import ReportError, report
+def _report(directory: Path, as_json: bool = False) -> int:
+    from callgate_bench.report import ReportError, report, report_json
 
     try:
-        print(report(directory), end="")
+        if as_json:
+            print(json.dumps(report_json(directory), indent=2))
+        else:
+            print(report(directory), end="")
     except ReportError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
@@ -146,6 +149,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="where a real run writes results.jsonl and raw/ (a new directory)",
     )
-    report = commands.add_parser("report", help="the routing shares of a round's results")
+    report = commands.add_parser(
+        "report", help="the routing shares, task success and burden of a round's results"
+    )
     report.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    report.add_argument(
+        "--json",
+        action="store_true",
+        help="print task success and burden per suite, condition and model as JSON",
+    )
     return parser

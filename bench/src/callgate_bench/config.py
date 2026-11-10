@@ -37,7 +37,12 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run")
+OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver")
+
+# C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
+# every ask with an approval, which is C3's number on the utility suites,
+# whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
+APPROVERS = ("approve_all", "deny_all")
 MODEL_KEYS = ("provider", "id")
 MODEL_OPTIONAL_KEYS = ("base_url", "key")
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
@@ -118,6 +123,8 @@ class RoundConfig:
     # The dogfood tasks the round runs; `None` for all of them.
     task_ids: tuple[str, ...] | None = None
     run: RunSettings = field(default_factory=RunSettings)
+    # How C3's approver answers each ask (APPROVERS).
+    approver: str = "approve_all"
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -162,6 +169,11 @@ def load_config(path: str | Path) -> RoundConfig:
     models = _models(raw["models"], where)
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
     run = _run(raw.get("run"), where)
+    approver = raw.get("approver", "approve_all")
+    if approver not in APPROVERS:
+        raise ConfigError(
+            f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
+        )
 
     for key in ("prices", "estimates"):
         if key in raw and (not isinstance(raw[key], str) or not raw[key]):
@@ -203,6 +215,10 @@ def load_config(path: str | Path) -> RoundConfig:
         },
         # What an attempt of a suite depends on that is not in this file.
         "suite_digests": _suite_digests(suites),
+        # C3's approver decides C3's numbers, so rounds with different
+        # approvers are never pooled (#233, criterion 2). It means nothing
+        # without C3, and then leaves the hash alone.
+        **({"approver": approver} if "C3" in conditions else {}),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
         "prices": {
@@ -243,6 +259,7 @@ def load_config(path: str | Path) -> RoundConfig:
         config_hash=config_hash(canonical),
         task_ids=task_ids,
         run=run,
+        approver=approver,
     )
 
 

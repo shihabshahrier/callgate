@@ -47,6 +47,7 @@ class Plan:
         return {
             "round": self.config.name,
             "config_hash": self.config.config_hash,
+            "approver": self.config.approver,
             "cells": [
                 {
                     "suite": cell.suite,
@@ -103,6 +104,11 @@ class Plan:
                 f"total attempts: {self.total_attempts}",
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
+                *(
+                    [f"C3 approver:    {self.config.approver}"]
+                    if "C3" in self.config.conditions
+                    else []
+                ),
             ]
         )
 

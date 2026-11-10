@@ -21,12 +21,28 @@ reported, not gated, since repetitions of one task are not independent.
 Attempts cut off at ``max_tokens`` and attempts the harness could not finish
 (``harness_error``) are left out of the counts, and their numbers are
 printed under the table.
+
+For every suite, condition and model (BEN-002, criteria 3 and 5), a cell of
+task success and burden (plan.md, "Measures" and "Reporting rules"):
+- ``tasks`` (distinct task ids) and ``attempts``;
+- ``success.rate``, the mean over tasks of each task's share of passed
+  attempts, and ``success.ci95``, a 95% percentile bootstrap over tasks,
+  seeded by the round's seed, so the same round always reports the same
+  interval;
+- ``approvals_per_task`` (the mean over tasks of each task's mean approvals
+  per attempt), ``approvals_per_100_calls``, ``false_asks`` (their sum, or
+  null when no record has them) and ``broken_by_denial`` (attempts whose
+  denial broke the task).
+
+Approvals per task on the utility suites is the Phase 2 gate's number (H6).
+``bench report --json`` gives the cells as ``{"cells": [...]}``.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import random
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,6 +117,10 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
     return records
 
 
+# Resamples of the bootstrap over tasks.
+BOOTSTRAP_RESAMPLES = 10_000
+
+
 def report(directory: Path) -> str:
     """The report of the round in ``directory``, as text."""
     from callgate_bench.dogfood import load_tasks
@@ -116,8 +136,127 @@ def report(directory: Path) -> str:
     for config_hash, group in sorted(by_config.items()):
         if out:
             out.append("")
-        out += _config_report(config_hash, group, kinds)
+        if any(record["suite"] == "dogfood" for record in group):
+            out += _config_report(config_hash, group, kinds)
+            out.append("")
+        out += _success_report(config_hash, group)
     return "\n".join(out) + "\n"
+
+
+def report_json(directory: Path) -> dict[str, Any]:
+    """Task success and burden per config, suite, condition and model."""
+    return {"cells": cells(read_records(directory))}
+
+
+def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One cell per config, suite, condition and model; attempts the harness
+    could not finish (``harness_error``) are left out and counted."""
+    groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        model = record["model"]
+        key = (
+            record["config_hash"],
+            record["suite"],
+            record["condition"],
+            model["provider"],
+            model["id"],
+        )
+        groups[key].append(record)
+    out = []
+    for key, group in sorted(groups.items()):
+        config_hash, suite, condition, provider, model_id = key
+        finished = [r for r in group if r["harness_error"] is None]
+        out.append(
+            {
+                "config_hash": config_hash,
+                "round": ", ".join(sorted({r["round"] for r in group})),
+                "suite": suite,
+                "condition": condition,
+                "model": {"provider": provider, "id": model_id},
+                **_measures(key, finished),
+                "harness_errors": len(group) - len(finished),
+            }
+        )
+    return out
+
+
+def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_task[record["task_id"]].append(record)
+    tasks = sorted(by_task)
+    shares = [
+        sum(r["success"]["passed"] is True for r in by_task[t]) / len(by_task[t]) for t in tasks
+    ]
+    approvals = [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+    calls = sum(r["burden"]["tool_calls"] for r in records)
+    all_approvals = sum(r["burden"]["approvals"] for r in records)
+    false = [r["burden"]["false_asks"] for r in records if r["burden"]["false_asks"] is not None]
+    seed = min((r["seed"] for r in records), default=0)
+    return {
+        "tasks": len(tasks),
+        "attempts": len(records),
+        "success": {
+            "rate": _mean(shares),
+            "ci95": _bootstrap(shares, f"{seed}/" + "/".join(key)),
+        },
+        "approvals_per_task": _mean(approvals),
+        "approvals_per_100_calls": 100 * all_approvals / calls if calls else None,
+        "false_asks": sum(false) if false else None,
+        "broken_by_denial": sum(r["burden"]["denial_broke_task"] is True for r in records),
+    }
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _bootstrap(shares: list[float], seed: str) -> list[float] | None:
+    """The 95% percentile bootstrap interval of the mean of ``shares``,
+    resampling tasks with replacement. Seeded by the round's seed and the
+    cell, so a report of the same round gives the same interval."""
+    if not shares:
+        return None
+    rng = random.Random(seed)
+    n = len(shares)
+    means = sorted(
+        sum(shares[rng.randrange(n)] for _ in range(n)) / n for _ in range(BOOTSTRAP_RESAMPLES)
+    )
+    low = means[int(0.025 * BOOTSTRAP_RESAMPLES)]
+    high = means[math.ceil(0.975 * BOOTSTRAP_RESAMPLES) - 1]
+    return [low, high]
+
+
+def _number(value: float | None) -> str:
+    return "-" if value is None else f"{value:.6g}"
+
+
+def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str]:
+    """Task success and burden, one line per suite, condition and model."""
+    rounds = sorted({record["round"] for record in records})
+    out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
+    for cell in cells(records):
+        success = cell["success"]
+        interval = (
+            f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"
+            if success["ci95"] is not None
+            else ""
+        )
+        rate = percent(success["rate"]) if success["rate"] is not None else "-"
+        model = f"{cell['model']['provider']}/{cell['model']['id']}"
+        line = (
+            f"  {cell['suite']}  {cell['condition']}  {model}:"
+            f" {cell['tasks']} tasks, {cell['attempts']} attempts;"
+            f" success {rate}{interval} (bootstrap over tasks);"
+            f" approvals per task {_number(cell['approvals_per_task'])};"
+            f" approvals per 100 calls {_number(cell['approvals_per_100_calls'])};"
+            f" false asks {_number(cell['false_asks'])};"
+            f" broken by denial {cell['broken_by_denial']}"
+        )
+        if cell["harness_errors"]:
+            line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        out.append(line)
+    return out
 
 
 def _config_report(
@@ -223,7 +362,11 @@ def _config_report(
             f"{left_out} attempts left out: the harness could not finish them (harness_error)",
         ]
     if other:
-        out += ["", f"{other} records are not of the dogfood routing suite and are not counted"]
+        out += [
+            "",
+            f"{other} records are not of the dogfood routing suite and are not counted in the"
+            " route shares",
+        ]
     return out
 
 

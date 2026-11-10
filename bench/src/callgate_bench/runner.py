@@ -278,7 +278,11 @@ class Runner:
         return tasks
 
     async def run(self) -> Outcome:
+        from callgate_bench.manifest import write_manifest
+
         self.results.mkdir(parents=True, exist_ok=True)
+        # Before any attempt, so a round stopped part way still says what it is.
+        write_manifest(self.results, self.config)
         out = self.results / "results.jsonl"
         tasks = self.tasks()
         plan = [
