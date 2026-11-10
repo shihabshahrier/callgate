@@ -1,0 +1,8 @@
+# What MCP-Universe 0df6c42's yfinance and calculator servers import, at the
+# versions its requirements.txt pins (pandas is ">=2.0.0" there; the lock
+# below fixes the version).
+mcp==1.13.1
+click==8.1.8
+pandas>=2.0.0
+yfinance==0.2.61
+mcp_server_calculator==0.1.1
