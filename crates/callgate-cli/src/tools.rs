@@ -380,7 +380,7 @@ fn tool_json(tool: &Listed) -> Value {
         "labels": tool.labels,
         "conditional_labels": conditional,
         "labels_in_effect": tools::LABELS_IN_EFFECT,
-        "calling_mode": tools::CALLING_MODE,
+        "calling_mode": tool.calling_mode,
     })
 }
 
@@ -480,7 +480,7 @@ fn list_text(listed: &[Listed]) -> String {
             [
                 escape::line(&tool.name),
                 labels_text(tool),
-                tools::CALLING_MODE.to_owned(),
+                tool.calling_mode.to_owned(),
                 one_line(&tool.description),
             ]
         })
@@ -614,7 +614,7 @@ fn show_text(shown: &Shown) -> String {
     let _ = writeln!(out, "tool:         {}", escape::line(&tool.name));
     let _ = writeln!(out, "server:       {}", escape::line(&tool.server));
     let _ = writeln!(out, "labels:       {}", labels_text(tool));
-    let _ = writeln!(out, "calling mode: {}", tools::CALLING_MODE);
+    let _ = writeln!(out, "calling mode: {}", tool.calling_mode);
     let _ = writeln!(out, "description:  {}", escape::line(&tool.description));
     let _ = writeln!(out, "\nstub:\n{}", escape::text(shown.stub.trim_end()));
     let _ = writeln!(out, "\ninput schema:\n{}", schema_text(&shown.input_schema));

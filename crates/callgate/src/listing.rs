@@ -17,12 +17,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use callgate_catalog::lock::{Lock, Pinning, definition};
-use callgate_catalog::{Catalog, python_functions, python_stub_pinned};
+use callgate_catalog::{Catalog, Note, python_functions, python_stub_with};
 use callgate_journal::{PendingKind, PendingTool};
 use callgate_mcp::{DispatchError, Dispatcher};
 use rmcp::model::Tool;
 use tokio::task::JoinSet;
 
+use crate::calling::CallingModes;
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 
@@ -78,6 +79,8 @@ pub(crate) struct Listings {
     catalog: Mutex<Option<(u64, Arc<Catalog>)>>,
     /// What is redacted from every tool list and catalog (CRD-003).
     secrets: Arc<LoadedSecrets>,
+    /// Each tool's calling mode, which its stub states (EXP-004).
+    modes: Mutex<Arc<CallingModes>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,7 +110,20 @@ impl Listings {
             pins,
             catalog: Mutex::new(None),
             secrets,
+            modes: Mutex::new(Arc::new(CallingModes::default())),
         }
+    }
+
+    /// Sets each tool's calling mode, which stubs and the catalog state.
+    pub(crate) fn set_modes(&self, modes: Arc<CallingModes>) {
+        *lock(&self.modes) = modes;
+        *lock(&self.catalog) = None;
+    }
+
+    /// What the stub of `server`'s tool `tool` says besides its
+    /// description: that it is code only or direct only (EXP-004).
+    pub(crate) fn note(&self, server: &str, tool: &str) -> Option<Note> {
+        lock(&self.modes).mode(&format!("{server}.{tool}")).note()
     }
 
     /// The server names, in config order.
@@ -391,16 +407,22 @@ impl Listings {
                 )
             })
             .collect();
-        let entries: Vec<(String, Tool)> = listed
+        // A note is looked up by the tool's real name, which redaction may
+        // change.
+        let entries: Vec<(String, Tool, Option<Note>)> = listed
             .into_iter()
             .flat_map(|(server, tools)| {
-                self.secrets
-                    .tools(tools)
+                tools
                     .into_iter()
-                    .map(move |tool| (server.clone(), tool))
+                    .filter_map(|tool| {
+                        let note = self.note(&server, &tool.name);
+                        let shown = self.secrets.tools(vec![tool]).pop()?;
+                        Some((server.clone(), shown, note))
+                    })
+                    .collect::<Vec<_>>()
             })
             .collect();
-        let catalog = Arc::new(Catalog::new(entries).lock_hash(self.pins.hash()));
+        let catalog = Arc::new(Catalog::noted(entries).lock_hash(self.pins.hash()));
         *lock(&self.catalog) = Some((generation, catalog.clone()));
         catalog
     }
@@ -446,7 +468,12 @@ impl Listings {
                 .collect();
             let (raw, shown) = self.shown(offered);
             let (held_raw, held_shown) = self.shown(changed);
-            stubs.push_str(&python_stub_pinned(server, &shown, hash.as_deref()));
+            // A note is looked up by the tool's real name (EXP-004).
+            let notes: Vec<Option<Note>> = raw
+                .iter()
+                .map(|tool| self.note(server, &tool.name))
+                .collect();
+            stubs.push_str(&python_stub_with(server, &shown, &notes, hash.as_deref()));
             stubs.push('\n');
             // Names are claimed in this order, so the offered tools keep the
             // names their stub gives them.

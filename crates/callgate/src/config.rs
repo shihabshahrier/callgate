@@ -80,10 +80,9 @@ const RESERVED_HEADERS: &[&str] = &[
     "mcp-protocol-version",
     "origin",
 ];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-/// `hybrid` is refused until EXP-004 (#181).
-const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
+const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
@@ -190,7 +189,6 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
@@ -741,6 +739,8 @@ pub struct Loaded {
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
+    pub calling_modes: crate::calling::CallingModes,
     /// `[approvals] channels`, as written.
     pub approval_channels: Vec<String>,
     /// `callgate.lock`, next to the main config file: the pins of the
@@ -1096,6 +1096,15 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let calling_modes = {
+        let expose = table(root, "expose");
+        let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
+        crate::calling::CallingModes::new(
+            &patterns("code_only"),
+            &patterns("direct_only"),
+            &patterns("direct"),
+        )
+    };
     let section = table(root, "journal");
     let store = section.and_then(|t| text(t, "store"));
     let path = match store.as_deref() {
@@ -1165,6 +1174,7 @@ pub fn load_with(
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
+        calling_modes,
         approval_channels: table(root, "approvals")
             .map(|t| strings(t, "channels"))
             .unwrap_or_default(),
@@ -1474,28 +1484,23 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if text == "hybrid" {
-                    // `serve` refuses it, so a config with it never starts
-                    // (#181, the ruling on #177).
-                    self.error(
-                        Some(mode.span()),
-                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
-                         EXP-004 (Phase 2)"
-                            .to_owned(),
-                        Some(format!("use {} for now", either(EXPOSE_MODES))),
-                    );
-                } else if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is {}", either(EXPOSE_MODES))),
+                );
+            }
+            for key in ["direct", "code_only", "direct_only"] {
+                if let Some(patterns) = table.get(key) {
+                    self.tool_patterns(patterns, &format!("`{key}` in [expose]"));
                 }
             }
-            if let Some(direct) = table.get("direct") {
-                self.tool_patterns(direct, "`direct` in [expose]");
-            }
+            // EXP-004, ruling 1 on #227: no tool may have two modes, and a
+            // code-only tool is never one `hybrid` lists directly.
+            self.mode_conflicts(table, "code_only", "direct_only");
+            self.mode_conflicts(table, "direct", "code_only");
         }
         if let Some(value) = root.get("execute") {
             self.execute(value);
@@ -2770,6 +2775,50 @@ impl Checker {
                 Some(format!("this callgate reads version {CONFIG_VERSION}")),
             ),
             _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    /// Refuses each pattern of `[expose] first` that some tool name matches
+    /// together with a pattern of `second`, naming both (EXP-004).
+    fn mode_conflicts(&mut self, table: &DeTable<'_>, first: &str, second: &str) {
+        let patterns = |key: &str| -> Vec<(String, Range<usize>)> {
+            table
+                .get(key)
+                .and_then(|v| v.get_ref().as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let text = item.get_ref().as_str()?;
+                            check_tool_pattern(text).ok()?;
+                            Some((text.to_owned(), item.span()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let others = patterns(second);
+        for (pattern, span) in patterns(first) {
+            for (other, _) in &others {
+                if callgate_policy::labels::patterns_overlap(&pattern, other) {
+                    let why = if first == "direct" {
+                        format!(
+                            "`{pattern}` in `direct` and `{other}` in `code_only` can match the \
+                             same tool, which `hybrid` would list directly though it is code only"
+                        )
+                    } else {
+                        format!(
+                            "`{pattern}` in `{first}` and `{other}` in `{second}` can match the \
+                             same tool, which would have two calling modes"
+                        )
+                    };
+                    self.error(
+                        Some(span.clone()),
+                        format!("{why} (in [expose])"),
+                        Some("narrow one of the patterns so that no tool name matches both".into()),
+                    );
+                }
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 //! crate, see docs/engineering/testing.md).
 
 mod approval_key;
+mod calling_modes;
 mod check;
 mod closed_output;
 mod config_defaults;

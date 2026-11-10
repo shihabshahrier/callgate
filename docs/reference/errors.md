@@ -91,6 +91,28 @@ No connected server offers a tool by that name.
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
 ```
 
+### not_callable_from_code
+
+The tool is direct only (`[expose] direct_only`, EXP-004), and a script called it. callgate refuses the call before the gate and sends nothing; the script sees `PermissionError`, which it can catch, and the run goes on.
+
+```text
+not_callable_from_code: `svc.ping` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`.
+```
+
+### not_callable_directly
+
+The tool is code only (`[expose] code_only`, EXP-004), and it was called directly: through `call_tool`, passthrough, or `hybrid`'s direct tools. callgate refuses the call before the gate and sends nothing.
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+```
+
+Passthrough offers no scripts, so there the next step says so instead:
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Scripts are not offered in this mode, so this tool cannot be called here; tell the user it needs a mode with scripts (`code` or `hybrid`).
+```
+
 ### tool_quarantined
 
 The tool is new, or changed since an operator pinned it in `callgate.lock` (CON-004), so callgate hides it and refuses every call to it before the gate, until an operator reviews the change with `callgate tools diff` and runs `callgate tools accept`. The error names the tool and which of its pinned fields changed, never their new values.
@@ -216,7 +238,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
-| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
