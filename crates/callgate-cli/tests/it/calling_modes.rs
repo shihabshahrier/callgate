@@ -739,3 +739,95 @@ async fn exp_004_a_tool_named_with_a_secret_keeps_its_mode() {
     drop(client);
     let _ = child.wait().await;
 }
+
+// --- the architect's review of #248 ----------------------------------------------------------
+
+/// The `next` of a refusal's structured error.
+fn next(result: &CallToolResult) -> String {
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|s| s.get("next"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Finding 1: passthrough offers no `execute_code`, so the refusal of a
+/// code-only tool says that scripts are not offered in this mode instead
+/// of pointing to one. Code mode's refusal still names `execute_code`.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_passthrough_says_scripts_are_not_offered() {
+    let project = Project::new("passthrough", "code_only = [\"svc.secret\"]", "");
+    let (_serve, client) = project.serve().await;
+    let refused = call(&client, "svc__secret", json!({})).await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("not_callable_directly"),
+        "{refused:?}"
+    );
+    let shown = next(&refused);
+    assert!(shown.contains("not offered in this mode"), "{shown}");
+    assert!(!text(&refused).contains("execute_code"), "{refused:?}");
+    assert_eq!(project.received("secret"), 0);
+
+    let code_mode = Project::new("code", "code_only = [\"svc.secret\"]", "");
+    let (_serve, client) = code_mode.serve().await;
+    let refused = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.secret", "arguments": {}}),
+    )
+    .await;
+    assert!(next(&refused).contains("execute_code"), "{refused:?}");
+}
+
+/// Ruling 2: in `hybrid`, a `server__tool` name that `[expose] direct`
+/// does not list is `unknown_tool`, its next step `call_tool`, and the
+/// server receives nothing. `call_tool` still reaches the tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_hybrid_refuses_a_direct_name_it_does_not_list() {
+    let project = Project::new("hybrid", "direct = [\"svc.ping\"]", "");
+    let (_serve, client) = project.serve().await;
+    let refused = call(&client, "svc__secret", json!({})).await;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("unknown_tool"),
+        "{refused:?}"
+    );
+    assert!(next(&refused).contains("call_tool"), "{refused:?}");
+    assert_eq!(project.received("secret"), 0);
+    assert_rejected(&project, "svc__secret", "unknown_tool");
+
+    let through = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.secret", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(through.is_error, Some(true), "{through:?}");
+    assert_eq!(project.received("secret"), 1);
+}
+
+/// Finding 4: in `hybrid`, a code-only tool called by its direct name is
+/// `not_callable_directly`, pointing to `execute_code`, which `hybrid`
+/// offers, and the server receives nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn exp_004_hybrid_refuses_a_code_only_tool_by_its_direct_name() {
+    let project = Project::new(
+        "hybrid",
+        "direct = [\"svc.ping\"]\ncode_only = [\"svc.secret\"]",
+        "",
+    );
+    let (_serve, client) = project.serve().await;
+    let refused = call(&client, "svc__secret", json!({})).await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("not_callable_directly"),
+        "{refused:?}"
+    );
+    assert!(next(&refused).contains("execute_code"), "{refused:?}");
+    assert_eq!(project.received("secret"), 0);
+    assert_rejected(&project, "svc.secret", "not_callable_directly");
+}
