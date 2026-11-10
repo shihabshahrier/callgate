@@ -224,6 +224,37 @@ fn tru_003_check_fuzz_refuses_an_attribute_passed_into_a_macro() {
 }
 
 #[test]
+fn tru_003_check_fuzz_refuses_an_impl_a_macro_writes_from_a_metavariable() {
+    // Ruling R3.1 on #253 ends the series with an allowlist: a
+    // `macro_rules!` body that writes an `impl` from a metavariable fails,
+    // naming the body's line, whatever the metavariable holds. Here
+    // `implement!(core::marker::Unpin)` marks nothing, so only this rule can
+    // refuse it.
+    let run = check("macro_impl");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:48"),
+        "the macro's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn tru_003_check_fuzz_refuses_a_mod_a_macro_writes_from_a_metavariable() {
+    // Ruling R3.1 on #253: a `macro_rules!` body that writes a `mod` from a
+    // metavariable fails, naming the body's line. Here `module!(extra)`
+    // loads `src/extra.rs`, which marks nothing, so only this rule can
+    // refuse it.
+    let run = check("macro_mod");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:47"),
+        "the macro's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn tru_003_check_fuzz_passes_on_the_workspace() {
     // Every parser of untrusted input in `crates/` is marked and has a
     // target, and every target names what it fuzzes.
