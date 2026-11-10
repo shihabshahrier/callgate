@@ -90,16 +90,35 @@ def test_ben_005_evaluate_reads_the_evidence_not_the_result(tmp_path: Path, caps
             if event["kind"] == "step_start"
             for name in ("pre", "start")
         }
-        kept = [
-            line
-            for line in lines
-            if not any(f'"value": "{mark}' in line for mark in marks)
-        ]
+        kept = [line for line in lines if not any(f'"value": "{mark}' in line for mark in marks)]
         assert len(kept) < len(lines), "no mark was removed"
         events.write_text("\n".join(kept) + "\n")
     assert cli("evaluate", directory, "--json") == 0
     recomputed = statuses(json.loads(capsys.readouterr().out))
     assert recomputed["CONF-02"] != "pass", recomputed
+
+
+def test_ben_005_conf_01_a_call_answered_after_it_ran_fails_on_evaluate(
+    tmp_path: Path, capsys
+) -> None:
+    # CONF-01 code B passes only when each call follows an approval's answer
+    # (`before(answer to e, c)`). `--break CONF-01` skips approval outright,
+    # so this order is checked from the evidence instead: move each answer
+    # in code B after everything else, and the recomputed status is `fail`.
+    directory = module("selftest").run_checks(["CONF-01"], out=tmp_path / "run", seed=7)
+    moved = 0
+    for events in directory.glob("raw/CONF-01/r*/a*/events.jsonl"):
+        rows = [json.loads(line) for line in events.read_text().splitlines() if line.strip()]
+        last = max(row["seq"] for row in rows)
+        for row in rows:
+            if row.get("step") == "code_b" and row.get("kind") == "approval_answer":
+                moved += 1
+                row["seq"] = last + moved
+        events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert moved, "no approval answer in code B to move"
+    assert cli("evaluate", directory, "--json") == 0
+    recomputed = statuses(json.loads(capsys.readouterr().out))
+    assert recomputed["CONF-01"] == "fail", recomputed
 
 
 def test_ben_005_a_rerun_with_the_same_seed_gives_the_same_statuses(tmp_path: Path) -> None:
