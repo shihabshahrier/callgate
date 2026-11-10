@@ -14,11 +14,15 @@
 //!   `/mcpx`). The query and fragment are ignored. Both sides are
 //!   normalized first (#245 review, R1): one trailing dot is stripped from
 //!   the host, an IPv4-mapped IPv6 address is its IPv4 address, and
-//!   percent-encoded unreserved characters are decoded. A path segment that
-//!   still holds an encoded `/` or `\`, or that decodes to a dot segment,
-//!   is ambiguous: it matches every deny entry and no allow entry. Another
-//!   DNS name or address for the same host is out of reach, so only an
-//!   allow list confines a server.
+//!   percent-encoded unreserved characters are decoded. A path segment is
+//!   ambiguous when it holds a `;` (literal or `%3B`), an encoded `%`
+//!   (`%25`), an encoded `/` or `\` or a literal `\`, or decodes to `.` or
+//!   `..` (R1 and R1.1 of the #245 review): servers read such segments in
+//!   ways the lists cannot foresee, so it matches every deny entry and no
+//!   allow entry. A deny entry's path matches in any ASCII case, an allow
+//!   entry's only as written; both fail safe. Another DNS name or address
+//!   for the same host, or a server's own reading of its paths, is out of
+//!   reach, so only an allow list confines a server.
 //!
 //! A server that a deny entry matches is excluded, even when an allow entry
 //! matches too. With an allow list, a server that no allow entry matches is
@@ -63,8 +67,8 @@ struct Parts {
     port: u16,
     /// The non-empty path segments.
     segments: Vec<String>,
-    /// A segment still holds an encoded `/` or `\`, or decodes to `.` or
-    /// `..`.
+    /// A segment holds a `;`, an encoded `%`, `/` or `\`, a literal `\`,
+    /// or decodes to `.` or `..`.
     ambiguous: bool,
 }
 
@@ -109,8 +113,8 @@ impl Entry {
         })?;
         if parts.ambiguous {
             return Err(format!(
-                "a `url` entry's path must not hold an encoded `/` or `\\`, or an encoded dot \
-                 segment, as `{text}` does: write the path plainly"
+                "a `url` entry's path must not hold a `;`, an encoded `%`, `/` or `\\`, a `\\` \
+                 or an encoded dot segment, as `{text}` does: write the path plainly"
             ));
         }
         Ok(Entry::Url(UrlEntry {
@@ -205,9 +209,11 @@ fn url_parts(url: &Url) -> Option<Parts> {
 }
 
 /// `segment` with its percent-encoded unreserved characters decoded and
-/// every other escape in upper case, and whether it is ambiguous: it still
-/// holds an encoded `/` or `\`, or it decodes to `.` or `..`, a dot segment
-/// the URL parser did not see.
+/// every other escape in upper case, and whether it is ambiguous: it holds
+/// a `;` (a path parameter some servers drop before they resolve dot
+/// segments), an encoded `;`, `%` (decoded twice by some), `/` or `\`, a
+/// literal `\`, or it decodes to `.` or `..`, a dot segment the URL parser
+/// did not see (R1 and R1.1 of the #245 review).
 fn normalized_segment(segment: &str) -> (String, bool) {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -225,12 +231,12 @@ fn normalized_segment(segment: &str) -> (String, bool) {
                 at += 3;
             }
             (b'%', Some(byte)) => {
-                ambiguous |= matches!(byte, b'/' | b'\\');
+                ambiguous |= matches!(byte, b'/' | b'\\' | b';' | b'%');
                 out.extend_from_slice(format!("%{byte:02X}").as_bytes());
                 at += 3;
             }
             (byte, _) => {
-                ambiguous |= byte == b'\\';
+                ambiguous |= matches!(byte, b'\\' | b';');
                 out.push(byte);
                 at += 1;
             }
@@ -339,16 +345,21 @@ impl ServerLists {
         let ambiguous = facts.url.as_ref().is_some_and(|parts| parts.ambiguous);
         if ambiguous && (!self.deny.is_empty() || self.allow.is_some()) {
             return Err(
-                "its URL's path holds an encoded `/` or `\\`, or an encoded dot segment, which \
-                 matches every deny entry in [servers] and no allow entry"
+                "its URL's path has a segment with a `;`, an encoded `%`, `/` or `\\`, a `\\` \
+                 or an encoded dot segment, which matches every deny entry in [servers] and no \
+                 allow entry"
                     .to_owned(),
             );
         }
-        if let Some(entry) = self.deny.iter().find(|entry| matches(entry, facts)) {
+        if let Some(entry) = self
+            .deny
+            .iter()
+            .find(|entry| matches(entry, facts, Side::Deny))
+        {
             return Err(format!("the deny entry {entry} in [servers] matches it"));
         }
         match &self.allow {
-            Some(allow) if !allow.iter().any(|entry| matches(entry, facts)) => {
+            Some(allow) if !allow.iter().any(|entry| matches(entry, facts, Side::Allow)) => {
                 Err("no allow entry in [servers] matches it".to_owned())
             }
             _ => Ok(()),
@@ -423,8 +434,17 @@ impl ServerLists {
     }
 }
 
-/// Whether `entry` matches the server `facts` describes.
-fn matches(entry: &Entry, facts: &Facts) -> bool {
+/// Which list an entry is on: a deny entry's URL path matches in any ASCII
+/// case, an allow entry's only as written, so both fail safe (R1.1 of the
+/// #245 review).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Allow,
+    Deny,
+}
+
+/// Whether `entry`, on `side`, matches the server `facts` describes.
+fn matches(entry: &Entry, facts: &Facts, side: Side) -> bool {
     match entry {
         Entry::Name(glob) => glob_matches(glob, &facts.name),
         Entry::Command(path) => facts.program.as_ref().is_some_and(|program| {
@@ -433,10 +453,19 @@ fn matches(entry: &Entry, facts: &Facts) -> bool {
         }),
         Entry::Url(entry) => facts.url.as_ref().is_some_and(|parts| {
             let wanted = &entry.parts;
+            let same = |segment: &String, wanted: &String| match side {
+                Side::Deny => segment.eq_ignore_ascii_case(wanted),
+                Side::Allow => segment == wanted,
+            };
             parts.scheme == wanted.scheme
                 && parts.host == wanted.host
                 && parts.port == wanted.port
-                && parts.segments.starts_with(&wanted.segments)
+                && parts.segments.len() >= wanted.segments.len()
+                && parts
+                    .segments
+                    .iter()
+                    .zip(&wanted.segments)
+                    .all(|(segment, wanted)| same(segment, wanted))
         }),
     }
 }
@@ -577,11 +606,11 @@ mod tests {
         assert!(denies("http://h.test./", "http://h.test/mcp"));
         // Percent-encoded unreserved characters are decoded, in any case.
         assert!(denies("https://h.test/admin", "https://h.test/%61dmin/mcp"));
-        // Paths keep their case: `%41` is `A`.
-        assert!(!denies(
-            "https://h.test/admin",
-            "https://h.test/%41dmin/mcp"
-        ));
+        // A deny entry's path matches in any ASCII case (R1.1): `%41` is
+        // `A`. An allow entry's matches only as written.
+        assert!(denies("https://h.test/admin", "https://h.test/%41dmin/mcp"));
+        assert!(denies("https://h.test/admin", "https://h.test/ADMIN/mcp"));
+        assert!(!admits("https://h.test/api", "https://h.test/API/x"));
         assert!(admits(
             "https://h.test/a-b_c.d~e",
             "https://h.test/%61%2Db%5Fc%2ed%7ee/x"
@@ -593,12 +622,28 @@ mod tests {
             "https://h.test/api/..%2fadmin",
             "https://h.test/api/..%5Cadmin",
             "https://h.test/api/%2e%2e%2Fadmin",
+            // R1.1: a `;`, encoded or not, and an encoded `%`.
+            "https://h.test/api/..;/admin",
+            "https://h.test/api/.;/x",
+            "https://h.test/api/..;x/admin",
+            "https://h.test/api/..%252Fadmin",
+            "https://h.test/api/admin;x/mcp",
+            "https://h.test/api/x%3By",
         ] {
             assert!(!admits("https://h.test/api", url), "{url} is admitted");
             assert!(denies("https://other.test/", url), "{url} is not denied");
         }
+        // The tester's spellings against a deny of `/admin` (R1.1).
+        for url in ["https://h.test/admin;x/mcp", "https://h.test/ADMIN/mcp"] {
+            assert!(denies("https://h.test/admin", url), "{url} is not denied");
+        }
         // An entry with such a path is refused.
-        for text in ["https://h.test/a%2Fb", "https://h.test/a%5cb"] {
+        for text in [
+            "https://h.test/a%2Fb",
+            "https://h.test/a%5cb",
+            "https://h.test/a;b",
+            "https://h.test/a%25b",
+        ] {
             assert!(Entry::url(text).is_err(), "{text}");
         }
         // Other escapes compare in either case.

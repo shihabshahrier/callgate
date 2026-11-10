@@ -10,3 +10,6 @@
 
 - A stdio server matched by a command entry starts as the program it was matched as, and an
   HTTP server's redirect is followed only to a URL the lists allow.
+- URLs are normalized before the lists compare them. A path segment with a `;`, an encoded
+  `%`, `/` or `\`, or a dot segment in disguise is ambiguous: it matches every deny entry and
+  no allow entry. A deny entry's path matches in any case.
