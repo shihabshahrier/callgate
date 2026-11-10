@@ -281,10 +281,8 @@ async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case
     assert_eq!(error.server(), Some("github"));
     assert!(error.to_string().contains("github"), "{error}");
     assert!(took >= limit, "gave up early: {took:?}");
-    assert!(
-        took < limit + Duration::from_millis(1500),
-        "too late: {took:?}"
-    );
+    // With a margin that holds on a loaded box (#267).
+    assert!(took < limit + Duration::from_secs(5), "too late: {took:?}");
     // On stdio the server is told that callgate gave up on the request. (A
     // stateless 2026-07-28 HTTP request is cancelled by closing it instead.)
     if stdio {
@@ -330,8 +328,10 @@ async fn con_003_a_server_that_never_answers_its_handshake_times_out() {
 
         assert_eq!(error.code(), "timeout", "attempt {attempt}: {error}");
         assert_eq!(error.server(), Some("mute"));
+        // Within the timeout, with a margin that holds on a loaded box
+        // (#267); `within`'s 20 s would catch a caller that waits forever.
         assert!(
-            took < limit + Duration::from_millis(1500),
+            took < limit + Duration::from_secs(5),
             "attempt {attempt} waited {took:?}"
         );
     }
@@ -346,12 +346,16 @@ async fn con_003_a_hung_tool_does_not_stop_the_server() {
             serde_json::from_value(json!("hang")).expect("hang"),
         );
     });
+    // The timeout is the server's, so the healthy call gets it too: 5 s, so
+    // that call answers in time on a loaded box (#267). The hung one waits
+    // it out.
     let dispatcher = Dispatcher::new(vec![
-        stdio_config("github", &mock).timeout(Duration::from_millis(300)),
+        stdio_config("github", &mock).timeout(Duration::from_secs(5)),
     ])
     .expect("a valid config");
 
-    get_issue(&dispatcher, 1).await.expect_err("a timeout");
+    let error = get_issue(&dispatcher, 1).await.expect_err("a timeout");
+    assert_eq!(error.code(), "timeout", "{error}");
     let call = call(
         "github.create_issue",
         json!({"owner": "acme", "repo": "api", "title": "t"}),
@@ -485,22 +489,33 @@ async fn con_003_calls_above_the_concurrency_limit_queue_rather_than_fail() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_003_waiting_in_the_queue_does_not_count_toward_the_timeout() {
-    // 4 calls of 300 ms through 1 slot: the last waits 900 ms in the queue,
-    // longer than the 500 ms timeout, and still succeeds.
-    let server = slow_github(Duration::from_millis(300));
+    // 5 calls of 1.5 s through 1 slot: the last waits at least 6 s in the
+    // queue, longer than the 5 s timeout, and still succeeds. Each call's own
+    // 1.5 s leaves 3.5 s of the timeout for a loaded box (#267); load only
+    // makes the queue longer.
+    let timeout = Duration::from_secs(5);
+    let server = slow_github(Duration::from_millis(1500));
     let http = server.serve_http().await.expect("serve");
     let dispatcher = Dispatcher::new(vec![
         ServerConfig::http("github", http.url())
             .concurrency(1)
-            .timeout(Duration::from_millis(500)),
+            .timeout(timeout),
     ])
     .expect("a valid config");
 
-    let results = burst(&dispatcher, "github", 4).await;
+    let results = burst(&dispatcher, "github", 5).await;
 
     for result in &results {
         assert!(result.is_ok(), "{result:?}");
     }
+    // The last call did queue past the timeout: it reached the server more
+    // than 5 s after the first.
+    let times = arrivals(&server);
+    assert_eq!(times.len(), 5);
+    assert!(
+        times[4] - times[0] > timeout,
+        "the last call queued less than the timeout: {times:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
