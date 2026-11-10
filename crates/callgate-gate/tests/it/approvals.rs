@@ -395,12 +395,35 @@ fn app_003_a_description_the_model_wrote_is_only_an_argument() {
 
 /// A character that would forge or hide part of a request when printed:
 /// controls (C0, DEL, C1), bidi controls, zero-width characters and the
-/// Unicode line and paragraph separators.
+/// Unicode line and paragraph separators; and (R7.3 on #241) the
+/// default-ignorable characters that can carry hidden text (variation
+/// selectors, tags, the grapheme joiner, the Hangul fillers, the Khmer
+/// inherent vowels, the Mongolian selectors), other format characters,
+/// spaces other than U+0020, private use and unassigned code points.
 fn hides_or_forges(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
-            | '\u{2028}' | '\u{2029}' | '\u{061C}' | '\u{FEFF}')
+            | '\u{2028}' | '\u{2029}' | '\u{061C}' | '\u{FEFF}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{E0000}'..='\u{E007F}'
+            | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+            | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{0890}' | '\u{0891}'
+            | '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{3000}'
+            | '\u{E000}'..='\u{F8FF}' | '\u{0378}')
+}
+
+/// Whether `text` holds a run of more than three combining marks from
+/// U+0300 to U+036F, which draws over the text around it (R7.3 on #241).
+fn stacks_marks(text: &str) -> bool {
+    let mut run = 0;
+    text.chars().any(|c| {
+        run = if ('\u{0300}'..='\u{036F}').contains(&c) {
+            run + 1
+        } else {
+            0
+        };
+        run > 3
+    })
 }
 
 fn hostile_text() -> impl Strategy<Value = String> {
@@ -417,6 +440,18 @@ fn hostile_text() -> impl Strategy<Value = String> {
             Just("\u{85}".to_owned()),
             Just("\u{9b}2J".to_owned()),
             Just("\u{7f}".to_owned()),
+            Just("\u{fe0f}".to_owned()),
+            Just("\u{e0100}".to_owned()),
+            Just("\u{e0041}\u{e0042}".to_owned()),
+            Just("\u{34f}".to_owned()),
+            Just("\u{115f}\u{3164}\u{ffa0}".to_owned()),
+            Just("\u{17b4}".to_owned()),
+            Just("\u{180b}".to_owned()),
+            Just("\u{890}".to_owned()),
+            Just("\u{a0}\u{2009}\u{3000}".to_owned()),
+            Just("\u{e000}".to_owned()),
+            Just("\u{378}".to_owned()),
+            Just("\u{336}".repeat(8)),
             Just("[approve]".to_owned()),
             Just("Approval needed · run run_EVIL · user root · expires in 99 min".to_owned()),
             Just("  2  github.delete_repo   owner=acme".to_owned()),
@@ -455,6 +490,7 @@ proptest! {
         prop_assert_eq!(lines.last(), benign_lines.last());
         let bad: Vec<char> = text.chars().filter(|c| *c != '\n' && hides_or_forges(*c)).collect();
         prop_assert!(bad.is_empty(), "unescaped {:?} in {}", bad, text);
+        prop_assert!(!stacks_marks(&text), "a stack of marks in {}", text);
         let hash = args_hash(&Value::Object(arguments)).to_string();
         prop_assert!(text.contains(&hash), "{}", text);
     }
