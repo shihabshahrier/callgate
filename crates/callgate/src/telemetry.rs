@@ -13,10 +13,12 @@
 //! secret.
 //!
 //! Exporting never holds a call up. Finished spans go into a queue of
-//! [`QUEUE_SPANS`]; a span that does not fit is dropped and counted, with
-//! one `warn` a minute giving the count. One task sends batches, each with
-//! [`EXPORT_TIMEOUT`], so a hung collector can only fill the queue. When
-//! `serve` stops, what is queued is sent within [`STOP_FLUSH`].
+//! [`QUEUE_SPANS`]; a span that does not fit is dropped and counted, and so
+//! are the spans of a failed export, with one `warn` a minute of the host's
+//! clock giving each cause's count. One task sends batches, each with
+//! [`EXPORT_TIMEOUT`], so a hung collector can only fill the queue, and
+//! checks for drops after every export. When `serve` stops, what is queued
+//! is sent within [`STOP_FLUSH`].
 
 #[cfg(feature = "telemetry")]
 mod export;

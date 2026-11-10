@@ -3,7 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use callgate_journal::MAX_REJECTED_TOOL_CHARS;
 use callgate_proto::text::redact_and_cut_chars;
@@ -18,6 +18,7 @@ use opentelemetry_proto::tonic::trace::v1::span::SpanKind;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message as _;
 
+use crate::clock::Clock;
 use crate::redaction::LoadedSecrets;
 
 /// The most finished spans waiting to be sent (ruling 3 on #223).
@@ -138,8 +139,18 @@ struct Exporter {
     secrets: Arc<LoadedSecrets>,
     runs: Mutex<HashMap<String, RunSpan>>,
     queue: Mutex<VecDeque<Span>>,
-    /// Spans dropped since the last warning.
-    dropped: AtomicU64,
+    /// Spans dropped since the last warning because the queue was full.
+    dropped_full: AtomicU64,
+    /// Spans lost since the last warning because their export failed
+    /// (ruling 1 of the review of #252).
+    dropped_failed: AtomicU64,
+    /// The time of day, for the warnings' minute: the host's clock, which
+    /// a test sets (#206, ruling 1).
+    clock: Arc<dyn Clock>,
+    /// How long one export may take: [`EXPORT_TIMEOUT`].
+    timeout: Duration,
+    /// Where a warning goes: `tracing`'s `warn`.
+    warn: Box<dyn Fn(&str) + Send + Sync>,
     wake: tokio::sync::Notify,
     stopping: AtomicBool,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -232,12 +243,34 @@ impl Telemetry {
     }
 
     /// Exports to `endpoint` (`http(s)://host[:port][/path]`) with
-    /// `headers`, names redacted with `secrets`. Starts the export task:
-    /// call it inside a tokio runtime.
+    /// `headers`, names redacted with `secrets`, warning of drops at most
+    /// once a minute of `clock`. Starts the export task: call it inside a
+    /// tokio runtime.
     pub(crate) fn start(
+        endpoint: &str,
+        headers: reqwest::header::HeaderMap,
+        secrets: Arc<LoadedSecrets>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
+        Self::start_with(
+            endpoint,
+            headers,
+            secrets,
+            clock,
+            EXPORT_TIMEOUT,
+            Box::new(|message: &str| tracing::warn!("{message}")),
+        )
+    }
+
+    /// [`start`](Self::start), with each export's `timeout` and where
+    /// warnings go.
+    fn start_with(
         endpoint: &str,
         mut headers: reqwest::header::HeaderMap,
         secrets: Arc<LoadedSecrets>,
+        clock: Arc<dyn Clock>,
+        timeout: Duration,
+        warn: Box<dyn Fn(&str) + Send + Sync>,
     ) -> Result<Self, String> {
         headers.insert(
             reqwest::header::CONTENT_TYPE,
@@ -259,7 +292,11 @@ impl Telemetry {
             secrets,
             runs: Mutex::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
-            dropped: AtomicU64::new(0),
+            dropped_full: AtomicU64::new(0),
+            dropped_failed: AtomicU64::new(0),
+            clock,
+            timeout,
+            warn,
             wake: tokio::sync::Notify::new(),
             stopping: AtomicBool::new(false),
             task: Mutex::new(None),
@@ -435,7 +472,7 @@ impl Exporter {
     fn queue(&self, span: Span) {
         let mut queue = lock(&self.queue);
         if queue.len() >= QUEUE_SPANS {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            self.dropped_full.fetch_add(1, Ordering::Relaxed);
             return;
         }
         queue.push_back(span);
@@ -451,8 +488,18 @@ impl Exporter {
         queue.drain(..take).collect()
     }
 
+    /// Sends `spans` in one export. Spans the collector did not take, for
+    /// any reason, are lost, and count as dropped (ruling 1 of the review
+    /// of #252).
+    async fn export(&self, spans: Vec<Span>) {
+        let count = u64::try_from(spans.len()).unwrap_or(u64::MAX);
+        if !self.send(spans).await {
+            self.dropped_failed.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     /// Sends `spans` in one export; whether the collector took them.
-    async fn export(&self, spans: Vec<Span>) -> bool {
+    async fn send(&self, spans: Vec<Span>) -> bool {
         let request = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
                 resource: Some(Resource {
@@ -480,7 +527,7 @@ impl Exporter {
             .client
             .post(&self.url)
             .headers(self.headers.clone())
-            .timeout(EXPORT_TIMEOUT)
+            .timeout(self.timeout)
             .body(request.encode_to_vec())
             .send()
             .await;
@@ -504,11 +551,41 @@ fn with_code(mut span: Span, code: &str) -> Span {
     span
 }
 
+impl Exporter {
+    /// Warns of the spans dropped since the last warning, when there are
+    /// any and a minute of the clock has passed since it (`warned`): once
+    /// a minute at most, naming each cause with its count (ruling 1 of the
+    /// review of #252).
+    fn warn_of_drops(&self, warned: &mut Option<SystemTime>) {
+        let now = self.clock.now().unwrap_or_else(|_| SystemTime::now());
+        let due = warned.is_none_or(|at| {
+            now.duration_since(at)
+                .is_ok_and(|since| since >= DROP_WARNING_EVERY)
+        });
+        if !due {
+            return;
+        }
+        let full = self.dropped_full.swap(0, Ordering::Relaxed);
+        let failed = self.dropped_failed.swap(0, Ordering::Relaxed);
+        if full == 0 && failed == 0 {
+            return;
+        }
+        (self.warn)(&format!(
+            "telemetry: dropped {} spans ({failed} export failed, {full} queue full): the \
+             collector did not take them, and at most {QUEUE_SPANS} wait to be sent",
+            full.saturating_add(failed),
+        ));
+        *warned = Some(now);
+    }
+}
+
 /// Sends batches as they fill, and every [`FLUSH_EVERY`]; warns of drops at
-/// most once every [`DROP_WARNING_EVERY`]. Ends after a last flush once
+/// most once every [`DROP_WARNING_EVERY`], checked after every export, so a
+/// collector that falls behind under steady load is warned of while it
+/// does (finding 2 of the review of #252). Ends after a last flush once
 /// stopping.
 async fn export_loop(exporter: Arc<Exporter>) {
-    let mut warned: Option<Instant> = None;
+    let mut warned: Option<SystemTime> = None;
     loop {
         tokio::select! {
             () = exporter.wake.notified() => {}
@@ -520,21 +597,13 @@ async fn export_loop(exporter: Arc<Exporter>) {
                 break;
             }
             exporter.export(batch).await;
+            exporter.warn_of_drops(&mut warned);
             let stopping = exporter.stopping.load(Ordering::SeqCst);
             if !stopping && lock(&exporter.queue).len() < BATCH_SPANS {
                 break;
             }
         }
-        if warned.is_none_or(|at| at.elapsed() >= DROP_WARNING_EVERY) {
-            let dropped = exporter.dropped.swap(0, Ordering::Relaxed);
-            if dropped > 0 {
-                tracing::warn!(
-                    "telemetry: dropped {dropped} spans: the collector did not keep up, and \
-                     at most {QUEUE_SPANS} wait to be sent",
-                );
-                warned = Some(Instant::now());
-            }
-        }
+        exporter.warn_of_drops(&mut warned);
         if exporter.stopping.load(Ordering::SeqCst) {
             return;
         }
@@ -569,6 +638,7 @@ mod tests {
             "http://127.0.0.1:9",
             reqwest::header::HeaderMap::new(),
             Arc::new(secrets),
+            Arc::new(crate::clock::SystemClock),
         )
         .expect("start");
         let exporter = telemetry.exporter.clone().expect("on");
@@ -661,6 +731,92 @@ mod tests {
             // 255 characters and the marker, one of them escaped.
             assert!(shown.chars().count() <= MAX_NAME_CHARS + 7, "{n}: {shown}");
         }
+        telemetry.stop().await;
+    }
+
+    /// A clock the test sets.
+    #[derive(Debug)]
+    struct SetClock(Mutex<SystemTime>);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Result<SystemTime, String> {
+            Ok(*lock(&self.0))
+        }
+    }
+
+    /// A collector that takes each export's connection and never answers.
+    async fn hung_collector() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (url, task)
+    }
+
+    /// Findings 2 and 5 of the architect's review of #252, and ruling 1:
+    /// against a hung collector under steady load the queue never drains
+    /// below a batch, yet drops are warned of within the minute, once,
+    /// naming both causes with their counts, and again once the clock has
+    /// moved a minute on. Spans are queued directly and each export times
+    /// out after 50 ms, so the overload does not depend on the box's speed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_006_drops_are_warned_while_a_collector_falls_behind() {
+        let (url, _collector) = hung_collector().await;
+        let clock = Arc::new(SetClock(Mutex::new(
+            UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        )));
+        let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+        let into = warnings.clone();
+        let telemetry = Telemetry::start_with(
+            &url,
+            reqwest::header::HeaderMap::new(),
+            Arc::new(LoadedSecrets::default()),
+            clock.clone(),
+            Duration::from_millis(50),
+            Box::new(move |message: &str| lock(&into).push(message.to_owned())),
+        )
+        .expect("start");
+        let exporter = telemetry.exporter.clone().expect("on");
+        let fill = || {
+            for _ in 0..QUEUE_SPANS {
+                exporter.queue(Span::default());
+            }
+        };
+
+        // Two seconds of steady load: the queue is full whenever an export
+        // ends, so the export loop never leaves its inner loop.
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            fill();
+            assert!(lock(&exporter.queue).len() >= BATCH_SPANS);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let during = lock(&warnings).clone();
+        assert_eq!(during.len(), 1, "{during:#?}");
+        for cause in ["export failed", "queue full"] {
+            assert!(during[0].contains(cause), "{}", during[0]);
+        }
+        let counted: Vec<u64> = during[0]
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        assert!(counted.iter().any(|n| *n > 0), "{}", during[0]);
+
+        // A minute later, the next loss is warned of again.
+        *lock(&clock.0) += DROP_WARNING_EVERY;
+        fill();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while lock(&warnings).len() < 2 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(lock(&warnings).len(), 2, "{:#?}", lock(&warnings));
+        lock(&exporter.queue).clear();
         telemetry.stop().await;
     }
 

@@ -280,7 +280,13 @@ async fn start_telemetry(
         value.set_sensitive(true);
         headers.insert(header, value);
     }
-    Telemetry::start(&settings.endpoint, headers, seen.clone()).map_err(ServeError)
+    Telemetry::start(
+        &settings.endpoint,
+        headers,
+        seen.clone(),
+        crate::clock::from_env(),
+    )
+    .map_err(ServeError)
 }
 
 /// The secrets backend `loaded` names, when `needed`, with every value it
