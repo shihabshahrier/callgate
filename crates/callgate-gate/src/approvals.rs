@@ -42,6 +42,10 @@ const MAX_TOKEN_CHARS: usize = 128;
 /// rest is cut with a marker (ruling 6 on #215).
 pub const MAX_VALUE_CHARS: usize = 200;
 
+/// Most arguments an item line shows, in sorted key order; the rest are
+/// counted (R7.4 on #241).
+pub const MAX_SHOWN_ARGUMENTS: usize = 50;
+
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -496,9 +500,10 @@ fn why_text(why: &[Taint]) -> String {
     }
 }
 
-/// The arguments on one line: `key=value`, each key and value escaped, a
-/// value quoted unless it is a plain word, and a value longer than
-/// [`MAX_VALUE_CHARS`] after escaping cut with a marker.
+/// The arguments on one line (R7.4 on #241): `key=value` for at most
+/// [`MAX_SHOWN_ARGUMENTS`] of them, in sorted key order, then how many more
+/// there are. Each key and value is escaped and cut at
+/// [`MAX_VALUE_CHARS`], and quoted unless it is a plain word.
 fn arguments_text(arguments: &Value, approval_id: &str) -> String {
     let Value::Object(map) = arguments else {
         return value_text(arguments, approval_id);
@@ -506,27 +511,54 @@ fn arguments_text(arguments: &Value, approval_id: &str) -> String {
     if map.is_empty() {
         return "(no arguments)".to_owned();
     }
-    map.iter()
-        .map(|(key, value)| {
-            let key = if is_word(key) {
-                key.clone()
-            } else {
-                quoted(&escape_units(key).concat())
-            };
-            format!("{key}={}", value_text(value, approval_id))
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut parts: Vec<String> = keys
+        .iter()
+        .take(MAX_SHOWN_ARGUMENTS)
+        .map(|key| {
+            format!(
+                "{}={}",
+                cut(key, !is_word(key), approval_id),
+                value_text(&map[key.as_str()], approval_id)
+            )
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
+        0 => {}
+        1 => parts.push("… 1 more argument not shown".to_owned()),
+        more => parts.push(format!("… {more} more arguments not shown")),
+    }
+    parts.join(" ")
 }
 
-/// One argument value: a string as it is (quoted unless a plain word),
-/// anything else as compact JSON, escaped, and cut.
+/// One argument value (R7.4 on #241). A string is bare only when it is a
+/// plain word that does not read as `true`, `false`, `null` or a number,
+/// so it never passes for the literal. An object or array is compact JSON,
+/// quoted like a string, so nothing in it passes for another argument. A
+/// number, `true`, `false` or `null` is itself, bare.
 fn value_text(value: &Value, approval_id: &str) -> String {
-    let (text, quote) = match value {
-        Value::String(text) => (text.clone(), !is_word(text)),
-        other => (other.to_string(), false),
-    };
-    let units = escape_units(&text);
+    match value {
+        Value::String(text) => cut(text, !is_word(text) || is_literal(text), approval_id),
+        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true, approval_id),
+        literal => cut(&literal.to_string(), false, approval_id),
+    }
+}
+
+/// Whether `text` reads as a JSON literal: `true`, `false`, `null` or a
+/// number.
+fn is_literal(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<Value>(text),
+        Ok(Value::Bool(_) | Value::Null | Value::Number(_))
+    )
+}
+
+/// `text` escaped, cut at [`MAX_VALUE_CHARS`] escaped characters with a
+/// marker that says how many are left and where to read them all, and
+/// quoted when `quote` is set (ruling 6 on #215).
+fn cut(text: &str, quote: bool, approval_id: &str) -> String {
+    let units = escape_units(text);
     let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
     let mut shown = String::new();
     let mut used = 0;

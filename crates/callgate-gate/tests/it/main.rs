@@ -4,6 +4,7 @@
 //!
 //! The API these tests expect is listed in the pull request description.
 
+mod approval_text;
 mod approvals;
 mod args_hash;
 mod check;
