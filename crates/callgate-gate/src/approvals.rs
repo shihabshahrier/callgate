@@ -25,7 +25,7 @@ use std::fmt::{self, Write as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use callgate_proto::text::is_invisible;
+use callgate_proto::text::raw_chars;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -562,24 +562,19 @@ fn is_word(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
 }
 
-/// Whether `c` is printed as an escape: a control character (C0, DEL, C1)
-/// or one that is invisible or reorders text.
-fn unsafe_char(c: char) -> bool {
-    c.is_control() || is_invisible(c)
-}
-
 /// `text` as the escapes it prints as, one per character, so a cut never
-/// splits one: `\\`, `\"`, `\n`, `\r`, `\t`, `\u{…}` for any other unsafe
-/// character, else the character.
+/// splits one: `\\`, `\"`, `\n`, `\r`, `\t`, `\u{…}` for any other
+/// character the fail-safe rule does not show raw
+/// ([`callgate_proto::text::raw_chars`], R7.3 on #241), else the character.
 fn escape_units(text: &str) -> Vec<String> {
-    text.chars()
-        .map(|c| match c {
+    raw_chars(text)
+        .map(|(c, raw)| match c {
             '\\' => "\\\\".to_owned(),
             '"' => "\\\"".to_owned(),
             '\n' => "\\n".to_owned(),
             '\r' => "\\r".to_owned(),
             '\t' => "\\t".to_owned(),
-            c if unsafe_char(c) => format!("\\u{{{:x}}}", u32::from(c)),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
             c => c.to_string(),
         })
         .collect()
