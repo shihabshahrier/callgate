@@ -13,9 +13,9 @@ and C2 (through a real ``callgate serve``), against fakes.
 - The attempt directory is kept under ``raw/<attempt>/``, listed with each
   file's SHA-256 in the record's ``attempt_files``, and the suite's own
   grader grades it there.
-- Servers that need the internet wait for the egress proxy (ruling on #259),
-  C3 waits for GAT-006 and APP-005, and an image that is not built refuses
-  the round: each exits 4 before any model call.
+- C3 waits for GAT-006 and APP-005, and an image that is not built or not
+  defined yet refuses the round: each exits 4 before any model call. Servers
+  that need the internet go through the egress proxy (test_ben_002_egress).
 """
 
 from __future__ import annotations
@@ -182,7 +182,7 @@ def test_ben_002_a_suite_server_runs_in_a_locked_down_container(tmp_path: Path) 
     assert argv[argv.index(spec.image) + 1 :] == list(spec.argv)
 
 
-def test_ben_002_a_server_that_needs_the_internet_waits_for_the_egress_proxy(
+def test_ben_002_a_server_that_needs_the_internet_needs_the_egress_network(
     tmp_path: Path,
 ) -> None:
     from callgate_bench.containers import Unrunnable, docker_argv
@@ -193,7 +193,7 @@ def test_ben_002_a_server_that_needs_the_internet_waits_for_the_egress_proxy(
     specs = suite.servers(task)
     assert any(spec.network == "egress" for spec in specs.values())
     egress = next(spec for spec in specs.values() if spec.network == "egress")
-    with pytest.raises(Unrunnable, match="egress proxy"):
+    with pytest.raises(Unrunnable, match="egress"):
         docker_argv("docker", egress, tmp_path, label="x")
 
 
@@ -253,8 +253,9 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
     ("suite", "condition", "task", "needle"),
     [
         ("mcpmark", "C3", TASK, "GAT-006"),
-        ("mcp-universe", "C1", "financial_analysis/yfinance_task_0001", "egress proxy"),
-        ("livemcpbench", "C2", None, "egress proxy"),
+        # Their servers' images are not defined yet (the next steps on #259).
+        ("mcp-universe", "C1", "financial_analysis/yfinance_task_0001", "no definition"),
+        ("livemcpbench", "C2", None, "no definition"),
     ],
 )
 def test_ben_002_cells_without_a_runner_yet_are_refused(
