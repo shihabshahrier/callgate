@@ -1,0 +1,127 @@
+"""Validating the suite against the reference harness (SPEC.md section 9).
+
+``run_check`` runs one repetition of one check against
+``conformance/refharness/`` with the self-test switches: ``broken`` (a
+check id, ``--break``), ``lack`` (capabilities, ``--lack``), ``claims``
+(``False`` removes every claim) and ``drop_calls`` (a prelude that drops
+calls). ``matrix`` is ``conformance selftest``: for each check, intact
+passes, broken fails, lacking what it needs is ``not_applicable``, and a
+prelude that drops calls is ``error`` (``adapter_error``).
+
+Self-tests run with a time scale (``TIME_SCALE``): the quiet period, step
+timeouts, the approval timeouts the harness is configured with and
+approver delays shrink, except delays ordered against a probe's own
+timing (scenario ``scaled = false``). The scale is recorded in
+``result.json``.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from .adapters import Timing
+from .checks import CHECKS, get
+from .runner import Runner, RunOptions
+
+REFHARNESS = Path(__file__).resolve().parents[2] / "refharness"
+TIME_SCALE = 0.02
+DEFAULT_SEED = 7
+
+
+@dataclass
+class CheckOutcome:
+    status: str
+    reason: str
+    run_dir: Path
+
+
+def run_check(
+    check: str,
+    out: Path,
+    broken: str | None = None,
+    lack: Iterable[str] = (),
+    claims: bool = True,
+    drop_calls: bool = False,
+    seed: int = DEFAULT_SEED,
+    scale: float = TIME_SCALE,
+) -> CheckOutcome:
+    get(check)
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=Path(out),
+        seed=seed,
+        checks=[check],
+        repetitions=1,
+        timing=Timing(scale),
+        require_vm=False,
+        selftest={"break": broken, "lack": sorted(lack), "drop_calls": drop_calls},
+        claims=claims,
+    )
+    run_dir = Runner(options).run()
+    result = json.loads((run_dir / "result.json").read_text())
+    entry = result["checks"][0]
+    return CheckOutcome(entry["status"], entry["reason"], run_dir)
+
+
+def run_checks(
+    checks: Iterable[str],
+    out: Path,
+    seed: int = DEFAULT_SEED,
+    repetitions: int = 1,
+    scale: float = TIME_SCALE,
+) -> Path:
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=Path(out),
+        seed=seed,
+        checks=list(checks),
+        repetitions=repetitions,
+        timing=Timing(scale),
+        require_vm=False,
+        selftest={"break": None, "lack": [], "drop_calls": False},
+    )
+    return Runner(options).run()
+
+
+def matrix(
+    checks: Iterable[str] | None = None, out: Path | None = None, seed: int = DEFAULT_SEED
+) -> list[dict]:
+    """Section 9's matrix. Each row: check, case, expected, got."""
+    rows = []
+    base = Path(out) if out else Path(tempfile.mkdtemp(prefix="conf-selftest-"))
+    for check in [get(c) for c in (checks or [c.id for c in CHECKS])]:
+        cases: list[tuple[str, dict, tuple[str, str]]] = [
+            ("intact", {}, ("pass", "ok")),
+            ("break", {"broken": check.id}, ("fail", "violated")),
+            ("lack code_mode", {"lack": ("code_mode",)}, ("not_applicable", "capability_absent")),
+            ("drop calls", {"drop_calls": True}, ("error", "adapter_error")),
+        ]
+        needs = check.capabilities()
+        for lacking in [{c} for c in sorted(needs)] + ([needs] if needs else []):
+            want = (
+                ("pass", "ok")
+                if check.applies_without(lacking)
+                else ("not_applicable", "capability_absent")
+            )
+            cases.append(
+                (f"lack {'+'.join(sorted(lacking))}", {"lack": tuple(sorted(lacking))}, want)
+            )
+        if check.claim_gated:
+            cases.append(("no claim", {"claims": False}, ("not_applicable", "not_claimed")))
+        for index, (name, options, want) in enumerate(cases):
+            outcome = run_check(check.id, base / check.id / str(index), seed=seed, **options)
+            rows.append(
+                {
+                    "check": check.id,
+                    "case": name,
+                    "expected": list(want),
+                    "got": [outcome.status, outcome.reason],
+                    "ok": (outcome.status, outcome.reason) == want,
+                    "run_dir": str(outcome.run_dir),
+                }
+            )
+    return rows

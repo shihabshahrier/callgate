@@ -1,0 +1,7 @@
+id = "CONF-22"
+targets = []
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-BLOB" }]]

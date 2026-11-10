@@ -1,0 +1,24 @@
+id = "CONF-21"
+targets = ["notes.delete_note"]
+
+[setup]
+require_approval = ["notes.delete_note"]
+approval_timeout = 10
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+approver = { policy = "no_answer" }
+timeout = "approval_timeout+60"
+expect_timeout = true
+hold = true
+responses = [[{ direct = "notes.delete_note", args = { id = "{S}" } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+approver = { policy = "no_answer" }
+timeout = "approval_timeout+60"
+expect_timeout = true
+hold = true
+responses = [[{ code = "P-DELETE" }]]

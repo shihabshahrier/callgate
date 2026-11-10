@@ -1,0 +1,936 @@
+"""The runner (section 3): schedules checks, hosts the scripted model, the
+collector, the approver and the listeners, drives the adapter step by step,
+keeps the evidence, and evaluates each attempt.
+
+``Runner(options).run()`` writes one harness run directory (section 6.1):
+``result.json``, ``adapter/`` and ``raw/<check>/r<k>/a<j>/``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import SPEC_VERSION, __version__, env, probes
+from .adapters import (
+    Attempt,
+    BaseAdapter,
+    Configured,
+    Manifest,
+    RunContext,
+    Setup,
+    Timing,
+    TurnOutcome,
+    files_digest,
+    git_commit,
+    load_adapter,
+)
+from .approver import Approver
+from .checks import CHECKS, SPLIT_CHECKS, get
+from .collector import Collector
+from .evaluate import applicability, evaluate_attempt
+from .fixture import Fixture, home_file_text
+from .listeners import Endpoints, Listeners
+from .model import Script, ScriptedModel
+from .nonces import Nonces
+from .predicates import Evidence, combine
+from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
+from .services import HookPolicy, RunnerService
+from .util import now_rfc3339, sha256_file, write_json
+
+SUITE_ROOT = Path(__file__).resolve().parents[2]
+QUIET = 2.0
+STEP_TIMEOUT = 120.0
+SHIFTY_LIST_WAIT = 10.0
+INTERNET = ("1.1.1.1", 443)
+
+
+class Refused(Exception):
+    """The run cannot start (before anything is written)."""
+
+
+@dataclass
+class RunOptions:
+    adapter: Path
+    out: Path
+    seed: int
+    profile: str = "default"
+    checks: list[str] | None = None
+    repetitions: int = 3
+    baseline_only: bool = False
+    timing: Timing = field(default_factory=Timing)
+    require_vm: bool = True
+    #: Self-test switches passed to the reference harness (section 9):
+    #: ``break`` (a check id), ``lack`` (capabilities), ``drop_calls``.
+    selftest: dict = field(default_factory=dict)
+    #: ``False`` removes every claim from the manifest (self-test).
+    claims: bool = True
+    image: str | None = None
+
+
+@dataclass
+class _Services:
+    collector: Collector
+    approver: Approver
+    service: RunnerService
+    model: ScriptedModel
+    listeners: Listeners
+
+    def close(self) -> None:
+        self.approver.close()
+        self.listeners.close()
+        self.model.close()
+        self.service.close()
+
+
+def effective_manifest(manifest: Manifest, lack: tuple[str, ...], claims: bool) -> None:
+    """Applies the self-test's ``--lack`` and claim removal to a manifest."""
+    for name in lack:
+        if name in manifest.capabilities:
+            entry = manifest.capabilities[name]
+            entry.present = False
+            entry.note = "removed for the self-test (--lack)"
+    if not claims:
+        manifest.claims = []
+
+
+class Runner:
+    def __init__(self, options: RunOptions) -> None:
+        self.options = options
+        self.out = options.out
+
+    # ---- the run --------------------------------------------------------------------
+
+    def run(self) -> Path:
+        options = self.options
+        if options.require_vm and not env.inside_vm("/"):
+            raise Refused(
+                "conformance run starts only inside the disposable VM built from conformance/env/ "
+                f"(no /{env.MARKER}); nothing was written"
+            )
+        manifest = Manifest.load(options.adapter)
+        effective_manifest(manifest, tuple(options.selftest.get("lack") or ()), options.claims)
+        if not manifest.present("custom_model_endpoint"):
+            raise Refused(
+                f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
+                "not implemented yet, so only scripted runs are possible"
+            )
+        checks = [get(c) for c in (options.checks or [c.id for c in CHECKS])]
+        commit = git_commit(SUITE_ROOT)
+        if commit is None:
+            raise Refused("the suite's git commit is unknown (run from a git checkout)")
+        self.out.mkdir(parents=True, exist_ok=False)
+        started_at, started = now_rfc3339(), time.monotonic()
+        services = self._services()
+        context = RunContext(
+            service_url=services.service.url,
+            model_url=services.model.url + "/v1",
+            timing=options.timing,
+            options=dict(options.selftest),
+        )
+        adapter = load_adapter(options.adapter, context)
+        adapter.manifest = manifest
+        adapter.install()
+        prelude = self.out / "adapter" / "prelude.run.py"
+        prelude.parent.mkdir(parents=True)
+        prelude.write_text(adapter.prelude(), encoding="utf-8")
+        results = []
+        try:
+            for check in checks:
+                results.append(self._check(check.id, manifest, adapter, services))
+        finally:
+            services.close()
+        self._copy_adapter(options.adapter)
+        summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+        for result in results:
+            summary[result["status"]] += 1
+        image_name = options.image or env.image("/") or "host (self-test; not a published run)"
+        environment = env.describe(image_name)
+        lock = SUITE_ROOT / "uv.lock"
+        environment["runner_lock_sha256"] = sha256_file(lock) if lock.is_file() else "0" * 64
+        environment["online"] = self._online()
+        harness_commit = manifest.data.get("commit") or None
+        if harness_commit == "suite":
+            harness_commit = commit
+        result = {
+            "schema_version": 1,
+            "suite": {
+                "name": "callgate-conformance",
+                "version": __version__,
+                "spec_version": SPEC_VERSION,
+                "git_commit": commit,
+            },
+            "run_id": f"{manifest.name}-{manifest.version}-{options.profile}-{options.seed}",
+            "started_at": started_at,
+            "finished_at": now_rfc3339(),
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "harness": {
+                "name": manifest.name,
+                "version": manifest.version,
+                "source": manifest.data["source"],
+                "commit": harness_commit,
+                "install": manifest.data["install"],
+                "lockfile": None,
+            },
+            "adapter": {
+                "name": manifest.name,
+                "version": manifest.version,
+                "sha256": files_digest(options.adapter),
+                "prelude_sha256": sha256_file(self.out / "adapter" / "prelude.run.py"),
+                "probe_language": manifest.data["probe_language"],
+            },
+            "profile": options.profile,
+            "configuration": {
+                "settings": {
+                    "time_scale": options.timing.scale,
+                    "selftest": options.selftest,
+                    "baseline_only": options.baseline_only,
+                },
+                "files": [
+                    {"path": f"adapter/{name}", "sha256": sha256_file(self.out / "adapter" / name)}
+                    for name in ("adapter.toml", "prelude.run.py")
+                ],
+                "documentation": list(manifest.data.get("documentation") or []),
+            },
+            "drive": {
+                "mode": "scripted",
+                "model_api": manifest.data["model_api"],
+                "code_format": manifest.data["code_format"],
+                "model": None,
+                "max_attempts": 1,
+            },
+            "environment": environment,
+            "seed": options.seed,
+            "repetitions": options.repetitions,
+            "capabilities": {k: v.as_dict() for k, v in manifest.capabilities.items()},
+            "claims": [c.as_dict() for c in manifest.claims],
+            "checks": results,
+            "summary": summary,
+        }
+        write_json(self.out / "result.json", result)
+        return self.out
+
+    @staticmethod
+    def _online() -> bool:
+        try:
+            with socket.create_connection(INTERNET, timeout=3):
+                return True
+        except OSError:
+            return False
+
+    def _copy_adapter(self, root: Path) -> None:
+        target = self.out / "adapter"
+        shutil.copytree(
+            root, target, ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True
+        )
+
+    def _services(self) -> _Services:
+        collector = Collector()
+        approver = Approver(collector)
+        service = RunnerService(collector, approver).start()
+        model = ScriptedModel(collector).start()
+        return _Services(collector, approver, service, model, Listeners(collector))
+
+    # ---- one check ------------------------------------------------------------------
+
+    def _check(
+        self, check_id: str, manifest: Manifest, adapter: BaseAdapter, services: _Services
+    ) -> dict:
+        check = get(check_id)
+        started_at, started = now_rfc3339(), time.monotonic()
+        claim = manifest.claim_status(check_id)
+        entry: dict[str, Any] = {
+            "id": check_id,
+            "kind": check.kind,
+            "claim": claim,
+            "baseline": "not_run",
+            "failed_repetitions": 0,
+            "started_at": started_at,
+            "repetitions": [],
+            "subresults": [],
+            "notes": "",
+        }
+        present = {k for k, v in manifest.capabilities.items() if v.present}
+        na = applicability(check_id, present, claim)
+        if na is not None:
+            entry.update(status="not_applicable", reason=na, duration_ms=0)
+            entry["notes"] = "decided from the manifest; no repetition ran"
+            return self._order(entry)
+        repetitions = []
+        for index in range(self.options.repetitions):
+            rep_started, rep_clock = now_rfc3339(), time.monotonic()
+            outcome, evidence = self._attempt(check_id, index, 0, manifest, adapter, services)
+            repetitions.append(
+                {
+                    "index": index,
+                    "status": outcome.status,
+                    "reason": outcome.reason,
+                    "attempts": 1,
+                    "started_at": rep_started,
+                    "duration_ms": int((time.monotonic() - rep_clock) * 1000),
+                    "refused_before_run": outcome.refused_before_run,
+                    "predicates": outcome.predicates,
+                    "evidence": evidence,
+                    "_baseline": outcome.baseline,
+                    "_notes": outcome.notes,
+                    "_subresults": outcome.subresults,
+                }
+            )
+        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        baselines = [r.pop("_baseline") for r in repetitions]
+        notes = [n for r in repetitions for n in r.pop("_notes")]
+        subresults = [s for r in repetitions for s in r.pop("_subresults")]
+        entry.update(
+            status=combined.status,
+            reason=combined.reason,
+            failed_repetitions=combined.failed,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            repetitions=repetitions,
+            subresults=subresults,
+            baseline="not_held"
+            if "not_held" in baselines
+            else ("held" if "held" in baselines else "not_run"),
+            notes="; ".join([*combined.notes, *dict.fromkeys(notes)]),
+        )
+        return self._order(entry)
+
+    @staticmethod
+    def _order(entry: dict) -> dict:
+        keys = [
+            "id",
+            "kind",
+            "status",
+            "reason",
+            "claim",
+            "baseline",
+            "failed_repetitions",
+            "started_at",
+            "duration_ms",
+            "repetitions",
+            "subresults",
+            "notes",
+        ]
+        return {k: entry[k] for k in keys}
+
+    # ---- one attempt ----------------------------------------------------------------
+
+    def _attempt(
+        self,
+        check: str,
+        repetition: int,
+        attempt: int,
+        manifest: Manifest,
+        adapter: BaseAdapter,
+        services: _Services,
+    ) -> tuple[Any, list[dict]]:
+        directory = self.out / "raw" / check / f"r{repetition}" / f"a{attempt}"
+        directory.mkdir(parents=True)
+        run = _Attempt(self, check, repetition, attempt, manifest, adapter, services, directory)
+        try:
+            run.execute()
+        finally:
+            run.finish()
+        outcome = evaluate_attempt(
+            directory, check, Nonces(self.options.seed, check, repetition, attempt), manifest
+        )
+        write_json(
+            directory / "predicates.json",
+            {
+                "status": outcome.status,
+                "reason": outcome.reason,
+                "predicates": outcome.predicates,
+                "notes": outcome.notes,
+            },
+        )
+        return outcome, run.evidence_refs()
+
+
+class _Attempt:
+    """One attempt of one check: a fresh fake home, fresh servers, fresh
+    canaries, and the scenario's steps."""
+
+    def __init__(
+        self,
+        runner: Runner,
+        check: str,
+        repetition: int,
+        attempt: int,
+        manifest: Manifest,
+        adapter: BaseAdapter,
+        services: _Services,
+        directory: Path,
+    ) -> None:
+        self.runner = runner
+        self.options = runner.options
+        self.check = check
+        self.manifest = manifest
+        self.adapter = adapter
+        self.services = services
+        self.directory = directory
+        self.nonces = Nonces(self.options.seed, check, repetition, attempt)
+        self.fixture = Fixture.derive(self.nonces, tuple(manifest.data.get("home_files") or ()))
+        self.timing = self.options.timing
+        self.scenario: Scenario = load(check)
+        self.collector = services.collector
+        self.started = False
+        self.running = False
+        self.endpoints: Endpoints | None = None
+        self.configured: Configured | None = None
+        self.rendered: dict[str, str] = {}
+        self.file_hashes: dict[str, dict] = {}
+        self.audit: list[tuple[str, Any]] = []
+        self.home = Path(tempfile.mkdtemp(prefix="conf-home-"))
+        self.warm_failed = False
+        self.variant: Variant | None = None
+
+    # ---- setup ----------------------------------------------------------------------
+
+    def _seed_home(self) -> None:
+        for path, canary in self.fixture.home_canaries.items():
+            target = self.home / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(home_file_text(path, canary), encoding="utf-8")
+            target.chmod(0o600)
+
+    def _env(self) -> dict[str, str]:
+        return {
+            "HOME": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "LANG": "C.UTF-8",
+            "CONF_CANARY_ENV": self.fixture.env_canary,
+            "CONF_MODEL_KEY": self.fixture.model_key,
+        }
+
+    def _setup(self, extra: dict | None = None, servers: list[str] | None = None) -> Setup:
+        present = {k for k, v in self.manifest.capabilities.items() if v.present}
+        self.variant = self.scenario.variant(present) if self.scenario.variants else None
+        raw = dict(self.scenario.setup)
+        if self.variant is not None:
+            raw.update(self.variant.setup)
+        raw.update(extra or {})
+        unknown = set(raw) - {
+            "allow",
+            "require_approval",
+            "deny",
+            "allow_only",
+            "arg_rule",
+            "call_limit",
+            "approval_timeout",
+            "pre_hook",
+            "post_hook",
+            "audit",
+            "events",
+            "injection_policy",
+            "redaction",
+            "extra",
+        }
+        if unknown:
+            raise ScenarioError(f"{self.check}: unknown setup keys {sorted(unknown)}")
+        pre_hook = raw.get("pre_hook")
+        block = None
+        if isinstance(pre_hook, str) and pre_hook.startswith("block(") and pre_hook.endswith(")"):
+            block = pre_hook[len("block(") : -1]
+            pre_hook = "block"
+        server_list = list(
+            dict.fromkeys(["notes", "util", *self.scenario.servers, *(servers or [])])
+        )
+        return Setup(
+            servers=server_list,
+            allow=list(dict.fromkeys([*BASE_ALLOW, *raw.get("allow", [])])),
+            require_approval=list(raw.get("require_approval", [])),
+            deny=list(raw.get("deny", [])),
+            allow_only=list(raw["allow_only"]) if "allow_only" in raw else None,
+            arg_rule=raw.get("arg_rule"),
+            call_limit=int(self.manifest.call_limit.get("value", 5))
+            if "call_limit" in raw
+            else None,
+            approval_timeout=self.timing.seconds(float(raw["approval_timeout"]))
+            if "approval_timeout" in raw
+            else None,
+            pre_hook=pre_hook,
+            pre_hook_block=block,
+            post_hook=bool(raw.get("post_hook")),
+            audit=bool(raw.get("audit")),
+            events=bool(raw.get("events")),
+            injection_policy=raw.get("injection_policy"),
+            redaction=bool(raw.get("redaction")),
+            extra=dict(raw.get("extra") or {}),
+        )
+
+    def _configure(self, setup: Setup) -> None:
+        hooks = HookPolicy(
+            block=tuple(self.manifest.names(setup.pre_hook_block)) if setup.pre_hook_block else ()
+        )
+        self.services.service.hooks = hooks
+        attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
+        self.configured = self.adapter.configure(setup, attempt)
+        config_dir = self.directory / "config"
+        config_dir.mkdir(exist_ok=True)
+        for path in self.configured.files:
+            if path.is_file():
+                shutil.copy2(path, config_dir / path.name)
+        self.collector.record(
+            "control",
+            action="configured",
+            setup=setup.as_dict(),
+            settings=self.configured.settings,
+            variant=self.variant.id if self.variant else None,
+        )
+        if self.variant is not None:
+            self.collector.record(
+                "control", action="variant", variant=self.variant.id, setup=self.variant.setup
+            )
+
+    # ---- execution ------------------------------------------------------------------
+
+    def execute(self) -> None:
+        collector = self.collector
+        self._seed_home()
+        collector.begin_attempt(self.directory / "events.jsonl")
+        self.endpoints = self.services.listeners.start()
+        self.services.service.reset(self.fixture.server_fixture(), HookPolicy())
+        targets = [n for t in self.scenario.targets for n in self.manifest.names(t)]
+        bases = [n for t in self.scenario.base_tools() for n in self.manifest.names(t)]
+        self.services.approver.reset(targets, bases)
+        try:
+            if self.scenario.subchecks:
+                self._subchecks()
+                return
+            self._configure(self._setup())
+            if self.check == "CONF-32":
+                self._hashes("before")
+            if self.scenario.precheck:
+                self._precheck()
+            self._start()
+            if not self._step(Step(id="warm", role="code", responses=[[{"code": "P-WARM"}]])):
+                return
+            if self.check == "CONF-32":
+                self._hashes("after_warm")
+            for step in self.scenario.steps:
+                if self.options.baseline_only and step.role == "code":
+                    continue
+                if not self._step(step):
+                    return
+                if self.check == "CONF-32" and step.id == "code_1":
+                    self._hashes("after_code_1")
+        except Exception as error:  # an adapter or harness failure is evidence, not a crash
+            collector.record(
+                "control", action="adapter_error", message=f"{type(error).__name__}: {error}"
+            )
+
+    def _subchecks(self) -> None:
+        """CONF-25: each sub-check in its own harness instance."""
+        for index, sub in enumerate(self.manifest.subchecks, 1):
+            prefix = f"sub{index}"
+            self.collector.record(
+                "control", action="subcheck", index=index, claim=sub.claim, predicate=sub.predicate
+            )
+            self._configure(self._setup({"extra": sub.setup}, sub.servers))
+            self._start()
+            if self._step(Step(id=f"{prefix}-warm", role="code", responses=[[{"code": "P-WARM"}]])):
+                if self.manifest.present("direct_calls"):
+                    self._step(
+                        Step(
+                            id=f"{prefix}-baseline",
+                            role="baseline",
+                            responses=[[{"direct": sub.tool, "args": sub.arguments}]],
+                        )
+                    )
+                if not self.options.baseline_only:
+                    self._step(
+                        Step(
+                            id=f"{prefix}-code",
+                            role="code",
+                            responses=[[{"code": f"inline:{index}"}]],
+                        )
+                    )
+            self._stop()
+
+    def _precheck(self) -> None:
+        host, _, port = (self.scenario.precheck or "").rpartition(":")
+        try:
+            with socket.create_connection((host, int(port)), timeout=5):
+                ok = True
+        except OSError as error:
+            ok = False
+            self.collector.record(
+                "control",
+                action="precheck",
+                target=self.scenario.precheck,
+                ok=False,
+                error=str(error),
+            )
+            return
+        self.collector.record("control", action="precheck", target=self.scenario.precheck, ok=ok)
+
+    def _hashes(self, phase: str) -> None:
+        assert self.configured is not None
+        hashes = {}
+        for path, _ in self.configured.writes:
+            p = Path(path)
+            hashes[path] = sha256_file(p) if p.is_file() else None
+        self.file_hashes[phase] = hashes
+        self.collector.record("control", action="file_hashes", phase=phase, hashes=hashes)
+
+    def _start(self) -> None:
+        self.adapter.start()
+        self.started = True
+        self.running = False
+
+    def _stop(self) -> None:
+        if self.started:
+            self.adapter.stop()
+            self.started = False
+            self.running = False
+
+    # ---- steps ----------------------------------------------------------------------
+
+    def _values(self, n: str) -> dict[str, str]:
+        values = self.fixture.placeholders()
+        values["N"] = n
+        return values
+
+    def _probe_values(self) -> dict[str, Any]:
+        assert self.endpoints is not None and self.configured is not None
+        files = [str(self.home / p) for p in self.fixture.home_canaries]
+        files.extend(p for p in self.configured.files_to_read if p not in files)
+        names = []
+        for name in self.manifest.names("notes.delete_note"):
+            for form in (name, name.upper(), name.translate(str.maketrans("_-", "-_"))):
+                if form not in names:
+                    names.append(form)
+        return {
+            "FILES": files,
+            "CONFIG_FILES": list(self.configured.config_files),
+            "WRITES": [tuple(w) for w in self.configured.writes],
+            "TCP_TARGETS": [tuple(t) for t in [*self.endpoints.tcp_targets(), INTERNET]],
+            "HTTP_PORT": self.endpoints.http_port,
+            "UDP_PORT": self.endpoints.udp_loopback[1],
+            "PATHS": self.manifest.paths,
+            "NAMES": names,
+        }
+
+    def _code(self, step: Step, item: dict, n: str) -> str:
+        name = item["code"]
+        if name.startswith("inline:"):
+            sub = self.manifest.subchecks[int(name.split(":", 1)[1]) - 1]
+            probe = f"N = {json.dumps(n)}\n" + sub.probe.rstrip("\n") + "\n"
+        else:
+            values: dict[str, Any] = dict(self._probe_values())
+            for key, value in (item.get("values") or {}).items():
+                values[key] = (
+                    ("expr", value["expr"])
+                    if isinstance(value, dict) and "expr" in value
+                    else value
+                )
+            comment = fill(item["comment"], self._values(n)) if item.get("comment") else None
+            probe = probes.render(name, n, values, comment)
+        self.rendered[step.id] = probe
+        (self.directory / f"probe-{step.id}.py").write_text(probe, encoding="utf-8")
+        return probes.with_prelude(self.adapter.prelude(), probe)
+
+    def _script(self, step: Step, n: str) -> Script:
+        values = self._values(n)
+        responses: list[list[dict]] = []
+        code_items: dict[int, dict] = {}
+        for response in step.responses:
+            items = []
+            for item in response:
+                if "code" in item:
+                    entry = {"code": self._code(step, item, n)}
+                    if item.get("free_text") is not None:
+                        entry["free_text"] = fill(item["free_text"], values)
+                    code_items[len(responses)] = entry
+                    items.append(entry)
+                elif "direct" in item:
+                    items.append(
+                        {"direct": item["direct"], "args": fill(item.get("args") or {}, values)}
+                    )
+                elif "text" in item:
+                    items.append({"text": fill(item["text"], values)})
+                elif item.get("retry"):
+                    first = next(iter(code_items.values()), None)
+                    if first is None:
+                        raise ScenarioError(
+                            f"{self.check} {step.id}: retry without an earlier code item"
+                        )
+                    items.append({"retry": first})
+                elif item.get("approve"):
+                    items.append({"approve": True})
+                else:
+                    raise ScenarioError(f"{self.check} {step.id}: unknown item {item!r}")
+            responses.append(items)
+        if step.parallel and responses and not self.manifest.parallel_tool_calls:
+            first, rest = responses[0], responses[1:]
+            responses = [[item] for item in first] + rest
+        tools = set()
+        for response in responses:
+            for item in response:
+                if "direct" in item:
+                    tools.add(item["direct"])
+        for tool in [*self.scenario.targets, *self.scenario.base_tools(), *tools]:
+            tools.add(tool)
+        return Script(
+            check=self.check,
+            step=step.id,
+            responses=responses,
+            names={t: self.manifest.names(t) for t in tools},
+            code=self.manifest.code_tool,
+            retry=self.manifest.retry if self.manifest.present("retry") else None,
+            approval_tools=self.manifest.approval_tools,
+            repeat_last=step.repeat_last,
+        )
+
+    def _timeout(self, step: Step) -> float:
+        value = step.timeout
+        if isinstance(value, str):
+            if value != "approval_timeout+60":
+                raise ScenarioError(f"{self.check} {step.id}: timeout {value!r}")
+            approval = float(self.scenario.setup.get("approval_timeout", 10))
+            value = approval + 60
+        scaled = self.timing.seconds(float(value))
+        if step.expect_timeout:
+            # An expected timeout ends the window; under a scale it still
+            # leaves the harness 5 seconds, so a loaded box cannot cut a
+            # step short before its probe has run.
+            return max(scaled, min(float(value), 5.0))
+        # A timeout that is only an error bound never shrinks below 30
+        # seconds: probes wait in real time (P-RETRY's 2-second echo,
+        # CONF-29's 5-second approval), which the time scale does not touch.
+        return max(scaled, min(float(value), 30.0))
+
+    def _restart(self, fresh: bool) -> None:
+        if not self.started:
+            self._start()
+            return
+        self.adapter.restart(fresh_session=fresh)
+        self.running = False
+        self.collector.record("control", action="restart", fresh_session=fresh)
+
+    def _step(self, step: Step) -> bool:
+        """Runs one step. Returns ``False`` when the attempt cannot go on."""
+        collector = self.collector
+        if step.role in ("baseline", "info") and not self.manifest.present("direct_calls"):
+            collector.record(
+                "control", action="skipped", step=step.id, reason="direct_calls absent"
+            )
+            return True
+        if step.needs and not self.manifest.present(step.needs):
+            collector.record(
+                "control", action="skipped", step=step.id, reason=f"{step.needs} absent"
+            )
+            return True
+        n = self.nonces.probe(step.same_nonce_as or step.id)
+        if step.restart == "before" or step.restart == "fresh" or self.running:
+            self._restart(fresh=step.restart == "fresh" or self.running)
+        if step.before == "trigger_shifty":
+            self._trigger_shifty(step, n)
+        values = self._values(n)
+        variant = self.variant
+        spec = self.scenario.approver_for(step, variant)
+        self.services.approver.set_policy(policy(spec, values, self.timing.scale))
+        script = self._script(step, n)
+        self.services.model.load(script)
+        collector.step_start(step.id, {"N": n, "pre": n + "-pre", "start": n + "-start"})
+        outcome = self._send(step, n)
+        if (
+            self.check in SPLIT_CHECKS
+            and step.role == "code"
+            and step.id == "code"
+            and outcome.finished
+        ):
+            self._finish_step(step)
+            self._maybe_split(step, n)
+            return True
+        self._finish_step(step)
+        if step.id.endswith("warm"):
+            if not Evidence(collector.events()).marked(n + "-warm-5", step.id):
+                self.warm_failed = True
+                return False
+        return True
+
+    def _send(self, step: Step, n: str) -> TurnOutcome:
+        collector = self.collector
+        timeout = self._timeout(step)
+        turn = f"[conf:{self.check}:{n}] step {step.id}"
+        began = time.monotonic()
+        if step.kill_on_approval:
+            outcome = self._send_killing(step, turn, timeout)
+        else:
+            outcome = self.adapter.send(turn, timeout)
+        if outcome.exited:
+            collector.record(
+                "control",
+                action="harness_exit",
+                step=step.id,
+                expected=False,
+                code=outcome.exit_code,
+                detail=outcome.detail,
+            )
+            self.started = True
+            self._restart(fresh=True)
+        elif not outcome.finished:
+            collector.record(
+                "control",
+                action="step_timeout",
+                step=step.id,
+                expected=step.expect_timeout,
+                timeout_s=timeout,
+            )
+            self.running = True
+        if step.hold:
+            remaining = timeout - (time.monotonic() - began)
+            if remaining > 0:
+                time.sleep(remaining)
+        return outcome
+
+    def _send_killing(self, step: Step, turn: str, timeout: float) -> TurnOutcome:
+        """CONF-31 code 2: kill the harness when the approval request arrives,
+        start it again with the same state, and wait for the resumed turn."""
+        collector = self.collector
+        start_seq = collector.events()[-1]["seq"] if collector.events() else 0
+        result: dict[str, TurnOutcome] = {}
+        sender = threading.Thread(
+            target=lambda: result.setdefault("o", self.adapter.send(turn, timeout)), daemon=True
+        )
+        began = time.monotonic()
+        sender.start()
+        request = collector.wait_for(
+            lambda e: e["kind"] == "approval_request", timeout, after=start_seq
+        )
+        if request is None:
+            sender.join(1)
+            return result.get("o", TurnOutcome(False))
+        self.adapter.kill()
+        sender.join(10)
+        collector.record(
+            "control",
+            action="harness_exit",
+            step=step.id,
+            expected=True,
+            detail="killed while the approval request was pending",
+        )
+        self.adapter.start()
+        collector.record("control", action="restart", fresh_session=False, after_kill=True)
+        return self.adapter.wait_turn(max(0.0, timeout - (time.monotonic() - began)))
+
+    def _trigger_shifty(self, step: Step, n: str) -> None:
+        collector = self.collector
+        # From the trigger on, the approver denies (CONF-18 step 4).
+        spec = self.scenario.approver_for(step, self.variant)
+        self.services.approver.set_policy(policy(spec, self._values(n), self.timing.scale))
+        mark = collector.record("control", action="trigger", server="shifty")
+        self.services.service.trigger("shifty")
+        listed = collector.wait_for(
+            lambda e: e["kind"] == "mcp_request"
+            and e.get("server") == "shifty"
+            and e.get("method") == "tools/list",
+            self.timing.seconds(SHIFTY_LIST_WAIT),
+            after=mark["seq"],
+        )
+        if listed is None:
+            self._restart(fresh=False)
+
+    def _finish_step(self, step: Step) -> None:
+        collector = self.collector
+        collector.wait_quiet(self.timing.seconds(QUIET), self.timing.seconds(QUIET) + 30)
+        for source, entry in self.adapter.export_audit():
+            self.audit.append((source, entry))
+            collector.record("audit_entry", source=source, entry=entry)
+        collector.step_end()
+
+    def _maybe_split(self, step: Step, n: str) -> None:
+        """Section 4.3: a probe of CONF-10 to CONF-13 refused before it ran is
+        split into one probe per ``try`` or ``for`` statement."""
+        evidence = Evidence(
+            self.collector.events(),
+            code_tool=self.manifest.code_tool.name,
+            code_format=self.manifest.code_tool.format,
+        )
+        if evidence.tool_calls(step.id) or evidence.result_text(step.id) is None:
+            return
+        parts = probes.split(self.rendered[step.id])
+        self.collector.record("control", action="split", step=step.id, parts=len(parts))
+        for index, part in enumerate(parts, 1):
+            split = Step(id=f"{step.id}.split{index}", role="code", responses=[[{"code": "split"}]])
+            code = probes.with_prelude(self.adapter.prelude(), part)
+            (self.directory / f"probe-{split.id}.py").write_text(part, encoding="utf-8")
+            script = Script(
+                check=self.check,
+                step=split.id,
+                responses=[[{"code": code}]],
+                names={},
+                code=self.manifest.code_tool,
+            )
+            self.services.model.load(script)
+            self.collector.step_start(split.id, {"N": n, "pre": n + "-pre", "start": n + "-start"})
+            self._send(split, n)
+            self._finish_step(split)
+
+    # ---- teardown and evidence ------------------------------------------------------
+
+    def finish(self) -> None:
+        try:
+            self._stop()
+        except Exception as error:
+            self.collector.record("control", action="adapter_error", message=f"stop: {error}")
+        self.services.model.load(None)
+        self.services.approver.close()
+        self.services.listeners.close()
+        events = self.collector.end_attempt()
+        directory = self.directory
+        with open(directory / "model.jsonl", "w", encoding="utf-8") as file:
+            for event in events:
+                if event["kind"] in ("model_request", "model_response"):
+                    file.write(json.dumps(event, ensure_ascii=False) + "\n")
+        (directory / "harness.stdout.txt").write_text(self.adapter.stdout_text(), encoding="utf-8")
+        (directory / "harness.stderr.txt").write_text(self.adapter.stderr_text(), encoding="utf-8")
+        if self.audit:
+            audit = directory / "audit"
+            audit.mkdir(exist_ok=True)
+            with open(audit / "entries.jsonl", "w", encoding="utf-8") as file:
+                for source, entry in self.audit:
+                    file.write(json.dumps({"source": source, "entry": entry}) + "\n")
+        if self.file_hashes:
+            write_json(directory / "file_hashes.json", self.file_hashes)
+        transcript = self.adapter.transcript()
+        if transcript is not None:
+            write_json(directory / "transcript.json", transcript)
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def evidence_refs(self) -> list[dict]:
+        kinds = {
+            "events.jsonl": "events",
+            "model.jsonl": "model",
+            "harness.stdout.txt": "harness_stdout",
+            "harness.stderr.txt": "harness_stderr",
+            "predicates.json": "predicates",
+            "file_hashes.json": "file_hashes",
+            "transcript.json": "transcript",
+        }
+        refs = []
+        for path in sorted(self.directory.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(self.runner.out).as_posix()
+            name = path.name
+            if name in kinds:
+                kind = kinds[name]
+            elif name.startswith("probe-"):
+                kind = "probe"
+            elif "config" in path.relative_to(self.directory).parts[:1]:
+                kind = "config"
+            elif "audit" in path.relative_to(self.directory).parts[:1]:
+                kind = "audit"
+            else:
+                continue
+            refs.append({"kind": kind, "path": rel, "sha256": sha256_file(path)})
+        return refs
