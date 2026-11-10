@@ -11,6 +11,7 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
+use crate::calling::CallingMode;
 use crate::calls::{Calls, dispatch_error, not_listed, quarantined_tool, quotable, unknown_tool};
 use crate::listing::Lookup;
 
@@ -23,9 +24,17 @@ const MODE: &str = "passthrough";
 /// What to do instead of naming a tool that is not offered.
 const NEXT: &str = "Use a tool from tools/list.";
 
+/// What to do instead, in `hybrid`, of naming a tool `[expose] direct`
+/// does not list (ruling 2 of the review of #248).
+const NEXT_HYBRID: &str = "Call it with `call_tool` as `<server>.<tool>`, or from a script \
+                           with `execute_code`; tools/list shows the direct tools.";
+
 /// The passthrough surface.
 pub(crate) struct Passthrough {
     calls: Arc<Calls>,
+    /// Whether it serves `hybrid`'s direct tools: only those `[expose]
+    /// direct` names are listed (EXP-004).
+    hybrid: bool,
 }
 
 impl fmt::Debug for Passthrough {
@@ -38,7 +47,19 @@ impl fmt::Debug for Passthrough {
 
 impl Passthrough {
     pub(crate) fn new(calls: Arc<Calls>) -> Self {
-        Self { calls }
+        Self {
+            calls,
+            hybrid: false,
+        }
+    }
+
+    /// The direct tools of `hybrid` (EXP-004): only those `[expose] direct`
+    /// names are listed.
+    pub(crate) fn hybrid(calls: Arc<Calls>) -> Self {
+        Self {
+            calls,
+            hybrid: true,
+        }
     }
 }
 
@@ -48,10 +69,19 @@ impl Surface for Passthrough {
         let mut tools = Vec::new();
         for (server, listed) in self.calls.list_all().await {
             if let Ok(listed) = listed {
-                tools.extend(listed.into_iter().map(|mut tool| {
-                    tool.name = format!("{server}{SEPARATOR}{}", tool.name).into();
-                    tool
-                }));
+                // A code-only tool is in no direct listing (EXP-004).
+                let modes = self.calls.modes();
+                tools.extend(
+                    listed
+                        .into_iter()
+                        .filter(|tool| {
+                            modes.listed_directly(&format!("{server}.{}", tool.name), self.hybrid)
+                        })
+                        .map(|mut tool| {
+                            tool.name = format!("{server}{SEPARATOR}{}", tool.name).into();
+                            tool
+                        }),
+                );
             }
         }
         // Descriptions and schemas are the servers' (CRD-003).
@@ -96,6 +126,24 @@ impl Passthrough {
             let error = unknown_tool(name, &reason, NEXT);
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
+        // Ruling 2 of the review of #248: in `hybrid`, a direct name that
+        // `[expose] direct` does not list is unknown, whatever the server
+        // offers, so tools/list is the whole set of direct names. A
+        // code-only tool goes on, for `Calls::call` to refuse with
+        // `not_callable_directly`, which points to `execute_code`.
+        let full = format!("{server}.{tool}");
+        if self.hybrid
+            && !calls.modes().named_direct(&full)
+            && calls.mode(&full) != CallingMode::CodeOnly
+        {
+            let error = unknown_tool(
+                name,
+                "In hybrid mode only the tools `[expose] direct` names are called by their \
+                 direct name.",
+                NEXT_HYBRID,
+            );
+            return calls.reject(MODE, name, arguments, &error, from).await;
+        }
         let found = match calls.lookup(server, tool).await {
             Ok(Lookup::Offered(found)) => found,
             Ok(Lookup::Quarantined(changed)) => {
@@ -112,6 +160,10 @@ impl Passthrough {
                 return calls.reject(MODE, name, arguments, &error, from).await;
             }
         };
+        // EXP-004: `Calls::call` refuses a code-only tool before the gate,
+        // journaled under the tool's own name, nothing sent. Only a tool the
+        // server lists gets there, so a name made up under a code-only
+        // pattern stays `unknown_tool`.
         // The result goes back unchanged, and so does the server's progress,
         // when the client asked for it (decision on #19).
         calls
@@ -126,5 +178,52 @@ impl Passthrough {
                 |result| result,
             )
             .await
+    }
+}
+
+/// `hybrid` (EXP-004; interface.md, "Modes"): code mode's meta-tools, and
+/// the tools `[expose] direct` names as `server__tool`. A call to a
+/// meta-tool goes to code mode, any other to the direct tools.
+pub(crate) struct Hybrid {
+    code: crate::code::CodeMode,
+    direct: Passthrough,
+}
+
+impl fmt::Debug for Hybrid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hybrid")
+            .field("direct", &self.direct)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hybrid {
+    pub(crate) fn new(code: crate::code::CodeMode, direct: Passthrough) -> Self {
+        Self { code, direct }
+    }
+}
+
+#[async_trait]
+impl Surface for Hybrid {
+    async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
+        let mut tools = self.code.list_tools().await?;
+        tools.extend(self.direct.list_tools().await?);
+        Ok(tools)
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        from: &CallContext,
+    ) -> Result<CallToolResult, ErrorData> {
+        if crate::code::is_meta_tool(request.name.as_ref()) {
+            self.code.call_tool(request, from).await
+        } else {
+            self.direct.call_tool(request, from).await
+        }
+    }
+
+    fn tool(&self, name: &str) -> Option<Tool> {
+        self.code.tool(name)
     }
 }

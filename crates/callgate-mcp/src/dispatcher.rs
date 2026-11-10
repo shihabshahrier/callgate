@@ -221,7 +221,9 @@ impl Dispatcher {
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(tools),
+                // #269: before 2025-06-18 a tool has no `outputSchema`,
+                // whatever the server sends.
+                None => return Ok(listed_tools(revision(&lease.peer), tools)),
             }
         }
         Err(DispatchError::new(
@@ -357,7 +359,9 @@ impl Dispatcher {
             }
         };
         match response {
-            CallToolResponse::Complete(result) => Ok(result),
+            // #269: before 2025-06-18 a result is read from its `content`
+            // only, whatever the server sends.
+            CallToolResponse::Complete(result) => Ok(answered(revision(&lease.peer), result)),
             CallToolResponse::InputRequired(_) => Err(unsupported_response(
                 server_name,
                 "the server asked for input during the call",
@@ -517,6 +521,41 @@ async fn health_checks(inner: Weak<Inner>) {
         drop(dispatcher);
         while checks.join_next().await.is_some() {}
     }
+}
+
+/// The revision `peer`'s connection negotiated, if it is one callgate
+/// accepts.
+fn revision(peer: &Peer<RoleClient>) -> Option<Revision> {
+    peer.peer_info()
+        .and_then(|info| Revision::of(&info.protocol_version))
+}
+
+/// Whether a connection of `revision` has structured output (2025-06-18
+/// on, #269). Fail-safe: a connection with no revision callgate knows has
+/// none, though callgate never keeps such a connection.
+fn structured(revision: Option<Revision>) -> bool {
+    revision.is_some_and(Revision::has_structured_output)
+}
+
+/// `tools` as a server of `revision` lists them: without `outputSchema`
+/// before structured output (#269), so a stub types the result as unknown.
+fn listed_tools(revision: Option<Revision>, mut tools: Vec<Tool>) -> Vec<Tool> {
+    if !structured(revision) {
+        for tool in &mut tools {
+            tool.output_schema = None;
+        }
+    }
+    tools
+}
+
+/// `result` as a server of `revision` answers it: without
+/// `structuredContent` before structured output (#269), so it is read from
+/// its `content` only.
+fn answered(revision: Option<Revision>, mut result: CallToolResult) -> CallToolResult {
+    if !structured(revision) {
+        result.structured_content = None;
+    }
+    result
 }
 
 /// One `tools/call` on `peer` whose progress notifications go to `sink`, as
@@ -922,6 +961,57 @@ fn json_kind(value: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use callgate_secrets::EnvStore;
+
+    /// #269, fail-safe: a connection with no revision callgate knows has no
+    /// structured output, so its results drop `structuredContent` and its
+    /// tools `outputSchema`, as a 2025-03-26 server's do. 2025-06-18 on
+    /// keep both.
+    #[test]
+    fn con_001_without_a_known_revision_there_is_no_structured_output() {
+        use super::{Revision, answered, listed_tools, structured};
+
+        let result: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "seven"}],
+            "structuredContent": {"n": 7}
+        }))
+        .expect("a result");
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "report", "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        }))
+        .expect("a tool");
+        for revision in [None, Some(Revision::V2025_03_26)] {
+            assert!(!structured(revision), "{revision:?}");
+            assert_eq!(
+                answered(revision, result.clone()).structured_content,
+                None,
+                "{revision:?}"
+            );
+            assert_eq!(
+                listed_tools(revision, vec![tool.clone()])[0].output_schema,
+                None,
+                "{revision:?}"
+            );
+        }
+        for revision in [
+            Revision::V2025_06_18,
+            Revision::V2025_11_25,
+            Revision::V2026_07_28,
+        ] {
+            assert!(structured(Some(revision)), "{revision:?}");
+            assert_eq!(
+                answered(Some(revision), result.clone()).structured_content,
+                result.structured_content,
+                "{revision:?}"
+            );
+            assert!(
+                listed_tools(Some(revision), vec![tool.clone()])[0]
+                    .output_schema
+                    .is_some(),
+                "{revision:?}"
+            );
+        }
+    }
     use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
     use serde_json::json;
 

@@ -24,7 +24,7 @@ use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
 use crate::outputs::Outputs;
-use crate::passthrough::Passthrough;
+use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
@@ -168,13 +168,6 @@ impl Service {
     /// `redaction`, so what logs can redact them too (#103).
     pub async fn start_with(loaded: Loaded, redaction: Redaction) -> Result<Service, ServeError> {
         let expose = loaded.expose;
-        if expose == ExposeMode::Hybrid {
-            return Err(ServeError(
-                "`mode = \"hybrid\"` in [expose] is not available yet (EXP-004); use \
-                 `code` or `passthrough`"
-                    .into(),
-            ));
-        }
         // Every default applied once, as `config::effective` shows it (#197).
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
@@ -182,7 +175,7 @@ impl Service {
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
-            _ => {
+            mode => {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
@@ -191,7 +184,16 @@ impl Service {
                         .redacting(calls.shared_secrets()),
                 );
                 scripts.warm();
-                Arc::new(CodeMode::new(calls, scripts))
+                if mode == ExposeMode::Hybrid {
+                    // The meta-tools, and the tools `[expose] direct` names
+                    // (EXP-004).
+                    Arc::new(Hybrid::new(
+                        CodeMode::new(calls.clone(), scripts),
+                        Passthrough::hybrid(calls),
+                    ))
+                } else {
+                    Arc::new(CodeMode::new(calls, scripts))
+                }
             }
         };
         Ok(Service {
@@ -314,6 +316,9 @@ pub(crate) async fn open(
         secrets_loaded,
         pins,
     )
+    .calling_modes(loaded.calling_modes)
+    // Passthrough offers no scripts, so no refusal points to one.
+    .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels);
     Ok((
         Arc::new(calls),

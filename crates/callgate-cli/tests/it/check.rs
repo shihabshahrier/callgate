@@ -47,19 +47,13 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So does `direct` (the rulings on #177); [approvals] does not since
-    // APP-005 (#217, criterion 7). Its `[[label]]`
-    // entries and `trust_annotations` give none: labels decide calls since
-    // GAT-003 (criterion 9).
+    // `direct` is in effect since EXP-004, and [approvals] since APP-005
+    // (#217, criterion 7). Its `[[label]]` entries and `trust_annotations`
+    // give none: labels decide calls since GAT-003 (criterion 9).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
         &[
-            (
-                "full.toml",
-                20,
-                "`direct` in [expose] has no effect until EXP-004",
-            ),
             ("full.toml", 50, "`no-trifecta` has no effect yet"),
         ],
     );
@@ -521,16 +515,8 @@ fn dx_001_check_expose_direct_takes_tool_patterns() {
         "[expose]\nmode   = \"code\"\ndirect = [\"github.\"]\n",
     ));
 
-    // Valid, with the warning that it has no effect yet (the ruling on #177).
-    assert_valid_with_warnings_saying(
-        &valid,
-        "callgate.toml",
-        &[(
-            "callgate.toml",
-            8,
-            "`direct` in [expose] has no effect until EXP-004",
-        )],
-    );
+    // Valid, and in effect since EXP-004: no warning.
+    assert_valid(&valid, "callgate.toml");
     assert_invalid(&invalid, "callgate.toml", Some(8));
     assert_mentions(&invalid.stderr, &["direct"]);
 }
@@ -619,11 +605,7 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         &result,
         "callgate.toml",
         &[
-            (
-                "callgate.toml",
-                8,
-                "`direct` in [expose] has no effect until EXP-004 (Phase 2)",
-            ),
+            // `direct` is in effect since EXP-004: no warning for line 8.
             (
                 "callgate.toml",
                 11,
@@ -657,7 +639,7 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 7, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 6, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
@@ -1925,35 +1907,28 @@ fn dx_001_check_refuses_oauth_until_crd_004() {
     );
 }
 
-/// The fresh docs walk on #177: the hint for `hybrid` reads as a sentence,
-/// naming the modes there are with "or".
+/// The fresh docs walk on #177: the hint for an unknown mode reads as a
+/// sentence, naming the modes there are with "or".
 #[test]
-fn dx_001_check_hybrid_hint_names_the_modes_there_are() {
-    let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
+fn dx_001_check_mode_hint_names_the_modes_there_are() {
+    let result = check_text(&config_with("[expose]\nmode = \"hybird\"\n"));
 
     assert_invalid(&result, "callgate.toml", Some(7));
     assert!(
         result
             .stderr
-            .contains("hint: use `code` or `passthrough` for now"),
+            .contains("hint: `mode` is `code`, `passthrough` or `hybrid`"),
         "{}",
         result.stderr
     );
 }
 
-/// #181 and the ruling on #177: `serve` refuses `hybrid` until EXP-004, so
-/// `check` refuses it too, naming the modes there are.
+/// EXP-004 criterion 5: `hybrid` loads (#181 refused it until EXP-004).
 #[test]
-fn dx_001_check_refuses_hybrid_until_exp_004() {
+fn exp_004_check_accepts_hybrid() {
     let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
 
-    assert_invalid(&result, "callgate.toml", Some(7));
-    assert_mentions(&result.stderr, &["code", "passthrough"]);
-    assert!(
-        result.stderr.contains("EXP-004 (Phase 2)"),
-        "the requirement and its phase are not named: {}",
-        result.stderr
-    );
+    assert_valid(&result, "callgate.toml");
 }
 
 #[test]

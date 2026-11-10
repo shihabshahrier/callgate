@@ -32,7 +32,7 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 
 | ID | Feature | Pri | Phase |
 |---|---|---|---|
-| CON-001 | Connect to stdio and Streamable HTTP servers, both spec 2026-07-28 (stateless) and 2025-era (session-based) | P0 | 1 |
+| CON-001 | Connect to stdio and Streamable HTTP servers, both spec 2026-07-28 (stateless) and 2025-era (session-based: 2025-11-25, 2025-06-18 and 2025-03-26) | P0 | 1 |
 | CON-002 | `callgate init`: import servers from Claude Code, Claude Desktop, Cursor, Codex, VS Code and goose configs; rewire the client to callgate with a backup | P0 | 1 (Claude Code, Cursor) · 3 (rest) |
 | CON-003 | Connection manager: lazy start, health checks, restart of crashed stdio servers, per-server timeouts and concurrency limits | P0 | 1 |
 | CON-004 | Tool pinning: hash each tool's name, description and schemas; a changed tool is quarantined until the operator accepts the diff | P0 | 2 |

@@ -53,6 +53,11 @@ pub enum ErrorCode {
     ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
+    /// The tool is direct only, and a script called it (EXP-004); the script
+    /// sees `PermissionError`.
+    NotCallableFromCode,
+    /// The tool is code only, and it was called directly (EXP-004).
+    NotCallableDirectly,
     /// The tool changed, or is new, since an operator pinned the server's
     /// tools, and waits for an operator to accept it (CON-004).
     ToolQuarantined,
@@ -98,6 +103,8 @@ impl ErrorCode {
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
+        ErrorCode::NotCallableFromCode,
+        ErrorCode::NotCallableDirectly,
         ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
@@ -123,6 +130,8 @@ impl ErrorCode {
             ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::NotCallableFromCode => "not_callable_from_code",
+            ErrorCode::NotCallableDirectly => "not_callable_directly",
             ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",

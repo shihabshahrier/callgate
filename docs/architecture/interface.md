@@ -11,7 +11,9 @@ callgate is an MCP server to its clients and an MCP client to downstream servers
 | Side | Transports | Protocol revisions |
 |---|---|---|
 | Upstream (clients → callgate) | stdio; Streamable HTTP, stateless | 2026-07-28 preferred; 2025-11-25 supported until at least 2027-07-28 |
-| Downstream (callgate → servers) | stdio (child processes); Streamable HTTP | 2026-07-28 and 2025-era (session-based) |
+| Downstream (callgate → servers) | stdio (child processes); Streamable HTTP | 2026-07-28, and the 2025-era revisions 2025-11-25, 2025-06-18 and 2025-03-26 (session-based) |
+
+A downstream server's revision is used conservatively (#269). Before 2025-06-18 there is no structured output, so a 2025-03-26 server's tools have no `outputSchema` and its results no `structuredContent`, even when it sends them. A result is read from its `content` only, and a stub types it as unknown. callgate offers no downstream server any client capability (no elicitation, sampling or roots), whatever its revision.
 
 For 2025-era sessions in stateless deployments, the session state is encrypted into the identifier the client holds, so replicas need no shared session store ([overview.md](overview.md#scaling-model)).
 
@@ -34,7 +36,14 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `passthrough` | Every downstream tool, namespaced `server__tool`, plus `search_tools` | Clients that want only the gate (EXP-003) |
 | `hybrid` | Meta-tools plus tools marked `direct` in config | Frequent single-call tools stay one hop away (EXP-004) |
 
-Until EXP-004 (Phase 2), `callgate check` refuses `hybrid` mode, so no config with it loads (#181).
+**Calling modes** (EXP-004; config.md, "`[expose]`"). Each tool is `both`, `code_only` (`[expose] code_only`) or `direct_only` (`[expose] direct_only`).
+- A code-only tool is in no direct listing (passthrough's `tools/list`, `hybrid`'s direct tools), and a direct call to it (`call_tool`, passthrough, `hybrid`) is refused before the gate with `not_callable_directly`.
+- A direct-only tool keeps its stub, and a script's call to it is refused before the gate with `not_callable_from_code`. The executor maps that to a denial, so the script gets `PermissionError`.
+- Both refusals are journaled as rejected calls, with no decision. Only a tool its server lists is refused for its mode: any other name, even one under a `code_only` pattern, is `unknown_tool`.
+- The check is made in one place, `Calls::call`, which every call passes after its lookup and before the gate, whatever surface made it. A code-only tool is refused to every caller but a script, and a direct-only one to a script (ruling 3 of the review of #248). In passthrough, which offers no scripts, the refusal's next step says so instead of naming `execute_code`.
+- A stub states a code-only or direct-only tool's mode in a docstring paragraph of its own, after the line naming the tool ("Calling mode: code only. Call it from a script, not directly."), and a `signature` line ends with a tag after the description's first sentence: `# svc.secret — The secret tool. (code only)`. The description stays as the server wrote it, and so does the text search indexes, so a mode changes no ranking.
+- `hybrid` lists the meta-tools and the tools `[expose] direct` names. A `both` tool it does not name is still callable through `call_tool` and from scripts, but not by its direct name: `server__tool` for a tool `direct` does not name is `unknown_tool`, its next step `call_tool` (ruling 2 of the review of #248). A code-only tool called by its direct name is `not_callable_directly`, pointing to `execute_code`.
+- Modes come only from the operator's config: callgate never reads a server's `allowed_callers` (adapters get it in Phase 4, EXP-007).
 
 ### Passthrough mode (EXP-003)
 

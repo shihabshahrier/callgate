@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 mod bench;
 mod changelog;
+mod check_fuzz;
 mod ci;
 mod conformance;
 mod join_errors;
@@ -32,6 +33,9 @@ commands:
   ci [--base <rev>]                      run every check .github/workflows/ci.yml runs on a
                                          pull request (base: origin/main) and print a report
                                          headed by the commit, to post on the pull request
+  check-fuzz [--root <dir>]              check that every type marked UntrustedParser has a
+                                         fuzz target and every target names what it fuzzes
+                                         (TRU-003; root: the workspace)
   changelog --check [--base <rev>]       validate the changelog.d/ fragments; with --base,
                                          also fail when crates/ changed since <rev> and no
                                          fragment was added
@@ -75,6 +79,8 @@ fn main() -> ExitCode {
         ["changelog", "--release", "--date", date] => {
             changelog::release(&workspace_root(), Some(date))
         }
+        ["check-fuzz"] => check_fuzz::check(&workspace_root()),
+        ["check-fuzz", "--root", root] => check_fuzz::check(Path::new(root)),
         ["disk"] => disk(&workspace_root()),
         ["join-errors"] => join_errors::check(&workspace_root()),
         ["mcp-conformance"] => conformance::run(&workspace_root()),

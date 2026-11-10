@@ -1,0 +1,1 @@
+ÈÈ({"tools": [{"name": "a", "description": "d", "inputSchema": {"type": "object"}}, {"name": "b", "inputSchema": {"type": "object", "properties": {"x": {"type": "string"}}}}], "nextCursor": "2"}

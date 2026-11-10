@@ -183,6 +183,9 @@ pub(crate) struct LineScan {
     reported: bool,
 }
 
+/// What a stdio server writes: every line is scanned before rmcp reads it.
+impl callgate_proto::UntrustedParser for LineScan {}
+
 impl LineScan {
     pub(crate) fn new(bound: usize) -> Self {
         Self {

@@ -1,3 +1,5 @@
+//! fuzzes: callgate_proto::WorkerMessage
+//!
 //! EXE-001: whatever the host-side parser accepts, it encodes back to a frame
 //! that decodes to the same message.
 #![no_main]

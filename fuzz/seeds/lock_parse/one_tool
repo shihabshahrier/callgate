@@ -1,0 +1,15 @@
+{
+  "tools": {
+    "repo.list_issues": {
+      "pin": "21d580312dfc0fa18f1e6578836abf529a1cc261338f9284dc58b3160eb33f20",
+      "tool": {
+        "description": "Lists issues.",
+        "inputSchema": {
+          "type": "object"
+        },
+        "name": "list_issues"
+      }
+    }
+  },
+  "version": 1
+}

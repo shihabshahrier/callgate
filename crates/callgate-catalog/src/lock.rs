@@ -106,6 +106,10 @@ pub struct Lock {
     tools: BTreeMap<String, Pinned>,
 }
 
+// TRU-003 (I6): `Lock::parse` reads a file a person or a merge may have
+// edited, so it has a fuzz target (`lock_parse`).
+impl callgate_proto::UntrustedParser for Lock {}
+
 /// Why a lock was refused. `line` and `column` (from 1) say where, when the
 /// fault has a place in the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
