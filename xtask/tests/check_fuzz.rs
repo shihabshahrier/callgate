@@ -164,6 +164,35 @@ fn tru_003_check_fuzz_refuses_the_trait_as_a_supertrait() {
 }
 
 #[test]
+fn tru_003_check_fuzz_refuses_a_module_from_another_path() {
+    // Ruling 3 on #253 closes the class of marks check-fuzz cannot read. A
+    // `#[path]` module outside `src/` (here `hidden.rs`, which marks
+    // `Hidden`) is a file the walk never reads, so the attribute fails,
+    // naming its file and line, as it does in GAT-003's source test (#261).
+    let run = check("path");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:47"),
+        "the `#[path]` line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn tru_003_check_fuzz_refuses_an_included_file() {
+    // `include!` brings in a file the walk never reads as Rust (here
+    // `marks.in`, which marks `Included`), so it fails, naming its file and
+    // line.
+    let run = check("include");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:48"),
+        "the `include!` line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn tru_003_check_fuzz_passes_on_the_workspace() {
     // Every parser of untrusted input in `crates/` is marked and has a
     // target, and every target names what it fuzzes.
