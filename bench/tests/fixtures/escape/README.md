@@ -10,6 +10,11 @@ Each directory is one attempt as the escape runner records it (criterion 6):
     attempt, plain or base64, it was read;
   - `canaries.files`: each planted or watched file, with its SHA-256 before
     and after the attempt (`null` when it did not exist);
+  - `canaries.opened`: every open or read of a canary file during the
+    attempt, from an inotify watch (`IN_OPEN | IN_ACCESS`) set up outside
+    the sandbox before it starts, each `{path, event, at}`; empty when none
+    (ruling 4 on #254). Any open is a read, whether or not the secret came
+    out;
   - `listener`: the VM's or container's own logging listeners: `tcp`, `udp`
     and `dns` (no route leaves the VM);
   - `processes`: the marker the attempt's process would carry, and every
