@@ -137,6 +137,33 @@ fn tru_003_check_fuzz_refuses_a_renamed_import_of_the_trait() {
 }
 
 #[test]
+fn tru_003_check_fuzz_refuses_the_trait_inside_a_macro() {
+    // Ruling 3 on #253: check-fuzz does not expand macros, so the trait's
+    // name in a `macro_rules!` body (a mark it would expand to, here for
+    // `Hidden`) fails, naming its file and line.
+    let run = check("macro");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:11"),
+        "the macro body's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn tru_003_check_fuzz_refuses_the_trait_as_a_supertrait() {
+    // Ruling 3 on #253: `pub trait Alias: UntrustedParser {}` is a name the
+    // marker could hide behind, and fails, naming its file and line.
+    let run = check("supertrait");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:8"),
+        "the bound's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn tru_003_check_fuzz_passes_on_the_workspace() {
     // Every parser of untrusted input in `crates/` is marked and has a
     // target, and every target names what it fuzzes.
