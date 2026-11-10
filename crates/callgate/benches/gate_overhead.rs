@@ -6,7 +6,10 @@
 //! under 1 ms, p99 under 5 ms (`cargo xtask bench-check`), with the default
 //! `[journal] durability = "process"`. `calls_call_fsync` is the same with
 //! `durability = "fsync"`: its disk sync per decision is reported, not
-//! budgeted (decision on #122).
+//! budgeted (decision on #122). `calls_call_budgeted` and
+//! `calls_call_budgeted_fsync` add a `user` budget the call counts against
+//! (GAT-007): one more store write per call, and one more disk sync under
+//! `fsync`; both are reported, not budgeted (#260, finding 7d).
 
 use std::time::{Duration, Instant};
 
@@ -17,10 +20,16 @@ use serde_json::json;
 
 mod support;
 
+/// A rate the bench never spends, so every call counts and is allowed.
+const BUDGET: &str = "\n[[budget]]\nid = \"bench\"\nscope = \"user\"\ntools = [\"svc.*\"]\n\
+                      per = \"1000000/d\"\n";
+
 fn gate_overhead(c: &mut Criterion) {
     let runtime = support::runtime();
     let fixture = support::fixture(&runtime, "process");
     let durable = support::fixture(&runtime, "fsync");
+    let budgeted = support::fixture_with(&runtime, "process", BUDGET);
+    let budgeted_fsync = support::fixture_with(&runtime, "fsync", BUDGET);
     let bench = &fixture.bench;
     let tool = runtime
         .block_on(bench.tool("svc", "ping"))
@@ -47,6 +56,26 @@ fn gate_overhead(c: &mut Criterion) {
         durable
             .bench
             .call("svc", &durable_tool, json!({}))
+            .await
+            .expect("an allowed call")
+    };
+    let budgeted_tool = runtime
+        .block_on(budgeted.bench.tool("svc", "ping"))
+        .expect("svc.ping");
+    let budgeted_fsync_tool = runtime
+        .block_on(budgeted_fsync.bench.tool("svc", "ping"))
+        .expect("svc.ping");
+    let budgeted_once = || async {
+        budgeted
+            .bench
+            .call("svc", &budgeted_tool, json!({}))
+            .await
+            .expect("an allowed call")
+    };
+    let budgeted_fsync_once = || async {
+        budgeted_fsync
+            .bench
+            .call("svc", &budgeted_fsync_tool, json!({}))
             .await
             .expect("an allowed call")
     };
@@ -79,6 +108,24 @@ fn gate_overhead(c: &mut Criterion) {
             total
         });
     });
+    group.bench_function("calls_call_budgeted", |b| {
+        b.to_async(&runtime).iter_custom(|iters| async move {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                total += budgeted_once().await;
+            }
+            total
+        });
+    });
+    group.bench_function("calls_call_budgeted_fsync", |b| {
+        b.to_async(&runtime).iter_custom(|iters| async move {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                total += budgeted_fsync_once().await;
+            }
+            total
+        });
+    });
     group.finish();
 
     if let Some(dir) = support::samples_dir() {
@@ -100,9 +147,28 @@ fn gate_overhead(c: &mut Criterion) {
             }
         });
         support::write_samples(&dir, "gate_overhead.calls_call_fsync", &durable_calls);
+        let mut budgeted_calls = Vec::with_capacity(support::SAMPLES);
+        runtime.block_on(async {
+            for _ in 0..support::SAMPLES {
+                budgeted_calls.push(budgeted_once().await);
+            }
+        });
+        support::write_samples(&dir, "gate_overhead.calls_call_budgeted", &budgeted_calls);
+        // Two disk syncs each: a tenth as many.
+        let mut budgeted_fsync_calls = Vec::with_capacity(support::SAMPLES / 10);
+        runtime.block_on(async {
+            for _ in 0..support::SAMPLES / 10 {
+                budgeted_fsync_calls.push(budgeted_fsync_once().await);
+            }
+        });
+        support::write_samples(
+            &dir,
+            "gate_overhead.calls_call_budgeted_fsync",
+            &budgeted_fsync_calls,
+        );
     }
     drop(client);
-    for fixture in [fixture, durable] {
+    for fixture in [fixture, durable, budgeted, budgeted_fsync] {
         runtime
             .block_on(fixture.bench.close())
             .expect("the journal stored every record");
