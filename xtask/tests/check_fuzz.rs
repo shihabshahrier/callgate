@@ -58,10 +58,11 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn tru_003_check_fuzz_passes_when_every_marked_type_has_a_target() {
-    // Five marked types: by the trait's full path, through `use` with a
+    // Six marked types: by the trait's full path, through `use` with a
     // lifetime in a module of its own, a foreign type, a foreign type
     // marked through the trait's type parameter (`UntrustedParser<Peer>`,
-    // #253), and a type inside a function body. Two targets fuzz two each,
+    // #253), a type inside a function body and one inside a method of an
+    // impl. Two targets fuzz two each,
     // so a mark check-fuzz did not see would leave a target naming an
     // unmarked type. `Ghost` appears only in a comment, a string and
     // an impl of another trait, so it needs no target.

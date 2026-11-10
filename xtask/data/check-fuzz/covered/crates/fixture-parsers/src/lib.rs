@@ -33,3 +33,13 @@ pub fn nested() {
     struct Inner;
     impl callgate_proto::UntrustedParser for Inner {}
 }
+
+/// A mark inside a method of an impl.
+pub struct Holder;
+
+impl Holder {
+    pub fn make() {
+        struct Deep;
+        impl callgate_proto::UntrustedParser for Deep {}
+    }
+}
