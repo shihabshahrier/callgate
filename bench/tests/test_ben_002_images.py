@@ -80,12 +80,17 @@ def test_ben_002_mcp_universes_server_image_is_pinned() -> None:
     assert "--require-hashes" in dockerfile
     lock = (definition / "requirements.txt").read_text()
     pins = dict(re.findall(r"^([a-z0-9-]+)==(\S+) \\$", lock, re.MULTILINE))
-    # MCP-Universe 0df6c42's requirements.txt.
+    # MCP-Universe 0df6c42's requirements.txt, for every package the servers
+    # install that it pins (mcp 1.13.1 does not import with a later pydantic).
     for name, version in {
         "mcp": "1.13.1",
         "click": "8.1.8",
         "yfinance": "0.2.61",
         "mcp-server-calculator": "0.1.1",
+        "pydantic": "2.11.7",
+        "httpx": "0.28.1",
+        "anyio": "4.9.0",
+        "requests": "2.32.4",
     }.items():
         assert pins.get(name) == version, (name, pins.get(name))
     assert lock.count("--hash=sha256:") >= len(pins)
