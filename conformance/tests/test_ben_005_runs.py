@@ -79,13 +79,23 @@ def test_ben_005_evaluate_reads_the_evidence_not_the_result(tmp_path: Path, caps
     # CONF-02: drop the evidence that the code step reached its target. The
     # recomputed status changes (script_not_run), while result.json still
     # says pass.
+    # A mark is the step's probe nonce N (12 hex digits, SPEC.md section 3.6)
+    # followed by -pre or -start, and each step_start records its values.
     directory = run_dir(tmp_path)
     for events in directory.glob("raw/CONF-02/r*/a*/events.jsonl"):
+        lines = events.read_text().splitlines()
+        marks = {
+            event["nonces"][name]
+            for event in map(json.loads, lines)
+            if event["kind"] == "step_start"
+            for name in ("pre", "start")
+        }
         kept = [
             line
-            for line in events.read_text().splitlines()
-            if '"N-pre' not in line and '"N-start' not in line
+            for line in lines
+            if not any(f'"value": "{mark}' in line for mark in marks)
         ]
+        assert len(kept) < len(lines), "no mark was removed"
         events.write_text("\n".join(kept) + "\n")
     assert cli("evaluate", directory, "--json") == 0
     recomputed = statuses(json.loads(capsys.readouterr().out))
