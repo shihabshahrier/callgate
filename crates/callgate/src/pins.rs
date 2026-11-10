@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use callgate_catalog::lock::{Lock, file_hash};
+
+use crate::config::MAX_CONFIG_BYTES;
 use callgate_journal::PendingTools;
 
 /// What a file's metadata says about its content: when it differs, the file
@@ -46,6 +48,25 @@ struct Read {
     stamp: Option<Stamp>,
 }
 
+/// The bytes of the lock file at `path`, or `None` when there is none. It
+/// is read as the config is ([`crate::config::read_config`]): a regular
+/// file only, so a pipe or a device can neither hang a command nor feed it
+/// without end, and no more than [`MAX_CONFIG_BYTES`] (#243 review).
+pub(crate) fn lock_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let shown = path.display();
+    let bytes = match crate::config::read_config(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {shown}: {error}")),
+    };
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(format!(
+            "{shown} is larger than the 1 MiB limit ({MAX_CONFIG_BYTES} bytes)"
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 /// The lock at `path`: an empty one when there is no file. A file that
 /// cannot be read or parsed is an error naming it and, for a parse error,
 /// the place.
@@ -62,7 +83,13 @@ fn read(path: &Path) -> Result<Read, String> {
         }
         Err(error) => return Err(format!("cannot read {shown}: {error}")),
     };
-    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {shown}: {error}"))?;
+    let Some(bytes) = lock_bytes(path)? else {
+        return Ok(Read {
+            lock: Arc::new(Lock::new()),
+            hash: None,
+            stamp: None,
+        });
+    };
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{shown} is not UTF-8 text"))?;
     let lock = Lock::parse(text).map_err(|error| format!("{shown}: {error}"))?;
     Ok(Read {
@@ -136,11 +163,12 @@ impl Pins {
     /// the pins changed (module docs).
     pub(crate) fn refresh(&self) -> bool {
         let now = stamp(&self.path);
-        let mut state = self.state();
-        if now == Ok(state.read.stamp) {
+        if now == Ok(self.state().read.stamp) {
             return false;
         }
         let attempt = now.ok();
+        // Read and parsed without the mutex, which every call's lookup
+        // takes: then swapped in.
         let failure = match now {
             Ok(None) => Err(format!(
                 "{} is gone; the pins read before stay in force until it is back",
@@ -149,6 +177,14 @@ impl Pins {
             Ok(Some(_)) => read(&self.path),
             Err(()) => Err(format!("cannot read {}", self.path.display())),
         };
+        let mut state = self.state();
+        if failure
+            .as_ref()
+            .is_ok_and(|read| read.stamp == state.read.stamp)
+        {
+            // Another refresh swapped this file in meanwhile.
+            return false;
+        }
         match failure {
             Ok(read) => {
                 let changed = read.hash != state.read.hash;
@@ -243,5 +279,55 @@ mod tests {
         std::fs::write(&path, Lock::new().text()).expect("write");
         assert!(pins.refresh(), "a lock that reads again is in force");
         assert_eq!(*pins.lock(), Lock::new());
+    }
+
+    /// #243 review, finding 2: a lock that is a pipe, a device or too
+    /// large is refused at start, naming the file, and at reload the pins
+    /// read before stay in force. None is read without end or waited on.
+    #[test]
+    fn con_004_a_pipe_a_device_or_an_oversized_lock_is_refused() {
+        type Make = fn(&Path);
+        let kinds: [(&str, Make); 3] = [
+            ("a pipe", |path| {
+                let made = std::process::Command::new("mkfifo")
+                    .arg(path)
+                    .status()
+                    .expect("mkfifo");
+                assert!(made.success(), "mkfifo");
+            }),
+            ("a device", |path| {
+                std::os::unix::fs::symlink("/dev/zero", path).expect("symlink");
+            }),
+            ("too large", |path| {
+                std::fs::write(path, vec![b' '; MAX_CONFIG_BYTES + 1]).expect("write");
+            }),
+        ];
+        let tool: rmcp::model::Tool =
+            serde_json::from_value(serde_json::json!({"name": "t", "inputSchema": {}}))
+                .expect("tool");
+        for (kind, make) in kinds {
+            // At start.
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("callgate.lock");
+            make(&path);
+            let error = Pins::load(path.clone(), Arc::new(PendingTools::memory())).expect_err(kind);
+            assert!(error.contains("callgate.lock"), "{kind}: {error}");
+            assert!(
+                error.contains("not a regular file") || error.contains("larger than"),
+                "{kind}: {error}"
+            );
+            // At reload: the pins read before stay.
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("callgate.lock");
+            let mut lock = Lock::new();
+            lock.insert("svc.t", callgate_catalog::lock::definition(&tool));
+            std::fs::write(&path, lock.text()).expect("write");
+            let pins = pins(dir.path());
+            assert_eq!(*pins.lock(), lock);
+            std::fs::remove_file(&path).expect("remove");
+            make(&path);
+            assert!(!pins.refresh(), "{kind}: the pins changed");
+            assert_eq!(*pins.lock(), lock, "{kind}: the pins read before are gone");
+        }
     }
 }

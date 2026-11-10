@@ -124,17 +124,16 @@ pub struct Review {
     journal: Option<PathBuf>,
 }
 
-/// The lock at `path`, read strictly; no file is a lock that pins nothing.
+/// The lock at `path`, read strictly, and as `serve` reads it (a regular
+/// file, within the bound; [`crate::pins::lock_bytes`]); no file is a lock
+/// that pins nothing.
 fn read_lock(path: &Path) -> Result<Lock, ReviewError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Lock::parse(&text)
-            .map_err(|error| ReviewError::Lock(format!("{}: {error}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Lock::new()),
-        Err(error) => Err(ReviewError::Io(format!(
-            "cannot read {}: {error}",
-            path.display()
-        ))),
-    }
+    let Some(bytes) = crate::pins::lock_bytes(path).map_err(ReviewError::Io)? else {
+        return Ok(Lock::new());
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| ReviewError::Lock(format!("{} is not UTF-8 text", path.display())))?;
+    Lock::parse(text).map_err(|error| ReviewError::Lock(format!("{}: {error}", path.display())))
 }
 
 /// Writes `lock` to `path` by atomic rename: a reader sees the old lock or
@@ -356,4 +355,28 @@ fn change(lock: &Lock, tool: &PendingTool) -> Option<Change> {
         fields,
         holds_secret: tool.holds_secret,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #243 review, finding 2: `tools diff` and `accept` read the lock as
+    /// `serve` does, so a pipe there is refused at once, not waited on.
+    #[test]
+    fn con_004_tools_diff_refuses_a_lock_that_is_a_pipe() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("callgate.lock");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success(), "mkfifo");
+        match read_lock(&path) {
+            Err(ReviewError::Io(message)) => {
+                assert!(message.contains("not a regular file"), "{message}");
+            }
+            other => panic!("a pipe as the lock: {other:?}"),
+        }
+    }
 }
