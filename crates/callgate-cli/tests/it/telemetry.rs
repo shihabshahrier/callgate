@@ -1578,3 +1578,18 @@ async fn jrn_006_spans_never_go_through_a_proxy() {
             .collect::<Vec<_>>()
     );
 }
+
+/// Finding 6: `check` parses the endpoint as the exporter does. It refuses
+/// one the exporter cannot parse, and one with a query or fragment, where
+/// `/v1/traces` would land, at the key's line.
+#[test]
+fn jrn_006_check_refuses_an_endpoint_the_exporter_would_read_otherwise() {
+    for body in [
+        "otlp_endpoint = \"http://[::1]evil.com\"\n",
+        "otlp_endpoint = \"http://127.0.0.1:4318/v1?x#y\"\n",
+    ] {
+        let result = check_telemetry(body);
+        assert_invalid(&result, "callgate.toml", Some(7));
+        assert_mentions(&result.stderr, &["otlp_endpoint"]);
+    }
+}

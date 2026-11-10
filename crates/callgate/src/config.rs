@@ -1179,34 +1179,67 @@ pub fn load_with(
 
 /// Whether `endpoint` may receive spans (ruling 1 on #223): `https://` to
 /// any host, `http://` only to a loopback address; why not when it may not.
+///
+/// It is parsed with the exporter's own `Url` (finding 6 of the review of
+/// #252), so what passes is exactly what loads: a URL the exporter cannot
+/// parse, user info, a query or a fragment (where `/v1/traces` would land)
+/// are refused, and the loopback rule applies to the host the exporter
+/// would connect to. That host must also be written as itself, a literal
+/// address, not as a decimal or short form that `Url` reads as one.
+#[cfg(feature = "telemetry")]
 pub(crate) fn otlp_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    use reqwest::Url;
+
+    let not_a_url = "must be an `https://` URL, or `http://` to a loopback address";
+    // Lower case only, as written; `Url` would also take `HTTP://`, and
+    // drop surrounding spaces and inner tabs and newlines.
     let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = endpoint.strip_prefix("http://") {
         (false, rest)
     } else {
-        return Err("must be an `https://` URL, or `http://` to a loopback address");
+        return Err(not_a_url);
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains('@')
-        || endpoint
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+    if endpoint
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err("must be a URL with a host and no user info");
+    }
+    let url = Url::parse(endpoint).map_err(|_| not_a_url)?;
+    if !url.username().is_empty() || url.password().is_some() || url.host().is_none() {
+        return Err("must be a URL with a host and no user info");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "must have no query (`?`) or fragment (`#`): spans go to `<endpoint>/v1/traces`",
+        );
     }
     if secure {
         return Ok(());
     }
-    let host = match authority.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
-        None => authority.split(':').next().unwrap_or(""),
-    };
-    match host.parse::<std::net::IpAddr>() {
-        Ok(address) if address.is_loopback() => Ok(()),
-        _ => Err("sends spans in the clear: `http://` is only for a loopback address"),
+    // The host the exporter connects to: an IPv6 address in brackets.
+    let host = url.host_str().unwrap_or_default();
+    let written = rest.starts_with(host);
+    let address = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let loopback = address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback());
+    if written && loopback {
+        Ok(())
+    } else {
+        Err("sends spans in the clear: `http://` is only for a loopback address")
     }
+}
+
+/// Without the `telemetry` feature a set endpoint is refused before this
+/// is asked.
+#[cfg(not(feature = "telemetry"))]
+pub(crate) fn otlp_endpoint(_endpoint: &str) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -3193,6 +3226,41 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 6 of the review of #252: `check` parses the endpoint as the
+    /// exporter does, so what passes is exactly what loads.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn jrn_006_check_parses_the_endpoint_as_the_exporter_does() {
+        for good in [
+            "http://127.0.0.1:4318",
+            "http://127.0.0.1:4318/otel/",
+            "http://[::1]:4318",
+            "https://collector.example:4318/v1",
+        ] {
+            assert_eq!(otlp_endpoint(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "http://[::1]evil.com",
+            "http://127.0.0.1:4318/v1?x#y",
+            "http://127.0.0.1:4318/v1#y",
+            "https://collector.example/v1?token=x",
+            "http://user@127.0.0.1:4318",
+            "http://127.0.0.1:4318@evil.com",
+            "https://user:pass@collector.example",
+            "http://2130706433:4318",
+            "http://127.1:4318",
+            "http://[::ffff:127.0.0.1]:4318",
+            "HTTP://127.0.0.1:4318",
+            "http://localhost:4318",
+            "http://10.0.0.5:4318",
+            "http:// 127.0.0.1:4318",
+            "http://127.0.0.1:4318\t",
+            "http://",
+        ] {
+            assert!(otlp_endpoint(bad).is_err(), "{bad} passed");
+        }
+    }
 
     /// The ruling on #199: `effective` shows an `env` or header value by
     /// name only: a `secret:<name>` reference as it is, any other value as
