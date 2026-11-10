@@ -20,8 +20,15 @@ serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
 
 [dev-dependencies]
+# The path test parses callgate-policy's and callgate-gate's sources (GAT-003
+# criterion 11), with a line for each path it refuses.
+proc-macro2.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+# The clippy probe's scratch crate (GAT-003 criterion 11).
+tempfile.workspace = true
+# With proc-macro2, the path test (GAT-003 criterion 11).
+syn.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 trybuild.workspace = true
 

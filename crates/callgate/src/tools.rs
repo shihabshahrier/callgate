@@ -8,13 +8,12 @@
 //! shown with the stub `get_tool` gives (TYP-001). No journal is opened and
 //! no tool is called.
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
 use callgate_catalog::{MAX_RESULTS, python_tool_stub};
 use callgate_mcp::Dispatcher;
-use callgate_policy::labels::{ConditionalLabels, Hints, Labels};
+use callgate_policy::labels::ConditionalLabels;
 use callgate_secrets::{SecretError, SecretName, SecretStore, SecretString, UserId};
 use rmcp::model::Tool;
 use serde_json::Value;
@@ -23,6 +22,7 @@ use crate::config::Loaded;
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
 use crate::serve;
+use crate::tool_labels::ToolLabels;
 
 /// How many results [`Tools::search`] gives when no limit is asked for, as
 /// the `search_tools` meta-tool.
@@ -39,18 +39,16 @@ pub const MAX_QUERY_CHARS: usize = 500;
 /// calling modes (direct-only, code-only) arrive with EXP-004 (Phase 2).
 pub const CALLING_MODE: &str = "both";
 
-/// Whether the gate uses tools' labels in its decisions. Not until GAT-003
-/// wires the resolver in (Phase 2): until then, conditions that read labels
-/// evaluate fail-closed, and the labels shown are what they will be.
-pub const LABELS_IN_EFFECT: bool = false;
+/// Whether the gate uses tools' labels in its decisions: it does since
+/// GAT-003, so the labels shown are the ones calls are decided with.
+pub const LABELS_IN_EFFECT: bool = true;
 
 /// The configured servers, started, and the tools they offer.
 pub struct Tools {
     listings: Listings,
     dispatcher: Arc<Dispatcher>,
     secrets: Arc<LoadedSecrets>,
-    labels: Labels,
-    trusted: BTreeSet<String>,
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Tools {
@@ -167,14 +165,7 @@ impl Tools {
     /// `server`'s `tool`, listed with its labels.
     fn listed(&self, server: &str, tool: &Tool) -> Listed {
         let name = format!("{server}.{}", tool.name);
-        let hints = tool.annotations.as_ref().map(|hints| Hints {
-            read_only: hints.read_only_hint,
-            destructive: hints.destructive_hint,
-            open_world: hints.open_world_hint,
-        });
-        let resolved = self
-            .labels
-            .resolve(&name, self.trusted.contains(server), hints);
+        let resolved = self.labels.resolve(server, tool);
         Listed {
             server: server.to_owned(),
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
@@ -252,8 +243,7 @@ impl Tools {
             listings: Listings::new(dispatcher.clone(), names, secrets.clone()),
             dispatcher,
             secrets,
-            labels: loaded.labels,
-            trusted: loaded.trusted_servers,
+            labels: ToolLabels::new(loaded.labels, loaded.trusted_servers),
         })
     }
 

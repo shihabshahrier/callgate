@@ -13,8 +13,8 @@
 //! on #40): the most specific `when`-less `[[label]]` entry, then the
 //! annotations of a server with `trust_annotations = true` (a missing hint
 //! takes the MCP spec's default, and an open-world tool is `untrusted`, read
-//! or write), then the pessimistic default (`untrusted`, `write`, `egress`,
-//! `destructive`).
+//! or write), then the pessimistic default (all six built-in labels, R2.1
+//! on #207).
 //!
 //! Interfaces these tests expect (proposed on #40):
 //! - `tools list --json`: `{"tools": [{"name", "server", "description",
@@ -22,7 +22,8 @@
 //!   "servers": [{"name", "status", "tools"}]}`, tools sorted by name,
 //!   `labels` a sorted list of label names. `conditional_labels` lists the
 //!   entries with `when` as `[{"labels", "when"}]`, and `labels_in_effect`
-//!   is false until the gate uses labels (answers 2 and 3 on #40). A server
+//!   is true, since the gate decides with labels (GAT-003; answers 2 and 3
+//!   on #40). A server
 //!   that cannot be listed: its entry has `status: "fail"` and `error`, the
 //!   other servers' tools are listed, and the command exits 1 with an error
 //!   document.
@@ -46,7 +47,18 @@ use serde_json::{Value, json};
 use crate::support::{Run, callgate_with_env};
 
 const LIMIT: Duration = Duration::from_secs(30);
-const PESSIMISTIC: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
+/// The pessimistic default (R2 and R2.1 on #207): all six built-in labels.
+const PESSIMISTIC: [&str; 6] = [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write",
+];
+/// A trusted tool with no hints: the MCP defaults' four, without `private`
+/// or `public`.
+const NO_HINTS: [&str; 4] = ["destructive", "egress", "untrusted", "write"];
 
 /// A project with three servers:
 /// - `svc`, whose tools the operator labels: `svc.*` with `write`, the more
@@ -183,7 +195,7 @@ fn expected_labels() -> Vec<(&'static str, Vec<&'static str>)> {
         ("docs.define", vec![]),
         // Trusted with no hints: a write, destructive and open-world, so
         // `untrusted` too.
-        ("docs.post", PESSIMISTIC.to_vec()),
+        ("docs.post", NO_HINTS.to_vec()),
         // Trusted, closed-world, not destructive: a write only.
         ("docs.save", vec!["write"]),
         // Trusted, not destructive, `readOnlyHint` and `openWorldHint`
@@ -286,12 +298,12 @@ fn dx_001_tools_list_text_has_a_line_per_tool() {
 }
 
 #[test]
-fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
+fn dx_001_tools_give_conditional_labels_and_say_labels_are_in_effect() {
     // Answers 2 and 3 on #40: `labels` holds what applies to every call and
     // `conditional_labels` the entries with `when`; `labels_in_effect` is
-    // false until the gate uses labels (GAT-003, Phase 2). Text views show
-    // `private (when …)`, escaped on one line, and say that labels have no
-    // effect on decisions yet.
+    // true, since the gate decides with labels (GAT-003). Text views show
+    // `private (when …)`, escaped on one line, and no longer say that
+    // labels have no effect on decisions.
     assert!(LABELS.contains(&format!("when = '''{WHEN}'''")), "{LABELS}");
     let setup = Setup::new();
     let conditional = json!([{"labels": ["private"], "when": WHEN}]);
@@ -303,14 +315,15 @@ fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
             json!([])
         };
         assert_eq!(tool["conditional_labels"], expected, "{tool}");
-        assert_eq!(tool["labels_in_effect"], false, "{tool}");
+        // GAT-003 criterion 9: labels decide calls.
+        assert_eq!(tool["labels_in_effect"], true, "{tool}");
     }
     let shown = document(
         "tools show svc.write_doc --json",
         &setup.tools(&["show", "svc.write_doc", "--json"]),
     );
     assert_eq!(shown["conditional_labels"], conditional, "{shown}");
-    assert_eq!(shown["labels_in_effect"], false, "{shown}");
+    assert_eq!(shown["labels_in_effect"], true, "{shown}");
     // `private` is added per call, so it is not one of the tool's labels.
     assert_eq!(strings(&shown["labels"]), ["write"], "{shown}");
 
@@ -342,9 +355,10 @@ fn dx_001_tools_give_conditional_labels_and_say_labels_are_not_in_effect() {
                 lines[0]
             );
         }
+        // GAT-003 criterion 9: labels decide calls, so no line says otherwise.
         assert!(
-            run.stdout.contains("no effect on decisions") && run.stdout.contains("GAT-003"),
-            "{what}: no line says that labels have no effect yet:\n{}",
+            !run.stdout.contains("no effect on decisions"),
+            "{what}: a line still says that labels have no effect:\n{}",
             run.stdout
         );
     }
