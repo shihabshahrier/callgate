@@ -729,9 +729,11 @@ class Runner:
                     fail(problem)
                     mismatch = True
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
-            suite.finish(task.id, kept)
+            # The suite's own code may run its own event loop (MCP-Universe's
+            # evaluators do), so it runs in a worker thread, not in this loop.
+            await asyncio.to_thread(finish, suite, task.id, kept)
             listing = attempt_listing(self.results, kept)
-            passed, grade_error = grade(suite, task.id, kept)
+            passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
             if grade_error is not None:
                 fail(grade_error)
         except (GradeError, Unrunnable, OSError) as err:
@@ -1116,6 +1118,16 @@ class DirectTools:
             )
         session, tool = route
         return await session.call_tool(tool, arguments)
+
+
+def finish(suite: Suite, task_id: str, attempt_dir: Path) -> None:
+    """The suite's ``finish``; any failure of its code is a ``GradeError``."""
+    try:
+        suite.finish(task_id, attempt_dir)
+    except GradeError:
+        raise
+    except Exception as err:  # the suite's code; say what broke
+        raise GradeError(f"finishing the attempt failed: {_short(err)}") from err
 
 
 def grade(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
