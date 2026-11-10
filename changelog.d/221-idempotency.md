@@ -4,3 +4,12 @@
   and script calls, as `_meta["io.callgate/idempotency-key"]`: the SHA-256 of the
   canonical `[run_id, sequence, tool, args_hash]`, from the plain arguments even when the
   journal keeps them redacted.
+- Code-mode runs record each call's outcome, as the script saw it, sealed with
+  XChaCha20-Poly1305 in the store's `results` table (JRN-004), when approvals are in use or
+  `[journal] record_results = true`. Direct and passthrough calls record none. `serve`
+  then needs `callgate.result-key`, handled as the journal MAC key is, and `doctor`
+  checks it.
+- The new model-facing code `unknown_outcome`: a resumed run's call that was sent and
+  never recorded is not sent again, and the run stops. Resuming runs comes with APP-006.
+- `runs show` gives each result `replayed`, how many times a resume served it from the
+  recorded results, and shows a call of unknown outcome with status `unknown`.
