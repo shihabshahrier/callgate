@@ -126,7 +126,7 @@ def invalid(why):
     sys.exit()
 
 # Budgeted entries, and whether each has a p99 budget.
-BUDGETED = {"gate_overhead": True, "tier0_latency": False}
+BUDGETED = {"gate_overhead": True, "tier0_latency": False, "gate_check": True, "label_resolution": True}
 try:
     try:
         text = open(sys.argv[1], encoding="utf-8").read()

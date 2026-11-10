@@ -306,9 +306,6 @@ fn load(args: &ArgMatches, output: Output) -> Result<config::Loaded, Failure> {
     })
 }
 
-/// What text views say about labels, until the gate uses them.
-const LABELS_NOTE: &str = "labels have no effect on decisions until GAT-003 (Phase 2)";
-
 /// `tool`'s fields every view shares, for `--json`.
 fn tool_json(tool: &Listed) -> Value {
     let conditional: Vec<Value> = tool
@@ -340,9 +337,6 @@ async fn list(
     });
     if !output.json && !output.quiet {
         printed.stdout.push_str(&list_text(&listed));
-        if !listed.is_empty() {
-            let _ = writeln!(printed.stdout, "\nnote: {LABELS_NOTE}");
-        }
     }
     finish(document, &servers, what, output, printed)
 }
@@ -559,7 +553,6 @@ fn show_text(shown: &Shown) -> String {
     let _ = writeln!(out, "tool:         {}", escape::line(&tool.name));
     let _ = writeln!(out, "server:       {}", escape::line(&tool.server));
     let _ = writeln!(out, "labels:       {}", labels_text(tool));
-    let _ = writeln!(out, "              ({LABELS_NOTE})");
     let _ = writeln!(out, "calling mode: {}", tools::CALLING_MODE);
     let _ = writeln!(out, "description:  {}", escape::line(&tool.description));
     let _ = writeln!(out, "\nstub:\n{}", escape::text(shown.stub.trim_end()));
