@@ -67,8 +67,10 @@ regex = "1.13.1"
 # meaning (#149). Already in the tree through `regex`.
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
 # A test parses the sources of the crates that decide calls and refuses every
-# path to a clock, I/O or randomness (GAT-003 criterion 11), with line numbers
-# from proc-macro2's span locations. Both already in the tree through derives.
+# path to a clock, I/O or randomness (GAT-003 criterion 11), and `cargo xtask
+# check-fuzz` (TRU-003) reads Rust source as syntax and scans its tokens for
+# the marker trait (ruling 3 on #253), both with line numbers from
+# proc-macro2's span locations. Both already in the tree through derives.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -97,11 +99,6 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt", "ansi", "env-filter"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
-# `cargo xtask check-fuzz` (TRU-003): Rust source read as syntax, not text.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
-# `check-fuzz`'s token scan (ruling 3 on #253): every identifier, with its
-# line. In the tree through syn, `span-locations` already on.
-proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
 monty = { version = "1.4.0", default-features = false }
