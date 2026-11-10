@@ -450,6 +450,7 @@ pub struct RunFinished {
     output_size: Option<u64>,
     output: Option<String>,
     limit: Option<String>,
+    code: Option<String>,
 }
 
 impl RunFinished {
@@ -461,6 +462,7 @@ impl RunFinished {
             output_size: None,
             output: None,
             limit: None,
+            code: None,
         }
     }
 
@@ -474,6 +476,14 @@ impl RunFinished {
     /// Bytes of output returned to the model.
     pub fn output_size(mut self, bytes: u64) -> Self {
         self.output_size = Some(bytes);
+        self
+    }
+
+    /// The code of a run that did not end `done` (data.md, "Phase 2
+    /// records"): such as `journal_error` for a resume refused because the
+    /// run's journal does not verify.
+    pub fn code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
         self
     }
 
@@ -1679,6 +1689,9 @@ impl Writer {
                 if let Value::Object(fields) = &mut data {
                     if let Some(limit) = &finished.limit {
                         fields.insert("limit".into(), json!(limit));
+                    }
+                    if let Some(code) = &finished.code {
+                        fields.insert("code".into(), json!(code));
                     }
                     if let Some(output) = &finished.output {
                         fields.insert("output".into(), json!(self.redact_text(output)));

@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use callgate_exec::ToolOutcome;
-use callgate_journal::{Entry, EntryKind, Journal, JournalError, Replayed, ResultRecord};
+use callgate_journal::{Entry, EntryKind, Journal, Replayed, ResultRecord};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
 
@@ -86,11 +86,16 @@ pub(crate) enum Served {
 }
 
 impl Recorded {
-    /// What `journal` holds of run `run_id`.
-    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, JournalError> {
+    /// What `journal` holds of run `run_id`, or the `journal_error` the
+    /// resume stops with when it cannot be read.
+    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
+        let entries = journal.entries(run_id).await.map_err(|error| {
+            tracing::warn!(run_id = %run_id, error = %error, "a resumed run's journal cannot be read");
+            unresumable(run_id)
+        })?;
         let mut calls = BTreeMap::new();
         let mut sent = BTreeSet::new();
-        for entry in journal.entries(run_id).await? {
+        for entry in entries {
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -187,6 +192,18 @@ fn unreadable(run_id: &str, seq: u64) -> ModelError {
         "Tell the user the recorded results of this run cannot be read.",
     )
     .details(json!({"run_id": run_id, "seq": seq}))
+}
+
+/// `journal_error`: run `run_id`'s journal cannot be read, or does not
+/// verify, so nothing in it is trusted.
+fn unresumable(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not resume the run: its journal cannot be read or does not verify.",
+        "A resume decides what was sent from the journal, so it trusts only an intact one, and sends nothing.",
+        "Tell the user the journal of this run is damaged.",
+    )
+    .details(json!({"run_id": run_id}))
 }
 
 /// `internal_error`, cause `replay_diverged`: call `seq` is not the call
@@ -568,6 +585,88 @@ mod tests {
                 catalog.lines().any(|line| line == text),
                 "errors.md does not show {text}"
             );
+        }
+    }
+
+    /// A store that shows a run's entries as `tamper` leaves them: what
+    /// whoever can write the store could make of them.
+    struct Tampered {
+        inner: MemoryStore,
+        tamper: fn(&mut Vec<callgate_journal::Entry>),
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::Store for Tampered {
+        async fn append(
+            &self,
+            entries: &[callgate_journal::Entry],
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.append(entries).await
+        }
+
+        async fn entries(
+            &self,
+            run_id: &str,
+        ) -> Result<Vec<callgate_journal::Entry>, callgate_journal::StoreError> {
+            let mut entries = self.inner.entries(run_id).await?;
+            (self.tamper)(&mut entries);
+            Ok(entries)
+        }
+    }
+
+    /// Ruling (b) on the review of #242: a resume decides what was sent
+    /// from the journal, so it reads only an intact chain. A deleted
+    /// decision, or an edited one, would make an allowed call look never
+    /// sent; the chain no longer verifies, so the resume is refused with
+    /// `journal_error`, the run's end says so, and nothing is served.
+    #[tokio::test]
+    async fn jrn_004_a_broken_chain_refuses_the_resume() {
+        use callgate_journal::Store as _;
+
+        // Call #1's allow, which a later entry follows. (Cutting the tail
+        // of the chain leaves it intact: threat-model B5 records that.)
+        let first =
+            |e: &callgate_journal::Entry| e.kind == EntryKind::Decision && e.data["sequence"] == 1;
+        type Tamper = fn(&mut Vec<callgate_journal::Entry>);
+        let deleted: Tamper = |entries| {
+            entries.retain(|e| !(e.kind == EntryKind::Decision && e.data["sequence"] == 1));
+        };
+        let edited: Tamper = |entries| {
+            for entry in entries.iter_mut() {
+                if entry.kind == EntryKind::Decision && entry.data["sequence"] == 1 {
+                    entry.data["verdict"] = json!("deny");
+                }
+            }
+        };
+        for (what, tamper) in [
+            ("a deleted decision", deleted),
+            ("an edited decision", edited),
+        ] {
+            let store = Arc::new(Tampered {
+                inner: MemoryStore::new(),
+                tamper,
+            });
+            let journal = Arc::new(Journal::new(
+                store.clone(),
+                JournalConfig::default().result_key(ResultKey::new([5; 32])),
+            ));
+            let args = json!({"owner": "acme"});
+            let gate = allowing(&journal);
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            sent(&journal, &gate, 2, TOOL, &args, None).await;
+            journal.flush().await.expect("stored");
+            let stored = store.inner.entries(RUN).await.expect("entries");
+            assert!(stored.iter().position(first) < Some(stored.len() - 1));
+
+            let refused = Recorded::read(&journal, RUN)
+                .await
+                .expect_err("a broken chain is not resumed");
+            assert_eq!(refused.code(), ErrorCode::JournalError, "{what}");
+            journal.flush().await.expect("stored");
+            let entries = store.inner.entries(RUN).await.expect("entries");
+            let end = entries.last().expect("an entry");
+            assert_eq!(end.kind, EntryKind::RunFinished, "{what}");
+            assert_eq!(end.data["code"], "journal_error", "{what}");
         }
     }
 
