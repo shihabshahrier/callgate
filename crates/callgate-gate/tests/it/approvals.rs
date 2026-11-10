@@ -24,7 +24,8 @@
 //! - `Request { approval_id, run_id, user, expires_at_ms, items: Vec<Item> }`,
 //!   `Item { tool, arguments: Value, args_hash, labels: Vec<String>,
 //!   rule: Option<String>, reason: Option<String>, why: Vec<Taint> }`,
-//!   `Taint { label, tool }`, and `render(&Request, now_ms: u64) -> String`
+//!   `Taint { label, tool, run_id }` (`run_id` from finding 13 on #241), and
+//!   `render(&Request, now_ms: u64) -> String`
 
 use std::collections::HashSet;
 
@@ -312,10 +313,12 @@ fn item(arguments: Value) -> Item {
             Taint {
                 label: "untrusted".to_owned(),
                 tool: "github.get_issue".to_owned(),
+                run_id: None,
             },
             Taint {
                 label: "private".to_owned(),
                 tool: "github.get_file".to_owned(),
+                run_id: None,
             },
         ],
     }
