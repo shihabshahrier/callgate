@@ -4,6 +4,7 @@
 mod approval_channels;
 mod approval_flows;
 mod approval_key;
+mod approval_mcp;
 mod check;
 mod closed_output;
 mod config_defaults;

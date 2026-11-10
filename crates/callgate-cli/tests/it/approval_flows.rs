@@ -30,7 +30,9 @@ use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
+use rmcp::handler::client::ClientHandler;
 use rmcp::model::CallToolRequestParams;
+use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
@@ -65,7 +67,7 @@ fn scenario() -> Scenario {
     .expect("a valid scenario")
 }
 
-struct Setup {
+pub(crate) struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
 }
@@ -73,7 +75,7 @@ struct Setup {
 impl Setup {
     /// `svc` in code mode, `ping` allowed and `refund` asked about, with
     /// `approvals` as the body of `[approvals]` and `more` after it.
-    fn new(approvals: &str, more: &str) -> Setup {
+    pub(crate) fn new(approvals: &str, more: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
         let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
@@ -96,11 +98,11 @@ impl Setup {
         Setup { dir, svc }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
 
-    fn env() -> Vec<(&'static str, &'static str)> {
+    pub(crate) fn env() -> Vec<(&'static str, &'static str)> {
         vec![
             ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
             ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", JOURNAL_MAC),
@@ -109,11 +111,21 @@ impl Setup {
     }
 
     /// A `callgate` command in the setup's directory, with its secrets.
-    fn callgate(&self, args: &[&str]) -> Run {
+    pub(crate) fn callgate(&self, args: &[&str]) -> Run {
         callgate_with_env(self.path(), self.path(), &Setup::env(), args)
     }
 
     async fn serve(&self) -> (Child, Client) {
+        self.serve_with((), Revision::V2026_07_28).await
+    }
+
+    /// `serve --stdio`, and a client of `revision` whose handler is
+    /// `handler` (the MCP channel's clients, `approval_mcp.rs`).
+    pub(crate) async fn serve_with<H: ClientHandler>(
+        &self,
+        handler: H,
+        revision: Revision,
+    ) -> (Child, RunningService<RoleClient, H>) {
         let dir = self.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -139,7 +151,7 @@ impl Setup {
             ));
         let client = tokio::time::timeout(
             LIMIT,
-            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+            rmcp::serve_client_with_lifecycle(handler, transport, revision.lifecycle()),
         )
         .await
         .expect("handshake in time")
@@ -148,7 +160,7 @@ impl Setup {
     }
 
     /// The `tools/call` requests `svc` received for `tool`.
-    fn received(&self, tool: &str) -> usize {
+    pub(crate) fn received(&self, tool: &str) -> usize {
         self.svc
             .requests()
             .iter()
@@ -158,7 +170,7 @@ impl Setup {
 
     /// The pending approvals, as `callgate approvals list --json` gives
     /// them.
-    fn pending(&self) -> Vec<Value> {
+    pub(crate) fn pending(&self) -> Vec<Value> {
         let run = self.callgate(&["approvals", "list", "--json"]);
         assert_eq!(run.code, Some(0), "approvals list: {}", run.stderr);
         let listed: Value = serde_json::from_str(&run.stdout)
@@ -167,7 +179,7 @@ impl Setup {
     }
 
     /// Waits until exactly one approval is pending, and gives it.
-    async fn one_pending(&self) -> Value {
+    pub(crate) async fn one_pending(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let pending = self.pending();
@@ -184,7 +196,7 @@ impl Setup {
 
     /// The `approval` records of the journal, as `runs show --json` gives
     /// them for `run_id`.
-    fn approvals_of(&self, run_id: &str) -> Vec<Value> {
+    pub(crate) fn approvals_of(&self, run_id: &str) -> Vec<Value> {
         let run = self.callgate(&["runs", "show", run_id, "--json"]);
         assert_eq!(run.code, Some(0), "runs show: {}", run.stderr);
         let shown: Value = serde_json::from_str(&run.stdout).expect("runs show --json");
@@ -206,7 +218,10 @@ impl Setup {
     }
 }
 
-async fn stop(mut child: Child, client: Client) {
+pub(crate) async fn stop<H: ClientHandler>(
+    mut child: Child,
+    client: RunningService<RoleClient, H>,
+) {
     drop(client);
     if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
         let _ = child.start_kill();
@@ -259,7 +274,7 @@ fn script_in_background(client: &Client, code: &str) -> tokio::task::JoinHandle<
     })
 }
 
-fn text(answer: &Answer) -> String {
+pub(crate) fn text(answer: &Answer) -> String {
     match answer {
         Answer::Result(result) => result
             .content
