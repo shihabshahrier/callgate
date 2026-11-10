@@ -21,8 +21,10 @@
 //! - `sign(&KeyRing, &Binding) -> String`
 //! - `verify(&KeyRing, token: &str, &Binding, now_ms: u64, &mut dyn Spend)
 //!   -> Result<(), Invalid>`; `Invalid::{Malformed, UnknownKey, ExpiredKey,
-//!   WrongBinding, Expired, AlreadyUsed}`; `Spend::spend(&mut self, token)
-//!   -> bool` (false when already spent), implemented for `HashSet<String>`
+//!   WrongBinding, Expired, AlreadyUsed, Tampered}`;
+//!   `Spend::spend(&mut self, approval_id, item) -> bool` (false when already
+//!   spent; keyed by the item, finding 9 on #241), implemented for
+//!   `HashSet<(String, u32)>`
 //! - `Request { approval_id, run_id, user, expires_at_ms, items: Vec<Item> }`,
 //!   `Item { tool, arguments: Value, args, labels: Vec<String>,
 //!   rule: Option<String>, reason: Option<String>, why: Vec<Taint> }`,
