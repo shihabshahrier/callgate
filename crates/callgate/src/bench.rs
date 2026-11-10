@@ -67,11 +67,15 @@ impl Bench {
 
     /// `server`'s tool `tool`, listing the server when needed.
     pub async fn tool(&self, server: &str, tool: &str) -> Result<Tool, String> {
-        self.calls
+        match self
+            .calls
             .lookup(server, tool)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("`{server}` offers no tool `{tool}`"))
+        {
+            crate::listing::Lookup::Offered(found) => Ok(found),
+            _ => Err(format!("`{server}` offers no tool `{tool}`")),
+        }
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
@@ -203,7 +207,9 @@ mod tests {
             url = http.url(),
         );
         let path = dir.path().join("callgate.toml");
-        std::fs::write(&path, &config).expect("write the config");
+        // With the lock that pins `svc`'s tools, so none is quarantined
+        // (CON-004).
+        callgate_testkit::home::write_config_with(&path, &config, &[("svc", &mock)]);
         let loaded = crate::config::load(&path, config.as_bytes())
             .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
         // No script runs, so no worker is started.

@@ -64,6 +64,8 @@ fn svc_scenario() -> Scenario {
                 // Code only and direct only (EXP-004).
                 tool("scripted", object.clone()),
                 tool("console", object.clone()),
+                // Pinned with another description: quarantined (CON-004).
+                tool("changed", object.clone()),
             ],
             "responses": {
                 "echo": "echo",
@@ -165,6 +167,25 @@ reason  = "Refunds need a person."
             crashy = server("crashy", &self.crashy, ""),
         );
         callgate_testkit::home::write_config(&self.dir.path().join("callgate.toml"), &config);
+        // The lock pins `svc.changed` as it was before its description
+        // changed, so the tool is quarantined (CON-004).
+        let mut svc = svc_scenario().server().expect("svc").listed_tools();
+        for tool in &mut svc {
+            if tool.name == "changed" {
+                tool.description = Some("The changed tool, as it was pinned.".into());
+            }
+        }
+        let listing =
+            |scenario: &StdioMock| callgate_testkit::home::Listing::listed_tools(scenario);
+        std::fs::write(
+            self.dir.path().join(callgate_testkit::home::LOCK_FILE),
+            callgate_testkit::home::lock_text(&[
+                ("svc".to_owned(), svc),
+                ("slow".to_owned(), listing(&self.slow)),
+                ("crashy".to_owned(), listing(&self.crashy)),
+            ]),
+        )
+        .expect("write the lock");
     }
 
     /// `callgate serve --stdio`, with `env` on top of the usual variables.
@@ -371,6 +392,12 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
             "unknown_tool",
             "call_tool",
             json!({"tool": "svc.nope", "arguments": {}}),
+        ),
+        (
+            "tool_quarantined",
+            "tool_quarantined",
+            "call_tool",
+            json!({"tool": "svc.changed", "arguments": {}}),
         ),
         (
             "tool_error",

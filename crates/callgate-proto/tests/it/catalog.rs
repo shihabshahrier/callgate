@@ -108,3 +108,22 @@ fn exp_004_calling_mode_refusals_are_model_facing_codes() {
         );
     }
 }
+
+/// CON-004 criterion 9 (#224): a call to a quarantined tool is refused with
+/// `tool_quarantined`, a model-facing code with its own catalog entry and
+/// example (errors.md gains it).
+#[test]
+fn con_004_tool_quarantined_is_a_model_facing_code() {
+    assert!(
+        ErrorCode::ALL
+            .iter()
+            .any(|code| code.as_str() == "tool_quarantined"),
+        "no `tool_quarantined` in ErrorCode"
+    );
+    assert!(
+        catalog()
+            .iter()
+            .any(|(code, examples)| code == "tool_quarantined" && !examples.is_empty()),
+        "errors.md has no `### tool_quarantined` section with an example"
+    );
+}

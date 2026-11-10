@@ -12,7 +12,8 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
 use serde_json::Value;
 
 use crate::calling::CallingMode;
-use crate::calls::{Calls, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{Calls, dispatch_error, not_listed, quarantined_tool, quotable, unknown_tool};
+use crate::listing::Lookup;
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -144,8 +145,12 @@ impl Passthrough {
             return calls.reject(MODE, name, arguments, &error, from).await;
         }
         let found = match calls.lookup(server, tool).await {
-            Ok(Some(found)) => found,
-            Ok(None) => {
+            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Quarantined(changed)) => {
+                let error = quarantined_tool(server, tool, &changed);
+                return calls.reject(MODE, name, arguments, &error, from).await;
+            }
+            Ok(Lookup::NotListed) => {
                 let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);
                 return calls.reject(MODE, name, arguments, &error, from).await;
             }

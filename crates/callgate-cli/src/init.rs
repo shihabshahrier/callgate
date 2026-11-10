@@ -965,6 +965,10 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             report.line(format_args!("would create: {}", dir.display()));
         }
         report.line(format_args!("would write: {}", config_path.display()));
+        report.line(format_args!(
+            "would write: {}",
+            lock_path(&config_path).display()
+        ));
         for file in &files {
             report.line(format_args!(
                 "would change: {} (after a backup)",
@@ -1019,7 +1023,81 @@ fn import(options: &Options, report: &mut Report) -> Result<(), Failure> {
             section.insert("stored".into(), json!(options.store == Store::Keychain));
         }
     }
+    write_first_lock(&config_path, &config_text, report);
     rewire(&files, &entry_config, report)
+}
+
+/// `callgate.lock`, next to the config at `config`.
+fn lock_path(config: &Path) -> PathBuf {
+    config
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(callgate::lock::LOCK_FILE)
+}
+
+/// The first `callgate.lock` (CON-004, ruling 1 on #224): every imported
+/// server is listed once and its tools pinned as listed, so what was set up
+/// is what is offered. A server that cannot list is named, and its tools
+/// stay quarantined until `callgate tools accept`. A lock already there is
+/// kept: `init` never replaces pins.
+fn write_first_lock(config_path: &Path, config_text: &str, report: &mut Report) {
+    let path = lock_path(config_path);
+    if path.exists() {
+        report.warn(format!(
+            "{} exists and is kept; check it with `callgate tools diff`",
+            path.display()
+        ));
+        return;
+    }
+    let loaded = match callgate::config::load(config_path, config_text.as_bytes()) {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            report.warn(format!(
+                "no {} written: the config does not load; `callgate check` says why",
+                path.display()
+            ));
+            return;
+        }
+    };
+    let first = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => {
+            let first = runtime.block_on(callgate::tools::first_lock(loaded));
+            runtime.shutdown_background();
+            first
+        }
+        Err(error) => {
+            report.warn(format!(
+                "no {} written: cannot start a runtime: {error}",
+                path.display()
+            ));
+            return;
+        }
+    };
+    if let Err(error) = write_new(&path, first.lock.text().as_bytes(), None) {
+        report.warn(format!("cannot write {}: {error}", path.display()));
+        return;
+    }
+    report.line(format_args!(
+        "wrote: {} (pins {} tool(s))",
+        path.display(),
+        first.lock.tools().len()
+    ));
+    for (server, error) in &first.failed {
+        report.warn(format!(
+            "server `{server}` did not list its tools, so none is pinned: {error}; once it \
+             starts, run `callgate tools list`, review with `callgate tools diff`, and pin with \
+             `callgate tools accept`"
+        ));
+    }
+    for tool in &first.held {
+        report.warn(format!(
+            "`{tool}` is not pinned: its definition holds a secret's value, which \
+             callgate.lock must not keep"
+        ));
+    }
 }
 
 /// The config file as the client entry names it (#178): its canonical

@@ -547,13 +547,20 @@ fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 /// nobody writes to blocks forever, and a device such as `/dev/zero` never
 /// ends. The bound also covers a file that grows while it is read.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    read_file(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads at most `max` + 1 bytes of the regular file `path`, as
+/// [`read_config`] reads the config (the lock is read this way too, with its
+/// own bound).
+pub(crate) fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file (a directory, pipe or device)",
         ));
     }
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -734,11 +741,28 @@ pub struct Loaded {
     pub uses_secrets: bool,
     /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
     pub calling_modes: crate::calling::CallingModes,
+    /// `callgate.lock`, next to the main config file: the pins of the
+    /// servers' tools (CON-004).
+    pub lock_path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
 
 impl Loaded {
+    /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
+    /// server's whole listing within its `listing_mb` cap, four times over
+    /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
+    /// longer file, like a pipe or a device, is refused, so reading the lock
+    /// never hangs or runs without end.
+    pub fn lock_bound(&self) -> usize {
+        self.servers
+            .len()
+            .max(1)
+            .saturating_mul(self.listing.listing_bytes)
+            .saturating_mul(4)
+            .saturating_add(MAX_CONFIG_BYTES)
+    }
+
     /// Whether `serve` needs the journal MAC key: when redaction can apply,
     /// that is, `[journal] redact` is set or a server refers to a secret
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
@@ -1134,6 +1158,10 @@ pub fn load_with(
         secrets: secrets_settings(bytes),
         uses_secrets,
         calling_modes,
+        lock_path: main
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(callgate_catalog::lock::LOCK_FILE),
         warnings: summary.warnings,
     })
 }

@@ -55,6 +55,9 @@ pub enum ErrorCode {
     NotCallableFromCode,
     /// The tool is code only, and it was called directly (EXP-004).
     NotCallableDirectly,
+    /// The tool changed, or is new, since an operator pinned the server's
+    /// tools, and waits for an operator to accept it (CON-004).
+    ToolQuarantined,
     /// The tool ran and reported an error (`isError: true`).
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
@@ -98,6 +101,7 @@ impl ErrorCode {
         ErrorCode::UnknownTool,
         ErrorCode::NotCallableFromCode,
         ErrorCode::NotCallableDirectly,
+        ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
@@ -123,6 +127,7 @@ impl ErrorCode {
             ErrorCode::UnknownTool => "unknown_tool",
             ErrorCode::NotCallableFromCode => "not_callable_from_code",
             ErrorCode::NotCallableDirectly => "not_callable_directly",
+            ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",

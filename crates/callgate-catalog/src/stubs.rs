@@ -61,12 +61,30 @@ pub struct Note {
 
 /// The stub of `server`'s module: every tool in `tools`, in order.
 pub fn python_stub(server: &str, tools: &[Tool]) -> String {
-    python_noted_stub(server, tools, &[])
+    python_stub_with(server, tools, &[], None)
 }
 
 /// [`python_stub`], with `notes[i]` in the docstring of `tools[i]`; a tool
 /// past the end of `notes` has none.
 pub fn python_noted_stub(server: &str, tools: &[Tool], notes: &[Option<Note>]) -> String {
+    python_stub_with(server, tools, notes, None)
+}
+
+/// [`python_stub`], its header carrying `lock`, the hash of the
+/// `callgate.lock` that pins the tools (CON-004; interface.md, "Script
+/// stubs"): `# server: <name> · <n> tools · callgate.lock <hash>`.
+pub fn python_stub_pinned(server: &str, tools: &[Tool], lock: Option<&str>) -> String {
+    python_stub_with(server, tools, &[], lock)
+}
+
+/// [`python_stub`] with both: `notes[i]` in the docstring of `tools[i]`
+/// (EXP-004), and the header carrying `lock` (CON-004).
+pub fn python_stub_with(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> String {
     let mut module = Module::default();
     for name in IMPORTS {
         module.taken.insert((*name).to_owned());
@@ -87,9 +105,11 @@ pub fn python_noted_stub(server: &str, tools: &[Tool], notes: &[Option<Note>]) -
 
     let count = tools.len();
     let mut out = format!(
-        "# server: {} · {count} tool{}\n",
+        "# server: {} · {count} tool{}{}\n",
         comment_text(server),
-        if count == 1 { "" } else { "s" }
+        if count == 1 { "" } else { "s" },
+        lock.map(|hash| format!(" · callgate.lock {}", comment_text(hash)))
+            .unwrap_or_default()
     );
     let module_name = identifier(server);
     if module_name != server {
@@ -161,6 +181,22 @@ pub fn python_tool_stub(server: &str, tool: &Tool) -> String {
 /// [`python_tool_stub`], with `note` in the tool's docstring.
 pub fn python_noted_tool_stub(server: &str, tool: &Tool, note: Option<&Note>) -> String {
     python_noted_stub(server, std::slice::from_ref(tool), &[note.cloned()])
+}
+
+/// [`python_tool_stub`], its header carrying `lock` ([`python_stub_pinned`]).
+pub fn python_tool_stub_pinned(server: &str, tool: &Tool, lock: Option<&str>) -> String {
+    python_stub_pinned(server, std::slice::from_ref(tool), lock)
+}
+
+/// [`python_tool_stub`] with both: `note` in the tool's docstring (EXP-004),
+/// and the header carrying `lock` (CON-004).
+pub fn python_tool_stub_with(
+    server: &str,
+    tool: &Tool,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> String {
+    python_stub_with(server, std::slice::from_ref(tool), &[note.cloned()], lock)
 }
 
 // --- types ---------------------------------------------------------------------------

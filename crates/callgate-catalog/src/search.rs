@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use rmcp::model::Tool;
 use serde_json::Value;
 
-use crate::stubs::{Note, python_noted_tool_stub, python_signature};
+use crate::stubs::{Note, python_signature, python_tool_stub_with};
 
 /// Most results one search returns, whatever limit is asked for.
 pub const MAX_RESULTS: usize = 50;
@@ -98,6 +98,9 @@ pub struct Catalog {
     average: f64,
     /// Lowercased `server.tool` and tool names, to their documents.
     exact: HashMap<String, Vec<usize>>,
+    /// The hash of the `callgate.lock` that pins the tools, for stub
+    /// headers (CON-004).
+    lock: Option<String>,
 }
 
 impl Catalog {
@@ -157,6 +160,7 @@ impl Catalog {
             postings,
             average,
             exact,
+            lock: None,
         }
     }
 
@@ -238,14 +242,25 @@ impl Catalog {
                     )
                 })
                 .collect(),
-            Detail::Full => found.map(Entry::stub).collect::<Vec<_>>().join("\n\n"),
+            Detail::Full => found
+                .map(|entry| entry.stub(self.lock.as_deref()))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
         }
     }
 
     /// The stub of the tool `server.tool` (DIS-003): its TYP-001 stub, or
     /// `None` when there is no such tool.
     pub fn get_tool(&self, full: &str) -> Option<String> {
-        self.entry(full).map(Entry::stub)
+        self.entry(full)
+            .map(|entry| entry.stub(self.lock.as_deref()))
+    }
+
+    /// The catalog, its stubs' headers carrying `lock`, the hash of the
+    /// `callgate.lock` that pins its tools (CON-004).
+    pub fn lock_hash(mut self, lock: Option<String>) -> Catalog {
+        self.lock = lock;
+        self
     }
 
     /// The entry of the tool `server.tool`; see [`Catalog::tool`].
@@ -258,9 +273,10 @@ impl Catalog {
 }
 
 impl Entry {
-    /// The tool's stub, with its note.
-    fn stub(&self) -> String {
-        python_noted_tool_stub(&self.server, &self.tool, self.note.as_ref())
+    /// The tool's stub, with its note (EXP-004), its header carrying `lock`
+    /// (CON-004).
+    fn stub(&self, lock: Option<&str>) -> String {
+        python_tool_stub_with(&self.server, &self.tool, self.note.as_ref(), lock)
     }
 }
 

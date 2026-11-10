@@ -588,7 +588,7 @@ mod tests {
 
     /// `ci.yml` commands that only set up a GitHub runner; this machine has
     /// what they install (`rust-toolchain.toml` picks the toolchain).
-    const RUNNER_SETUP: &[&str] = &["rustup toolchain install"];
+    const RUNNER_SETUP: &[&str] = &["rustup toolchain install", ".github/scripts/ci-target.sh"];
 
     /// The shell block of `ci.yml`'s pending-snapshot step, which
     /// `Run::NoPendingSnapshots` stands for. A change to it fails the drift

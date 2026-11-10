@@ -25,6 +25,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod review;
+
 pub mod runs;
 
 pub mod serve;
@@ -43,9 +45,15 @@ mod code;
 mod listing;
 mod outputs;
 mod passthrough;
+mod pins;
 mod redaction;
 mod script;
 mod tool_labels;
+
+/// `callgate.lock`, the pins of the servers' tools (CON-004).
+pub mod lock {
+    pub use callgate_catalog::lock::{LOCK_FILE, Lock, LockError, PINNED_KEYS};
+}
 
 /// Secret stores (CRD-001): the backend `[secrets]` names, opened.
 pub mod secrets {
