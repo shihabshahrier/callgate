@@ -124,7 +124,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-${{ matrix.os }}
-          path: ${{ env.CARGO_TARGET_DIR || 'target' }}/nextest/ci/junit.xml
+          # nextest keeps its report under the workspace's target/ even with
+          # CARGO_TARGET_DIR set (#264); the second path covers the other case.
+          path: |
+            target/nextest/ci/junit.xml
+            ${{ env.CARGO_TARGET_DIR }}/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 14
       # The keychain backend against the real macOS login keychain (CRD-001, #32);
