@@ -496,6 +496,135 @@ async fn con_006_a_redirect_to_an_excluded_url_is_refused() {
     );
 }
 
+/// An HTTP front for the server at `backend` (`http://host:port/path`): it
+/// passes every request on, unless `redirect` is set, when a `tools/call`
+/// gets a 307 to `location` instead. Its URL, and the switch.
+async fn switching_front(
+    backend: String,
+    location: String,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let rest = backend.strip_prefix("http://").expect("http");
+    let (address, path) = rest.split_once('/').expect("a path");
+    let (address, path) = (address.to_owned(), format!("/{path}"));
+    let url = format!("http://{}{path}", listener.local_addr().expect("addr"));
+    let redirect = std::sync::Arc::new(AtomicBool::new(false));
+    let switch = redirect.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let (address, location, redirect) =
+                (address.clone(), location.clone(), redirect.clone());
+            tokio::spawn(async move {
+                // The request's head, then its body by its Content-Length.
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let head_end = loop {
+                    let Ok(n) = client.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..n]);
+                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while request.len() < head_end + length {
+                    let Ok(n) = client.read(&mut buffer).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let body = String::from_utf8_lossy(&request[head_end..]);
+                if redirect.load(Ordering::SeqCst) && body.contains("\"tools/call\"") {
+                    let answer = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = client.write_all(answer.as_bytes()).await;
+                    return;
+                }
+                let Ok(mut server) = tokio::net::TcpStream::connect(&address).await else {
+                    return;
+                };
+                if server.write_all(&request).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (url, switch)
+}
+
+/// CON-006, the architect's answer on #245: a redirect after the start is
+/// refused per request, as an oversized answer is. The call it ends fails
+/// with `server_unavailable` and `details.cause: "not_allowed"`, nothing
+/// reaches the target, the journal records that call as failed with that
+/// code, and the connection goes on: the next call that is not redirected
+/// works.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_a_redirect_after_the_start_fails_only_that_call() {
+    use std::sync::atomic::Ordering;
+    let web = mock("web");
+    let (_web_process, web_url) = http_server(&web).await;
+    let target = mock("target");
+    let (_target_process, target_url) = http_server(&target).await;
+    let (front_url, redirect) = switching_front(web_url, target_url).await;
+    let project = Project::new(
+        "passthrough",
+        &[Server::Http("web", front_url.clone())],
+        &format!("allow = [{{ url = {front_url:?} }}]"),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let first = call(&client, "web__ping", json!({})).await;
+    assert_ne!(first.is_error, Some(true), "the first call: {first:?}");
+
+    redirect.store(true, Ordering::SeqCst);
+    assert_not_allowed(&call(&client, "web__ping", json!({})).await);
+    let recorded = project.newest_call();
+    assert_eq!(
+        recorded["result"]["status"],
+        json!("failed"),
+        "{recorded:#}"
+    );
+    assert_eq!(
+        recorded["result"]["error_code"],
+        json!("server_unavailable"),
+        "{recorded:#}"
+    );
+
+    // The connection goes on.
+    redirect.store(false, Ordering::SeqCst);
+    let after = call(&client, "web__ping", json!({})).await;
+    assert_ne!(after.is_error, Some(true), "the call after: {after:?}");
+    let reached: Vec<_> = target
+        .requests()
+        .into_iter()
+        .filter(|request| request.method != "process/start")
+        .collect();
+    assert!(
+        reached.is_empty(),
+        "the redirect target was reached: {reached:?}"
+    );
+}
+
 // --- criteria 5 and 6: `check`, `tools` and no lists ------------------------------------------
 
 /// `check` validates the lists: an entry with two kinds or none, a relative

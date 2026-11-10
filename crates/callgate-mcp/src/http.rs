@@ -13,7 +13,9 @@
 //! id, where the request waiting for it finds it and fails at once, and is
 //! replaced by an error for that id, so rmcp lets the request go. Anything
 //! else over the bound (the body of a notification's POST) is dropped and
-//! logged at `warn`, naming the server and the size.
+//! logged at `warn`, naming the server and the size. A request whose POST
+//! is redirected to a URL `[servers]` does not admit (CON-006) ends the same
+//! way, with `not_allowed`, and the connection goes on.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -67,6 +69,19 @@ impl Refused {
 /// A redirect the lists refused, as reqwest's error source.
 #[derive(Debug)]
 struct NotAllowed(String);
+
+/// The URL of the redirect the lists refused, when that is why `error`
+/// failed the request.
+fn refused_url(error: &reqwest::Error) -> Option<String> {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(NotAllowed(url)) = cause.downcast_ref::<NotAllowed>() {
+            return Some(url.clone());
+        }
+        source = cause.source();
+    }
+    None
+}
 
 impl std::fmt::Display for NotAllowed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -347,12 +362,31 @@ impl StreamableHttpClient for BoundedHttp {
                 "cannot encode the message: {error}"
             )))
         })?;
-        let response = request
+        let response = match request
             .header(CONTENT_TYPE, JSON_MIME_TYPE)
             .body(body)
             .send()
             .await
-            .map_err(StreamableHttpError::Client)?;
+        {
+            Ok(response) => response,
+            Err(error) => match (refused_url(&error), &message) {
+                // A request's redirect that `[servers]` refused ends that
+                // request, and nothing was sent there. During the handshake,
+                // the connection reads `Refused` to say why it failed.
+                (Some(url), JsonRpcMessage::Request(request)) => {
+                    self.oversized.refuse(request.id.clone(), &url);
+                    let error = ErrorData::internal_error(
+                        "the server redirected to a URL that [servers] does not allow",
+                        None,
+                    );
+                    return Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
+                        None,
+                    ));
+                }
+                _ => return Err(StreamableHttpError::Client(error)),
+            },
+        };
         let status = response.status();
         if let Some(error) = challenge(status, response.headers()) {
             return Err(error);
