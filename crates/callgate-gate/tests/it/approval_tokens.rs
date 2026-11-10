@@ -10,7 +10,7 @@ use callgate_gate::{ArgsMac, args_hash, args_mac};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// 2026-11-07T16:30:00Z, in milliseconds.
+/// 2026-11-06T16:30:00Z, in milliseconds.
 const NOW_MS: u64 = 1_793_982_600_000;
 
 fn ring() -> KeyRing {

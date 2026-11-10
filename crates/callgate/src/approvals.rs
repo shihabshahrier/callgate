@@ -48,6 +48,7 @@ use serde_json::{Value, json};
 
 use crate::calls::LOCAL_USER;
 use crate::outputs::random_id;
+use crate::serve::APPROVAL_KEY_SECRET;
 
 /// What a request asks about: one call, or the sites of a plan (APP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +119,9 @@ pub(crate) struct Called<'c> {
 /// Why a request was not made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestError {
+    /// The approval key ring cannot sign: its signing key has expired
+    /// (finding 8 on #241). The message names the secret.
+    Key(String),
     /// A call's arguments hold a redacted value, and there is no journal
     /// MAC key to bind them by.
     Unbound(NoMacKey),
@@ -249,6 +253,12 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        // A request signed with an expired key could never be answered.
+        self.keys.check(now_ms).map_err(|error| {
+            RequestError::Key(format!(
+                "secret `{APPROVAL_KEY_SECRET}` cannot sign approvals: {error}"
+            ))
+        })?;
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
@@ -1337,6 +1347,51 @@ mod tests {
                     .await,
                 Err(RequestError::Unbound(NoMacKey)),
                 "{name}"
+            );
+        }
+    }
+
+    /// Finding 8 on #241: once the signing key has expired, `request`
+    /// refuses, naming the secret, and stores nothing, so no request is
+    /// made that no answer could ever approve.
+    #[tokio::test]
+    async fn app_003_an_expired_signing_key_makes_no_request() {
+        for (name, fixture) in fixtures().await {
+            // 2026-11-06T16:30:01Z: a second after `NOW_MS`.
+            let ring = format!("{} 2026-11-06T16:30:01Z", STANDARD.encode([7u8; 32]));
+            let engine = Approvals::new(
+                Arc::new(KeyRing::parse(&ring).expect("a ring")),
+                fixture.store.clone(),
+                fixture.journal.clone(),
+                TIMEOUT,
+            );
+            assert!(
+                engine
+                    .request("run_1", Kind::Call, vec![asked()], NOW_MS)
+                    .await
+                    .is_ok(),
+                "{name}: before the expiry"
+            );
+            for late in [NOW_MS + 1_000, NOW_MS + 2_000] {
+                let Err(RequestError::Key(message)) = engine
+                    .request("run_1", Kind::Call, vec![asked()], late)
+                    .await
+                else {
+                    panic!("{name}: a request at {late} with an expired key")
+                };
+                assert!(
+                    message.contains("`callgate.approval-key`") && message.contains("expired"),
+                    "{name}: {message}"
+                );
+            }
+            assert_eq!(
+                fixture
+                    .engine
+                    .expire(NOW_MS + 2 * TIMEOUT_MS)
+                    .await
+                    .map(|ids| ids.len()),
+                Ok(1),
+                "{name}: only the first request was stored"
             );
         }
     }

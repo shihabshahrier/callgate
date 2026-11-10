@@ -8,7 +8,7 @@ use callgate_gate::approvals::{BoundArgs, Item, MAX_SHOWN_ARGUMENTS, Request, Ta
 use callgate_gate::args_hash;
 use serde_json::{Map, Value, json};
 
-/// 2026-11-07T16:30:00Z, in milliseconds.
+/// 2026-11-06T16:30:00Z, in milliseconds.
 const NOW_MS: u64 = 1_793_982_600_000;
 
 fn request(arguments: Value) -> Request {
