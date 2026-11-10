@@ -21,3 +21,15 @@ pub const NOTE: &str = "impl UntrustedParser for Ghost {}";
 pub trait TrustedParser {}
 
 impl TrustedParser for Ghost {}
+
+/// A local type to mark a foreign one with (the orphan rule, #253).
+pub enum Peer {}
+
+/// A foreign type, marked through the trait's type parameter.
+impl callgate_proto::UntrustedParser<Peer> for other_crate::wire::Message {}
+
+/// A mark inside a function body.
+pub fn nested() {
+    struct Inner;
+    impl callgate_proto::UntrustedParser for Inner {}
+}

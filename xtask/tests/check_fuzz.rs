@@ -58,9 +58,12 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn tru_003_check_fuzz_passes_when_every_marked_type_has_a_target() {
-    // Three marked types: by the trait's full path, through `use` with a
-    // lifetime in a module of its own, and a foreign type. One target
-    // fuzzes two of them. `Ghost` appears only in a comment, a string and
+    // Five marked types: by the trait's full path, through `use` with a
+    // lifetime in a module of its own, a foreign type, a foreign type
+    // marked through the trait's type parameter (`UntrustedParser<Peer>`,
+    // #253), and a type inside a function body. Two targets fuzz two each,
+    // so a mark check-fuzz did not see would leave a target naming an
+    // unmarked type. `Ghost` appears only in a comment, a string and
     // an impl of another trait, so it needs no target.
     let run = check("covered");
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
@@ -112,6 +115,24 @@ fn tru_003_check_fuzz_fails_for_a_target_without_a_fuzzes_line() {
         "the target and the line it lacks are not named:\n{}",
         run.stderr
     );
+}
+
+#[test]
+fn tru_003_check_fuzz_refuses_a_renamed_import_of_the_trait() {
+    // `use callgate_proto::UntrustedParser as Untrusted;` then
+    // `impl Untrusted for Hidden {}`: a mark check-fuzz cannot see by the
+    // trait's name, so `Hidden` would need no target. The rename is
+    // refused, naming the file and the name the trait hides behind. `Frame`
+    // is marked and fuzzed as usual.
+    let run = check("aliased");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    for word in ["lib.rs", "Untrusted"] {
+        assert!(
+            run.stderr.contains(word),
+            "{word} is not named:\n{}",
+            run.stderr
+        );
+    }
 }
 
 #[test]
