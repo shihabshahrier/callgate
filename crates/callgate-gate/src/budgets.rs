@@ -110,8 +110,13 @@ pub(crate) fn refusal_reason(spent: &BudgetUse, budget: &Budget) -> String {
             spent.id,
             budget.limit()
         ),
+        // errors.md's wording, in the singular for a budget of one.
+        None if spent.limit == 1 => format!(
+            "Budget `{}` allows 1 call in a run, and this run has made it.",
+            spent.id
+        ),
         None => format!(
-            "Budget `{}` allows {} in a run, and this run has made them.",
+            "Budget `{}` allows {} calls in a run, and this run has made them.",
             spent.id, spent.limit
         ),
     }
