@@ -17,6 +17,12 @@
 //! names no marked type, and a target with no `fuzzes:` line, so the map
 //! from types to targets is exact both ways. It exits 2 when it cannot read
 //! the tree.
+//!
+//! The trait is found by its name, so a `use` that renames it (`use
+//! callgate_proto::UntrustedParser as Untrusted;`) fails the check too: a
+//! mark through the new name would go unseen. A mark that a macro expands
+//! to is not seen either, since macro bodies are not expanded: write marks
+//! as plain `impl`s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -144,6 +150,13 @@ fn marks(root: &Path) -> Result<(Marks, Vec<String>), String> {
                      mark the type it stands for"
                 ));
             }
+            for alias in found.renamed {
+                problems.push(format!(
+                    "{shown} imports `{TRAIT}` as `{alias}`: check-fuzz finds marks by the \
+                     trait's own name, so a mark through `{alias}` would go unseen; import it \
+                     as `{TRAIT}`"
+                ));
+            }
         }
     }
     for files in marks.values_mut() {
@@ -159,6 +172,8 @@ struct Found {
     types: Vec<String>,
     /// Marked types that are not a path (a reference, a tuple, ...).
     unnamed: Vec<String>,
+    /// The names a `use` gives the trait in place of its own.
+    renamed: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for Found {
@@ -181,6 +196,14 @@ impl<'ast> Visit<'ast> for Found {
             }
         }
         syn::visit::visit_item_impl(self, item);
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        // `as _` imports the trait for its methods only, and cannot mark.
+        if rename.ident == TRAIT && rename.rename != "_" {
+            self.renamed.push(rename.rename.to_string());
+        }
+        syn::visit::visit_use_rename(self, rename);
     }
 }
 
@@ -314,10 +337,13 @@ mod tests {
              impl TrustedParser for G {}\n\
              // impl UntrustedParser for H {}\n\
              const I: &str = \"impl UntrustedParser for I {}\";\n\
-             impl UntrustedParser for &str {}\n",
+             impl UntrustedParser for &str {}\n\
+             use callgate_proto::UntrustedParser as Untrusted;\n\
+             use callgate_proto::{UntrustedParser as _, Other as UntrustedParser2};\n",
         );
         assert_eq!(found.types, ["A", "B", "C", "D", "E"]);
         assert_eq!(found.unnamed, ["a reference"]);
+        assert_eq!(found.renamed, ["Untrusted"]);
     }
 
     #[test]
