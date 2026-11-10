@@ -32,6 +32,22 @@ impl StoreLedger {
 #[async_trait]
 impl BudgetLedger for StoreLedger {
     async fn charge(&self, charges: &[Charge], take: bool) -> Result<Vec<BudgetUse>, LedgerError> {
+        self.counted(charges, take).await.inspect_err(|error| {
+            // Every call these budgets apply to is refused until the counters
+            // can be read again: say which budgets, and why. Never a call's
+            // arguments (#260).
+            let ids: Vec<&str> = charges.iter().map(|charge| charge.id.as_str()).collect();
+            tracing::warn!(
+                budgets = %ids.join(", "),
+                %error,
+                "the budget counters could not be read; calls these budgets apply to are refused"
+            );
+        })
+    }
+}
+
+impl StoreLedger {
+    async fn counted(&self, charges: &[Charge], take: bool) -> Result<Vec<BudgetUse>, LedgerError> {
         let now = unix_ms(self.clock.now().map_err(LedgerError::new)?);
         let requests: Vec<CounterCharge> = charges
             .iter()
@@ -139,7 +155,10 @@ mod tests {
         assert!(result.is_err(), "a broken store gave counts");
         let text = String::from_utf8(lines.0.lock().expect("lines").clone()).expect("UTF-8");
         assert!(text.contains("WARN"), "no warning: {text:?}");
-        assert!(text.contains("per-run"), "the warning names no budget: {text:?}");
+        assert!(
+            text.contains("per-run"),
+            "the warning names no budget: {text:?}"
+        );
         assert!(
             text.contains("database is locked"),
             "the warning hides the store's error: {text:?}"

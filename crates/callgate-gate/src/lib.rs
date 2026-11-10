@@ -462,9 +462,13 @@ impl Gate {
                 }
             }
             Err(_) => {
-                // Uncounted, a budget must not let a call through.
+                // Uncounted, a budget must not let a call through. The deny
+                // says why, not what the matching rule said; the ledger logs
+                // its own error (#260).
                 decision.verdict = Verdict::Deny;
                 decision.code = Some("decision_log_unavailable".to_owned());
+                decision.reason = Some("the budget counters could not be read".to_owned());
+                decision.rule = None;
             }
         }
     }
@@ -486,11 +490,7 @@ mod tests {
 
         #[async_trait]
         impl BudgetLedger for Failing {
-            async fn charge(
-                &self,
-                _: &[Charge],
-                _: bool,
-            ) -> Result<Vec<BudgetUse>, LedgerError> {
+            async fn charge(&self, _: &[Charge], _: bool) -> Result<Vec<BudgetUse>, LedgerError> {
                 Err(LedgerError::new("the store is gone"))
             }
         }

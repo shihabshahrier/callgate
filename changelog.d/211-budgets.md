@@ -7,4 +7,6 @@
   counts it is spent; a script catches it as `PermissionError`. Counters are kept in the
   journal's store, survive a restart, and are exact under concurrent calls, across `serve`
   processes on one store too. Each decision records the budgets that applied, and
-  `callgate runs show --json` shows them with `resets_at` for a rate.
+  `callgate runs show --json` shows them with `resets_at` for a rate. When the counters
+  cannot be read, a budgeted call is refused with `decision_log_unavailable` and the reason
+  "the budget counters could not be read", and `serve` logs the store's error at `warn`.

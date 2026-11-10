@@ -165,9 +165,12 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
    policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.
-5. Apply budgets (`[[budget]]`, GAT-007). The host works out, outside evaluation and with its own clock, whether this
-   call is over a budget, and the gate reads that fact. Over a budget → deny (`budget_exceeded`). `calls_per_run` is
-   not a budget: the executor enforces it as a hard limit (`limit_exceeded`).
+5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about; a rule's deny keeps its own code
+   and reason. The host works out, outside evaluation and with its own clock, whether this call is over a budget, and
+   the gate reads that fact. Over a budget → deny (`budget_exceeded`). Counters the host cannot read → deny
+   (`decision_log_unavailable`, reason "the budget counters could not be read"), and the host logs the store's error at
+   `warn` with the budgets' ids. `calls_per_run` is not a budget: the executor enforces it as a hard limit
+   (`limit_exceeded`).
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
 
