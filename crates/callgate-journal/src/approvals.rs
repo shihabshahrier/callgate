@@ -54,8 +54,10 @@ pub struct ApprovalItem {
     pub item: u32,
     /// The tool, as `server.tool`.
     pub tool: String,
-    /// The hash of the call's canonical arguments.
-    pub args_hash: String,
+    /// What the item binds the call's arguments by, as
+    /// `callgate_gate::approvals::BoundArgs` writes it: `sha256 <hex>`, or
+    /// `mac <hex>` when anything in them is redacted (R7.2 on #241).
+    pub args: String,
     /// The binding token minted when the request was made, so an item
     /// whose binding is changed in the store is refused when answered.
     pub seal: String,
@@ -104,7 +106,7 @@ impl ApprovalRow {
                 json!({
                     "item": item.item,
                     "tool": item.tool,
-                    "args_hash": item.args_hash,
+                    "args": item.args,
                     "seal": item.seal,
                     "detail": item.detail,
                 })
@@ -149,7 +151,7 @@ impl ApprovalRow {
                         .and_then(|n| u32::try_from(n).ok())
                         .ok_or_else(bad)?,
                     tool: item["tool"].as_str().ok_or_else(bad)?.to_owned(),
-                    args_hash: item["args_hash"].as_str().ok_or_else(bad)?.to_owned(),
+                    args: item["args"].as_str().ok_or_else(bad)?.to_owned(),
                     seal: item["seal"].as_str().ok_or_else(bad)?.to_owned(),
                     detail: item["detail"].clone(),
                 })

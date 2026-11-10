@@ -2,8 +2,9 @@
 //! data.md, "Keys and cryptography"; rulings on #215).
 //!
 //! - **Binding (invariant I3).** An approval authorizes exactly one
-//!   [`Binding`]: one item of one request, for one tool, arguments hash,
-//!   run and user, before its expiry, once. [`sign`] mints a token for it
+//!   [`Binding`]: one item of one request, for one tool, arguments hash
+//!   (or MAC, when they are redacted), run and user, before its expiry,
+//!   once. [`sign`] mints a token for it
 //!   when an answer is accepted, `v1.<key id>.<base64url HMAC-SHA256>`
 //!   over the binding's canonical JSON (RFC 8785), and [`verify`] checks
 //!   it, and spends it, when the approval becomes a permit. The token never
@@ -27,10 +28,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use callgate_proto::text::raw_chars;
 use hmac::{Hmac, KeyInit, Mac};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{ArgsHash, canonical_json};
+use crate::{ArgsHash, ArgsMac, canonical_json};
 
 /// Most keys a ring holds.
 pub const MAX_KEYS: usize = 8;
@@ -55,8 +56,9 @@ pub struct Binding {
     pub item: u32,
     /// The tool, as `server.tool`.
     pub tool: String,
-    /// The hash of the call's canonical arguments.
-    pub args_hash: ArgsHash,
+    /// The call's arguments, by their hash or, when anything in them is
+    /// redacted, their MAC (R7.2 on #241).
+    pub args: BoundArgs,
     /// The run.
     pub run_id: String,
     /// The user the run acts for.
@@ -67,18 +69,71 @@ pub struct Binding {
 }
 
 impl Binding {
+    /// The binding's seven fields, as the canonical JSON a token and a seal
+    /// are computed over: the arguments as `args_hash`, or as `args_mac`
+    /// when they are redacted.
+    fn fields(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("approval_id".into(), json!(self.approval_id));
+        fields.insert("item".into(), json!(self.item));
+        fields.insert("tool".into(), json!(self.tool));
+        let (name, value) = match self.args {
+            BoundArgs::Hash(hash) => ("args_hash", hash.to_string()),
+            BoundArgs::Mac(mac) => ("args_mac", mac.to_string()),
+        };
+        fields.insert(name.into(), json!(value));
+        fields.insert("run_id".into(), json!(self.run_id));
+        fields.insert("user".into(), json!(self.user));
+        fields.insert("expires_at_ms".into(), json!(self.expires_at_ms));
+        fields
+    }
+
     /// The bytes a token is computed over: the canonical JSON (RFC 8785)
     /// of every field.
     fn signed_bytes(&self) -> String {
-        canonical_json(&json!({
-            "approval_id": self.approval_id,
-            "item": self.item,
-            "tool": self.tool,
-            "args_hash": self.args_hash.to_string(),
-            "run_id": self.run_id,
-            "user": self.user,
-            "expires_at_ms": self.expires_at_ms,
-        }))
+        canonical_json(&Value::Object(self.fields()))
+    }
+}
+
+/// How an approval binds a call's arguments, as the call's journal record
+/// does (R7.2 on #241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundArgs {
+    /// Nothing in them is redacted: the hash of their canonical JSON.
+    Hash(ArgsHash),
+    /// Something in them is redacted: their MAC under the journal MAC key,
+    /// so a redacted value cannot be found again by hashing guesses.
+    Mac(ArgsMac),
+}
+
+impl BoundArgs {
+    /// Whether anything in the arguments is redacted.
+    pub fn is_redacted(self) -> bool {
+        matches!(self, Self::Mac(_))
+    }
+}
+
+/// `sha256 <hex>` or `mac <hex>`.
+impl fmt::Display for BoundArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hash(hash) => write!(f, "sha256 {hash}"),
+            Self::Mac(mac) => write!(f, "mac {mac}"),
+        }
+    }
+}
+
+/// Bound arguments as [`Display`](fmt::Display) writes them, read back
+/// from a store.
+impl std::str::FromStr for BoundArgs {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.split_once(' ') {
+            Some(("sha256", hash)) => hash.parse().map(Self::Hash),
+            Some(("mac", mac)) => mac.parse().map(Self::Mac),
+            _ => Err("bound arguments are `sha256 <hex>` or `mac <hex>`".to_owned()),
+        }
     }
 }
 
@@ -249,19 +304,80 @@ fn parse_rfc3339_ms(text: &str) -> Option<u64> {
     u64::try_from(at.as_millisecond()).ok()
 }
 
-fn mac(key: &RingKey, binding: &Binding) -> Hmac<Sha256> {
+fn mac(key: &RingKey, bytes: &str) -> Hmac<Sha256> {
     let mut mac =
         <Hmac<Sha256> as KeyInit>::new_from_slice(&key.secret).expect("HMAC takes any key length");
-    mac.update(binding.signed_bytes().as_bytes());
+    mac.update(bytes.as_bytes());
     mac
+}
+
+/// `v1.<key id>.<base64url HMAC-SHA256>` over `bytes`, with `ring`'s first
+/// key.
+fn signed(ring: &KeyRing, bytes: &str) -> String {
+    let key = ring.signing();
+    let tag = mac(key, bytes).finalize().into_bytes();
+    format!("v1.{}.{}", key.id, URL_SAFE_NO_PAD.encode(tag))
 }
 
 /// The token for `binding`, signed with `ring`'s first key:
 /// `v1.<key id>.<base64url HMAC-SHA256>`.
 pub fn sign(ring: &KeyRing, binding: &Binding) -> String {
-    let key = ring.signing();
-    let tag = mac(key, binding).finalize().into_bytes();
-    format!("v1.{}.{}", key.id, URL_SAFE_NO_PAD.encode(tag))
+    signed(ring, &binding.signed_bytes())
+}
+
+/// The bytes an item's seal is computed over (R7.1 on #241): the canonical
+/// JSON of the binding's seven fields, `"purpose": "seal"`, and the SHA-256
+/// of the request text and of the canonical JSON of the item's detail. A
+/// token's bytes have no `purpose`, so a seal is never a token.
+fn seal_bytes(binding: &Binding, text: &str, detail: &Value) -> String {
+    let mut fields = binding.fields();
+    fields.insert("purpose".into(), json!("seal"));
+    fields.insert("text_sha256".into(), json!(sha256_hex(text)));
+    fields.insert(
+        "detail_sha256".into(),
+        json!(sha256_hex(&canonical_json(detail))),
+    );
+    canonical_json(&Value::Object(fields))
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The seal of a request item, made when the request is (R7.1 on #241):
+/// in the token's form, under `ring`'s first key, over `binding`, the
+/// request `text` a person reads and the item's `detail`. Whoever can
+/// write the store cannot change what an approver sees, or what the item
+/// binds, without breaking it, and cannot use it as a token.
+pub fn seal(ring: &KeyRing, binding: &Binding, text: &str, detail: &Value) -> String {
+    signed(ring, &seal_bytes(binding, text, detail))
+}
+
+/// Whether `seal` seals `binding`, `text` and `detail` at `now_ms`: its
+/// form, then its key, then its MAC. A request is checked before it is
+/// shown and before it is answered. A seal that is not one this code
+/// writes, or that covers anything else, is [`Invalid::Tampered`]; it does
+/// not expire with the binding.
+pub fn check_seal(
+    ring: &KeyRing,
+    seal: &str,
+    binding: &Binding,
+    text: &str,
+    detail: &Value,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, seal, now_ms).map_err(|invalid| match invalid {
+        Invalid::Malformed => Invalid::Tampered,
+        other => other,
+    })?;
+    mac(key, &seal_bytes(binding, text, detail))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::Tampered)
 }
 
 /// Why a token authorizes nothing (ruling 3 on #215). The journal records
@@ -281,6 +397,9 @@ pub enum Invalid {
     Expired,
     /// The approval was used already.
     AlreadyUsed,
+    /// A request's seal does not cover what the store holds: its binding,
+    /// its text or an item's detail was changed (R7.1 on #241).
+    Tampered,
 }
 
 impl Invalid {
@@ -293,6 +412,7 @@ impl Invalid {
             Self::WrongBinding => "wrong_binding",
             Self::Expired => "expired",
             Self::AlreadyUsed => "already_used",
+            Self::Tampered => "tampered",
         }
     }
 }
@@ -316,17 +436,14 @@ impl Spend for HashSet<String> {
     }
 }
 
-/// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
-/// binding, the approval's expiry, then whether it was used. Only a token
-/// that passes every check is spent, so a refused one leaves the approval
-/// usable by the right call.
-pub fn verify(
-    ring: &KeyRing,
+/// A token's or a seal's key and tag: its form (at most
+/// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
+/// then its key, which must be in `ring` and unexpired at `now_ms`.
+fn parse_signed<'r>(
+    ring: &'r KeyRing,
     token: &str,
-    binding: &Binding,
     now_ms: u64,
-    spend: &mut dyn Spend,
-) -> Result<(), Invalid> {
+) -> Result<(&'r RingKey, Vec<u8>), Invalid> {
     if token.len() > MAX_TOKEN_CHARS {
         return Err(Invalid::Malformed);
     }
@@ -348,7 +465,22 @@ pub fn verify(
     if key.expires_at_ms.is_some_and(|at| at <= now_ms) {
         return Err(Invalid::ExpiredKey);
     }
-    mac(key, binding)
+    Ok((key, tag))
+}
+
+/// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
+/// binding, the approval's expiry, then whether it was used. Only a token
+/// that passes every check is spent, so a refused one leaves the approval
+/// usable by the right call.
+pub fn verify(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
         .verify_slice(&tag)
         .map_err(|_| Invalid::WrongBinding)?;
     if binding.expires_at_ms <= now_ms {
@@ -385,8 +517,9 @@ pub struct Item {
     pub tool: String,
     /// The call's arguments, redacted (CRD-003) by the host.
     pub arguments: Value,
-    /// The hash of the call's canonical arguments.
-    pub args_hash: ArgsHash,
+    /// What the approval binds them by: their hash, or their MAC when
+    /// anything in them is redacted (R7.2 on #241).
+    pub args: BoundArgs,
     /// The call's labels.
     pub labels: Vec<String>,
     /// The deciding rule.
@@ -422,6 +555,9 @@ pub struct Taint {
 ///      arguments: sha256 4f1c…
 ///   [approve] [deny]
 /// ```
+///
+/// The last line of an item is `arguments: mac <hex> (redacted)` instead
+/// when anything in its arguments is redacted (R7.2 on #241).
 ///
 /// Every part is built from the request, and every text in it is escaped,
 /// so each item has exactly these lines whatever its arguments hold.
@@ -459,7 +595,14 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             .map_or_else(|| "-".to_owned(), line_text);
         let _ = writeln!(out, "     reason: {reason}");
         let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
-        let _ = writeln!(out, "     arguments: sha256 {}", item.args_hash);
+        match item.args {
+            BoundArgs::Hash(_) => {
+                let _ = writeln!(out, "     arguments: {}", item.args);
+            }
+            BoundArgs::Mac(_) => {
+                let _ = writeln!(out, "     arguments: {} (redacted)", item.args);
+            }
+        }
     }
     out.push_str("  [approve] [deny]\n");
     out

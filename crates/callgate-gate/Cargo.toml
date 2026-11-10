@@ -16,9 +16,10 @@ async-trait.workspace = true
 # Approval tokens (APP-003): the key ring is base64, a token's tag base64url.
 base64.workspace = true
 callgate-policy.workspace = true
-# The request text escapes what `is_invisible` names, as the CLI does.
+# The request text escapes by `text::raw_chars`, as the CLI does.
 callgate-proto.workspace = true
-# Approval tokens are HMAC-SHA256 (data.md, "Keys and cryptography").
+# Approval tokens and seals, and `args_mac`, are HMAC-SHA256 (data.md, "Keys
+# and cryptography").
 hmac.workspace = true
 # A key ring's expiries are RFC 3339 times; parsing reads no clock.
 jiff.workspace = true

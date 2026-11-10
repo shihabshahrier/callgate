@@ -37,8 +37,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use callgate_gate::approvals::Taint;
-use callgate_gate::{ArgsHash, Decision, DecisionLog, LogError, args_hash, canonical_json};
+use callgate_gate::approvals::{BoundArgs, Taint};
+use callgate_gate::{
+    ArgsHash, Decision, DecisionLog, LogError, args_hash, args_mac, canonical_json,
+};
 use callgate_policy::Caller;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
@@ -452,6 +454,22 @@ pub struct ApprovalRecord {
     pub latency_ms: u64,
 }
 
+/// Arguments with something to redact, and no journal MAC key to bind
+/// them by ([`Journal::bind_arguments`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoMacKey;
+
+impl fmt::Display for NoMacKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "the call's arguments hold a redacted value, and there is no journal MAC key to \
+             bind them by",
+        )
+    }
+}
+
+impl std::error::Error for NoMacKey {}
+
 /// One item of an [`ApprovalRecord`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalRecordItem {
@@ -459,8 +477,12 @@ pub struct ApprovalRecordItem {
     pub item: u32,
     /// The tool, as `server.tool`.
     pub tool: String,
-    /// The call's arguments (redacted when stored, as a call's are).
+    /// The call's arguments, as the request showed them: redacted.
     pub arguments: Value,
+    /// What the approval bound them by, as the request showed it: their
+    /// hash, or their MAC when anything in them is redacted (R7.2 on #241).
+    /// The record keeps it as it is and never recomputes it.
+    pub args: BoundArgs,
     /// The verdict that asked.
     pub verdict: String,
     /// The rules that matched.
@@ -759,6 +781,8 @@ impl std::error::Error for JournalError {}
 pub struct Journal {
     shared: Arc<Shared>,
     store: Arc<dyn Store>,
+    /// What the writer redacts with, for [`Journal::bind_arguments`].
+    config: JournalConfig,
 }
 
 impl fmt::Debug for Journal {
@@ -850,12 +874,30 @@ impl Journal {
             shared: shared.clone(),
             store: store.clone(),
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
-            config,
+            config: config.clone(),
             chains: HashMap::new(),
             unmatched_calls: HashMap::new(),
         };
         tokio::spawn(writer.run());
-        Journal { shared, store }
+        Journal {
+            shared,
+            store,
+            config,
+        }
+    }
+
+    /// A call's `arguments` as an approval request shows and binds them
+    /// (R7.2 on #241), as the call's record stores them: redacted, and
+    /// bound by their hash when nothing in them was redacted, else by their
+    /// MAC under the MAC key. Without a MAC key, arguments with anything
+    /// to redact cannot be bound.
+    pub fn bind_arguments(&self, arguments: &Value) -> Result<(Value, BoundArgs), NoMacKey> {
+        let (shown, redacted) = redact_arguments(&self.config, arguments);
+        if !redacted {
+            return Ok((shown, BoundArgs::Hash(args_hash(arguments))));
+        }
+        let key = self.config.mac_key.ok_or(NoMacKey)?;
+        Ok((shown, BoundArgs::Mac(args_mac(&key, arguments))))
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -1437,13 +1479,7 @@ impl Writer {
     /// `arguments` with the configured paths and the loaded secret values
     /// redacted, and whether anything was.
     fn redact_arguments(&self, arguments: &Value) -> (Value, bool) {
-        let (by_path, mut redacted) = redact(arguments, &self.config.redact);
-        let shown = match &self.config.values {
-            Some(values) => values.redact(&by_path),
-            None => by_path.clone(),
-        };
-        redacted |= shown != by_path;
-        (shown, redacted)
+        redact_arguments(&self.config, arguments)
     }
 
     /// An `approval` record's data: its text and each item's arguments
@@ -1469,14 +1505,17 @@ impl Writer {
                         why
                     }).collect::<Vec<_>>(),
                 });
-                if redacted {
-                    data["redacted"] = json!(true);
-                    if let Some(key) = self.config.mac_key {
-                        data["args_mac"] =
-                            json!(mac(&key, canonical_json(&item.arguments).as_bytes()));
+                // The bound value the request showed, never one computed
+                // from the shown arguments (finding 5 on #241). Arguments
+                // bound by hash that still hold a value to redact here are
+                // stored with no hash at all, so none of a secret is kept.
+                match item.args {
+                    BoundArgs::Mac(args_mac) => {
+                        data["redacted"] = json!(true);
+                        data["args_mac"] = json!(args_mac.to_string());
                     }
-                } else {
-                    data["args_hash"] = json!(args_hash(&item.arguments).to_string());
+                    BoundArgs::Hash(_) if redacted => data["redacted"] = json!(true),
+                    BoundArgs::Hash(hash) => data["args_hash"] = json!(hash.to_string()),
                 }
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
@@ -1646,6 +1685,18 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
 
 /// `arguments` with each path in `paths` replaced by `"[redacted]"`, and
 /// whether anything was replaced.
+/// `arguments` with `config`'s paths and loaded secret values redacted,
+/// and whether anything was.
+fn redact_arguments(config: &JournalConfig, arguments: &Value) -> (Value, bool) {
+    let (by_path, mut redacted) = redact(arguments, &config.redact);
+    let shown = match &config.values {
+        Some(values) => values.redact(&by_path),
+        None => by_path.clone(),
+    };
+    redacted |= shown != by_path;
+    (shown, redacted)
+}
+
 fn redact(arguments: &Value, paths: &[Vec<String>]) -> (Value, bool) {
     let mut out = arguments.clone();
     let mut redacted = false;

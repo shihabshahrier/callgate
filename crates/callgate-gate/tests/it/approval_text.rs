@@ -4,7 +4,7 @@
 //! most 50 arguments, so no argument can pass for another or push one out
 //! of sight.
 
-use callgate_gate::approvals::{Item, MAX_SHOWN_ARGUMENTS, Request, Taint, render};
+use callgate_gate::approvals::{BoundArgs, Item, MAX_SHOWN_ARGUMENTS, Request, Taint, render};
 use callgate_gate::args_hash;
 use serde_json::{Map, Value, json};
 
@@ -19,7 +19,7 @@ fn request(arguments: Value) -> Request {
         expires_at_ms: NOW_MS + 600_000,
         items: vec![Item {
             tool: "github.create_pull_request".to_owned(),
-            args_hash: args_hash(&arguments),
+            args: BoundArgs::Hash(args_hash(&arguments)),
             arguments,
             labels: vec!["write".to_owned()],
             rule: Some("needs-a-person".to_owned()),

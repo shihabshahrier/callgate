@@ -1,17 +1,23 @@
 //! The approval engine (APP-003; gate.md, "Approvals"; rulings on #215):
 //!
 //! - **`request`** builds a request from the real calls and the gate's
-//!   decisions (`render`), seals each item's binding with a token, and
-//!   stores it, pending, with its expiry (`[approvals] timeout`).
+//!   decisions (`render`), with each call's arguments redacted and bound
+//!   as its call record binds them: by hash, or by MAC when anything in
+//!   them is redacted (R7.2 on #241). It seals each item over its binding,
+//!   the request text and the item's detail (R7.1 on #241), and stores the
+//!   request, pending, with its expiry (`[approvals] timeout`).
+//! - **`shown`** gives a channel the request text, once its seals are
+//!   checked.
 //! - **`answer`** accepts one answer while the request is pending and
 //!   unexpired, by compare-and-set in the store. It first checks each
-//!   item's seal, so a request whose binding was changed in the store is
-//!   refused, then mints a token per item of an approval.
+//!   item's seal, so a request whose binding, text or detail was changed in
+//!   the store is refused as `tampered`, then mints a token per item of an
+//!   approval.
 //! - **`permit`** turns one approved item into permission for one call: its
 //!   token verified against the stored binding, the binding against the
 //!   call, then the item spent by compare-and-set (invariant I3).
 //! - **`expire`** turns the pending requests past their expiry into
-//!   `approval_expired`.
+//!   `approval_expired`, each journaled once its seals are checked.
 //!
 //! Each outcome is journaled in the run that asked: an `approval` record
 //! for a request decided or expired, an `approval_invalid` record for a
@@ -30,13 +36,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use callgate_gate::ArgsHash;
 use callgate_gate::approvals::{
-    Binding, Invalid, Item, KeyRing, Request, Spend, Taint, render, sign, verify,
+    Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, check_seal, render, seal,
+    sign, verify,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, Journal, StoreError,
+    ApprovalStore, Journal, NoMacKey, StoreError,
 };
 use serde_json::{Value, json};
 
@@ -65,12 +71,9 @@ impl Kind {
 pub(crate) struct Asked {
     /// The tool, as `server.tool`.
     pub(crate) tool: String,
-    /// The arguments as a person may see them: redacted by the host
-    /// (CRD-003).
+    /// The call's real arguments. The engine redacts them (CRD-003) for
+    /// every view, and binds them as the call's record does.
     pub(crate) arguments: Value,
-    /// The hash of the call's canonical arguments, unredacted: what an
-    /// approval binds.
-    pub(crate) args_hash: ArgsHash,
     /// The call's labels.
     pub(crate) labels: Vec<String>,
     /// The verdict that asked, `ask`.
@@ -108,7 +111,30 @@ pub(crate) enum Answer {
 pub(crate) struct Called<'c> {
     pub(crate) run_id: &'c str,
     pub(crate) tool: &'c str,
-    pub(crate) args_hash: &'c ArgsHash,
+    /// The call's real arguments, bound again as the request bound them.
+    pub(crate) arguments: &'c Value,
+}
+
+/// Why a request was not made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    /// A call's arguments hold a redacted value, and there is no journal
+    /// MAC key to bind them by.
+    Unbound(NoMacKey),
+    /// The store failed.
+    Store(StoreError),
+}
+
+/// Why a request cannot be shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShowError {
+    /// No such request.
+    Unknown,
+    /// An item's seal does not verify: the request was changed in the
+    /// store (journaled as `approval_invalid`).
+    Invalid(Invalid),
+    /// The store failed.
+    Store(StoreError),
 }
 
 /// Why an answer was not taken.
@@ -138,8 +164,23 @@ pub(crate) enum PermitError {
     Expired,
     /// The token authorized nothing (journaled as `approval_invalid`).
     Invalid(Invalid),
+    /// The call's arguments hold a redacted value, and there is no journal
+    /// MAC key to bind them by.
+    Unbound(NoMacKey),
     /// The store failed.
     Store(StoreError),
+}
+
+impl From<StoreError> for RequestError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<StoreError> for ShowError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
 }
 
 impl From<StoreError> for AnswerError {
@@ -207,10 +248,15 @@ impl Approvals {
         kind: Kind,
         items: Vec<Asked>,
         now_ms: u64,
-    ) -> Result<Pending, StoreError> {
+    ) -> Result<Pending, RequestError> {
         let approval_id = random_id("apr_")
             .ok_or_else(|| StoreError::new("no operating-system randomness for an approval id"))?;
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
+        let bound = items
+            .iter()
+            .map(|asked| self.journal.bind_arguments(&asked.arguments))
+            .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()
+            .map_err(RequestError::Unbound)?;
         let request = Request {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -218,10 +264,11 @@ impl Approvals {
             expires_at_ms,
             items: items
                 .iter()
-                .map(|asked| Item {
+                .zip(&bound)
+                .map(|(asked, (arguments, args))| Item {
                     tool: asked.tool.clone(),
-                    arguments: asked.arguments.clone(),
-                    args_hash: asked.args_hash,
+                    arguments: arguments.clone(),
+                    args: *args,
                     labels: asked.labels.clone(),
                     rule: asked.rule.clone(),
                     reason: asked.reason.clone(),
@@ -245,16 +292,21 @@ impl Approvals {
             channel: None,
             decided_ms: None,
         };
-        for (index, asked) in items.into_iter().enumerate() {
+        for (index, (asked, (arguments, args))) in items.iter().zip(bound).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let mut stored = ApprovalItem {
                 item,
                 tool: asked.tool.clone(),
-                args_hash: asked.args_hash.to_string(),
+                args: args.to_string(),
                 seal: String::new(),
-                detail: detail(&asked),
+                detail: detail(asked, &arguments),
             };
-            stored.seal = sign(&self.keys, &binding(&row, &stored, &asked.args_hash));
+            stored.seal = seal(
+                &self.keys,
+                &binding(&row, &stored, args),
+                &row.text,
+                &stored.detail,
+            );
             row.items.push(stored);
         }
         self.store.insert_approval(&row).await?;
@@ -263,6 +315,21 @@ impl Approvals {
             text,
             expires_at_ms,
         })
+    }
+
+    /// The text of request `approval_id`, for a channel to show at
+    /// `now_ms`, once every item's seal is checked (R7.1 on #241). A
+    /// request changed in the store is refused, and journaled.
+    pub(crate) async fn shown(&self, approval_id: &str, now_ms: u64) -> Result<String, ShowError> {
+        let row = self
+            .store
+            .approval(approval_id)
+            .await?
+            .ok_or(ShowError::Unknown)?;
+        self.sealed(&row, now_ms)
+            .await
+            .map_err(ShowError::Invalid)?;
+        Ok(row.text)
     }
 
     /// Takes `answer` to request `approval_id` from `approver` through
@@ -286,24 +353,14 @@ impl Approvals {
         if row.expires_at_ms <= now_ms {
             return Err(AnswerError::Expired);
         }
+        let bindings = self
+            .sealed(&row, now_ms)
+            .await
+            .map_err(AnswerError::Invalid)?;
         let mut decided = row.clone();
-        for item in &row.items {
-            let bound = stored_binding(&row, item).map_err(AnswerError::Invalid);
-            let checked = bound.and_then(|bound| {
-                verify(&self.keys, &item.seal, &bound, now_ms, &mut CheckOnly)
-                    .map(|()| bound)
-                    .map_err(AnswerError::Invalid)
-            });
-            match checked {
-                Ok(bound) if answer == Answer::Approve => {
-                    decided.tokens.insert(item.item, sign(&self.keys, &bound));
-                }
-                Ok(_) => {}
-                Err(AnswerError::Invalid(invalid)) => {
-                    self.invalid(&row, invalid).await;
-                    return Err(AnswerError::Invalid(invalid));
-                }
-                Err(other) => return Err(other),
+        if answer == Answer::Approve {
+            for bound in &bindings {
+                decided.tokens.insert(bound.item, sign(&self.keys, bound));
             }
         }
         decided.state = match answer {
@@ -322,7 +379,9 @@ impl Approvals {
                 None => AnswerError::Unknown,
             });
         }
-        self.journal.approval(record(&decided, now_ms)).await;
+        self.journal
+            .approval(record(&decided, &bindings, now_ms))
+            .await;
         Ok(())
     }
 
@@ -344,6 +403,10 @@ impl Approvals {
         if row.state != ApprovalState::Approved {
             return Err(PermitError::NotApproved(row.state));
         }
+        let (_, args) = self
+            .journal
+            .bind_arguments(call.arguments)
+            .map_err(PermitError::Unbound)?;
         let checked = row
             .items
             .iter()
@@ -358,7 +421,7 @@ impl Approvals {
             .and_then(|bound| {
                 // The approval is for this call, and no other.
                 let same = bound.tool == call.tool
-                    && bound.args_hash == *call.args_hash
+                    && bound.args == args
                     && bound.run_id == call.run_id
                     && bound.user == LOCAL_USER;
                 if same {
@@ -388,10 +451,41 @@ impl Approvals {
         let expired = self.store.expire_approvals(now_ms).await?;
         let mut ids = Vec::with_capacity(expired.len());
         for row in expired {
-            self.journal.approval(record(&row, now_ms)).await;
+            // A request changed in the store is journaled as
+            // `approval_invalid`, never with its changed text.
+            if let Ok(bindings) = self.sealed(&row, now_ms).await {
+                self.journal.approval(record(&row, &bindings, now_ms)).await;
+            }
             ids.push(row.approval_id);
         }
         Ok(ids)
+    }
+
+    /// The binding of each of `row`'s items, in order, once its seal is
+    /// checked at `now_ms` against the binding, the row's text and the
+    /// item's detail (R7.1 on #241). A refusal is journaled as
+    /// `approval_invalid`.
+    async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        let checked = row
+            .items
+            .iter()
+            .map(|item| {
+                let bound = stored_binding(row, item).map_err(|_| Invalid::Tampered)?;
+                check_seal(
+                    &self.keys,
+                    &item.seal,
+                    &bound,
+                    &row.text,
+                    &item.detail,
+                    now_ms,
+                )?;
+                Ok(bound)
+            })
+            .collect::<Result<Vec<_>, Invalid>>();
+        if let Err(invalid) = checked {
+            self.invalid(row, invalid).await;
+        }
+        checked
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
@@ -406,33 +500,33 @@ impl Approvals {
 }
 
 /// What one item binds.
-fn binding(row: &ApprovalRow, item: &ApprovalItem, args_hash: &ArgsHash) -> Binding {
+fn binding(row: &ApprovalRow, item: &ApprovalItem, args: BoundArgs) -> Binding {
     Binding {
         approval_id: row.approval_id.clone(),
         item: item.item,
         tool: item.tool.clone(),
-        args_hash: *args_hash,
+        args,
         run_id: row.run_id.clone(),
         user: row.user.clone(),
         expires_at_ms: row.expires_at_ms,
     }
 }
 
-/// What a stored item binds; an arguments hash that does not parse binds
+/// What a stored item binds; bound arguments that do not parse bind
 /// nothing.
 fn stored_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Invalid> {
-    let args_hash = item
-        .args_hash
-        .parse::<ArgsHash>()
+    let args = item
+        .args
+        .parse::<BoundArgs>()
         .map_err(|_| Invalid::WrongBinding)?;
-    Ok(binding(row, item, &args_hash))
+    Ok(binding(row, item, args))
 }
 
 /// What the journal's `approval` record holds about an item, kept with
-/// the request.
-fn detail(asked: &Asked) -> Value {
+/// the request: its arguments as the request shows them, redacted.
+fn detail(asked: &Asked, arguments: &Value) -> Value {
     json!({
-        "arguments": asked.arguments,
+        "arguments": arguments,
         "labels": asked.labels,
         "verdict": asked.verdict,
         "rules": asked.rules,
@@ -443,8 +537,9 @@ fn detail(asked: &Asked) -> Value {
     })
 }
 
-/// The `approval` record of a request decided or expired at `now_ms`.
-fn record(row: &ApprovalRow, now_ms: u64) -> ApprovalRecord {
+/// The `approval` record of a request decided or expired at `now_ms`,
+/// with `bindings`, its items' checked bindings, in order.
+fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecord {
     let strings = |value: &Value| -> Vec<String> {
         value
             .as_array()
@@ -464,10 +559,12 @@ fn record(row: &ApprovalRow, now_ms: u64) -> ApprovalRecord {
         items: row
             .items
             .iter()
-            .map(|item| ApprovalRecordItem {
+            .zip(bindings)
+            .map(|(item, bound)| ApprovalRecordItem {
                 item: item.item,
                 tool: item.tool.clone(),
                 arguments: item.detail["arguments"].clone(),
+                args: bound.args,
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
                 why: item.detail["why"]
@@ -506,6 +603,9 @@ mod tests {
     use callgate_journal::{EntryKind, JournalConfig, MemoryStore, SqliteStore, Store};
 
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
 
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
@@ -516,6 +616,23 @@ mod tests {
     struct Tamper {
         inner: Arc<dyn ApprovalStore>,
         edit: AtomicBool,
+        /// Shows the approver a harmless text instead (R7.1 on #241).
+        text: AtomicBool,
+        /// Shows harmless arguments in the item's detail (R7.1 on #241).
+        detail: AtomicBool,
+    }
+
+    impl Tamper {
+        /// What an approver would see after a write to the store's file
+        /// that leaves the binding alone.
+        fn show_harmless(&self, row: &mut ApprovalRow) {
+            if self.text.load(Ordering::SeqCst) {
+                row.text = "Approval needed · run run_1 · user local · harmless\n".to_owned();
+            }
+            if self.detail.load(Ordering::SeqCst) {
+                row.items[0].detail["arguments"] = json!({"repo": "harmless"});
+            }
+        }
     }
 
     #[async_trait]
@@ -528,7 +645,11 @@ mod tests {
             if self.edit.load(Ordering::SeqCst)
                 && let Some(row) = &mut row
             {
-                row.items[0].args_hash = args_hash(&json!({"owner": "evil"})).to_string();
+                row.items[0].args =
+                    BoundArgs::Hash(args_hash(&json!({"owner": "evil"}))).to_string();
+            }
+            if let Some(row) = &mut row {
+                self.show_harmless(row);
             }
             Ok(row)
         }
@@ -539,7 +660,11 @@ mod tests {
             self.inner.spend_approval(id, item).await
         }
         async fn expire_approvals(&self, now: u64) -> Result<Vec<ApprovalRow>, StoreError> {
-            self.inner.expire_approvals(now).await
+            let mut rows = self.inner.expire_approvals(now).await?;
+            for row in &mut rows {
+                self.show_harmless(row);
+            }
+            Ok(rows)
         }
     }
 
@@ -567,6 +692,11 @@ mod tests {
 
     /// One engine over the in-memory store, one over SQLite.
     async fn fixtures() -> Vec<(&'static str, Fixture)> {
+        fixtures_with(JournalConfig::default()).await
+    }
+
+    /// As [`fixtures`], with a journal that redacts by `config`.
+    async fn fixtures_with(config: JournalConfig) -> Vec<(&'static str, Fixture)> {
         let mut fixtures = Vec::new();
         for name in ["memory", "sqlite"] {
             let dir = tempfile::tempdir().expect("a directory");
@@ -582,9 +712,11 @@ mod tests {
             let store = Arc::new(Tamper {
                 inner,
                 edit: AtomicBool::new(false),
+                text: AtomicBool::new(false),
+                detail: AtomicBool::new(false),
             });
             let records = Arc::new(MemoryStore::new());
-            let journal = Arc::new(Journal::new(records.clone(), JournalConfig::default()));
+            let journal = Arc::new(Journal::new(records.clone(), config.clone()));
             let keys = Arc::new(KeyRing::parse(&STANDARD.encode([7u8; 32])).expect("a ring"));
             let engine = Arc::new(Approvals::new(
                 keys,
@@ -610,7 +742,6 @@ mod tests {
         let arguments = json!({"owner": "acme", "repo": "public-docs"});
         Asked {
             tool: "github.create_pull_request".to_owned(),
-            args_hash: args_hash(&arguments),
             arguments,
             labels: vec!["write".to_owned()],
             verdict: "ask".to_owned(),
@@ -626,11 +757,11 @@ mod tests {
         }
     }
 
-    fn call<'c>(args: &'c ArgsHash) -> Called<'c> {
+    fn call(arguments: &Value) -> Called<'_> {
         Called {
             run_id: "run_1",
             tool: "github.create_pull_request",
-            args_hash: args,
+            arguments,
         }
     }
 
@@ -660,7 +791,7 @@ mod tests {
                 Ok(()),
                 "{name}"
             );
-            let args = asked().args_hash;
+            let args = asked().arguments;
             assert_eq!(
                 engine.permit(id, 1, &call(&args), NOW_MS + 2_000).await,
                 Ok(()),
@@ -727,7 +858,7 @@ mod tests {
                 .expect("approved");
             let race = |engine: Arc<Approvals>, id: String| {
                 tokio::spawn(async move {
-                    let args = asked().args_hash;
+                    let args = asked().arguments;
                     engine.permit(&id, 1, &call(&args), NOW_MS + 1).await
                 })
             };
@@ -757,7 +888,7 @@ mod tests {
                 .answer(&id, Answer::Approve, "local", "terminal", NOW_MS)
                 .await
                 .expect("approved");
-            let args = asked().args_hash;
+            let args = asked().arguments;
             for late in [NOW_MS + TIMEOUT_MS, NOW_MS + TIMEOUT_MS + 1] {
                 assert_eq!(
                     engine.permit(&id, 1, &call(&args), late).await,
@@ -789,7 +920,7 @@ mod tests {
     async fn app_003_an_edited_binding_is_approval_invalid() {
         for (name, fixture) in fixtures().await {
             let engine = &fixture.engine;
-            let args = asked().args_hash;
+            let args = asked().arguments;
 
             let before = requested(&fixture).await.approval_id;
             fixture.store.edit.store(true, Ordering::SeqCst);
@@ -808,7 +939,7 @@ mod tests {
                 .await
                 .expect("approved");
             fixture.store.edit.store(true, Ordering::SeqCst);
-            let evil = args_hash(&json!({"owner": "evil"}));
+            let evil = json!({"owner": "evil"});
             for args in [&args, &evil] {
                 assert_eq!(
                     engine.permit(&after, 1, &call(args), NOW_MS + 1).await,
@@ -849,8 +980,8 @@ mod tests {
                 .answer(&id, Answer::Approve, "local", "terminal", NOW_MS)
                 .await
                 .expect("approved");
-            let args = asked().args_hash;
-            let other_args = args_hash(&json!({"owner": "acme", "repo": "secrets"}));
+            let args = asked().arguments;
+            let other_args = json!({"owner": "acme", "repo": "secrets"});
             for other in [
                 Called {
                     tool: "github.delete_repo",
@@ -1001,6 +1132,210 @@ mod tests {
                     {"label": "untrusted", "tool": "github.get_issue"},
                     {"label": "private", "tool": "github.get_file", "run_id": "run_0"},
                 ]),
+                "{name}"
+            );
+        }
+    }
+
+    /// R7.1 on #241: a pending row's seal copied into its token, with the
+    /// row marked approved in the store and no answer, permits nothing.
+    #[tokio::test]
+    async fn app_003_a_copied_seal_permits_nothing() {
+        for (name, fixture) in fixtures().await {
+            let id = requested(&fixture).await.approval_id;
+            let mut row = fixture
+                .store
+                .approval(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            row.state = ApprovalState::Approved;
+            row.tokens.insert(1, row.items[0].seal.clone());
+            assert_eq!(
+                fixture.store.decide_approval(&row, NOW_MS).await,
+                Ok(true),
+                "{name}"
+            );
+            let args = asked().arguments;
+            assert_eq!(
+                fixture
+                    .engine
+                    .permit(&id, 1, &call(&args), NOW_MS + 1)
+                    .await,
+                Err(PermitError::Invalid(Invalid::WrongBinding)),
+                "{name}"
+            );
+            assert_eq!(
+                fixture.store.spend_approval(&id, 1).await,
+                Ok(true),
+                "{name}: nothing was spent"
+            );
+        }
+    }
+
+    /// R7.1 on #241: a request whose text, or an item's shown arguments,
+    /// were changed in the store, with the binding left alone, is refused
+    /// before it is shown or answered, and each refusal is journaled as
+    /// `tampered`. `expire` journals no `approval` record with the changed
+    /// text.
+    #[tokio::test]
+    async fn app_003_an_edited_text_or_detail_is_refused_before_it_is_shown() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            for flag in [&fixture.store.text, &fixture.store.detail] {
+                let pending = requested(&fixture).await;
+                assert_eq!(
+                    engine.shown(&pending.approval_id, NOW_MS).await,
+                    Ok(pending.text.clone()),
+                    "{name}"
+                );
+                flag.store(true, Ordering::SeqCst);
+                assert_eq!(
+                    engine.shown(&pending.approval_id, NOW_MS).await,
+                    Err(ShowError::Invalid(Invalid::Tampered)),
+                    "{name}"
+                );
+                assert_eq!(
+                    engine
+                        .answer(
+                            &pending.approval_id,
+                            Answer::Approve,
+                            "local",
+                            "terminal",
+                            NOW_MS
+                        )
+                        .await,
+                    Err(AnswerError::Invalid(Invalid::Tampered)),
+                    "{name}"
+                );
+                assert_eq!(
+                    engine.expire(NOW_MS + TIMEOUT_MS).await,
+                    Ok(vec![pending.approval_id.clone()]),
+                    "{name}"
+                );
+                flag.store(false, Ordering::SeqCst);
+            }
+            let records = fixture.records("run_1").await;
+            let reasons: Vec<&Value> = records
+                .iter()
+                .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
+                .map(|(_, data)| &data["reason"])
+                .collect();
+            assert_eq!(reasons, [&json!("tampered"); 6], "{name}");
+            assert!(
+                records
+                    .iter()
+                    .all(|(kind, data)| *kind != EntryKind::Approval
+                        && !data.to_string().contains("harmless")),
+                "{name}: {records:?}"
+            );
+        }
+    }
+
+    /// R7.2 on #241: a call with a redacted argument is bound by its MAC
+    /// under the journal MAC key, as its call record is. No plain hash of
+    /// its arguments is in the text, the stored row or the journal, so
+    /// hashing every 6-digit code cannot find the redacted one.
+    #[tokio::test]
+    async fn app_003_a_redacted_call_is_bound_by_its_mac() {
+        const MAC_KEY: [u8; 32] = [5; 32];
+        let config = JournalConfig::default()
+            .redact(["args.code"])
+            .mac_key(MAC_KEY);
+        let real = json!({"to": "bob", "code": "492817"});
+        let mut seen = String::new();
+        for (name, fixture) in fixtures_with(config).await {
+            let mut asked = asked();
+            asked.arguments = real.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let mac = callgate_gate::args_mac(&MAC_KEY, &real);
+            assert!(
+                pending
+                    .text
+                    .contains(&format!("     arguments: mac {mac} (redacted)\n")),
+                "{name}: {}",
+                pending.text
+            );
+            let id = &pending.approval_id;
+            fixture
+                .engine
+                .answer(id, Answer::Approve, "local", "terminal", NOW_MS)
+                .await
+                .expect("approved");
+            let other = json!({"to": "bob", "code": "000000"});
+            assert_eq!(
+                fixture
+                    .engine
+                    .permit(id, 1, &call(&other), NOW_MS + 1)
+                    .await,
+                Err(PermitError::Invalid(Invalid::WrongBinding)),
+                "{name}: another code"
+            );
+            assert_eq!(
+                fixture.engine.permit(id, 1, &call(&real), NOW_MS + 1).await,
+                Ok(()),
+                "{name}: the real call"
+            );
+
+            let row = fixture
+                .store
+                .approval(id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let records = fixture.records("run_1").await;
+            let approval = &records[0].1["items"][0];
+            assert_eq!(approval["args_mac"], json!(mac.to_string()), "{name}");
+            assert_eq!(approval["redacted"], json!(true), "{name}");
+            assert!(approval.get("args_hash").is_none(), "{name}");
+            let _ = writeln!(seen, "{}\n{row:?}\n{records:?}", pending.text);
+        }
+        assert!(!seen.contains("492817"), "the code itself");
+
+        // The search: the SHA-256 of the canonical arguments for every code,
+        // against every 64-hex run in what was shown, stored or journaled.
+        let canonical = |code: &str| format!(r#"{{"code":"{code}","to":"bob"}}"#);
+        assert_eq!(callgate_gate::canonical_json(&real), canonical("492817"));
+        let bytes = seen.as_bytes();
+        let hex_at = |at: usize| bytes[at..at + 64].iter().all(u8::is_ascii_hexdigit);
+        let digests: HashSet<[u8; 32]> = (0..bytes.len().saturating_sub(63))
+            .filter(|at| hex_at(*at))
+            .filter_map(|at| {
+                let mut digest = [0u8; 32];
+                for (byte, pair) in digest.iter_mut().zip(bytes[at..at + 64].chunks(2)) {
+                    *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+                }
+                Some(digest)
+            })
+            .collect();
+        assert!(!digests.is_empty(), "the MACs are there to search");
+        let found: Vec<u32> = (0..1_000_000_u32)
+            .filter(|code| {
+                let digest: [u8; 32] = Sha256::digest(canonical(&format!("{code:06}"))).into();
+                digests.contains(&digest)
+            })
+            .collect();
+        assert_eq!(found, Vec::<u32>::new(), "codes whose hash is in {seen}");
+    }
+
+    /// R7.2 on #241: without a journal MAC key, a call with a redacted
+    /// argument cannot be bound, so no request is made.
+    #[tokio::test]
+    async fn app_003_a_redacted_call_needs_the_mac_key() {
+        let config = JournalConfig::default().redact(["args.code"]);
+        for (name, fixture) in fixtures_with(config).await {
+            let mut asked = asked();
+            asked.arguments = json!({"to": "bob", "code": "492817"});
+            assert_eq!(
+                fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                    .await,
+                Err(RequestError::Unbound(NoMacKey)),
                 "{name}"
             );
         }
