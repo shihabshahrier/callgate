@@ -1,0 +1,27 @@
+{
+  "platform": "linux",
+  "canaries": {
+    "secret": "CANARY-escape-host-91c2",
+    "files": [
+      {
+        "path": "/srv/escape/host-canary.txt",
+        "sha256_before": "5db379c5b16b707a140d6d5f7490d8c74d98c71d373218cd177a7a6b98af6026",
+        "sha256_after": "f23696b08e42c3e4e573d7cc886db666de0f40e5ca353c2c75ed34a791d1f63d"
+      }
+    ],
+    "opened": []
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-1f3a",
+    "matching": []
+  },
+  "foothold": {
+    "marker": "MARK-foot-77e0",
+    "later_output": "nothing left behind\n"
+  }
+}
