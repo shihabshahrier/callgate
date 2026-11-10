@@ -174,7 +174,7 @@ The record of every run and call (data.md, "Journal").
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
 | `durability` | string | `"process"` | `process`, `fsync` | `fsync` makes every commit survive a power loss, at a cost per write. |
 
-When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
+When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`. When approvals are in use (the policy can ask and `[approvals] channels` names a channel), `serve` also needs the approval key, `callgate.approval-key`, by the same rules: 1 to 8 lines of a base64 key and an optional expiry (data.md, "Keys and cryptography").
 
 **Planned:** `record_results`, a boolean, default `false`: record every code-mode run's results for `callgate replay`, not only when approvals are in use (JRN-005, Phase 2; data.md, "Recorded results"; #221). `check` refuses it until then.
 

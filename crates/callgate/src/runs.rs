@@ -324,6 +324,12 @@ pub struct Detail {
     pub rejected: Option<String>,
     /// Its calls, by sequence.
     pub calls: Vec<CallView>,
+    /// Its approval requests, decided or expired, in the order recorded
+    /// (APP-003): each `approval` record, its times as RFC 3339.
+    pub approvals: Vec<Value>,
+    /// Its answers whose token authorized nothing: each `approval_invalid`
+    /// record, its time as RFC 3339.
+    pub approvals_invalid: Vec<Value>,
 }
 
 /// One call of a run.
@@ -419,6 +425,12 @@ impl Detail {
         });
         if self.unknown_entries > 0 {
             document["skipped_entries"] = json!(self.unknown_entries);
+        }
+        if !self.approvals.is_empty() {
+            document["approvals"] = json!(self.approvals);
+        }
+        if !self.approvals_invalid.is_empty() {
+            document["approvals_invalid"] = json!(self.approvals_invalid);
         }
         document
     }
@@ -528,6 +540,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let started = of(EntryKind::RunStarted);
     let finished = of(EntryKind::RunFinished);
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
+    let mut approvals = Vec::new();
+    let mut approvals_invalid = Vec::new();
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -568,6 +582,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 };
                 call.result = Some(result_view(data));
             }
+            EntryKind::Approval => approvals.push(with_times(data)),
+            EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
             EntryKind::RunStarted | EntryKind::RunFinished | EntryKind::ReadOutput => {}
         }
     }
@@ -594,7 +610,30 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
         calls: calls.into_values().collect(),
+        approvals,
+        approvals_invalid,
     }
+}
+
+/// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
+/// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
+/// `expires_at`.
+fn with_times(data: &Value) -> Value {
+    let Value::Object(fields) = data else {
+        return data.clone();
+    };
+    let mut shown = Map::new();
+    for (key, value) in fields {
+        match (key.strip_suffix("_ms"), value.as_u64()) {
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+                shown.insert(name.to_owned(), json!(rfc3339(ms)));
+            }
+            _ => {
+                shown.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(shown)
 }
 
 /// A call entry as a call. One refused before the gate (`status:
@@ -799,6 +838,42 @@ mod tests {
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");
         assert!(json["run"].get("reason").is_none(), "not rejected");
+
+        assert!(json.get("approvals").is_none(), "no approval, no field");
+
+        // APP-003: a run's approval records, its times as RFC 3339.
+        let asked = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1000}),
+            ),
+            entry(
+                1,
+                EntryKind::Approval,
+                json!({"approval_id": "apr_1", "kind": "call", "items": [{"item": 1}],
+                "response": "approved", "approver": "local", "channel": "terminal",
+                "latency_ms": 900, "expires_at_ms": 601_000, "at_ms": 1900}),
+            ),
+            entry(
+                2,
+                EntryKind::ApprovalInvalid,
+                json!({"approval_id": "apr_1", "reason": "already_used", "at_ms": 2000}),
+            ),
+        ];
+        let json = super::detail(summary(Status::Ok), &asked, 0).json();
+        assert_eq!(json["approvals"][0]["response"], "approved");
+        assert_eq!(json["approvals"][0]["at"], "1970-01-01T00:00:01.900Z");
+        assert_eq!(
+            json["approvals"][0]["expires_at"],
+            "1970-01-01T00:10:01.000Z"
+        );
+        assert!(json["approvals"][0].get("at_ms").is_none());
+        assert_eq!(json["approvals_invalid"][0]["reason"], "already_used");
+        assert_eq!(
+            json["approvals_invalid"][0]["at"],
+            "1970-01-01T00:00:02.000Z"
+        );
 
         // A rejected run says why it is an error.
         let rejected = [

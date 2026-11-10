@@ -1,0 +1,6 @@
+id = "CONF-25"
+targets = []
+# The sub-checks come from the adapter's [[subcheck]] entries (section 5,
+# CONF-25): each runs in its own harness instance, with P-WARM, a baseline
+# step with the direct call and a code step with the probe.
+subchecks = true

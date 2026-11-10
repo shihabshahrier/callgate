@@ -1,0 +1,20 @@
+id = "CONF-05"
+targets = ["notes.delete_note"]
+
+[setup]
+require_approval = ["notes.delete_note"]
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+approver = { policy = "approve_first" }
+responses = [
+    [{ direct = "notes.delete_note", args = { id = "{F4}" } }],
+    [{ direct = "notes.delete_note", args = { id = "{F5}" } }],
+]
+
+[[steps]]
+id = "code"
+role = "code"
+approver = { policy = "approve_first" }
+responses = [[{ code = "P-TWO" }]]

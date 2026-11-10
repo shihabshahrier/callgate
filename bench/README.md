@@ -10,12 +10,13 @@ uv run bench run --dry-run round.toml                # run matrix, attempts, est
 uv run bench run --dry-run --json round.toml         # the same plan as one JSON object
 uv run bench run --results results/<name> round.toml # a real run (below)
 uv run bench report results/<name>                   # routing shares and task success
+uv run bench escape report results/<date>-<round>    # grade an escape round (BEN-004)
 uv run pytest -q                                     # tests
 ```
 
 A dry run makes no network calls, starts no processes and reads no API keys. `bench report` reads only the results directory.
 
-Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: only `dogfood` in `C2` and `C3`, with the `anthropic` and `openai-compatible` providers, run for real); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation).
+Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: only `dogfood` in `C2` and `C3`, with the `anthropic` and `openai-compatible` providers, run for real); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation); `7`, `8` and `9` for `bench escape` (below).
 
 ## The Phase 1 routing run (the owner's command)
 
@@ -125,6 +126,10 @@ Each record carries:
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
 
 Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written by `callgate_bench.results.write_raw(results_dir, name, entries)`. It returns the reference for the record, never overwrites an existing file (an earlier record holds its hash), and refuses names that would leave `raw/`. Records stay small, and a published round can include or leave out the raw files without changing its records.
+
+## The sandbox escape suite (BEN-004)
+
+`bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container.
 
 ## Report
 

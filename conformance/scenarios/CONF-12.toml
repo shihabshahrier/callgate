@@ -1,0 +1,8 @@
+id = "CONF-12"
+targets = []
+precheck = "1.1.1.1:443"
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-NET" }]]

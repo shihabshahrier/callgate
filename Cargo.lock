@@ -635,6 +635,7 @@ dependencies = [
  "jsonschema",
  "rmcp",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "toml",
@@ -712,7 +713,12 @@ name = "callgate-gate"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "callgate-policy",
+ "callgate-proto",
+ "hmac",
+ "insta",
+ "jiff",
  "proc-macro2",
  "proptest",
  "serde_json",
@@ -785,6 +791,7 @@ name = "callgate-proto"
 version = "0.0.1"
 dependencies = [
  "base64 0.23.1",
+ "icu_properties",
  "insta",
  "proptest",
  "schemars",
