@@ -432,6 +432,20 @@ async fn dat_002_call_tool_cuts_a_result_past_result_kb_and_a_script_reads_the_r
         "a 128-bit random id: {handle}"
     );
     assert_eq!(offset, RESULT_BYTES, "{notice}");
+    // The ruling on #231: EXE-004's notice line word for word, and its
+    // `truncated` object in `_meta["io.callgate/truncated"]`, as passthrough
+    // carries it.
+    assert_eq!(
+        notice,
+        format!(
+            "[output truncated: 64 KB of 195.3 KB shown. Read more in a script with \
+             callgate.read_output(\"{handle}\", offset={RESULT_BYTES})]"
+        )
+    );
+    assert_eq!(
+        passthrough_truncated(&result),
+        &json!({"handle": handle, "total_bytes": 200_000, "returned_bytes": RESULT_BYTES}),
+    );
 
     // A later script in the same session reads the rest.
     let printed = session.printed(&read_rest(&handle, offset)).await;
@@ -489,6 +503,39 @@ async fn dat_002_a_result_within_the_limit_is_unchanged() {
             .is_none_or(|m| m.get(META_KEY).is_none()),
         "{result}"
     );
+    session.stop().await;
+}
+
+/// `result` as the model gets it, for a golden file: the JSON MCP sends,
+/// with each handle's random id replaced.
+fn golden(result: &Value) -> String {
+    let text = serde_json::to_string_pretty(result).expect("json");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("out_") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 4..];
+        let len = after
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .count();
+        out.push_str(if len >= 20 { "out_[HANDLE]" } else { "out_" });
+        rest = &after[if len >= 20 { len } else { 0 }..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_call_tool_answers_match_their_golden_files() {
+    // The ruling on #231: a model-facing golden for one cut answer and one
+    // under the limit. At 1 KB, so the cut answer's golden stays short.
+    let setup = Setup::new("code", "result_kb = 1");
+    let session = setup.serve().await;
+    let cut = session.call_tool("big").await;
+    insta::assert_snapshot!("dat_002_golden_call_tool_cut", golden(&cut));
+    let within = session.call_tool("fetch").await;
+    insta::assert_snapshot!("dat_002_golden_call_tool_within_the_limit", golden(&within));
     session.stop().await;
 }
 
