@@ -782,8 +782,9 @@ mod tests {
     }
 
     /// A request whose stored binding was edited authorizes nothing:
-    /// before its answer the seal refuses it, after it the token does, and
-    /// each refusal is an `approval_invalid` record with its reason.
+    /// before its answer the seal refuses it as `tampered` (R7.1 on #241),
+    /// after it the token does, and each refusal is an `approval_invalid`
+    /// record with its reason.
     #[tokio::test]
     async fn app_003_an_edited_binding_is_approval_invalid() {
         for (name, fixture) in fixtures().await {
@@ -796,7 +797,7 @@ mod tests {
                 engine
                     .answer(&before, Answer::Approve, "local", "terminal", NOW_MS)
                     .await,
-                Err(AnswerError::Invalid(Invalid::WrongBinding)),
+                Err(AnswerError::Invalid(Invalid::Tampered)),
                 "{name}: edited before the answer"
             );
             fixture.store.edit.store(false, Ordering::SeqCst);
@@ -824,7 +825,15 @@ mod tests {
                 .filter(|(kind, _)| *kind == EntryKind::ApprovalInvalid)
                 .map(|(_, data)| data["reason"].clone())
                 .collect();
-            assert_eq!(reasons, vec![json!("wrong_binding"); 3], "{name}");
+            assert_eq!(
+                reasons,
+                [
+                    json!("tampered"),
+                    json!("wrong_binding"),
+                    json!("wrong_binding")
+                ],
+                "{name}"
+            );
         }
     }
 

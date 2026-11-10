@@ -10,9 +10,11 @@
 //! #215 makes `Binding`, `sign` and `verify` public; the rest is proposed
 //! in the pull request):
 //!
-//! - `Binding { approval_id, item, tool, args_hash, run_id, user,
+//! - `Binding { approval_id, item, tool, args, run_id, user,
 //!   expires_at_ms }` (`Clone`, `Debug`, `PartialEq`); `item` is the request
-//!   item it approves, from 1 (ruling 2 on #215)
+//!   item it approves, from 1 (ruling 2 on #215); `args` is
+//!   `BoundArgs::Hash(ArgsHash)`, or `BoundArgs::Mac(ArgsMac)` for redacted
+//!   arguments (R7.2 on #241)
 //! - `KeyRing::parse(&str) -> Result<KeyRing, KeyRingError>`,
 //!   `KeyRing::key_ids(&self) -> Vec<String>` (the first signs);
 //!   `KeyRingError { line, message }` (`Display`)
@@ -22,7 +24,7 @@
 //!   WrongBinding, Expired, AlreadyUsed}`; `Spend::spend(&mut self, token)
 //!   -> bool` (false when already spent), implemented for `HashSet<String>`
 //! - `Request { approval_id, run_id, user, expires_at_ms, items: Vec<Item> }`,
-//!   `Item { tool, arguments: Value, args_hash, labels: Vec<String>,
+//!   `Item { tool, arguments: Value, args, labels: Vec<String>,
 //!   rule: Option<String>, reason: Option<String>, why: Vec<Taint> }`,
 //!   `Taint { label, tool, run_id }` (`run_id` from finding 13 on #241), and
 //!   `render(&Request, now_ms: u64) -> String`
@@ -32,7 +34,7 @@ use std::collections::HashSet;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use callgate_gate::approvals::{
-    Binding, Invalid, Item, KeyRing, Request, Taint, render, sign, verify,
+    Binding, BoundArgs, Invalid, Item, KeyRing, Request, Taint, render, sign, verify,
 };
 use callgate_gate::args_hash;
 use proptest::prelude::*;
@@ -56,7 +58,7 @@ fn binding() -> Binding {
         approval_id: "apr_01".to_owned(),
         item: 1,
         tool: "github.create_pull_request".to_owned(),
-        args_hash: args_hash(&json!({"owner": "acme", "repo": "public-docs"})),
+        args: BoundArgs::Hash(args_hash(&json!({"owner": "acme", "repo": "public-docs"}))),
         run_id: "run_01JBX7Q2W9".to_owned(),
         user: "local".to_owned(),
         expires_at_ms: NOW_MS + TEN_MINUTES_MS,
@@ -147,7 +149,7 @@ fn arb_binding() -> impl Strategy<Value = Binding> {
             approval_id,
             item,
             tool,
-            args_hash: args_hash(&json!({"n": n})),
+            args: BoundArgs::Hash(args_hash(&json!({"n": n}))),
             run_id,
             user,
             expires_at_ms: NOW_MS + life,
@@ -160,7 +162,7 @@ fn changed(binding: &Binding, field: usize) -> Binding {
     let mut other = binding.clone();
     match field {
         0 => other.tool.push('x'),
-        1 => other.args_hash = args_hash(&json!({"other": true})),
+        1 => other.args = BoundArgs::Hash(args_hash(&json!({"other": true}))),
         2 => other.run_id.push('x'),
         3 => other.user.push('x'),
         4 => other.approval_id.push('x'),
@@ -302,7 +304,7 @@ fn app_003_a_bad_key_ring_names_the_line_never_the_value() {
 fn item(arguments: Value) -> Item {
     Item {
         tool: "github.create_pull_request".to_owned(),
-        args_hash: args_hash(&arguments),
+        args: BoundArgs::Hash(args_hash(&arguments)),
         arguments,
         labels: vec!["write".to_owned(), "public".to_owned()],
         rule: Some("no-public-after-untrusted".to_owned()),
@@ -362,7 +364,7 @@ fn app_003_the_request_is_rendered_from_the_call_and_its_decision() {
         "no-public-after-untrusted",
         "This run read untrusted content and is about to publish something.",
         "this run read untrusted content (github.get_issue) and private content (github.get_file)",
-        &request.items[0].args_hash.to_string(),
+        &request.items[0].args.to_string(),
         "[approve]",
         "[deny]",
     ] {
