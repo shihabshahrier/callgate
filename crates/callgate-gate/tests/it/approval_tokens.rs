@@ -208,3 +208,45 @@ fn app_003_a_binding_is_spent_once_across_a_key_rotation() {
         Ok(())
     );
 }
+
+/// Finding 10 on #241: a key's expiry is read only in RFC 3339's form,
+/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` with upper-case `T` and `Z`.
+/// The other forms jiff reads are refused, naming the line.
+#[test]
+fn app_003_a_key_expiry_is_strict_rfc_3339() {
+    let key = STANDARD.encode([7u8; 32]);
+    for good in [
+        "2099-01-01T00:00:00Z",
+        "2099-01-01T00:00:00.5Z",
+        "2099-01-01T00:00:00.123456789+05:30",
+        "2099-01-01T00:00:00-08:00",
+        "2099-12-31T23:59:59+00:00",
+    ] {
+        assert!(KeyRing::parse(&format!("{key} {good}")).is_ok(), "{good}");
+    }
+    for bad in [
+        "2099-01-01T00Z",
+        "20990101T000000Z",
+        "2099-01-01t00:00:00Z",
+        "2099-01-01T00:00:00z",
+        "2099-01-01T00:00:00+00",
+        "2099-01-01T00:00:00Z[UTC]",
+        "2099-01-01T00:00:00-00:00",
+        "2099-12-31T23:59:60Z",
+        "+002099-01-01T00:00:00Z",
+        "2099-01-01T00:00:00,5Z",
+        "2099-01-01T00:00:00.Z",
+        "2099-01-01T00:00:00.1234567890Z",
+        "2099-13-01T00:00:00Z",
+        "2099-02-30T00:00:00Z",
+        "2099-01-01T24:00:00Z",
+        "2099-01-01T00:00:00+24:00",
+        "2099-01-01T00:00:00",
+    ] {
+        let error = KeyRing::parse(&format!("{key} {bad}"))
+            .err()
+            .unwrap_or_else(|| panic!("{bad} is refused"));
+        assert_eq!(error.line, 1, "{bad}");
+        assert!(!error.message.contains(&key), "{bad}: {error}");
+    }
+}

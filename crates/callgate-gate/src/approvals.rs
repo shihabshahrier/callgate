@@ -300,8 +300,74 @@ fn key_id(secret: &[u8; 32]) -> String {
 /// An RFC 3339 time with an offset, in milliseconds since 1970; `None`
 /// when it is not one, or is before 1970.
 fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+    if !is_rfc3339(text) {
+        return None;
+    }
     let at: jiff::Timestamp = text.parse().ok()?;
     u64::try_from(at.as_millisecond()).ok()
+}
+
+/// Whether `text` has exactly RFC 3339's form,
+/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` with upper-case `T` and `Z`,
+/// each field in range (finding 10 on #241). jiff reads more than this (a
+/// basic format, a lower-case `t` or `z`, `+00`, a `[UTC]` annotation,
+/// `-00:00`, a leap second, a six-digit year, a comma), so this runs
+/// first, and jiff then checks the day of the month.
+fn is_rfc3339(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |at: usize, count: usize| {
+        bytes
+            .get(at..at + count)
+            .is_some_and(|run| run.iter().all(u8::is_ascii_digit))
+    };
+    let two = |at: usize| u32::from(bytes[at] - b'0') * 10 + u32::from(bytes[at + 1] - b'0');
+    let shape = digits(0, 4)
+        && bytes.get(4) == Some(&b'-')
+        && digits(5, 2)
+        && bytes.get(7) == Some(&b'-')
+        && digits(8, 2)
+        && bytes.get(10) == Some(&b'T')
+        && digits(11, 2)
+        && bytes.get(13) == Some(&b':')
+        && digits(14, 2)
+        && bytes.get(16) == Some(&b':')
+        && digits(17, 2);
+    if !shape
+        || !(1..=12).contains(&two(5))
+        || !(1..=31).contains(&two(8))
+        || two(11) > 23
+        || two(14) > 59
+        || two(17) > 59
+    {
+        return false;
+    }
+    let mut at = 19;
+    if bytes.get(at) == Some(&b'.') {
+        let fraction = bytes[at + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if !(1..=9).contains(&fraction) {
+            return false;
+        }
+        at += 1 + fraction;
+    }
+    match &bytes[at..] {
+        b"Z" => true,
+        [
+            sign @ (b'+' | b'-'),
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'9',
+            b'0'..=b'9',
+        ] => {
+            two(at + 1) <= 23
+                && two(at + 4) <= 59
+                && !(*sign == b'-' && &bytes[at + 1..] == b"00:00")
+        }
+        _ => false,
+    }
 }
 
 fn mac(key: &RingKey, bytes: &str) -> Hmac<Sha256> {
