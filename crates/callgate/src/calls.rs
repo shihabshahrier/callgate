@@ -295,6 +295,12 @@ impl Calls {
         kind: &str,
         outside: Option<&str>,
     ) {
+        // A call span too, as for any call refused before the gate: a
+        // sandbox violation is what an operator most needs to see (finding
+        // 7 of the review of #252). The span redacts, cuts and escapes the
+        // name again. A message after the run's end finds no run span, and
+        // has none.
+        let span = self.telemetry.call_started(run_id, seq, name);
         let mut call = RejectedCall::new(
             run_id,
             seq,
@@ -308,6 +314,10 @@ impl Calls {
             call = call.reason(outside);
         }
         self.journal.rejected(call).await;
+        span.end(SpanEnd {
+            error_code: Some("protocol_violation"),
+            ..SpanEnd::default()
+        });
     }
 
     /// A script's `callgate.read_output` (EXE-004): a host function, so

@@ -1593,3 +1593,52 @@ fn jrn_006_check_refuses_an_endpoint_the_exporter_would_read_otherwise() {
         assert_mentions(&result.stderr, &["otlp_endpoint"]);
     }
 }
+
+/// Finding 7: a call that breaks the sandbox protocol (here a name the
+/// host never offered, with an escape sequence in it) is journaled as a
+/// rejected call, and exports a `callgate.call` span too, in its run's
+/// trace, with code `protocol_violation` and the name escaped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_protocol_violation_exports_a_call_span() {
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let worker = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "nope\u{1b}[2J.x", "arguments": {},
+                 "position": {"line": 1, "column": 1}}),
+        ],
+    );
+    let serve = setup
+        .serve(
+            &[],
+            &[("CALLGATE_WORKER", &worker.display().to_string())],
+            None,
+        )
+        .await;
+    let answer = call(&serve.client, "execute_code", json!({"code": "anything"})).await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    serve.stop().await;
+
+    let spans = spans(&collector, 1, 1).await;
+    let calls = named(&spans, "callgate.call");
+    assert_eq!(calls.len(), 1, "{spans:#?}");
+    let span = calls[0];
+    assert_eq!(
+        span.attributes.get("callgate.error.code"),
+        Some(&json!("protocol_violation")),
+        "{span:#?}"
+    );
+    let name = span
+        .attributes
+        .get("gen_ai.tool.name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(name.starts_with("nope"), "{span:#?}");
+    assert!(!name.chars().any(char::is_control), "{name:?}");
+    let run = named(&spans, "callgate.run")[0];
+    assert_eq!(span.parent_span_id, run.span_id);
+    assert_eq!(span.trace_id, run.trace_id);
+    assert!(setup.downstream_tools().is_empty());
+}
