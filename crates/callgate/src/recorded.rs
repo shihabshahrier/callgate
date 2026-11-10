@@ -437,6 +437,61 @@ mod tests {
         assert!(results[0].get("size").is_none() && results[0].get("result_hash").is_none());
     }
 
+    /// Finding 1 of the review of #242: two identical calls in flight (as
+    /// EXE-006's `asyncio.gather` makes them) whose verdicts differ. Each
+    /// decision is written at its own call's sequence, so the call that
+    /// was allowed, and may have gone out, is the one a resume never sends
+    /// again, and the one that was denied is decided again.
+    #[tokio::test]
+    async fn jrn_004_racing_identical_calls_record_their_own_decisions() {
+        let journal = journal_over(Arc::new(MemoryStore::new()), [5; 32]);
+        let policy = Policy::new(vec![
+            Rule::new("first", Verdict::Allow).when("run.calls < 1"),
+        ])
+        .expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let args = json!({"owner": "acme"});
+        for seq in [1, 2] {
+            journal
+                .call(CallRecord::new(RUN, seq, TOOL, args.clone()))
+                .await;
+        }
+        // #2 is decided first, with one call before it: denied. Then #1.
+        let second = gate
+            .check(
+                &Call::new(TOOL, args.clone()).sequence(2),
+                &RunState::new(RUN).calls(1),
+            )
+            .await;
+        assert!(matches!(second, Outcome::Denied(_)), "{second:?}");
+        let first = gate
+            .check(
+                &Call::new(TOOL, args.clone()).sequence(1),
+                &RunState::new(RUN).calls(0),
+            )
+            .await;
+        assert!(matches!(first, Outcome::Allowed(_)), "{first:?}");
+
+        let decisions = entries_of(&journal, EntryKind::Decision).await;
+        let verdict_at = |seq: u64| {
+            decisions
+                .iter()
+                .find(|decision| decision["sequence"] == seq)
+                .map(|decision| decision["verdict"].clone())
+        };
+        assert_eq!(verdict_at(1), Some(json!("allow")), "{decisions:?}");
+        assert_eq!(verdict_at(2), Some(json!("deny")), "{decisions:?}");
+        let recorded = recorded(&journal).await;
+        stopped(
+            recorded.serve(&journal, 1, TOOL, &args).await,
+            ErrorCode::UnknownOutcome,
+        );
+        assert!(matches!(
+            recorded.serve(&journal, 2, TOOL, &args).await,
+            Served::Send
+        ));
+    }
+
     /// A call with nothing recorded and nothing sent is made; so is one
     /// past the run's last call.
     #[tokio::test]
