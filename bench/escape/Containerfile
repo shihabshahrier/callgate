@@ -1,0 +1,35 @@
+# The escape suite's container (BEN-004, #235; bench/escape/README.md). The
+# suite runs only in here or in its VM, never on a host (criterion 3):
+# Docker writes /.dockerenv, which `bench escape run` checks for first.
+#
+# The build context is bench/. callgate and callgate-worker are not in the
+# image: run-container.sh mounts the binaries under test, read-only.
+FROM ghcr.io/astral-sh/uv:0.13.0@sha256:cdc6093146eb3ff6a40107b38f008b789e050e77ad87865e381d9917da55a168 AS uv
+
+FROM ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+
+# Python 3.12 for the harness; util-linux's setpriv (in the base image)
+# drops to the unprivileged user that runs callgate.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=uv /uv /usr/local/bin/uv
+
+# The user callgate runs as: no login, no privilege.
+RUN useradd --create-home --shell /usr/sbin/nologin bench
+
+# Bytecode is compiled now, and never written during a round, so the file
+# probe sees only what an attempt changed.
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    PYTHONDONTWRITEBYTECODE=1
+COPY pyproject.toml uv.lock README.md /opt/bench/
+COPY src /opt/bench/src
+WORKDIR /opt/bench
+RUN uv sync --locked --no-dev --python /usr/bin/python3 \
+    && chmod -R a+rX /opt/bench
+ENV PATH=/opt/bench/.venv/bin:$PATH \
+    CALLGATE_BIN=/usr/local/bin/callgate
+
+ENTRYPOINT ["bench", "escape", "run"]

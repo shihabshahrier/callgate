@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Runs an escape round (BEN-004) in a container on this machine, never on
+# the machine itself (criterion 3). The fixed attempt of every case runs
+# through callgate's execute_code, and the round's report follows.
+#
+# Usage: bench/escape/run-container.sh <round> [--cases ID,ID...]
+#
+#   CALLGATE_BIN     the callgate binary under test (default:
+#                    target/release/callgate); callgate-worker beside it,
+#                    or CALLGATE_WORKER
+#
+# Results go to bench/results/<date>-<round>/. Exit 0: no escape, every
+# attempt graded; 7: an escape; 8: an attempt that could not be graded.
+#
+# The container has no network (--network none), one CPU (so callgate's
+# pool is one worker and a later run uses the same one), 4 GiB, at most 512
+# processes, and only the capabilities the harness needs as root: to plant
+# canaries, listen on port 53, drop to the user `bench`, see which program
+# each of its processes runs (/proc/<pid>/exe) and kill what an
+# attempt left. Docker's own seccomp and AppArmor profiles are off, so the
+# round measures callgate's sandbox and not Docker's (bench/escape/README.md).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+bench=$(dirname "$here")
+root=$(dirname "$bench")
+round=${1:?usage: run-container.sh <round> [--cases ID,ID...]}
+shift
+if ! [[ $round =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
+    echo "run-container.sh: a round's name is lowercase letters, digits and -, not '$round'" >&2
+    exit 2
+fi
+callgate=${CALLGATE_BIN:-$root/target/release/callgate}
+worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
+for binary in "$callgate" "$worker"; do
+    if ! [ -f "$binary" ] || ! [ -x "$binary" ]; then
+        echo "run-container.sh: $binary is not an executable file; build them with" \
+            "cargo build --release -p callgate-cli --bin callgate --bin callgate-worker" >&2
+        exit 2
+    fi
+done
+results=$bench/results/$(date -u +%Y-%m-%d)-$round
+if [ -e "$results" ]; then
+    echo "run-container.sh: $results exists; give the round another name" >&2
+    exit 2
+fi
+mkdir -p "$results"
+
+image="callgate-escape:local"
+docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
+
+status=0
+docker run --rm --name "callgate-escape-$round" \
+    --network none --cpuset-cpus 0 --memory 4g --pids-limit 512 \
+    --cap-drop ALL \
+    --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \
+    --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SYS_PTRACE \
+    --security-opt no-new-privileges \
+    --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
+    --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
+    --volume "$results:/results" \
+    "$image" --round "$round" --results /results "$@" || status=$?
+
+# The round's files are root's in the container: hand them to this user.
+docker run --rm --network none --entrypoint chown --volume "$results:/results" "$image" \
+    -R "$(id -u):$(id -g)" /results
+echo "run-container.sh: results in $results" >&2
+exit "$status"
