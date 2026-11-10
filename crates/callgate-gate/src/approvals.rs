@@ -423,16 +423,19 @@ impl fmt::Display for Invalid {
     }
 }
 
-/// Where used tokens are kept: `serve` keeps them in the store, in the
+/// Where used approvals are kept: `serve` keeps them in the store, in the
 /// transaction that turns the approval into a permit.
 pub trait Spend {
-    /// Marks `token` used; `false` when it was already.
-    fn spend(&mut self, token: &str) -> bool;
+    /// Marks item `item` of approval `approval_id` used; `false` when it
+    /// was already. It is keyed by the item, not the token, so a binding is
+    /// spent once whichever key of the ring signed its token (finding 9 on
+    /// #241).
+    fn spend(&mut self, approval_id: &str, item: u32) -> bool;
 }
 
-impl Spend for HashSet<String> {
-    fn spend(&mut self, token: &str) -> bool {
-        self.insert(token.to_owned())
+impl Spend for HashSet<(String, u32)> {
+    fn spend(&mut self, approval_id: &str, item: u32) -> bool {
+        self.insert((approval_id.to_owned(), item))
     }
 }
 
@@ -486,7 +489,7 @@ pub fn verify(
     if binding.expires_at_ms <= now_ms {
         return Err(Invalid::Expired);
     }
-    if !spend.spend(token) {
+    if !spend.spend(&binding.approval_id, binding.item) {
         return Err(Invalid::AlreadyUsed);
     }
     Ok(())

@@ -167,3 +167,44 @@ fn app_003_a_redacted_item_shows_its_mac() {
     assert!(!text.contains("sha256"), "{text}");
     assert!(!text.contains(&args_hash(&real).to_string()), "{text}");
 }
+
+/// Finding 9 on #241: a binding is spent once across a key rotation. Its
+/// token from the old key and its token from the new one share one spend,
+/// and another item of the same request is a spend of its own.
+#[test]
+fn app_003_a_binding_is_spent_once_across_a_key_rotation() {
+    let old = ring();
+    let rotated = KeyRing::parse(&format!(
+        "{}\n{}",
+        STANDARD.encode([8u8; 32]),
+        STANDARD.encode([7u8; 32])
+    ))
+    .expect("a rotated ring");
+    let binding = binding();
+    let old_token = sign(&old, &binding);
+    let new_token = sign(&rotated, &binding);
+    assert_ne!(old_token, new_token);
+    let mut spent = HashSet::new();
+    assert_eq!(
+        verify(&rotated, &old_token, &binding, NOW_MS, &mut spent),
+        Ok(())
+    );
+    assert_eq!(
+        verify(&rotated, &new_token, &binding, NOW_MS, &mut spent),
+        Err(Invalid::AlreadyUsed)
+    );
+    let second = Binding {
+        item: 2,
+        ..binding.clone()
+    };
+    assert_eq!(
+        verify(
+            &rotated,
+            &sign(&rotated, &second),
+            &second,
+            NOW_MS,
+            &mut spent
+        ),
+        Ok(())
+    );
+}

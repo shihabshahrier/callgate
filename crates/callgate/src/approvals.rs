@@ -200,7 +200,7 @@ impl From<StoreError> for PermitError {
 struct CheckOnly;
 
 impl Spend for CheckOnly {
-    fn spend(&mut self, _token: &str) -> bool {
+    fn spend(&mut self, _approval_id: &str, _item: u32) -> bool {
         true
     }
 }
