@@ -52,7 +52,9 @@ pub struct CounterState {
 /// Budget counters (GAT-007, ruling 5 on #211): for each, `(window_start,
 /// count)`. A fixed window starts at the first counted call; once `now`
 /// reaches `window_start + window`, the counter is empty again, and the
-/// next counted call starts a new window.
+/// next counted call starts a new window. When `now` is before
+/// `window_start` (a clock that ran ahead was corrected), the window
+/// restarts at `now` with its count kept (ruling b on #260).
 #[async_trait]
 pub trait Counters: Send + Sync {
     /// Reads every counter in `charges` at `now_ms` and, when none is spent
@@ -73,7 +75,7 @@ type CounterRow = (Option<i64>, u64);
 
 /// The arithmetic of [`Counters::charge`], shared by every backend: the
 /// states before the call, and the rows to write (`None` when nothing is
-/// taken).
+/// taken and no window restarted).
 fn charge_rows(
     charges: &[CounterCharge],
     rows: &[Option<CounterRow>],
@@ -82,8 +84,18 @@ fn charge_rows(
 ) -> (Vec<CounterState>, Option<Vec<CounterRow>>) {
     let mut states = Vec::with_capacity(charges.len());
     let mut current = Vec::with_capacity(charges.len());
+    // A window moved back by a corrected clock is stored even when nothing
+    // is taken, so the lock lasts at most one interval (ruling b on #260).
+    let mut restarted = false;
     for (charge, row) in charges.iter().zip(rows) {
         let (start, count) = match (charge.window_ms, row) {
+            // The clock is before the window's start: it ran ahead and was
+            // corrected. The window restarts now, with its count kept, so no
+            // slot comes back early in real time.
+            (Some(_), Some((Some(start), count))) if now_ms < *start => {
+                restarted = true;
+                (Some(now_ms), *count)
+            }
             // A window that has ended counts nothing.
             (Some(window), Some((Some(start), count))) if now_ms < start.saturating_add(window) => {
                 (Some(*start), *count)
@@ -104,7 +116,7 @@ fn charge_rows(
         .zip(&states)
         .any(|(charge, state)| state.count >= charge.limit);
     if !take || spent {
-        return (states, None);
+        return (states, restarted.then_some(current));
     }
     let rows = charges
         .iter()

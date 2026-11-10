@@ -445,7 +445,23 @@ impl Gate {
         let used = match &self.ledger {
             Some(ledger) => ledger.charge(&charges, take).await,
             None => Err(LedgerError::new("no budget store")),
-        };
+        }
+        .and_then(|used| {
+            // One use per charge, in order, or the answer cannot be trusted
+            // (#260, finding 3): a short answer must never let a call through.
+            let matches = used.len() == charges.len()
+                && used
+                    .iter()
+                    .zip(&charges)
+                    .all(|(used, charge)| used.id == charge.id);
+            if matches {
+                Ok(used)
+            } else {
+                Err(LedgerError::new(
+                    "the ledger's answer does not match the budgets",
+                ))
+            }
+        });
         match used {
             Ok(used) => {
                 let spent = used

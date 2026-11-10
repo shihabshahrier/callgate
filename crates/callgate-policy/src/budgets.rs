@@ -107,7 +107,13 @@ pub fn parse_rate(text: &str) -> Result<(u64, u64), String> {
         )
     };
     let (count, unit) = text.split_once('/').ok_or_else(explain)?;
-    if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) || count.len() > 7 {
+    // Digits only, with no leading zero (#260, finding 4), so each rate has
+    // one spelling.
+    if count.is_empty()
+        || !count.bytes().all(|b| b.is_ascii_digit())
+        || count.starts_with('0')
+        || count.len() > 7
+    {
         return Err(explain());
     }
     let calls: u64 = count.parse().map_err(|_| explain())?;

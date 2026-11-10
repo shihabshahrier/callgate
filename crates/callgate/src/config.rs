@@ -21,7 +21,9 @@ use callgate_mcp::ServerConfig;
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{
+    LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
+};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -627,6 +629,7 @@ fn analyze(
         summary.rules += checker.included_file(table.get_ref());
     }
     checker.policy();
+    checker.budget_server_warnings();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
@@ -1217,6 +1220,11 @@ struct Checker {
     policy_rules: Vec<Rule>,
     /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
     budgets: Vec<Budget>,
+    /// Every valid `[server.*]` name, for the budget-pattern warning.
+    server_names: Vec<String>,
+    /// Each budget tool pattern, checked against the servers once every file
+    /// is read: its file order, file, position, budget and text.
+    budget_patterns: Vec<(usize, Option<PathBuf>, Position, String, String)>,
     /// Where each budget id is first defined.
     budget_ids: HashMap<String, String>,
     /// The compiled policy, once [`Checker::policy`] has built it.
@@ -1242,6 +1250,8 @@ impl Checker {
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
             budgets: Vec::new(),
+            server_names: Vec::new(),
+            budget_patterns: Vec::new(),
             budget_ids: HashMap::new(),
             compiled: None,
             compiled_labels: None,
@@ -1671,6 +1681,9 @@ impl Checker {
         };
         self.script_names(servers);
         for (name, server) in servers.iter() {
+            if is_name(name.get_ref()) {
+                self.server_names.push(name.get_ref().to_string());
+            }
             let ctx = format!("[server.{}]", name.get_ref());
             if !is_name(name.get_ref()) {
                 self.error(
@@ -2547,6 +2560,34 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
+    /// budget's fails open (the budget counts nothing), so `check` warns when
+    /// the server part of a budget's tool pattern names no `[server.*]`.
+    fn budget_server_warnings(&mut self) {
+        for (order, file, at, ctx, pattern) in std::mem::take(&mut self.budget_patterns) {
+            if check_tool_pattern(&pattern).is_err()
+                || self
+                    .server_names
+                    .iter()
+                    .any(|server| pattern_names_server(&pattern, server))
+            {
+                continue;
+            }
+            let diagnostic = Diagnostic {
+                file,
+                position: Some(at),
+                message: format!(
+                    "`{pattern}` in {ctx} names no [server.*] in this config, so the budget \
+                     counts no call through it: a typo in a budget lets every call through"
+                ),
+                hint: Some(
+                    "use a server name from your [server.*] tables, or `*` for every tool".into(),
+                ),
+            };
+            self.warnings.push((order, diagnostic));
+        }
+    }
+
     /// Warns that rule `ctx`, whose condition is at `span`, has `matches()`
     /// patterns that fold case by Unicode's rules (#150).
     fn case_insensitive_warning(&mut self, span: Range<usize>, ctx: &str, patterns: &[String]) {
@@ -2751,6 +2792,17 @@ impl Checker {
                         .iter()
                         .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
                         .collect();
+                    for item in items.iter() {
+                        if let Some(text) = item.get_ref().as_str() {
+                            self.budget_patterns.push((
+                                self.order,
+                                self.file.clone(),
+                                position(self.source.as_bytes(), item.span().start),
+                                ctx.clone(),
+                                text.to_owned(),
+                            ));
+                        }
+                    }
                 }
                 self.tool_patterns(value, &what);
             }

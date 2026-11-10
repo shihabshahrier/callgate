@@ -601,6 +601,19 @@ pub fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether tool pattern `pattern` can match a tool of server `server`: `*`
+/// matches every server, and otherwise the server part (before the first
+/// `.`, `*` matching any run) must match the whole name. `check` uses it to
+/// warn about a budget that names no server (#260, ruling 8).
+pub fn pattern_names_server(pattern: &str, server: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    pattern
+        .split_once('.')
+        .is_some_and(|(part, _)| glob(part.as_bytes(), server.as_bytes()))
+}
+
 /// Whole-text match where `*` matches any run of bytes (empty included).
 /// Iterative, with one backtrack point: linear in practice, never recursive.
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
