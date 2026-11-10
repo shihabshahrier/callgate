@@ -1,8 +1,13 @@
 # What MCP-Universe 0df6c42's yfinance and calculator servers import, at the
-# versions its requirements.txt pins (pandas is ">=2.0.0" there; the lock
-# below fixes the version).
+# versions its requirements.txt pins, with its pins for every dependency they
+# share (mcp 1.13.1 does not import with a later pydantic). pandas is
+# ">=2.0.0" there; the lock fixes it, at the bench's own version.
 mcp==1.13.1
 click==8.1.8
 pandas>=2.0.0
 yfinance==0.2.61
 mcp_server_calculator==0.1.1
+pydantic==2.11.7
+httpx==0.28.1
+anyio==4.9.0
+requests==2.32.4
