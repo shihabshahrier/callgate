@@ -443,6 +443,80 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// GAT-007, criterion 8 (#211; review of #260, finding 1):
+/// `budget_exceeded` as the model gets it, with a golden file each for a
+/// rate, refusing a direct call (the test clock fixed, so the reset time is
+/// stable), and a run budget, refusing a script's call that the script does
+/// not catch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_007_budget_exceeded_matches_its_golden_files() {
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        "[[budget]]\nid = \"fails-per-minute\"\nscope = \"user\"\ntools = [\"svc.fails\"]\n\
+         per = \"1/min\"\n\n\
+         [[budget]]\nid = \"echo-per-run\"\nscope = \"run\"\ntools = [\"svc.echo\"]\n\
+         max_calls = 1\n",
+    );
+    let clock = setup.dir.path().join("clock");
+    std::fs::write(&clock, "2026-11-10T12:00:00Z").expect("the test clock");
+    let clock = clock.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_CLOCK", &clock)]).await;
+
+    // The window's one slot goes to the first call, which fails downstream
+    // and still counts (ruling 6); the second is refused.
+    let first = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.fails", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(first.structured["code"], "tool_error", "{:?}", first.texts);
+    let rate = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.fails", "arguments": {}}),
+    )
+    .await;
+    let in_a_script = call(
+        &client,
+        "execute_code",
+        json!({"code": "svc.echo(n=1)\nsvc.echo(n=2)\n"}),
+    )
+    .await;
+
+    let mut wrong = Vec::new();
+    for (name, code, answer) in [
+        ("budget_exceeded_on_a_rate", "budget_exceeded", &rate),
+        ("budget_exceeded_in_a_script", "script_error", &in_a_script),
+    ] {
+        for problem in problems(answer, code) {
+            wrong.push(format!("{name}: {problem}"));
+        }
+        let golden = format!(
+            "{}\n\n{}",
+            answer.texts.join("\n---\n"),
+            serde_json::to_string_pretty(&answer.structured).expect("json")
+        );
+        insta::assert_snapshot!(
+            format!("dx_002_golden_{name}"),
+            normalize(&golden, setup.dir.path())
+        );
+    }
+    let rate_text = rate.texts.join("\n");
+    assert!(
+        rate_text.contains("fails-per-minute") && rate_text.contains("2026-11-10T12:01:00"),
+        "the rate refusal does not name its budget and its reset: {rate_text}"
+    );
+    let script_text = in_a_script.texts.join("\n");
+    assert!(
+        script_text.contains("budget_exceeded") && script_text.contains("echo-per-run"),
+        "the script's failure does not name the budget: {script_text}"
+    );
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_002_a_denial_names_only_its_rule_and_its_reason() {
     let setup = Setup::new();
