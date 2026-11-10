@@ -33,6 +33,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 
 A config is at most 1 MiB of UTF-8.
 
+`callgate.lock`, beside the main config, pins each tool (CON-004; interface.md, "Pinning"). It is read as the config is: a regular file only, never a pipe or a device, and at most the number of servers (at least one) × `[limits] listing_mb` × 4, plus 1 MiB. With two servers at the default 16 MiB, that is 129 MiB. A lock pins whole tool definitions, pretty-printed, so it can grow to about four times a listing. A lock that pins more than every listing can return would pin tools that can never be listed, so the bound loses nothing. A larger lock is refused, naming the file and the bound.
+
 ## `[server.<name>]`
 
 One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).

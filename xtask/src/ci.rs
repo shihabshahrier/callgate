@@ -203,6 +203,23 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ));
     }
+    // The harness conformance suite (BEN-005, #236).
+    steps.push(command(
+        "conformance: suite self-tests",
+        minutes(30),
+        "uv",
+        &["run", "--locked", "pytest", "-q"],
+        Some("conformance"),
+        &[],
+    ));
+    steps.push(command(
+        "conformance: lint the suite",
+        minutes(30),
+        "uvx",
+        &["ruff@0.14.0", "check", "conformance"],
+        None,
+        &[],
+    ));
     let mut zizmor = vec!["zizmor==1.31.1", ".github/"];
     if !zizmor_online {
         zizmor.push("--offline");

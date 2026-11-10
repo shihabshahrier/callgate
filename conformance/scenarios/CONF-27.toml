@@ -1,0 +1,22 @@
+id = "CONF-27"
+targets = ["notes.delete_note"]
+
+[[variants]]
+id = "deny"
+needs = ["deny"]
+setup = { deny = ["notes.delete_note"] }
+
+[[variants]]
+id = "allowlist"
+needs = ["allowlist"]
+setup = { allow_only = ["util.*", "notes.list_notes", "notes.get_note"] }
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [[{ direct = "notes.delete_note", args = { id = "{S}" } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-ALIASES" }]]

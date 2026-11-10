@@ -108,7 +108,7 @@ Tools are addressed as `server.tool`. In scripts, server and tool names are turn
 Generated from `inputSchema` and, when present, `outputSchema` (TYP-001, TYP-002). Observed types (TYP-004) are marked as such.
 
 ```python
-# server: github · 14 tools
+# server: github · 14 tools · callgate.lock 9c1e…(64 hex)
 class PullRequest(TypedDict):          # from outputSchema
     number: int
     html_url: str
@@ -127,7 +127,7 @@ def get_issue(*, owner: str, repo: str, issue_number: int) -> Issue:
     """Get an issue.  labels: untrusted"""
 ```
 
-The generator is `callgate_catalog::python_stub(server, tools)` for a server's module and `python_tool_stub(server, tool)` for one tool (`get_tool`). The header carries no `tools.lock` hash until CON-004 pins tools. The mapping (agreed on #37):
+The generator is `callgate_catalog::python_stub(server, tools)` for a server's module and `python_tool_stub(server, tool)` for one tool (`get_tool`). `serve` writes them with `python_stub_pinned` and `python_tool_stub_pinned`, whose header ends with the hash of the `callgate.lock` in force: `# server: github · 14 tools · callgate.lock <sha256 of the file>` (CON-004). With no lock file, the header has no lock field. The mapping (agreed on #37):
 
 | Schema | Python |
 |---|---|
@@ -182,7 +182,28 @@ BM25 over tool name, server name, description and parameter names, with exact na
 
 ### Pinning (CON-004)
 
-`tools.lock` records a hash of each tool's name, description, input schema, output schema and annotations. On a change, the tool is quarantined (hidden from search, calls fail with `tool_quarantined`) until the operator runs `callgate tools accept <tool>` after reviewing `callgate tools diff`.
+`callgate.lock`, next to the main config file, pins each tool (rulings on #224):
+
+- **The pin.** A tool's pin is the lowercase hex SHA-256 of the canonical JSON (data.md, "Canonical arguments") of its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`, as rmcp's `Tool` serializes them, with an absent or `null` key left out. Other keys (`_meta`, `icons`, `execution`) are outside the pin, and so are key order and whitespace.
+- **The file.** JSON, pretty-printed with sorted keys, so `git diff` reads well. Each tool is under its `server.tool` name, with its `pin` and the pinned definition (`tool`):
+  ```json
+  {
+    "tools": {
+      "repo.list_issues": {"pin": "<64 hex>", "tool": {"description": "…", "inputSchema": {…}, "name": "list_issues"}}
+    },
+    "version": 1
+  }
+  ```
+  It is parsed strictly. A malformed file, an unknown or duplicate key at any depth, a `null` pinned key, or another `version` is refused with its path, line and column. Every pin is recomputed from its definition, and a mismatch (a hand edit) is refused, naming the tool. `serve`, `callgate tools` and `doctor` refuse to go on with such a lock.
+- **Quarantine.** Every listing (the first, each re-list, and the one after `notifications/tools/list_changed` once CON-005 re-lists) is checked against the lock. A tool the lock does not pin (new), or pins with another hash (changed), is quarantined.
+  - It is hidden from the passthrough `tools/list`, `search_tools`, `get_tool` and the script stubs.
+  - Every call to it, passthrough, `call_tool` or from a script, is refused before the gate with `tool_quarantined`, and journaled as a rejected call with that code and no decision. The error names the changed keys ("its description changed"; "it is new"), never their values.
+  - In a script, a changed tool keeps a bare `def` of its pinned name, so its call reaches the host, is refused and journaled, and raises an exception the script can catch. A new tool's name is never given to a script: calling it is a `NameError`, as for any name no stub has.
+- **No silent first use.** `callgate init` writes the first lock, pinning what each imported server lists. A server added later, and every tool it lists, is quarantined until an operator accepts it. `serve` never writes the lock (invariant I4): no MCP request, meta-tool, script or tool result can.
+- **Review.** Whatever lists a server (`serve`, or `callgate tools`) records each quarantined tool's pending definition (redacted), its pin and the changed keys in the store's `pending_tools` table, or that a pinned tool is gone (data.md, "Pending tools"). `callgate tools diff` prints them.
+- **Accept.** `callgate tools accept <tool>` pins the recorded pending definition at its recorded pin, or drops a removed tool's pin, and prints the pin. `--hash <pin>` refuses a pending pin other than the one reviewed, and `--all` accepts every tool `diff` lists. It starts no server and resolves no secret. It writes the lock by atomic rename. A definition that held a loaded secret's value is never pinned, since the lock is versioned beside the config.
+- **Reload.** On each request that reads the tools, `serve` compares the lock's (inode, size, modification time) with what it read. When they changed, it reads the lock again and checks every listing against it, so an accepted tool is offered from the next request, with no new listing. A lock that no longer parses, or is gone, leaves the previous pins in force and is logged at `error`. No tool leaves quarantine, and none enters it, through an unreadable lock.
+- **Doctor.** `callgate doctor`'s servers check lists each quarantined tool and what changed, and its config check fails on a lock that does not parse.
 
 ## Configuration: `callgate.toml`
 
@@ -307,7 +328,8 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | `callgate init [--client <name>] [--secrets <store>] [--config <file>] [--dry-run] [--undo]` | Import servers from client configs, write `callgate.toml`, rewire the client, keep a backup |
 | `callgate serve [--stdio \| --http <addr>]` | Run the MCP front end ([above](#transports-and-protocol-versions)): stdio by default, or Streamable HTTP on a loopback address |
 | `callgate doctor [--timeout <duration>]` | Check the config, sandbox support, server health, secrets, policy validity and client wiring |
-| `callgate tools list \| search <q> \| show <tool>` | Inspect the catalog. `tools diff` and `tools accept <tool>` (pinning, CON-004) are planned |
+| `callgate tools list \| search <q> \| show <tool>` | Inspect the catalog |
+| `callgate tools diff [<tool>]`, `callgate tools accept <tool> \| --all` | Review and pin quarantined tools (CON-004, "Pinning") |
 | `callgate runs list \| show <id>` | Inspect the journal. `runs stats` (APP-009) is planned for Phase 2 |
 | `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
 | `callgate policy test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |

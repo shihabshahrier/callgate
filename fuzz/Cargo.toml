@@ -11,6 +11,8 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+# `callgate.lock`'s reader (CON-004).
+callgate-catalog = { path = "../crates/callgate-catalog" }
 # The stdio line scan (#162) and the SSE event split (#170).
 callgate-mcp = { path = "../crates/callgate-mcp" }
 callgate-proto = { path = "../crates/callgate-proto" }
@@ -45,6 +47,13 @@ bench = false
 [[bin]]
 name = "sse_events"
 path = "fuzz_targets/sse_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_parse"
+path = "fuzz_targets/lock_parse.rs"
 test = false
 doc = false
 bench = false

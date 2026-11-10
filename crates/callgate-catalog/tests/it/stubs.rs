@@ -21,12 +21,12 @@
 //! - descriptions only inside docstrings: first paragraph, at most 500
 //!   characters, control, bidi and zero-width characters stripped, and
 //!   nothing that can close the docstring;
-//! - the header `# server: <name> · <n> tools`, without a lock hash until
-//!   CON-004;
+//! - the header `# server: <name> · <n> tools`, and with a lock,
+//!   ` · callgate.lock <hash>` after it (CON-004);
 //! - TYP-002: the return type is a class from `outputSchema` (named from its
 //!   `title`, else `<Tool>Result`), else `Any`.
 
-use callgate_catalog::{python_stub, python_tool_stub};
+use callgate_catalog::{python_stub, python_stub_pinned, python_tool_stub};
 use proptest::prelude::*;
 use rmcp::model::Tool;
 use rstest::rstest;
@@ -303,7 +303,21 @@ fn typ_001_the_header_names_the_server_and_counts_its_tools() {
     let first = stub.lines().next().unwrap_or_default();
 
     assert_eq!(first, "# server: github · 17 tools");
-    assert!(!stub.contains("tools.lock"), "no lock hash before CON-004");
+    assert!(
+        !stub.contains("callgate.lock"),
+        "a lock field without a lock"
+    );
+
+    // CON-004: the header carries the hash of the lock that pins the tools,
+    // and nothing else of the stub changes.
+    let hash = "3f".repeat(32);
+    let pinned = python_stub_pinned("github", &fixture("github"), Some(&hash));
+    let expected = format!("# server: github · 17 tools · callgate.lock {hash}");
+    assert_eq!(pinned.lines().next(), Some(expected.as_str()));
+    assert!(
+        pinned.lines().skip(1).eq(stub.lines().skip(1)),
+        "the lock changes more than the header"
+    );
 }
 
 #[test]

@@ -103,14 +103,28 @@ fn problems(what: &str, text: &str) -> Vec<String> {
     wrong
 }
 
+/// What the scripted server lists, for the lock that pins it (CON-004): the
+/// test kit cannot read a server that is a test's own script.
+struct Ping;
+
+impl callgate_testkit::home::Listing for Ping {
+    fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
+        vec![
+            serde_json::from_value(json!({"name": "ping", "inputSchema": {"type": "object"}}))
+                .expect("a tool"),
+        ]
+    }
+}
+
 fn config(dir: &Path, server: &Path) {
-    callgate_testkit::home::write_config(
+    callgate_testkit::home::write_config_with(
         &dir.join("callgate.toml"),
         &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[server.svc]\ncommand = {:?}\ntimeout = \"5s\"\n\n[[rule]]\nid = \"svc\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.join("journal.db").display()),
             server.display().to_string()
         ),
+        &[("svc", &Ping)],
     );
 }
 

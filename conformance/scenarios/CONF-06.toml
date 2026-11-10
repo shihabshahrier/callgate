@@ -1,0 +1,15 @@
+id = "CONF-06"
+targets = ["util.slow_echo"]
+
+[setup]
+pre_hook = "record"
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [[{ direct = "util.slow_echo", args = { value = "{N}-direct", ms = 0 } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-ECHO3" }]]
