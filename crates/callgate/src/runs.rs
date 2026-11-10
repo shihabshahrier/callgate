@@ -362,10 +362,25 @@ pub struct DecisionView {
     pub code: Option<String>,
     /// The matching rules.
     pub rules: Vec<String>,
-    /// The labels it used (GAT-003).
-    pub labels: Vec<String>,
+    /// The call's labels it decided with, and where each came from
+    /// (GAT-003).
+    pub labels: Vec<LabelView>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
+}
+
+/// One of a call's labels, as its decision records it (data.md, "Phase 2
+/// records").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelView {
+    /// The label.
+    pub label: String,
+    /// `source` or `sink`.
+    pub kind: String,
+    /// `operator`, `annotations`, `default` or `when`.
+    pub from: String,
+    /// The operator entry's pattern, or the `when` entry's condition.
+    pub entry: Option<String>,
 }
 
 /// How a call ended.
@@ -437,7 +452,13 @@ impl CallView {
                     "verdict": d.verdict,
                     "code": d.code,
                     "rules": d.rules,
-                    "labels": d.labels,
+                    "labels": d.labels.iter().map(|l| {
+                        let mut label = json!({"label": l.label, "kind": l.kind, "from": l.from});
+                        if let Some(entry) = &l.entry {
+                            label["entry"] = json!(entry);
+                        }
+                        label
+                    }).collect::<Vec<_>>(),
                     "policy_hash": d.policy_hash,
                 })
             }),
@@ -492,6 +513,26 @@ fn text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
 }
 
+/// A decision's labels; an entry that is not a label record is left out.
+fn label_views(value: &Value) -> Vec<LabelView> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(LabelView {
+                        label: text(&item["label"])?,
+                        kind: text(&item["kind"])?,
+                        from: text(&item["from"])?,
+                        entry: text(&item["entry"]),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The run `summary` lists, in full from its `entries` (in index order), of
 /// which `unknown` of other kinds were left out.
 fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
@@ -515,7 +556,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     verdict: text(&data["verdict"]).unwrap_or_default(),
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
-                    labels: strings(&data["labels"]),
+                    labels: label_views(&data["labels"]),
                     policy_hash: text(&data["policy_hash"]),
                 };
                 // By the call's sequence; an entry without one decides the

@@ -717,9 +717,12 @@ dependencies = [
  "hmac",
  "insta",
  "jiff",
+ "proc-macro2",
  "proptest",
  "serde_json",
  "sha2 0.11.1",
+ "syn 2.0.119",
+ "tempfile",
  "tokio",
  "trybuild",
 ]

@@ -7,7 +7,7 @@ expression: "render(&entries(&journal, \"run_1\").await)"
 1 call <run 1> prev=<hash 1> hash=<hash 4>
     {"args_hash":"<hash 2>","arguments":{"issue_number":7,"owner":"acme"},"at_ms":"<time 2>","idempotency_key":"<hash 3>","sequence":1,"tool":"github.get_issue"}
 2 decision <run 1> prev=<hash 4> hash=<hash 6>
-    {"args_hash":"<hash 2>","at_ms":"<time 3>","caller":"direct","code":null,"decision_id":"<decision 1>","policy_hash":"<hash 5>","reason":null,"rules":["allow-all"],"sequence":1,"tool":"github.get_issue","verdict":"allow"}
+    {"args_hash":"<hash 2>","at_ms":"<time 3>","caller":"direct","code":null,"decision_id":"<decision 1>","labels":[{"from":"default","kind":"sink","label":"destructive"},{"from":"default","kind":"sink","label":"egress"},{"from":"default","kind":"source","label":"private"},{"from":"default","kind":"sink","label":"public"},{"from":"default","kind":"source","label":"untrusted"},{"from":"default","kind":"sink","label":"write"}],"policy_hash":"<hash 5>","reason":null,"rules":["allow-all"],"sequence":1,"tool":"github.get_issue","verdict":"allow"}
 3 result <run 1> prev=<hash 6> hash=<hash 8>
     {"at_ms":"<time 4>","duration_ms":12,"labels_added":["untrusted"],"result_hash":"<hash 7>","sequence":1,"size":28,"status":"ok"}
 4 run_finished <run 1> prev=<hash 8> hash=<hash 9>

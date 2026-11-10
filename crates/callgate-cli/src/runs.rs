@@ -496,11 +496,15 @@ fn show_text(detail: &Detail) -> String {
                     let _ = write!(line, " ({})", escape::line(code));
                 }
                 if !decision.labels.is_empty() {
-                    let _ = write!(
-                        line,
-                        ", labels {}",
-                        escape::line(&decision.labels.join(", "))
-                    );
+                    let labels: Vec<String> = decision
+                        .labels
+                        .iter()
+                        .map(|l| match &l.entry {
+                            Some(entry) => format!("{} ({}, {}: {entry})", l.label, l.kind, l.from),
+                            None => format!("{} ({}, {})", l.label, l.kind, l.from),
+                        })
+                        .collect();
+                    let _ = write!(line, ", labels {}", escape::line(&labels.join(", ")));
                 }
                 let _ = writeln!(out, "     decision   {line}");
             }

@@ -69,6 +69,11 @@ regex = "1.13.1"
 # The syntax tree of a matches() pattern, to refuse escapes with a Unicode
 # meaning (#149). Already in the tree through `regex`.
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
+# A test parses the sources of the crates that decide calls and refuses every
+# path to a clock, I/O or randomness (GAT-003 criterion 11), with line numbers
+# from proc-macro2's span locations. Both already in the tree through derives.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }
 # Chunks of an HTTP body or SSE stream, bounded per message (#170). Already in

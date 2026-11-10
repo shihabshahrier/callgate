@@ -73,6 +73,10 @@ harness = false
 name = "tier0_latency"
 harness = false
 
+[[bench]]
+name = "gate_check"
+harness = false
+
 [features]
 # The mock keychain for tests (#32), the protocol log (CRD-002) and the
 # group member count (#152); see callgate-secrets', callgate-exec's,
