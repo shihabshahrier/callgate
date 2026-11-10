@@ -371,10 +371,16 @@ impl ServerLists {
             program: None,
             url: None,
         };
+        // Where the command resolved to before it was canonicalized: what
+        // the server runs as without the lists.
+        let mut found = None;
         match &server.transport {
             Transport::Stdio { command, env, .. } => {
                 let path = server_path(env, path);
-                facts.program = resolve(command, path.as_deref());
+                if let Some((resolved, program)) = resolve(command, path.as_deref()) {
+                    found = Some(resolved);
+                    facts.program = Some(program);
+                }
                 if facts.program.is_none() && self.has_command_entry() {
                     return excluded(format!(
                         "its command `{}` is not found on its PATH, so [servers]' command \
@@ -391,10 +397,14 @@ impl ServerLists {
             return excluded(reason);
         }
         let mut server = server;
+        // The file that runs is the one matched (ruling 2), and its
+        // `argv[0]` is the path the command resolved to, so a program that
+        // finds itself through `argv[0]` still does (R2).
         if self.has_command_entry()
-            && let (Transport::Stdio { command, .. }, Some(program)) =
+            && let (Transport::Stdio { command, arg0, .. }, Some(program)) =
                 (&mut server.transport, facts.program)
         {
+            *arg0 = found;
             *command = program;
         }
         server.lists = Some(self.clone());
@@ -441,17 +451,19 @@ fn server_path(env: &[(String, String)], inherited: Option<&OsStr>) -> Option<Os
         .or_else(|| inherited.map(OsStr::to_os_string))
 }
 
-/// The canonical program `command` names: a path with a separator as it is
-/// (relative to callgate's directory), a bare name found on `path` as a
-/// process start finds it.
-fn resolve(command: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
+/// What `command` names: the path it resolves to (a path with a separator
+/// as it is, relative to callgate's directory; a bare name found on `path`
+/// as a process start finds it), and that path's canonical program.
+fn resolve(command: &Path, path: Option<&OsStr>) -> Option<(PathBuf, PathBuf)> {
     if command.components().count() > 1 || command.is_absolute() {
-        return command.canonicalize().ok().filter(|p| p.is_file());
+        let program = command.canonicalize().ok().filter(|p| p.is_file())?;
+        return Some((command.to_path_buf(), program));
     }
-    std::env::split_paths(path?)
+    let found = std::env::split_paths(path?)
         .map(|dir| dir.join(command))
-        .find(|candidate| executable(candidate))
-        .and_then(|found| found.canonicalize().ok())
+        .find(|candidate| executable(candidate))?;
+    let program = found.canonicalize().ok()?;
+    Some((found, program))
 }
 
 #[cfg(unix)]

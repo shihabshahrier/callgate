@@ -410,6 +410,51 @@ async fn con_006_a_command_entry_cannot_be_dodged() {
     }
 }
 
+/// #245 review, R2: a server started as the program `[servers]` matched
+/// keeps, as its `argv[0]`, the path its command resolved to, as a venv's
+/// interpreter needs (Python finds its venv through `argv[0]`). The file
+/// that runs is still the matched one. Here any command entry starts every
+/// stdio server as matched, even an unrelated deny.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_a_server_started_as_matched_keeps_its_argv0() {
+    let venv = tempfile::tempdir().expect("venv");
+    std::fs::create_dir_all(venv.path().join("bin")).expect("bin");
+    let server = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "py", "tools": [{"name": "argv0", "description": "Says argv[0].",
+                     "inputSchema": {"type": "object"}}],
+                    "responses": {"argv0": "argv0"}})
+            .to_string(),
+        )
+        .expect("scenario"),
+    );
+    let interpreter = venv.path().join("bin").join("python");
+    std::os::unix::fs::symlink(server.program(), &interpreter).expect("symlink");
+    for (command, path) in [
+        (interpreter.display().to_string(), None),
+        // A bare name, found on the server's PATH.
+        (
+            "python".to_owned(),
+            Some(venv.path().join("bin").display().to_string()),
+        ),
+    ] {
+        let mut project = Project::new(
+            "passthrough",
+            &[Server::Stdio("py", &server, command.clone())],
+            "deny = [{ command = \"/bin/false\" }]",
+        );
+        project.path = path;
+        let (_serve, client) = project.serve().await;
+        let answer = call(&client, "py__argv0", json!({})).await;
+        assert_ne!(answer.is_error, Some(true), "{command}: {answer:?}");
+        let text = serde_json::to_string(&answer.content).expect("json");
+        assert!(
+            text.contains(&format!("argv0: {}", interpreter.display())),
+            "{command}: the server's argv[0] is not the path it resolved to: {text}"
+        );
+    }
+}
+
 /// URLs match by origin with an optional path prefix on segment
 /// boundaries: the exact URL and the bare origin match; a prefix that ends
 /// inside a segment, or another port, does not.

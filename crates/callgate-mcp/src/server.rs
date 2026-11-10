@@ -48,6 +48,11 @@ pub struct Configured<'a> {
 pub(crate) enum Transport {
     Stdio {
         command: PathBuf,
+        /// The process's `argv[0]`, when it is not `command`: a server
+        /// started as the program `[servers]` matched keeps the path its
+        /// command resolved to, as a venv's interpreter or a busybox-style
+        /// program needs (CON-006, #245 review R2).
+        arg0: Option<PathBuf>,
         args: Vec<String>,
         env: Vec<(String, String)>,
         /// Names of more of callgate's variables to pass on (`env_inherit`).
@@ -70,6 +75,7 @@ impl ServerConfig {
             name: name.into(),
             transport: Transport::Stdio {
                 command: command.into(),
+                arg0: None,
                 args: Vec::new(),
                 env: Vec::new(),
                 inherit: Vec::new(),

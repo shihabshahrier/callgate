@@ -437,11 +437,18 @@ async fn connect(
     let started = match &config.transport {
         Transport::Stdio {
             command,
+            arg0,
             args,
             env,
             inherit,
         } => {
             let mut process = tokio::process::Command::new(command);
+            #[cfg(unix)]
+            if let Some(arg0) = arg0 {
+                process.arg0(arg0);
+            }
+            #[cfg(not(unix))]
+            let _ = arg0;
             process
                 .args(args)
                 .env_clear()
