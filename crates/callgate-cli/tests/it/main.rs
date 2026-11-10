@@ -7,6 +7,7 @@ mod config_defaults;
 mod conventions;
 mod dispatch;
 mod doctor;
+mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod headers;
