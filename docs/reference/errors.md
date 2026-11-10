@@ -37,6 +37,14 @@ The policy asks for a person's approval, and approvals do not exist yet (Phase 2
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+### approval_expired
+
+The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.
+
+```text
+approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -206,7 +214,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | Code | When | Feature |
 |---|---|---|
 | `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
-| `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
 | `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |

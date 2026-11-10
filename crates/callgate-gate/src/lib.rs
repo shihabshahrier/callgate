@@ -7,6 +7,7 @@
 //! written. A `Permit` cannot be built, cloned or defaulted outside this crate
 //! (threat-model invariant I1); the dispatcher will take one per call.
 
+pub mod approvals;
 mod canonical;
 
 use std::fmt;
@@ -17,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use callgate_policy::labels::{self, LabelUse};
 use callgate_policy::{CallFacts, Caller, DenyCode, Policy, Verdict};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -29,6 +31,26 @@ struct Digest32([u8; 32]);
 impl Digest32 {
     fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
+    }
+
+    /// The digest [`Display`](fmt::Display) writes as `text`: exactly 64
+    /// lowercase hex characters.
+    fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (byte, pair) in bytes.iter_mut().zip(text.as_bytes().chunks(2)) {
+            let digit = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                _ => None,
+            };
+            *byte = digit(pair[0])
+                .zip(digit(pair[1]))
+                .map(|(h, l)| h << 4 | l)?;
+        }
+        Some(Self(bytes))
     }
 }
 
@@ -55,6 +77,52 @@ impl fmt::Display for ArgsHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
+}
+
+/// An arguments hash as [`Display`](fmt::Display) writes it: exactly 64
+/// lowercase hex characters, read back from a store.
+impl std::str::FromStr for ArgsHash {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Digest32::from_hex(text)
+            .map(ArgsHash)
+            .ok_or_else(|| "an arguments hash is 64 lowercase hex characters".to_owned())
+    }
+}
+
+/// The MAC of a call's canonical arguments under the journal MAC key
+/// ([`args_mac`]). It stands in for the [`ArgsHash`] wherever anything in
+/// the arguments is redacted, so no plain hash of a redacted value is shown,
+/// stored or journaled (data.md, "Keys and cryptography"; R7.2 on #241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArgsMac(Digest32);
+
+impl fmt::Display for ArgsMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// An arguments MAC as [`Display`](fmt::Display) writes it: exactly 64
+/// lowercase hex characters, read back from a store.
+impl std::str::FromStr for ArgsMac {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        Digest32::from_hex(text)
+            .map(ArgsMac)
+            .ok_or_else(|| "an arguments MAC is 64 lowercase hex characters".to_owned())
+    }
+}
+
+/// `args_mac`: lowercase hex HMAC-SHA256, under `key`, of the canonical
+/// JSON of `args`, as a redacted call's journal record holds it.
+pub fn args_mac(key: &[u8; 32], args: &Value) -> ArgsMac {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes any key length");
+    mac.update(canonical_json(args).as_bytes());
+    ArgsMac(Digest32(mac.finalize().into_bytes().into()))
 }
 
 /// The hash of a policy's canonical text; the same for the same rules in any

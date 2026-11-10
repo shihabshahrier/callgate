@@ -741,6 +741,8 @@ pub struct Loaded {
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[approvals] channels`, as written.
+    pub approval_channels: Vec<String>,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -749,6 +751,21 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// Whether approvals are in use: the policy can ask and `[approvals]
+    /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
+    /// `doctor` and `check` agree without a listing (ruling 3 on #221).
+    pub fn approvals_in_use(&self) -> bool {
+        self.policy.can_ask() && !self.approval_channels.is_empty()
+    }
+
+    /// Whether `serve` needs the approval binding key,
+    /// `callgate.approval-key`: exactly when approvals are in use, so a
+    /// config without them starts with the secrets it has today (#206
+    /// ruling 4). `doctor` checks the key by the same rule.
+    pub fn needs_approval_key(&self) -> bool {
+        self.approvals_in_use()
+    }
+
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
     /// server's whole listing within its `listing_mb` cap, four times over
     /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
@@ -1148,6 +1165,9 @@ pub fn load_with(
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
+        approval_channels: table(root, "approvals")
+            .map(|t| strings(t, "channels"))
+            .unwrap_or_default(),
         lock_path: main
             .parent()
             .unwrap_or(Path::new(""))

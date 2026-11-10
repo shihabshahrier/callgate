@@ -46,9 +46,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# Which characters of untrusted text a view escapes (`text::is_invisible`,
-# shared with the stubs; #131), and the model-facing error codes the CLI's
-# `--json` codes stay apart from (#108).
+# Which characters of untrusted text a view escapes (`text::raw_chars`, the
+# fail-safe rule; #131, R7.3 on #241), and the model-facing error codes the
+# CLI's `--json` codes stay apart from (#108).
 callgate-proto.workspace = true
 
 [target.'cfg(unix)'.dependencies]
