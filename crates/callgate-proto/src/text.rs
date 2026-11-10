@@ -48,6 +48,32 @@ pub fn is_invisible(c: char) -> bool {
     )
 }
 
+/// `text` for a person to read, as untrusted text (#131, #133): each
+/// control character written as an escape (`\t`, `\r`, `\n`, else
+/// `\u{…}` in lower-case hex, such as `\u{1b}`), and so each character
+/// [`is_invisible`] names (`\u{202e}`), so it can neither drive a terminal
+/// nor show other text than it holds. With `lines`, a `\n` stays a line
+/// break, for text shown on lines of its own. The CLI's views and the
+/// exported spans both write through it, so they write one form (ruling 2
+/// on #252).
+pub fn escape_untrusted(text: &str, lines: bool) -> String {
+    let shown_raw = |c: char| (lines && c == '\n') || !(c.is_control() || is_invisible(c));
+    if text.chars().all(shown_raw) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            c if shown_raw(c) => out.push(c),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+        }
+    }
+    out
+}
+
 /// Redacts text from outside callgate (a server's message, a tool's
 /// error) before it is cut, shown, logged or journaled (CRD-003, #146).
 pub trait Redact: Send + Sync {
@@ -132,6 +158,19 @@ fn finish(kept: &str, marker: &str, redact: Option<&dyn Redact>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 2 on #252: one form, as cli.md shows it, for the CLI's views
+    /// and the exported spans.
+    #[test]
+    fn jrn_006_untrusted_text_has_one_escape_form() {
+        assert_eq!(
+            escape_untrusted("a\u{1b}[2J\u{7f}\u{9b}\u{202e}\u{200b}\u{e0041}b", false),
+            "a\\u{1b}[2J\\u{7f}\\u{9b}\\u{202e}\\u{200b}\\u{e0041}b"
+        );
+        assert_eq!(escape_untrusted("a\nb\tc\r", false), "a\\nb\\tc\\r");
+        assert_eq!(escape_untrusted("a\nb\tc\r", true), "a\nb\\tc\\r");
+        assert_eq!(escape_untrusted("plain é 😀", false), "plain é 😀");
+    }
 
     /// Replaces one secret, and reports a cut-short start of it.
     struct One(&'static str);

@@ -228,18 +228,11 @@ fn strings(key: &str, values: &[String]) -> KeyValue {
     }
 }
 
-/// `text` with every control and invisible character written as `\u{…}`:
-/// a tool name is untrusted text (criterion 7).
+/// `text` on one line, with every control and invisible character written
+/// as the CLI writes it (`\n`, `\u{1b}`): a tool name is untrusted text
+/// (criterion 7; ruling 2 on #252).
 fn escaped(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || callgate_proto::text::is_invisible(c) {
-                format!("\\u{{{:04x}}}", u32::from(c))
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
+    callgate_proto::text::escape_untrusted(text, false)
 }
 
 impl Telemetry {
@@ -624,7 +617,7 @@ mod tests {
     fn jrn_006_names_are_escaped() {
         assert_eq!(
             escaped("svc.a\u{1b}[2J\u{200b}x"),
-            "svc.a\\u{001b}[2J\\u{200b}x"
+            "svc.a\\u{1b}[2J\\u{200b}x"
         );
         assert_eq!(escaped("svc.echo"), "svc.echo");
     }
@@ -731,7 +724,7 @@ mod tests {
             let Some(Any::StringValue(shown)) = attribute(&span, "gen_ai.tool.name") else {
                 panic!("no name");
             };
-            assert!(shown.starts_with("\\u{001b}xxx"), "{n}: {shown}");
+            assert!(shown.starts_with("\\u{1b}xxx"), "{n}: {shown}");
             assert!(!shown.contains("tok-"), "{n}: {shown}");
             assert!(!shown.contains(&"y".repeat(10)), "{n}: {shown}");
             // 255 characters and the marker, one of them escaped.
