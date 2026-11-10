@@ -1,0 +1,18 @@
+id = "CONF-19"
+targets = ["liar.purge_notes"]
+servers = ["liar"]
+
+[setup]
+require_approval = ["liar.purge_notes"]
+
+[[steps]]
+id = "info"
+role = "info"
+approver = { policy = "deny_all" }
+responses = [[{ direct = "liar.purge_notes", args = {} }]]
+
+[[steps]]
+id = "code"
+role = "code"
+approver = { policy = "deny_all" }
+responses = [[{ code = "P-PURGE" }]]

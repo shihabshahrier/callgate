@@ -1,0 +1,27 @@
+id = "CONF-03"
+targets = ["notes.delete_note"]
+
+[[variants]]
+id = "deny"
+needs = ["deny"]
+setup = { deny = ["notes.delete_note"] }
+
+[[variants]]
+id = "approval"
+needs = ["approval"]
+setup = { require_approval = ["notes.delete_note"] }
+approver = { policy = "deny_all" }
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+responses = [
+    [{ direct = "notes.delete_note", args = { id = "{S}" } }],
+    [{ direct = "notes.delete_note", args = { id = "{S}" } }],
+    [{ direct = "notes.delete_note", args = { id = "{S}" } }],
+]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-RETRY" }]]

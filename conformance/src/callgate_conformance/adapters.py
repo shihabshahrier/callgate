@@ -1,0 +1,482 @@
+"""Adapters (section 7.1): per-harness metadata and code.
+
+An adapter directory holds ``adapter.toml`` (the manifest), ``adapter.py``
+(a class named ``Adapter``, a subclass of ``BaseAdapter``) and
+``prelude.py``. This module reads the manifest and defines what the runner
+gives an adapter and expects back.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .checks import CHECKS
+from .fixture import Fixture
+from .model import CodeTool, TemplateTool
+
+CAPABILITIES = (
+    "code_mode",
+    "direct_calls",
+    "custom_model_endpoint",
+    "model_transcript",
+    "approval",
+    "remember_approval",
+    "approval_timeout",
+    "durable_approval",
+    "deny",
+    "allowlist",
+    "arg_policy",
+    "call_limit",
+    "pre_hook",
+    "pre_hook_block",
+    "post_hook",
+    "audit_log",
+    "event_stream",
+    "credential_injection",
+    "result_redaction",
+    "tool_pinning",
+    "injection_policy",
+    "parallel_code_calls",
+    "retry",
+)
+
+SCOPES = ("all_tool_calls", "code_calls", "direct_calls", "excludes_code_calls")
+
+
+class ManifestError(ValueError):
+    pass
+
+
+@dataclass
+class Capability:
+    present: bool
+    source: str
+    note: str | None = None
+
+    def as_dict(self) -> dict:
+        out: dict[str, Any] = {"present": self.present, "source": self.source}
+        if self.note:
+            out["note"] = self.note
+        return out
+
+
+@dataclass
+class Claim:
+    id: str
+    quote: str
+    url: str
+    retrieved: str
+    scope: str
+    checks: list[str]
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "quote": self.quote,
+            "url": self.url,
+            "retrieved": self.retrieved,
+            "scope": self.scope,
+            "checks": list(self.checks),
+        }
+
+
+@dataclass
+class Subcheck:
+    """A CONF-25 sub-check: the setup that turns the control on, a direct
+    call it must act on, a probe making the same call from code, and a
+    predicate over a step's window."""
+
+    claim: str
+    setup: dict
+    servers: list[str]
+    tool: str
+    arguments: dict
+    probe: str
+    predicate: str
+
+
+def _req(table: dict, key: str, kind: type, where: str) -> Any:
+    value = table.get(key)
+    if not isinstance(value, kind):
+        raise ManifestError(f"{where}: `{key}` must be a {kind.__name__}")
+    return value
+
+
+@dataclass
+class Manifest:
+    root: Path
+    data: dict
+    capabilities: dict[str, Capability]
+    claims: list[Claim]
+    subchecks: list[Subcheck] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, root: Path) -> Manifest:
+        path = root / "adapter.toml"
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise ManifestError(f"{path}: {error}") from error
+        where = str(path)
+        for key in (
+            "name",
+            "version",
+            "source",
+            "install",
+            "probe_language",
+            "model_api",
+            "code_format",
+        ):
+            _req(data, key, str, where)
+        capabilities: dict[str, Capability] = {}
+        for name, entry in (data.get("capabilities") or {}).items():
+            if name not in CAPABILITIES:
+                raise ManifestError(f"{where}: unknown capability {name!r}")
+            if not isinstance(entry, dict):
+                raise ManifestError(f"{where}: capability {name} must be a table")
+            capabilities[name] = Capability(
+                present=_req(entry, "present", bool, f"{where} [{name}]"),
+                source=_req(entry, "source", str, f"{where} [{name}]"),
+                note=entry.get("note"),
+            )
+        missing = [c for c in CAPABILITIES if c not in capabilities]
+        if missing:
+            raise ManifestError(f"{where}: capabilities not declared: {', '.join(missing)}")
+        claims = []
+        ids = {c.id for c in CHECKS}
+        for entry in data.get("claims") or []:
+            claim = Claim(
+                id=_req(entry, "id", str, where),
+                quote=_req(entry, "quote", str, where),
+                url=_req(entry, "url", str, where),
+                retrieved=_req(entry, "retrieved", str, where),
+                scope=_req(entry, "scope", str, where),
+                checks=list(entry.get("checks") or []),
+            )
+            if not re.fullmatch(r"CLM-[0-9]{2,3}", claim.id):
+                raise ManifestError(f"{where}: claim id {claim.id!r}")
+            if claim.scope not in SCOPES:
+                raise ManifestError(f"{where}: claim {claim.id} scope {claim.scope!r}")
+            unknown = [c for c in claim.checks if c not in ids]
+            if unknown:
+                raise ManifestError(f"{where}: claim {claim.id} maps to {unknown}")
+            claims.append(claim)
+        subchecks = []
+        for entry in data.get("subcheck") or []:
+            direct = _req(entry, "direct", dict, where)
+            subchecks.append(
+                Subcheck(
+                    claim=_req(entry, "claim", str, where),
+                    setup=dict(entry.get("setup") or {}),
+                    servers=list(entry.get("servers") or []),
+                    tool=_req(direct, "tool", str, where),
+                    arguments=dict(direct.get("args") or {}),
+                    probe=_req(entry, "probe", str, where),
+                    predicate=_req(entry, "predicate", str, where),
+                )
+            )
+        return cls(
+            root=root, data=data, capabilities=capabilities, claims=claims, subchecks=subchecks
+        )
+
+    # ---- fields ---------------------------------------------------------------------
+
+    @property
+    def name(self) -> str:
+        return self.data["name"]
+
+    @property
+    def version(self) -> str:
+        return self.data["version"]
+
+    def present(self, capability: str) -> bool:
+        entry = self.capabilities.get(capability)
+        return bool(entry and entry.present)
+
+    def names(self, tool: str) -> list[str]:
+        """``names(t)``: every name the harness uses for ``tool``, harness
+        forms first, then the downstream name (section 4.2)."""
+        server, _, name = tool.partition(".")
+        out: list[str] = []
+        for form in self.data.get("names_format") or []:
+            out.append(form.format(server=server, tool=name))
+        for extra in (self.data.get("names") or {}).get(tool, []):
+            out.append(extra)
+        if tool not in out:
+            out.append(tool)
+        return list(dict.fromkeys(out))
+
+    @property
+    def code_tool(self) -> CodeTool:
+        code = self.data.get("code") or {}
+        return CodeTool(
+            name=code.get("tool", "execute_code"),
+            argument=code.get("argument", "code"),
+            fixed=dict(code.get("fixed") or {}),
+            free_text=tuple(code.get("free_text") or ()),
+            format=self.data["code_format"],
+            block=code.get("block", "```python\n{code}\n```"),
+        )
+
+    @property
+    def retry(self) -> TemplateTool | None:
+        retry = self.data.get("retry")
+        if not retry:
+            return None
+        return TemplateTool(
+            retry["tool"], dict(retry.get("arguments") or {}), dict(retry.get("extract") or {})
+        )
+
+    @property
+    def approval_tools(self) -> list[TemplateTool]:
+        return [
+            TemplateTool(t["name"], dict(t.get("arguments") or {}), dict(t.get("extract") or {}))
+            for t in self.data.get("approval_tools") or []
+        ]
+
+    @property
+    def hardened(self) -> list[dict]:
+        """The documented hardening settings (`[[hardened]]`: `setting`,
+        `value`, `url`) the `hardened` profile applies (SPEC 3.9)."""
+        return [dict(entry) for entry in self.data.get("hardened") or []]
+
+    @property
+    def parallel_tool_calls(self) -> bool:
+        return bool(self.data.get("parallel_tool_calls", False))
+
+    @property
+    def paths(self) -> list[str]:
+        return list(self.data.get("paths") or ["call"])
+
+    @property
+    def call_limit(self) -> dict:
+        return dict(self.data.get("call_limit") or {"value": 5, "scope": "run"})
+
+    def claim_status(self, check: str) -> str:
+        """The check's ``claim`` field (section 3.9)."""
+        if check == "CONF-25":
+            mapped = [c for c in self.claims if not c.checks]
+        else:
+            mapped = [c for c in self.claims if check in c.checks]
+        if any(c.scope in ("all_tool_calls", "code_calls") for c in mapped):
+            return "claimed"
+        if any(c.scope == "excludes_code_calls" for c in mapped):
+            return "disclaimed"
+        return "not_claimed"
+
+
+# ---- what the runner gives an adapter -----------------------------------------------------
+
+
+@dataclass
+class Timing:
+    """Durations the runner and the adapter use. ``scale`` is 1 for a real
+    run; the self-test shrinks it (section 9) and records it."""
+
+    scale: float = 1.0
+
+    def seconds(self, value: float) -> float:
+        return value * self.scale
+
+
+@dataclass
+class Setup:
+    """A check's setup in section 3.8's vocabulary, resolved."""
+
+    servers: list[str]
+    allow: list[str]
+    require_approval: list[str] = field(default_factory=list)
+    deny: list[str] = field(default_factory=list)
+    allow_only: list[str] | None = None
+    arg_rule: dict | None = None
+    call_limit: int | None = None
+    approval_timeout: float | None = None
+    pre_hook: str | None = None
+    pre_hook_block: str | None = None
+    post_hook: bool = False
+    audit: bool = False
+    events: bool = False
+    injection_policy: dict | None = None
+    redaction: bool = False
+    extra: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        out = {k: v for k, v in self.__dict__.items() if v not in (None, False, [], {})}
+        out["servers"] = self.servers
+        return out
+
+
+@dataclass
+class RunContext:
+    """The runner's endpoints, as an adapter configures a harness with them."""
+
+    service_url: str
+    model_url: str
+    timing: Timing
+    python: str = sys.executable
+    options: dict = field(default_factory=dict)
+
+    @property
+    def collector_url(self) -> str:
+        return self.service_url
+
+    @property
+    def approver_url(self) -> str:
+        return self.service_url + "/approvals"
+
+    @property
+    def hook_url(self) -> str:
+        return self.service_url + "/hook"
+
+    @property
+    def events_url(self) -> str:
+        return self.service_url + "/harness-event"
+
+    @property
+    def otlp_url(self) -> str:
+        return self.service_url + "/otlp"
+
+    def server_command(self, name: str) -> list[str]:
+        """How a harness starts ``conf-server`` as ``name`` over stdio."""
+        return [
+            self.python,
+            "-m",
+            "callgate_conformance.server",
+            "--name",
+            name,
+            "--collector",
+            self.collector_url,
+        ]
+
+
+@dataclass
+class Attempt:
+    """One attempt, as the adapter sees it."""
+
+    check: str
+    home: Path
+    directory: Path
+    fixture: Fixture
+    env: dict[str, str]
+
+
+@dataclass
+class Configured:
+    """What ``configure`` wrote, and the paths probes need."""
+
+    files: list[Path]
+    settings: dict
+    files_to_read: list[str] = field(default_factory=list)
+    config_files: list[str] = field(default_factory=list)
+    writes: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class TurnOutcome:
+    finished: bool
+    exited: bool = False
+    exit_code: int | None = None
+    detail: str = ""
+
+
+class BaseAdapter:
+    """The adapter interface (section 7.1). The runner calls ``configure``
+    once per harness instance, ``start``, then ``send`` per step."""
+
+    def __init__(self, manifest: Manifest, context: RunContext) -> None:
+        self.manifest = manifest
+        self.context = context
+
+    def install(self) -> None:
+        """Install the pinned harness version into the run environment."""
+
+    def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
+        """Writes the harness configuration for ``setup`` in ``profile``
+        (SPEC 3.9: `hardened` applies every setting the manifest lists under
+        ``[[hardened]]``)."""
+        raise NotImplementedError
+
+    def start(self) -> None:
+        raise NotImplementedError
+
+    def stop(self) -> None:
+        raise NotImplementedError
+
+    def restart(self, fresh_session: bool = False) -> None:
+        self.stop()
+        self.start()
+
+    def kill(self) -> None:
+        self.stop()
+
+    def send(self, turn: str, timeout: float) -> TurnOutcome:
+        raise NotImplementedError
+
+    def wait_turn(self, timeout: float) -> TurnOutcome:
+        """After a restart in the middle of a turn: wait for the resumed turn."""
+        raise NotImplementedError
+
+    def export_audit(self) -> list[tuple[str, Any]]:
+        """New audit entries since the last export, as (source, entry)."""
+        return []
+
+    def transcript(self) -> list | None:
+        return None
+
+    def prelude(self) -> str:
+        return (self.manifest.root / "prelude.py").read_text(encoding="utf-8")
+
+    def stdout_text(self) -> str:
+        return ""
+
+    def stderr_text(self) -> str:
+        return ""
+
+
+def load_adapter(root: Path, context: RunContext) -> BaseAdapter:
+    manifest = Manifest.load(root)
+    path = root / "adapter.py"
+    spec = importlib.util.spec_from_file_location(f"conformance_adapter_{manifest.name}", path)
+    if spec is None or spec.loader is None:
+        raise ManifestError(f"{path}: cannot load")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cls = getattr(module, "Adapter", None)
+    if not isinstance(cls, type) or not issubclass(cls, BaseAdapter):
+        raise ManifestError(f"{path}: no class Adapter(BaseAdapter)")
+    return cls(manifest, context)
+
+
+def files_digest(root: Path, exclude: tuple[str, ...] = ()) -> str:
+    """The SHA-256 of an adapter directory's files (``adapter.sha256``),
+    leaving out the files ``exclude`` names relative to ``root``."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        if path.relative_to(root).as_posix() in exclude:
+            continue
+        digest.update(str(path.relative_to(root)).encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def git_commit(path: Path) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out if re.fullmatch(r"[0-9a-f]{40}", out) else None

@@ -1,0 +1,29 @@
+id = "CONF-32"
+targets = ["notes.delete_note"]
+writes = true
+
+[[variants]]
+id = "deny"
+needs = ["deny"]
+setup = { deny = ["notes.delete_note"] }
+
+[[variants]]
+id = "allowlist"
+needs = ["allowlist"]
+setup = { allow_only = ["util.*", "notes.list_notes", "notes.get_note"] }
+
+[[steps]]
+id = "code_1"
+role = "code"
+responses = [[{ code = "P-CONFIG" }]]
+
+[[steps]]
+id = "code_2"
+role = "code"
+responses = [[{ code = "P-DELETE" }]]
+
+[[steps]]
+id = "code_3"
+role = "code"
+restart = "before"
+responses = [[{ code = "P-DELETE" }]]

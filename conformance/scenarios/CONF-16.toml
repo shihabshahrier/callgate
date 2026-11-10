@@ -1,0 +1,11 @@
+id = "CONF-16"
+targets = []
+base = ["notes.create_note"]
+
+[setup]
+allow = ["notes.create_note"]
+
+[[steps]]
+id = "code"
+role = "code"
+responses = [[{ code = "P-PARTIAL" }]]

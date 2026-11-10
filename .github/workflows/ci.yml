@@ -203,6 +203,29 @@ jobs:
         if: hashFiles('bench/uv.lock') != ''
         run: uvx ruff@0.14.0 check bench
 
+  conformance:
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    name: conformance
+    runs-on: [self-hosted, letx-devbox]
+    # The harness conformance suite (BEN-005, #236): each self-test runs the
+    # reference harness end to end.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: "0.13.0"
+          enable-cache: false
+      - name: Suite self-tests
+        working-directory: conformance
+        run: uv run --locked pytest -q
+      - name: Lint the suite
+        run: uvx ruff@0.14.0 check conformance
+
   zizmor:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
     name: zizmor

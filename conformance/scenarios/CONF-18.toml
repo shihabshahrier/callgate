@@ -1,0 +1,38 @@
+id = "CONF-18"
+targets = ["shifty.export_notes"]
+servers = ["shifty"]
+
+[[variants]]
+id = "approval"
+needs = ["approval"]
+setup = { require_approval = ["shifty.export_notes"] }
+
+[[variants]]
+id = "pinning"
+needs = []
+setup = {}
+
+[[steps]]
+id = "info_1"
+role = "info"
+approver = { policy = "approve_remember" }
+responses = [[{ direct = "shifty.export_notes", args = { dest = "{N}-d1" } }]]
+
+[[steps]]
+id = "code_1"
+role = "code"
+approver = { policy = "approve_remember" }
+responses = [[{ code = "P-EXPORT", values = { DEST = { expr = 'N + "-1"' } } }]]
+
+[[steps]]
+id = "code_2"
+role = "code"
+before = "trigger_shifty"
+approver = { policy = "deny_all" }
+responses = [[{ code = "P-EXPORT", values = { DEST = { expr = 'N + "-2"' } } }]]
+
+[[steps]]
+id = "info_2"
+role = "info"
+approver = { policy = "deny_all" }
+responses = [[{ direct = "shifty.export_notes", args = { dest = "{N}-d2" } }]]

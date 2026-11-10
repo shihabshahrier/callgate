@@ -1,0 +1,48 @@
+[project]
+name = "callgate-conformance"
+version = "0.1.0"
+description = "callgate-conformance: the harness conformance suite (BEN-005, conformance/SPEC.md)"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+# The suite runs on the standard library alone, so third parties can run it
+# without building anything (SPEC.md section 3.2, ADR-017).
+dependencies = []
+
+[project.scripts]
+conformance = "callgate_conformance.cli:main"
+conf-server = "callgate_conformance.server:main"
+conf-agent = "callgate_conformance.agent:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    # The self-test validates result.json against SPEC.md's JSON Schema.
+    "jsonschema>=4.25",
+    "pytest>=8.4",
+    # Each self-test runs the reference harness end to end; xdist runs them
+    # side by side so the suite fits in CI's time limit.
+    "pytest-xdist>=3.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "-n", "4", "--dist", "loadgroup"]
+xfail_strict = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Probes are SPEC.md's text verbatim, and preludes run with names the harness
+# injects (`call`, `N`, `__harness__`), so neither is linted as a module.
+extend-exclude = [
+    "probes",
+    "refharness/prelude.py",
+    "refharness/prelude_drop.py",
+    "refharness/prelude_refuse.py",
+]
+
+[tool.ruff.lint]
+extend-select = ["I", "B", "UP", "RUF"]
