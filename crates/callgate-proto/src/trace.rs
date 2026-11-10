@@ -14,6 +14,9 @@ pub struct SpanContext {
     pub span_id: [u8; 8],
 }
 
+// A client writes `_meta.traceparent` (TRU-003): fuzzed by `traceparent`.
+impl crate::UntrustedParser for SpanContext {}
+
 impl SpanContext {
     /// `00-<trace id>-<span id>-01`: version 00, sampled.
     pub fn traceparent(&self) -> String {

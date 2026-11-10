@@ -1,3 +1,5 @@
+//! fuzzes: callgate_proto::SpanContext
+//!
 //! JRN-006, ruling OQ2 on #223: a client's `_meta.traceparent` is parsed
 //! strictly before it becomes a run span's parent. Any text must parse or
 //! be refused without a panic; what parses is exactly 55 characters,
