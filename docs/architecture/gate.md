@@ -311,9 +311,18 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
 ```
 
+Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
+
+- **Characters (R7.3 on #241).** A character is shown raw only when it draws as itself, by the rule the CLI follows too (`callgate_proto::text::raw_chars`). That is a letter, mark, number, punctuation mark, symbol or U+0020, that is not a default-ignorable code point, and a mark only up to the third in a row. Every other character is shown as `\u{…}`, and `\\`, `\"`, `\n`, `\r` and `\t` are escaped too.
+- **Arguments (R7.4 on #241).**
+  - An item's line shows at most 50 arguments, in sorted key order, then `… N more arguments not shown`.
+  - Each key and each value is cut at 200 escaped characters, with `… (N more characters; callgate approvals show <id>)`.
+  - A string is bare only when it is a plain ASCII word (`A-Z`, `a-z`, `0-9` and `_-./:@`) that does not read as `true`, `false`, `null` or a number. Otherwise it is quoted.
+  - An object or array is shown as compact JSON, quoted like a string. A number, `true`, `false` or `null` is shown bare.
+
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
 
 ### Channels
 

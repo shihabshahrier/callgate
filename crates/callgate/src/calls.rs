@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas};
+use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
 use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
@@ -28,6 +28,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
+use crate::calling::{CallingMode, CallingModes};
 use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
@@ -35,6 +36,11 @@ use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
+
+/// The user every run acts for until callers authenticate (Phase 4): the
+/// one local principal, a constant, never the operating system's user
+/// name (ruling 4 on #215). Runs and approval bindings name it.
+pub(crate) const LOCAL_USER: &str = "local";
 
 /// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
@@ -52,6 +58,11 @@ pub(crate) struct Calls {
     /// The configured servers `[servers]` excludes, with why (CON-006):
     /// never started, and a call to one is refused with `not_allowed`.
     excluded: BTreeMap<String, String>,
+    /// Each tool's calling mode (EXP-004).
+    modes: Arc<CallingModes>,
+    /// Whether the surface offers scripts (`execute_code`): not in
+    /// passthrough. A refusal's next step depends on it.
+    scripts: bool,
     /// What gives each call its labels (GAT-003).
     labels: ToolLabels,
 }
@@ -83,6 +94,8 @@ impl Calls {
             secrets,
             schemas: InputSchemas::new(),
             excluded: BTreeMap::new(),
+            modes: Arc::new(CallingModes::default()),
+            scripts: true,
             labels: ToolLabels::default(),
         }
     }
@@ -103,6 +116,36 @@ impl Calls {
     pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
         self.labels = labels;
         self
+    }
+
+    /// The calls of a surface that offers scripts, or not (passthrough).
+    pub(crate) fn offering_scripts(mut self, scripts: bool) -> Self {
+        self.scripts = scripts;
+        self
+    }
+
+    /// The calls, with each tool's calling mode from `modes` (EXP-004).
+    pub(crate) fn calling_modes(mut self, modes: CallingModes) -> Self {
+        let modes = Arc::new(modes);
+        self.listings.set_modes(modes.clone());
+        self.modes = modes;
+        self
+    }
+
+    /// The calling mode of `tool` (`server.tool`).
+    pub(crate) fn mode(&self, tool: &str) -> CallingMode {
+        self.modes.mode(tool)
+    }
+
+    /// The calling modes.
+    pub(crate) fn modes(&self) -> &CallingModes {
+        &self.modes
+    }
+
+    /// What the stub of `server`'s tool `tool` says of its calling mode
+    /// ([`Listings::note`]).
+    pub(crate) fn note(&self, server: &str, tool: &str) -> Option<Note> {
+        self.listings.note(server, tool)
     }
 
     /// The server names, in config order.
@@ -155,7 +198,9 @@ impl Calls {
         wall: Option<Duration>,
     ) -> String {
         let run_id = self.run_ids.next();
-        let mut run = RunRecord::without_script(&run_id).mode(mode);
+        let mut run = RunRecord::without_script(&run_id)
+            .mode(mode)
+            .user(LOCAL_USER);
         if let Some(wall) = wall {
             run = run.wall_ms(u64::try_from(wall.as_millis()).unwrap_or(u64::MAX));
         }
@@ -178,6 +223,7 @@ impl Calls {
     ) -> String {
         let run_id = self.run_ids.next();
         let mut run = RunRecord::new(&run_id, "python")
+            .user(LOCAL_USER)
             .mode("code")
             .script(code)
             .tier(0)
@@ -210,6 +256,11 @@ impl Calls {
             .await;
         let answer = error_result(error);
         self.finish(&run_id, RunEnd::Rejected, &answer).await;
+        // Stored before the model hears of it, as a decision is (GAT-001):
+        // a refused call is in the journal by the time its answer is read.
+        if let Err(error) = self.journal.flush().await {
+            tracing::warn!(error = %error, "a rejected call could not be stored");
+        }
         answer
     }
 
@@ -349,7 +400,16 @@ impl Calls {
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
         };
+        let rejected = end == RunEnd::Rejected;
         self.finish(&run_id, end, &shown).await;
+        if rejected {
+            // A call refused before the gate is stored before the model
+            // hears of it, as in `reject`: it has no decision record that
+            // the gate would have written first.
+            if let Err(error) = self.journal.flush().await {
+                tracing::warn!(error = %error, "a rejected call could not be stored");
+            }
+        }
         shown
     }
 
@@ -370,6 +430,35 @@ impl Calls {
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
+        // EXP-004: the calling mode, in the one place every call passes,
+        // after the lookup and before the gate (ruling 3 of the review of
+        // #248). A code-only tool is refused to any caller but a script,
+        // and a direct-only one to a script. Refused like a schema
+        // refusal: journaled under the tool's own name, nothing sent.
+        let refused = match self.mode(&namespaced) {
+            CallingMode::CodeOnly if caller != Caller::Code => {
+                Some(not_callable_directly(&namespaced, self.scripts))
+            }
+            CallingMode::DirectOnly if caller == Caller::Code => {
+                Some(not_callable_from_code(&namespaced))
+            }
+            _ => None,
+        };
+        if let Some(error) = refused {
+            let call =
+                RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
+                    .caller(caller);
+            self.journal.rejected(call).await;
+            log_call(
+                run_id,
+                &namespaced,
+                "rejected",
+                &[],
+                begun,
+                error.code().as_str(),
+            );
+            return CallEnd::Rejected(error);
+        }
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
         if let Err(refusal) =
@@ -595,6 +684,36 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// A direct call to `tool` (`server.tool`), which is code only (EXP-004).
+/// The name is a listed tool's, not the model's text. The next step names
+/// `execute_code` only where the surface offers `scripts` (finding 1 of the
+/// review of #248).
+fn not_callable_directly(tool: &str, scripts: bool) -> ModelError {
+    let next = if scripts {
+        "Call it in a script with `execute_code`."
+    } else {
+        "Scripts are not offered in this mode, so this tool cannot be called here; tell the \
+         user it needs a mode with scripts (`code` or `hybrid`)."
+    };
+    ModelError::new(
+        ErrorCode::NotCallableDirectly,
+        format!("`{tool}` can be called only from a script."),
+        "The operator made it code only, so a direct call is refused and nothing was sent.",
+        next,
+    )
+}
+
+/// A script's call to `tool` (`server.tool`), which is direct only
+/// (EXP-004). The script sees `PermissionError`.
+fn not_callable_from_code(tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::NotCallableFromCode,
+        format!("`{tool}` cannot be called from a script."),
+        "The operator made it direct only, so a script's call is refused and nothing was sent.",
+        "Call it directly with `call_tool`.",
+    )
 }
 
 /// A call to `server`'s `tool`, which is quarantined (CON-004): `changed`

@@ -285,13 +285,18 @@ if ! (cd "$clone" && "$cargo" +"$nightly" fuzz build) > "$logs/fuzz-build.log" 2
 fi
 
 # One target, in the background: its corpus persists in $home/corpus/<target>,
-# and its exit status goes to logs/fuzz-<target>.status.
+# and its exit status goes to logs/fuzz-<target>.status. The committed seeds
+# (fuzz/seeds/<target>, TRU-003) are read as a second corpus; libFuzzer
+# writes new inputs to the first only.
 fuzz_one() { # fuzz_one <target>
-    local target=$1 status=0
+    local target=$1 status=0 seeds=()
     mkdir -p "$home/corpus/$target"
     rm -rf "$clone/fuzz/artifacts/$target"
+    if [ -d "$clone/fuzz/seeds/$target" ]; then
+        seeds=("$clone/fuzz/seeds/$target")
+    fi
     (cd "$clone" && timeout --kill-after=60 $((fuzz_seconds + 900)) \
-        "$cargo" +"$nightly" fuzz run "$target" "$home/corpus/$target" -- \
+        "$cargo" +"$nightly" fuzz run "$target" "$home/corpus/$target" "${seeds[@]}" -- \
         -max_total_time="$fuzz_seconds" -rss_limit_mb=2048) > "$logs/fuzz-$target.log" 2>&1 || status=$?
     echo "$status" > "$logs/fuzz-$target.status"
 }

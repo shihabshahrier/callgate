@@ -160,30 +160,95 @@ impl BoundedHttp {
     }
 }
 
-/// A body read no further than the bound: the body, or, when it is over,
-/// how many bytes it has (declared, or read so far).
-enum Body {
+/// An HTTP server's answer body, which it controls, read no further than a
+/// bound (CON-001, #170): the body, or, when it is over, how many bytes it
+/// has (declared, or read so far).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedBody {
+    /// The whole body.
     Whole(Vec<u8>),
+    /// Over the bound: the declared length, or the bytes read so far.
     Over(Option<u64>),
 }
 
-/// Reads `response`'s body in chunks, no further than the bound. A
-/// `Content-Length` over it is refused before any of the body is read.
-async fn read_bounded(mut response: reqwest::Response) -> Result<Body, reqwest::Error> {
-    let bound = MAX_MESSAGE_BYTES as u64;
-    let declared = response.content_length();
-    if let Some(declared) = declared.filter(|declared| *declared > bound) {
-        return Ok(Body::Over(Some(declared)));
-    }
-    let mut body = Vec::with_capacity(declared.map_or(0, |n| n as usize));
-    while let Some(chunk) = response.chunk().await? {
-        if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
-            // The rest is not read: the connection closes with the response.
-            return Ok(Body::Over(Some((body.len() + chunk.len()) as u64)));
+impl callgate_proto::UntrustedParser for BoundedBody {}
+
+impl BoundedBody {
+    /// Reads `chunks`, a body whose `Content-Length` is `declared` when it
+    /// has one, no further than `bound` bytes. A declared length over the
+    /// bound is refused before any chunk is read, and a body that grows
+    /// past it stops being read at the chunk that passes it. The answers
+    /// read the same steps, chunk by chunk, from the network.
+    pub fn read<C: AsRef<[u8]>>(
+        declared: Option<u64>,
+        chunks: impl IntoIterator<Item = C>,
+        bound: usize,
+    ) -> Self {
+        let mut reading = match Reading::start(declared, bound) {
+            Ok(reading) => reading,
+            Err(over) => return over,
+        };
+        for chunk in chunks {
+            if let Some(over) = reading.push(chunk.as_ref()) {
+                return over;
+            }
         }
-        body.extend_from_slice(&chunk);
+        reading.finish()
     }
-    Ok(Body::Whole(body))
+}
+
+/// A body being read, chunk by chunk, no further than its bound.
+struct Reading {
+    body: Vec<u8>,
+    bound: usize,
+}
+
+impl Reading {
+    /// Starts reading a body of `declared` bytes, when it says: refused
+    /// when that is over `bound`.
+    fn start(declared: Option<u64>, bound: usize) -> Result<Self, BoundedBody> {
+        let declared = match declared.map(usize::try_from) {
+            None => None,
+            Some(Ok(declared)) if declared <= bound => Some(declared),
+            Some(_) => return Err(BoundedBody::Over(declared)),
+        };
+        Ok(Self {
+            body: Vec::with_capacity(declared.unwrap_or(0)),
+            bound,
+        })
+    }
+
+    /// Adds `chunk`; the body is over its bound when the chunk passes it,
+    /// and nothing more is read.
+    fn push(&mut self, chunk: &[u8]) -> Option<BoundedBody> {
+        let read = self.body.len().saturating_add(chunk.len());
+        if read > self.bound {
+            return Some(BoundedBody::Over(Some(read as u64)));
+        }
+        self.body.extend_from_slice(chunk);
+        None
+    }
+
+    fn finish(self) -> BoundedBody {
+        BoundedBody::Whole(self.body)
+    }
+}
+
+/// Reads `response`'s body in chunks, no further than the bound on one
+/// message ([`BoundedBody::read`]'s steps).
+async fn read_bounded(mut response: reqwest::Response) -> Result<BoundedBody, reqwest::Error> {
+    let mut reading = match Reading::start(response.content_length(), MAX_MESSAGE_BYTES) {
+        Ok(reading) => reading,
+        Err(over) => return Ok(over),
+    };
+    while let Some(chunk) = response.chunk().await? {
+        // Over: the rest is not read, and the connection closes with the
+        // response.
+        if let Some(over) = reading.push(&chunk) {
+            return Ok(over);
+        }
+    }
+    Ok(reading.finish())
 }
 
 /// The redirect policy of rmcp's client: same-origin 307 and 308 only (they
@@ -434,8 +499,8 @@ impl StreamableHttpClient for BoundedHttp {
         }
         if !status.is_success() {
             let body = match read_bounded(response).await {
-                Ok(Body::Whole(body)) => String::from_utf8_lossy(&body).into_owned(),
-                Ok(Body::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
+                Ok(BoundedBody::Whole(body)) => String::from_utf8_lossy(&body).into_owned(),
+                Ok(BoundedBody::Over(bytes)) => return Ok(self.too_large(&message, bytes, None)),
                 Err(_) => "<failed to read response body>".to_owned(),
             };
             if let Some(response) = refused_discovery(&message, session_was_attached, status, &body)
@@ -481,8 +546,8 @@ impl StreamableHttpClient for BoundedHttp {
             .await
             .map_err(StreamableHttpError::Client)?
         {
-            Body::Whole(body) => body,
-            Body::Over(bytes) => return Ok(self.too_large(&message, bytes, new_session)),
+            BoundedBody::Whole(body) => body,
+            BoundedBody::Over(bytes) => return Ok(self.too_large(&message, bytes, new_session)),
         };
         match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
             Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),

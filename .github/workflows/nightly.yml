@@ -24,7 +24,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sandbox_host_parser, sandbox_round_trip, stdio_line_scan, sse_events]
+        # Every target in fuzz/Cargo.toml (TRU-003; testing.md, "Fuzzing").
+        target:
+          - sandbox_host_parser
+          - sandbox_round_trip
+          - stdio_line_scan
+          - sse_events
+          - policy_conditions
+          - result_normalizer
+          - server_messages
+          - client_messages
+          - tools_list_pages
+          - http_body
+          - meta_tool_arguments
+          - lock_parse
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
@@ -39,8 +52,11 @@ jobs:
         run: |
           rustup toolchain install "$NIGHTLY" --profile minimal
           cargo +"$NIGHTLY" install --locked cargo-fuzz@0.13.2
+      # The committed seeds are a second corpus; new inputs go to the first.
       - name: Fuzz for 30 minutes
-        run: cargo +"$NIGHTLY" fuzz run "$TARGET" -- -max_total_time=1800 -rss_limit_mb=2048
+        run: |
+          mkdir -p "fuzz/corpus/$TARGET"
+          cargo +"$NIGHTLY" fuzz run "$TARGET" "fuzz/corpus/$TARGET" "fuzz/seeds/$TARGET" -- -max_total_time=1800 -rss_limit_mb=2048
       # A crash leaves its input in fuzz/artifacts/<target>/; keep it to reproduce with
       # `cargo +nightly fuzz run <target> <file>`.
       - name: Upload the crashing input

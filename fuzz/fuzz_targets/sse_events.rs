@@ -1,3 +1,5 @@
+//! fuzzes: callgate_mcp::Events
+//!
 //! CON-001 (#170): callgate splits an HTTP server's SSE response, which the
 //! server controls, into events bounded at 16 MiB (here at a bound the input
 //! sets), before the SSE parser reads them. Any byte stream, in any chunks,
@@ -9,6 +11,10 @@
 
 use libfuzzer_sys::fuzz_target;
 
+// Ruling 3 on #232: what one input may make the parser allocate.
+#[global_allocator]
+static ALLOCATOR: callgate_fuzz::Counting = callgate_fuzz::Counting;
+
 fuzz_target!(|data: &[u8]| {
     // The first byte sets the bound, the second where the chunks are cut.
     let [bound, step, bytes @ ..] = data else {
@@ -16,7 +22,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let bound = usize::from(*bound);
     let step = usize::from(*step).max(1);
-    let whole = callgate_mcp::split_sse_events(bytes, &[], bound);
+    let (whole, peak) =
+        callgate_fuzz::peak_during(|| callgate_mcp::split_sse_events(bytes, &[], bound));
+    assert!(
+        peak <= 4 * bytes.len() + 64 * 1024,
+        "{peak} bytes allocated to split {} bytes",
+        bytes.len()
+    );
     let cuts: Vec<usize> = (step..bytes.len()).step_by(step).collect();
     let chunked = callgate_mcp::split_sse_events(bytes, &cuts, bound);
     assert_eq!(whole, chunked, "the output depends on the chunks");

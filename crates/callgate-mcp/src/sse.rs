@@ -82,6 +82,9 @@ pub(crate) struct Events {
     answered: Option<RequestId>,
 }
 
+/// What an HTTP server sends as an SSE stream, split here into events.
+impl callgate_proto::UntrustedParser for Events {}
+
 impl Events {
     pub(crate) fn new(server: &str, oversized: Arc<Oversized>) -> Self {
         Self::bounded(MAX_MESSAGE_BYTES, server, oversized)

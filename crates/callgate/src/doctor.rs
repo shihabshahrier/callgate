@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
+use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -593,8 +593,8 @@ impl Read {
             .iter()
             .flat_map(ServerConfig::secret_references)
             .collect();
-        if loaded.needs_journal_mac() {
-            wanted.push(JOURNAL_MAC_SECRET);
+        for key in host_keys(loaded) {
+            wanted.push(key.secret);
         }
         wanted.sort_unstable();
         wanted.dedup();
@@ -923,8 +923,8 @@ fn secrets_check(
     wanted.sort();
     wanted.dedup();
     let backend = loaded.secrets.backend.clone();
-    let journal_mac = loaded.needs_journal_mac();
-    if wanted.is_empty() && !journal_mac {
+    let keys = host_keys(loaded);
+    if wanted.is_empty() && keys.is_empty() {
         return Check::new("secrets", Status::Ok, "no server refers to a secret")
             .details(json!({"backend": backend, "secrets": []}));
     }
@@ -955,13 +955,19 @@ fn secrets_check(
             }
         }
     }
-    let key = journal_mac.then(|| journal_mac_finding(&backend, read));
-    if let Some(finding) = &key {
+    let findings: Vec<(HostKey, KeyFinding)> = keys
+        .iter()
+        .map(|key| (*key, key_finding(*key, &backend, read)))
+        .collect();
+    for (_, finding) in &findings {
         reports.push(finding.report.clone());
     }
     let details = json!({"backend": backend, "secrets": reports});
-    let key_problem = key.as_ref().and_then(|finding| finding.problem.clone());
-    if missing.is_empty() && key_problem.is_none() {
+    let key_problems: Vec<(HostKey, String)> = findings
+        .iter()
+        .filter_map(|(key, finding)| finding.problem.clone().map(|problem| (*key, problem)))
+        .collect();
+    if missing.is_empty() && key_problems.is_empty() {
         let mut message = if wanted.is_empty() {
             "no server refers to a secret".to_owned()
         } else {
@@ -971,19 +977,16 @@ fn secrets_check(
                 wanted.join(", ")
             )
         };
-        let key_said = match &key {
-            Some(finding) if finding.created_by_serve => format!(
-                "`serve` creates the journal MAC key `{JOURNAL_MAC_SECRET}` in the keychain at \
-                 its first start"
-            ),
-            Some(_) if wanted.is_empty() => {
-                format!("the journal MAC key `{JOURNAL_MAC_SECRET}` is in the `{backend}` backend")
-            }
-            Some(_) => format!("the journal MAC key `{JOURNAL_MAC_SECRET}` too"),
-            None => String::new(),
-        };
-        if !key_said.is_empty() {
-            let _ = write!(message, "; {key_said}");
+        for (index, (key, finding)) in findings.iter().enumerate() {
+            let HostKey { secret, noun, .. } = key;
+            let said = if finding.created_by_serve {
+                format!("`serve` creates the {noun} `{secret}` in the keychain at its first start")
+            } else if wanted.is_empty() && index == 0 {
+                format!("the {noun} `{secret}` is in the `{backend}` backend")
+            } else {
+                format!("the {noun} `{secret}` too")
+            };
+            let _ = write!(message, "; {said}");
         }
         return Check::new("secrets", Status::Ok, message).details(details);
     }
@@ -1005,19 +1008,29 @@ fn secrets_check(
             _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
         });
     }
-    if let Some(problem) = key_problem {
+    for (key, problem) in key_problems {
         problems.push(problem);
-        fixes.push(format!(
-            "create the journal MAC key: {}",
-            journal_mac_how_to(&backend)
-        ));
+        fixes.push(format!("create the {}: {}", key.noun, key.how_to(&backend)));
     }
     Check::new("secrets", Status::Fail, problems.join("; "))
         .fix(fixes.join("; "))
         .details(details)
 }
 
-/// What the `secrets` check found for the journal MAC key.
+/// The keys `serve` needs for `loaded`: the journal MAC key when
+/// redaction can apply, the approval key when approvals are in use.
+fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
+    let mut keys = Vec::new();
+    if loaded.needs_journal_mac() {
+        keys.push(JOURNAL_MAC);
+    }
+    if loaded.needs_approval_key() {
+        keys.push(APPROVAL_KEY);
+    }
+    keys
+}
+
+/// What the `secrets` check found for one of `serve`'s own keys.
 struct KeyFinding {
     /// Its entry in the check's `details`.
     report: Value,
@@ -1027,24 +1040,31 @@ struct KeyFinding {
     created_by_serve: bool,
 }
 
-/// The journal MAC key as `serve` will find it in `backend` (#179): there
-/// and valid, missing where `serve` can create it (the keychain), or a
-/// reason `serve` would stop.
-fn journal_mac_finding(backend: &str, read: &Read) -> KeyFinding {
-    let name = JOURNAL_MAC_SECRET;
+/// `key` as `serve` will find it in `backend` (#179): there and valid,
+/// missing where `serve` can create it (the keychain), or a reason `serve`
+/// would stop.
+fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
+    let HostKey {
+        secret: name, noun, ..
+    } = key;
     let fail = |problem: String, error: &str| KeyFinding {
         report: json!({"name": name, "status": "fail", "error": error}),
         problem: Some(problem),
         created_by_serve: false,
     };
+    let invalid = if key == JOURNAL_MAC {
+        "not_a_journal_mac_key"
+    } else {
+        "not_an_approval_key_ring"
+    };
     match read.found.get(name) {
-        Some(Ok((_, value))) => match journal_mac_problem(value.expose_secret()) {
+        Some(Ok((_, value))) => match key.problem(value.expose_secret()) {
             None => KeyFinding {
                 report: json!({"name": name, "status": "ok"}),
                 problem: None,
                 created_by_serve: false,
             },
-            Some(problem) => fail(problem, "not_a_journal_mac_key"),
+            Some(problem) => fail(problem, invalid),
         },
         Some(Err(error)) if error.code() == "secret_missing" && backend == "keychain" => {
             KeyFinding {
@@ -1055,17 +1075,17 @@ fn journal_mac_finding(backend: &str, read: &Read) -> KeyFinding {
         }
         Some(Err(error)) if error.code() == "secret_missing" => fail(
             format!(
-                "the journal MAC key, secret `{name}`, is missing from the `{backend}` \
-                 backend, which cannot create it, so `serve` would not start"
+                "the {noun}, secret `{name}`, is missing from the `{backend}` backend, which \
+                 cannot create it, so `serve` would not start"
             ),
             error.code(),
         ),
         Some(Err(error)) => fail(
-            format!("the journal MAC key, secret `{name}`, cannot be read: {error}"),
+            format!("the {noun}, secret `{name}`, cannot be read: {error}"),
             error.code(),
         ),
         None => fail(
-            format!("doctor did not read the journal MAC key, secret `{name}`"),
+            format!("doctor did not read the {noun}, secret `{name}`"),
             "backend_unavailable",
         ),
     }

@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use callgate_catalog::lock::{Lock, definition};
-use callgate_catalog::{MAX_RESULTS, python_tool_stub_pinned};
+use callgate_catalog::{MAX_RESULTS, python_tool_stub_with};
 use callgate_journal::PendingTools;
 use callgate_mcp::Dispatcher;
 use callgate_policy::labels::ConditionalLabels;
@@ -40,10 +40,6 @@ pub const MAX_SEARCH_LIMIT: usize = MAX_RESULTS;
 /// The longest query [`Tools::search`] takes, in characters, as the
 /// `search_tools` meta-tool.
 pub const MAX_QUERY_CHARS: usize = 500;
-
-/// How every tool can be called: directly and from scripts. Per-tool
-/// calling modes (direct-only, code-only) arrive with EXP-004 (Phase 2).
-pub const CALLING_MODE: &str = "both";
 
 /// Whether the gate uses tools' labels in its decisions: it does since
 /// GAT-003, so the labels shown are the ones calls are decided with.
@@ -130,6 +126,8 @@ pub struct Tools {
     order: Vec<String>,
     /// The servers `[servers]` excludes, with why (CON-006): never started.
     excluded: std::collections::BTreeMap<String, String>,
+    /// Each tool's calling mode (EXP-004).
+    modes: std::sync::Arc<crate::calling::CallingModes>,
 }
 
 impl fmt::Debug for Tools {
@@ -240,19 +238,25 @@ pub struct Listed {
     /// The labels `[[label]]` entries with `when` add to the calls that
     /// make their condition true.
     pub conditional_labels: Vec<ConditionalLabels>,
+    /// How it may be called: `both`, `code_only` or `direct_only`
+    /// (`[expose]`, EXP-004).
+    pub calling_mode: &'static str,
 }
 
 impl Tools {
-    /// `server`'s `tool`, listed with its labels.
-    fn listed(&self, server: &str, tool: &Tool) -> Listed {
-        let name = format!("{server}.{}", tool.name);
-        let resolved = self.labels.resolve(server, tool);
+    /// `server`'s tool `real` (its name as the server lists it), shown as
+    /// `tool` (redacted), listed with its labels. Labels and the calling
+    /// mode are those of the real name, as the gate and the calls use it.
+    fn listed(&self, server: &str, real: &str, tool: &Tool) -> Listed {
+        let full = format!("{server}.{real}");
+        let resolved = self.labels.resolve_as(server, real, tool);
         Listed {
+            name: format!("{server}.{}", tool.name),
             server: server.to_owned(),
             description: tool.description.as_deref().unwrap_or_default().to_owned(),
             labels: resolved.labels().iter().cloned().collect(),
             conditional_labels: resolved.conditional(),
-            name,
+            calling_mode: self.modes.mode(&full).as_str(),
         }
     }
 }
@@ -356,13 +360,17 @@ impl Tools {
         );
         let dispatcher = serve::dispatcher(servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
+        let modes = std::sync::Arc::new(loaded.calling_modes);
+        let listings = Listings::new(dispatcher.clone(), names, secrets.clone(), pins);
+        listings.set_modes(modes.clone());
         Ok(Tools {
-            listings: Listings::new(dispatcher.clone(), names, secrets.clone(), pins),
+            listings,
             dispatcher,
             secrets,
             labels: ToolLabels::new(loaded.labels, loaded.trusted_servers),
             order,
             excluded: excluded.into_iter().collect(),
+            modes,
         })
     }
 
@@ -399,12 +407,18 @@ impl Tools {
         for (server, listed) in listed {
             match listed {
                 Ok(listed) => {
-                    let shown = self.secrets.tools(listed);
+                    let shown: Vec<Listed> = listed
+                        .into_iter()
+                        .filter_map(|tool| {
+                            let shown = self.secrets.tools(vec![tool.clone()]).pop()?;
+                            Some(self.listed(&server, &tool.name, &shown))
+                        })
+                        .collect();
                     servers.push(ServerListing {
                         name: server.clone(),
                         tools: Ok(shown.len()),
                     });
-                    tools.extend(shown.iter().map(|tool| self.listed(&server, tool)));
+                    tools.extend(shown);
                 }
                 Err(error) => servers.push(ServerListing {
                     name: server,
@@ -425,15 +439,14 @@ impl Tools {
     /// catalog. A server that could not be listed is left out of the
     /// ranking, and its listing says why.
     pub async fn search(&self, query: &str, limit: usize) -> (Vec<ServerListing>, Vec<Listed>) {
-        let (servers, _) = self.list().await;
+        let (servers, listed) = self.list().await;
         let catalog = self.listings.listed_catalog();
+        // The catalog holds redacted tools; each hit is shown as `list`
+        // lists it, with the labels and mode of its real name.
         let found = catalog
             .search(query, None, limit.min(MAX_SEARCH_LIMIT))
             .into_iter()
-            .filter_map(|hit| {
-                let (server, tool) = catalog.tool(&hit.tool)?;
-                Some(self.listed(server, tool))
-            })
+            .filter_map(|hit| listed.iter().find(|tool| tool.name == hit.tool).cloned())
             .collect();
         (servers, found)
     }
@@ -487,13 +500,18 @@ impl Tools {
             )));
         };
         Ok(Shown {
-            stub: python_tool_stub_pinned(server, &shown, self.listings.pins().hash().as_deref()),
+            stub: python_tool_stub_with(
+                server,
+                &shown,
+                self.listings.note(server, tool).as_ref(),
+                self.listings.pins().hash().as_deref(),
+            ),
             input_schema: Value::Object((*shown.input_schema).clone()),
             output_schema: shown
                 .output_schema
                 .as_ref()
                 .map(|schema| Value::Object((**schema).clone())),
-            listed: self.listed(server, &shown),
+            listed: self.listed(server, tool, &shown),
         })
     }
 
