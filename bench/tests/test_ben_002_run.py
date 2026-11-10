@@ -454,3 +454,37 @@ def test_ben_002_mcp_universe_records_the_graders_responses_when_it_finishes(
     monkeypatch.setattr(type(suite), "record", offline)
     with pytest.raises(GradeError, match="recording"):
         suite.finish("financial_analysis/yfinance_task_0001", tmp_path)
+
+
+def test_ben_002_a_suites_finish_and_grader_may_run_their_own_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # MCP-Universe's evaluators call asyncio.run, which fails inside the
+    # runner's own loop: finish and grade run in a worker thread.
+    import asyncio
+
+    from callgate_bench.suites import SUITES
+
+    suite = SUITES["mcpmark"]
+
+    def finish(self, task_id: str, attempt_dir: Path) -> None:
+        asyncio.run(asyncio.sleep(0))
+
+    def grade(self, task_id: str, attempt_dir: Path) -> bool:
+        return asyncio.run(asyncio.sleep(0, result=True))
+
+    monkeypatch.setattr(type(suite), "finish", finish)
+    monkeypatch.setattr(type(suite), "grade", grade)
+    docker, _ = fake_docker(tmp_path / "docker")
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
+    monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    with FakeProvider(replay(Answer("Done."))) as fake:
+        round_path = suite_round(tmp_path / "round", fake)
+        out = tmp_path / "results"
+        done = run_cli("run", "--results", str(out), str(round_path))
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is True
