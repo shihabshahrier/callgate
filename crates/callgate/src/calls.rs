@@ -33,12 +33,12 @@ use crate::redaction::LoadedSecrets;
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
 
-/// The downstream servers' tools, and the calls to them.
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user
 /// name (ruling 4 on #215). Runs and approval bindings name it.
 pub(crate) const LOCAL_USER: &str = "local";
 
+/// The downstream servers' tools, and the calls to them.
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
     gate: Gate,
