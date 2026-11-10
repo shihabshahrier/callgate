@@ -193,6 +193,37 @@ fn tru_003_check_fuzz_refuses_an_included_file() {
 }
 
 #[test]
+fn tru_003_check_fuzz_refuses_a_macro_called_by_a_passed_in_name() {
+    // Ruling 3 on #253 closes the class of marks check-fuzz cannot read. A
+    // `macro_rules!` body that calls a macro whose name is a metavariable
+    // (`$m!`) hides which macro it calls: here `bring!(include, ..)`
+    // expands to `include!("marks.in")`, which marks `Included`. The body
+    // fails, naming its file and line.
+    let run = check("macro_include");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:48"),
+        "the macro's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn tru_003_check_fuzz_refuses_an_attribute_passed_into_a_macro() {
+    // A `macro_rules!` body that writes an attribute from a metavariable
+    // (`#[$a]`) hides which attribute it writes: here
+    // `module!(path = "../hidden.rs")` expands to a `#[path]` module outside
+    // `src/`, which marks `Hidden`. The body fails, naming its file and line.
+    let run = check("macro_path");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.contains("crates/fixture-parsers/src/lib.rs:47"),
+        "the macro's line is not named:\n{}",
+        run.stderr
+    );
+}
+
+#[test]
 fn tru_003_check_fuzz_passes_on_the_workspace() {
     // Every parser of untrusted input in `crates/` is marked and has a
     // target, and every target names what it fuzzes.
