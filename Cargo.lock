@@ -711,9 +711,12 @@ version = "0.0.1"
 dependencies = [
  "async-trait",
  "callgate-policy",
+ "proc-macro2",
  "proptest",
  "serde_json",
  "sha2 0.11.1",
+ "syn 2.0.119",
+ "tempfile",
  "tokio",
  "trybuild",
 ]

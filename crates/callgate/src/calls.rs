@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::calling::{CallingMode, CallingModes};
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
+use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
 const SEQUENCE: u64 = 1;
@@ -52,6 +53,8 @@ pub(crate) struct Calls {
     /// Whether the surface offers scripts (`execute_code`): not in
     /// passthrough. A refusal's next step depends on it.
     scripts: bool,
+    /// What gives each call its labels (GAT-003).
+    labels: ToolLabels,
 }
 
 impl fmt::Debug for Calls {
@@ -81,7 +84,15 @@ impl Calls {
             schemas: InputSchemas::new(),
             modes: Arc::new(CallingModes::default()),
             scripts: true,
+            labels: ToolLabels::default(),
         }
+    }
+
+    /// Calls whose labels come from `labels`; without, every tool has the
+    /// pessimistic default.
+    pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// The calls of a surface that offers scripts, or not (passthrough).
@@ -448,7 +459,10 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
-        let call = Call::new(&namespaced, arguments).caller(caller);
+        let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        let call = Call::new(&namespaced, arguments)
+            .caller(caller)
+            .labels(labels);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,

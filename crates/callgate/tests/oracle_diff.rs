@@ -121,7 +121,16 @@ async fn decide(cases: &Value, scratch: &Path) -> Result<Value, String> {
                 let gate = Gate::new(loaded.policy, log.clone());
                 for call in &calls {
                     let run = RunState::new("run").calls(call.run_calls);
-                    let request = Call::new(&call.tool, call.args.clone()).caller(call.caller);
+                    // Labels as `serve` resolves them, with no annotations:
+                    // no server lists a tool here (GAT-003).
+                    let server = call.tool.split_once('.').map_or("", |(server, _)| server);
+                    let labels = loaded
+                        .labels
+                        .resolve(&call.tool, loaded.trusted_servers.contains(server), None)
+                        .uses(&call.args, call.caller);
+                    let request = Call::new(&call.tool, call.args.clone())
+                        .caller(call.caller)
+                        .labels(labels);
                     let _ = gate.check(&request, &run).await;
                     let record = log.records().pop().ok_or_else(|| {
                         at(&format!("{}: the gate recorded no decision", call.name))

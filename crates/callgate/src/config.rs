@@ -161,11 +161,6 @@ pub struct NotInEffect {
     pub requirement: &'static str,
     /// That requirement's phase (requirements.md).
     pub phase: u8,
-    /// What it has no effect on yet, as the warning says it: empty for
-    /// anything, or ` on decisions` for what only `callgate tools` uses.
-    pub scope: &'static str,
-    /// The warning's last clause.
-    pub note: &'static str,
 }
 
 /// The last clause of the warning for a key accepted ahead of its phase.
@@ -185,22 +180,6 @@ const fn later(
         values,
         requirement,
         phase,
-        scope: "",
-        note: LATER_PHASES,
-    }
-}
-
-/// A label setting: until GAT-003 it shapes only what `callgate tools`
-/// shows (`labels_in_effect: false`), not a decision (the ruling on #177).
-const fn labels(table: &'static str, key: &'static str) -> NotInEffect {
-    NotInEffect {
-        table,
-        key,
-        values: &[],
-        requirement: "GAT-003",
-        phase: 2,
-        scope: " on decisions",
-        note: "`callgate tools` shows the labels it would give",
     }
 }
 
@@ -210,13 +189,6 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    labels("", "label"),
-    labels("", "label_kinds"),
-    // `false` is the default and can change nothing: only `true` warns (#191).
-    NotInEffect {
-        values: &["true"],
-        ..labels("server.<name>", "trust_annotations")
-    },
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
@@ -315,7 +287,8 @@ pub struct Summary {
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
     /// Problems that do not make the config invalid, such as a rule whose
-    /// condition evaluates fail-closed until taint and labels arrive.
+    /// condition reads taint, which evaluates fail-closed until taint
+    /// arrives.
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -730,7 +703,8 @@ pub struct Loaded {
     /// Every `[[rule]]`, of the main file and the included ones, compiled.
     pub policy: Policy,
     /// Every `[[label]]`, of the main file and the included ones, compiled
-    /// (GAT-003). The gate does not use them yet (Phase 2).
+    /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
+    /// are resolved with them before the gate decides.
     pub labels: Labels,
     /// The servers with `trust_annotations = true`, whose MCP annotations
     /// give their tools' labels when no operator entry does.
@@ -836,6 +810,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         map.insert(key("timeout"), toml_duration(configured.timeout));
         map.insert(key("concurrency"), configured.concurrency.to_string());
     }
+    map.insert(
+        "label_kinds.sources".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Source)),
+    );
+    map.insert(
+        "label_kinds.sinks".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Sink)),
+    );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
@@ -1663,8 +1645,8 @@ impl Checker {
                     file: self.file.clone(),
                     position: Some(position(self.source.as_bytes(), span.start)),
                     message: format!(
-                        "{setting} has no effect{} until {} (Phase {}); {}",
-                        entry.scope, entry.requirement, entry.phase, entry.note
+                        "{setting} has no effect until {} (Phase {}); {LATER_PHASES}",
+                        entry.requirement, entry.phase
                     ),
                     hint: None,
                 };
@@ -2411,6 +2393,8 @@ impl Checker {
             let when = self.optional_string(table, "when", &ctx);
             // `matches()` patterns that set the `i` flag (#150).
             let mut case_insensitive = Vec::new();
+            // Labels the condition tests the absence of (R2 on #207).
+            let mut absent: Vec<String> = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -2430,10 +2414,11 @@ impl Checker {
                             );
                         }
                         Ok(policy) => {
-                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
-                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            if policy.needs("check").is_some_and(Needs::any) {
+                                self.fail_closed_warning(span.clone(), &ctx);
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
+                            absent = policy.labels_tested_absent("check").to_vec();
                         }
                     }
                 }
@@ -2458,6 +2443,16 @@ impl Checker {
                             );
                         }
                     }
+                }
+            }
+            // R2 on #207: no default gives a custom label, so an allow rule
+            // on its absence allows every tool the entries miss.
+            if let (Some(Verdict::Allow), Some((_, span))) = (verdict, &when) {
+                for label in absent
+                    .iter()
+                    .filter(|label| !BUILT_IN_LABELS.contains(&label.as_str()))
+                {
+                    self.custom_label_absent_warning(span.clone(), &ctx, label);
                 }
             }
             // Any verdict: under a negation, a deny rule bounds an allowed
@@ -2553,22 +2548,34 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
-    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
-        let what = match (needs.taint, needs.labels) {
-            (true, true) => {
-                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
-            }
-            (true, false) => "taint (`run.seen`, `conv.seen`)",
-            _ => "labels (`tool.sources`, `tool.sinks`)",
-        };
+    /// An allow rule that reads a custom label negated (R2 on #207).
+    fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses {what}, which callgate does not track until taint and approvals \
-                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+                "{ctx} allows a call when the custom label `{label}` is absent, but no default \
+                 gives a custom label: every tool your `[[label]]` entries do not label \
+                 `{label}` is allowed"
+            ),
+            hint: Some(format!(
+                "label every tool that has `{label}` with an entry, or deny on \
+                 `\"{label}\" in tool.sources` (or `tool.sinks`) instead"
+            )),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} uses taint (`run.seen`, `conv.seen`), which callgate does not track until \
+                 taint and approvals arrive (Phase 2): the condition is evaluated fail-closed \
+                 until then"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -2589,7 +2596,17 @@ impl Checker {
         // Each entry was checked on its own, ties included; this catches
         // anything only the whole set shows.
         match Labels::new(std::mem::take(&mut self.label_rules)) {
-            Ok(labels) => self.compiled_labels = Some(labels),
+            Ok(labels) => {
+                let declared = |kind: &str| {
+                    self.label_kinds
+                        .iter()
+                        .filter(|(_, (declared, _, _))| *declared == kind)
+                        .map(|(label, _)| label.clone())
+                        .collect::<Vec<_>>()
+                };
+                let (sources, sinks) = (declared("sources"), declared("sinks"));
+                self.compiled_labels = Some(labels.with_kinds(sources, sinks));
+            }
             Err(error) => self.push(
                 0,
                 Diagnostic {
@@ -3484,8 +3501,9 @@ mod tests {
     }
 
     /// #163: `check` warns for every condition the gate evaluates
-    /// fail-closed in Phase 1, `run.seen` read as a field included, from
-    /// the gate's own analysis; tracked reads get no warning.
+    /// fail-closed, `run.seen` read as a field included, from the gate's
+    /// own analysis; tracked reads get no warning. Labels are tracked since
+    /// GAT-003 (criterion 7).
     #[test]
     fn gat_002_check_warns_for_every_fail_closed_condition() {
         let config = |when: &str| {
@@ -3500,8 +3518,6 @@ mod tests {
             r#"run.seen("pii")"#,
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
-            r#""write" in tool.sinks"#,
-            "has(tool.sources)",
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -3512,7 +3528,12 @@ mod tests {
                 summary.warnings
             );
         }
-        for when in ["run.calls > 3", r#"tool.name == "x""#] {
+        for when in [
+            "run.calls > 3",
+            r#"tool.name == "x""#,
+            r#""write" in tool.sinks"#,
+            "has(tool.sources)",
+        ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert!(
@@ -3520,6 +3541,62 @@ mod tests {
                 "{when}: {:?}",
                 summary.warnings
             );
+        }
+    }
+
+    /// R2 on #207: no default gives a custom label, so `check` warns when an
+    /// allow rule reads one negated. A built-in label (which the pessimistic
+    /// default covers), a deny rule, or a label read as present gives no
+    /// warning, and two negations cancel.
+    #[test]
+    fn gat_003_check_warns_for_an_allow_on_a_custom_labels_absence() {
+        let config = |verdict: &str, when: &str| {
+            format!(
+                "version = 1\n\n[label_kinds]\nsources = [\"finance\"]\n\n\
+                 [[rule]]\nid = \"r\"\nwhen = '{when}'\nverdict = \"{verdict}\"\n"
+            )
+        };
+        let warnings = |verdict: &str, when: &str| {
+            let text = config(verdict, when);
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for when in [
+            r#"!("finance" in tool.sources)"#,
+            r#"args.x == 1 && !("finance" in tool.sources)"#,
+            r#"!("finance" in tool["sources"])"#,
+            // Fix 6 of the re-review of #240: other ways to read it negated.
+            r#"("finance" in tool.sources) == false"#,
+            r#"false == ("finance" in tool.sources)"#,
+            r#"("finance" in tool.sources) != true"#,
+            r#"!(("finance" in tool.sources) == true)"#,
+            r#"("finance" in tool.sources) == args.flag"#,
+            r#""finance" in tool.sources ? args.x == 1 : true"#,
+            r#""finance" in tool.sources ? false : args.x == 1"#,
+            r#"!("finance" in tool.sources ? true : false)"#,
+        ] {
+            let found = warnings("allow", when);
+            assert_eq!(found.len(), 1, "{when}: {found:?}");
+            assert!(found[0].message.contains("`finance`"), "{found:?}");
+        }
+        for (verdict, when) in [
+            ("deny", r#"!("finance" in tool.sources)"#),
+            ("allow", r#""finance" in tool.sources"#),
+            ("allow", r#"!!("finance" in tool.sources)"#),
+            ("allow", r#"!("private" in tool.sources)"#),
+            ("allow", r#"("finance" in tool.sources) == true"#),
+            ("allow", r#"("finance" in tool.sources) != false"#),
+            ("allow", r#"!(("finance" in tool.sources) == false)"#),
+            (
+                "allow",
+                r#""finance" in tool.sources ? args.x == 1 : false"#,
+            ),
+            ("allow", r#"!("finance" in tool.sources ? false : true)"#),
+            ("deny", r#""finance" in tool.sources ? false : true"#),
+        ] {
+            let found = warnings(verdict, when);
+            assert!(found.is_empty(), "{verdict} {when}: {found:?}");
         }
     }
 
