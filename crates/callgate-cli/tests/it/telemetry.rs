@@ -803,6 +803,101 @@ async fn jrn_006_a_hung_collector_never_blocks_a_call_and_drops_are_warned() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_collector_that_is_down_is_warned_once_a_minute() {
+    // Ruling 1 on #252: spans a failed export loses count as dropped, so a
+    // collector that is down is warned about like a full queue: one `warn`
+    // a minute, naming both causes with their counts. The minute is the
+    // test clock's (#206 ruling 1), and exports fail at once (nothing
+    // listens).
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").port()
+    };
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        &format!("[telemetry]\notlp_endpoint = \"http://127.0.0.1:{port}\"\n"),
+    );
+    let clock = setup.path().join("clock");
+    std::fs::write(&clock, "2026-11-10T12:00:00Z").expect("clock");
+    let clock_env = clock.display().to_string();
+    let log = setup.path().join("serve.log");
+    let serve = setup
+        .serve(
+            &[],
+            &[("CALLGATE_TEST_CLOCK", clock_env.as_str())],
+            Some(&log),
+        )
+        .await;
+    let warned = || -> Vec<String> {
+        String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default())
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("dropped"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let calls = |n: usize| {
+        let client = &serve.client;
+        async move {
+            for _ in 0..n {
+                let answer = call(
+                    client,
+                    "call_tool",
+                    json!({"tool": "svc.echo", "arguments": {"text": "a"}}),
+                )
+                .await;
+                assert_ne!(answer["isError"], json!(true), "{answer}");
+            }
+        }
+    };
+    let wait_for = |count: usize| async move {
+        let deadline = Instant::now() + LIMIT;
+        while warned().len() < count && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    // 12:00:00: the first failed export is warned about at once.
+    calls(3).await;
+    wait_for(1).await;
+    let first = warned();
+    assert_eq!(first.len(), 1, "{first:#?}");
+    for cause in ["export failed", "queue full"] {
+        assert!(
+            first[0].contains(cause),
+            "the warning does not name `{cause}`: {}",
+            first[0]
+        );
+    }
+    let message = first[0].split_once("WARN").map_or("", |(_, m)| m);
+    assert!(
+        message
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n.parse::<u64>().is_ok_and(|n| n > 0)),
+        "the warning gives no count: {}",
+        first[0]
+    );
+
+    // 12:00:30: more spans are lost, but the minute has not passed.
+    std::fs::write(&clock, "2026-11-10T12:00:30Z").expect("clock");
+    calls(3).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        warned().len(),
+        1,
+        "a second warning within the minute: {:#?}",
+        warned()
+    );
+
+    // 12:01:01: the minute has passed, and the next loss is warned about.
+    std::fs::write(&clock, "2026-11-10T12:01:01Z").expect("clock");
+    calls(1).await;
+    wait_for(2).await;
+    assert_eq!(warned().len(), 2, "{:#?}", warned());
+    serve.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jrn_006_a_collector_that_is_down_fails_no_call() {
     // Criterion 6: nothing listens at the endpoint. Every call answers, and
     // serve exits promptly when its session ends.
