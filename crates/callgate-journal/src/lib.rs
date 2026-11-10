@@ -304,6 +304,8 @@ pub struct ResultRecord {
     reason: Option<String>,
     /// The model-facing code of a call that did not succeed.
     error_code: Option<String>,
+    /// The result's canonical JSON, when the caller computed it already.
+    canonical: Option<String>,
 }
 
 impl ResultRecord {
@@ -323,6 +325,7 @@ impl ResultRecord {
             duration_ms: None,
             reason: None,
             error_code: None,
+            canonical: None,
         }
     }
 
@@ -352,6 +355,16 @@ impl ResultRecord {
     /// as `tool_error` or `server_unavailable`.
     pub fn error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
+        self
+    }
+
+    /// The result's canonical JSON (`callgate_gate::canonical_json` of
+    /// it), when the caller has computed it already: the record's size,
+    /// hash or MAC is taken from it, so a result is serialized once per
+    /// call (finding 3 of the review of #252). Without it the writer
+    /// computes it. It must be the result's own.
+    pub fn canonical(mut self, canonical: String) -> Self {
+        self.canonical = Some(canonical);
         self
     }
 }
@@ -737,7 +750,7 @@ enum Body {
     RunStarted(Box<RunRecord>),
     Call(CallRecord),
     Rejected(RejectedCall),
-    Result(ResultRecord),
+    Result(Box<ResultRecord>),
     RunFinished(RunFinished),
     ReadOutput(OutputRead),
     Decision(Box<Decision>, Stored),
@@ -814,7 +827,7 @@ impl Journal {
     /// while the queue is full.
     pub async fn result(&self, result: ResultRecord) {
         let run_id = result.run_id.clone();
-        self.enqueue(run_id, Body::Result(result)).await;
+        self.enqueue(run_id, Body::Result(Box::new(result))).await;
     }
 
     /// Records that a run ended. Does not wait for the store; waits only
@@ -1227,8 +1240,11 @@ impl Writer {
                 });
                 (EntryKind::Result, data, None)
             }
-            Body::Result(result) => {
-                let canonical = canonical_json(&result.result);
+            Body::Result(mut result) => {
+                let canonical = result
+                    .canonical
+                    .take()
+                    .unwrap_or_else(|| canonical_json(&result.result));
                 let redacted = self
                     .config
                     .values
@@ -1589,6 +1605,46 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Finding 3 of the review of #252: a result handed over with its
+    /// canonical JSON gets its size and hash from that text, so the writer
+    /// does not serialize the result again; without it, the writer does.
+    #[tokio::test]
+    async fn jrn_006_a_result_handed_its_canonical_json_is_not_serialized_again() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let result = json!({"b": 2, "a": 1});
+        // Not the result's own text, so the record shows which one it used.
+        let handed = "[\"handed\"]".to_owned();
+        journal
+            .result(
+                ResultRecord::new("run_1", 1, CallStatus::Ok, result.clone())
+                    .canonical(handed.clone()),
+            )
+            .await;
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                2,
+                CallStatus::Ok,
+                result.clone(),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        let results: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Result)
+            .map(|entry| &entry.data)
+            .collect();
+        assert_eq!(results[0]["size"], json!(handed.len()));
+        assert_eq!(
+            results[0]["result_hash"],
+            json!(hex_sha256(handed.as_bytes()))
+        );
+        let own = canonical_json(&result);
+        assert_eq!(results[1]["size"], json!(own.len()));
+        assert_eq!(results[1]["result_hash"], json!(hex_sha256(own.as_bytes())));
     }
 
     /// Stands in for the secrets redactor: `ghp-secret` becomes a marker.

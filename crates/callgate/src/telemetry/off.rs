@@ -25,6 +25,10 @@ impl OpenCall {
         None
     }
 
+    pub(crate) fn recording(&self) -> bool {
+        false
+    }
+
     pub(crate) fn allowed(&mut self, _rules: &[String]) {}
 
     pub(crate) fn end(self, _end: CallEnd) {}

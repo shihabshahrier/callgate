@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::listing::Listings;
 use crate::redaction::LoadedSecrets;
-use crate::telemetry::{CallEnd as SpanEnd, Telemetry};
+use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
 use crate::tool_labels::ToolLabels;
 
 /// A direct or passthrough call is the only call of its run.
@@ -499,16 +499,23 @@ impl Calls {
             }
         };
         let result_bytes = serde_json::to_vec(&recorded).map_or(0, |bytes| bytes.len());
-        // The size the journal records: of the result's canonical JSON.
+        // The size the journal records: of the result's canonical JSON. It
+        // is computed once, and only when the span records: the journal
+        // takes it, and computes it itself otherwise (finding 3 of the
+        // review of #252).
+        let canonical = recorded_canonical(&span, &recorded);
         span.end(SpanEnd {
             verdict: Some("allow"),
             rules: rules.clone(),
-            result_bytes: Some(callgate_gate::canonical_json(&recorded).len()),
+            result_bytes: canonical.as_ref().map(String::len),
             error_code: code.map(ErrorCode::as_str),
         });
         let mut record = ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms);
         if let Some(code) = code {
             record = record.error_code(code.as_str());
+        }
+        if let Some(canonical) = canonical {
+            record = record.canonical(canonical);
         }
         self.journal.result(record).await;
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
@@ -571,6 +578,15 @@ fn answer_code(answer: &CallToolResult) -> Option<&str> {
 }
 
 /// The record that ends run `run_id`, with the size of `answer`.
+/// The canonical JSON of a call's `recorded` result, when its `span`
+/// records: the one serialization of it the call makes, for the span's
+/// size and the journal's record. `None` with telemetry off, and the
+/// journal makes its own (finding 3 of the review of #252).
+fn recorded_canonical(span: &OpenCall, recorded: &Value) -> Option<String> {
+    span.recording()
+        .then(|| callgate_gate::canonical_json(recorded))
+}
+
 fn finished(run_id: &str, end: RunEnd, answer: &CallToolResult) -> RunFinished {
     let size = serde_json::to_vec(answer).map_or(0, |bytes| bytes.len());
     RunFinished::new(run_id, end).output_size(u64::try_from(size).unwrap_or(u64::MAX))
@@ -971,6 +987,38 @@ fn client_name(name: &str, cut: bool, secrets: &LoadedSecrets) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 3 of the review of #252: with telemetry off, a call's path
+    /// serializes no result canonically (the journal's writer does, once);
+    /// with it on, the path serializes it once, and hands that text on.
+    #[tokio::test]
+    async fn jrn_006_a_call_serializes_its_result_canonically_only_for_a_span() {
+        let recorded = json!({"rows": [{"b": 2, "a": 1}], "isError": false});
+        let off = Telemetry::off();
+        off.run_started("run_1", "direct", None, None);
+        let span = off.call_started("run_1", 1, "svc.echo");
+        assert_eq!(recorded_canonical(&span, &recorded), None);
+        span.end(SpanEnd::default());
+
+        #[cfg(feature = "telemetry")]
+        {
+            let on = Telemetry::start(
+                "http://127.0.0.1:9",
+                reqwest::header::HeaderMap::new(),
+                Arc::new(LoadedSecrets::default()),
+                Arc::new(crate::clock::SystemClock),
+            )
+            .expect("start");
+            on.run_started("run_1", "direct", None, None);
+            let span = on.call_started("run_1", 1, "svc.echo");
+            assert_eq!(
+                recorded_canonical(&span, &recorded),
+                Some(callgate_gate::canonical_json(&recorded))
+            );
+            span.end(SpanEnd::default());
+            on.stop().await;
+        }
+    }
 
     /// #146: a client's name is redacted before it is cut, at the front
     /// end's cut and at the run's.

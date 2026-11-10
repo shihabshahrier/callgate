@@ -83,6 +83,12 @@ impl OpenCall {
             .map(|(_, _, span)| span.context.traceparent())
     }
 
+    /// Whether the span records anything: telemetry is on and its run's
+    /// span started. What only a span needs is computed only then.
+    pub(crate) fn recording(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// The gate allowed the call under `rules`: what the span says if the
     /// call is cut off before it ends.
     pub(crate) fn allowed(&mut self, rules: &[String]) {
