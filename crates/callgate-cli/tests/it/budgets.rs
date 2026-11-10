@@ -58,8 +58,10 @@ fn scenario() -> Scenario {
     Scenario::from_json(
         &json!({"name": "svc",
                 "tools": [tool("echo"), tool("read"), tool("write"), tool("danger"),
-                          tool("blocked")],
-                "responses": {"echo": "echo"}})
+                          tool("blocked"), tool("fails"), tool("broken")],
+                "responses": {"echo": "echo",
+                              "fails": {"tool_error": "it failed"},
+                              "broken": {"protocol_error": {"code": -32603, "message": "it broke"}}}})
         .to_string(),
     )
     .expect("scenario")
@@ -71,15 +73,16 @@ struct Project {
 }
 
 impl Project {
-    /// `svc` in code mode: rules allow `svc.echo`, `read` and `write`, ask
-    /// for `svc.danger`, deny `svc.blocked`; then `budgets`.
+    /// `svc` in code mode: rules allow `svc.echo`, `read`, `write`, `fails`
+    /// (a tool error) and `broken` (a JSON-RPC error), ask for
+    /// `svc.danger`, deny `svc.blocked`; then `budgets`.
     fn new(budgets: &str) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {:?}\n\n\
              [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
-             [[rule]]\nid = \"ok\"\ntools = [\"svc.echo\", \"svc.read\", \"svc.write\"]\nverdict = \"allow\"\n\n\
+             [[rule]]\nid = \"ok\"\ntools = [\"svc.echo\", \"svc.read\", \"svc.write\", \"svc.fails\", \"svc.broken\"]\nverdict = \"allow\"\n\n\
              [[rule]]\nid = \"careful\"\ntools = [\"svc.danger\"]\nverdict = \"ask\"\n\n\
              [[rule]]\nid = \"never\"\ntools = [\"svc.blocked\"]\nverdict = \"deny\"\n\n{budgets}",
             format!("sqlite:{}", dir.path().join("journal.db").display()),
@@ -583,6 +586,43 @@ async fn gat_007_a_rule_deny_keeps_its_code_when_the_budget_is_spent() {
     assert_eq!(got[0], "ok", "{printed}");
     assert!(got[1].starts_with("refused: "), "{printed}");
     assert_eq!(project.received("blocked"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gat_007_a_call_that_fails_downstream_still_takes_its_slot() {
+    // Ruling 6: a call counts when the gate permits it, even if it then
+    // fails downstream. A tool error and a JSON-RPC error each take one of
+    // the run's two slots, so the third call is refused and nothing reaches
+    // the server for it.
+    let project = Project::new(
+        "[[budget]]\nid = \"two\"\nscope = \"run\"\ntools = [\"svc.*\"]\nmax_calls = 2\n",
+    );
+    let (_serve, client) = project.serve().await;
+    let mut code = String::from("out = []\n");
+    for tool in ["fails", "broken", "echo"] {
+        code.push_str(&format!(
+            "try:\n    svc.{tool}(text='x')\n    out.append('ok')\nexcept Exception as e:\n    \
+             out.append('error: ' + str(e))\n"
+        ));
+    }
+    code.push_str("print('\\n'.join(out))\n");
+    let printed = script(&client, &code).await;
+    let got = outcomes(&printed);
+    assert_eq!(got.len(), 3, "{printed}");
+    for (line, tool) in got.iter().zip(["fails", "broken"]) {
+        assert!(
+            line.starts_with("error: "),
+            "svc.{tool} did not fail downstream: {printed}"
+        );
+    }
+    assert_eq!(got[2], "budget_exceeded", "{printed}");
+    assert_eq!(project.received("fails"), 1);
+    assert_eq!(project.received("broken"), 1);
+    assert_eq!(
+        project.received("echo"),
+        0,
+        "the refused call reached the server"
+    );
 }
 
 // --- ruling 8: exact under concurrency ------------------------------------------------------
