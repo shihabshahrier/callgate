@@ -4,7 +4,9 @@ Status: draft v0.1 · 2026-11-01
 
 Six phases take callgate from an empty repository to 1.0. Each phase ends at a gate with measurable pass conditions; we start the next phase only when the gate passes or we write down why we are moving on anyway. Feature IDs refer to [requirements.md](product/requirements.md).
 
-Standing rules (owner, 2026-11-01): every feature in a phase is implemented end to end, with no stubs; every gate includes an end-to-end test of the whole system as it stands, run against BikroyBuddy (our test product, in its own repository) as well as the test kit; when a gate passes, the next phase starts immediately. Owner-only actions (publishing, releases, making the repository public, money) are queued for the owner without stopping other work.
+Standing rules (owner, 2026-11-01): every feature in a phase is implemented end to end, with no stubs; every gate includes an end-to-end test of the whole system as it stands; when a gate passes, the next phase starts immediately. Owner-only actions (publishing, releases, making the repository public, money) are queued for the owner without stopping other work.
+
+BikroyBuddy after callgate (owner, 2026-11-10, D6): we finish callgate first and then test it inside BikroyBuddy (our test product, in its own repository). From Phase 2 on, each gate's end-to-end test runs against callgate's test kit only. BikroyBuddy work is paused, and every BikroyBuddy item a gate used to carry moves to the [BikroyBuddy integration gate](#bikroybuddy-integration-after-callgate-is-complete) at the end. Phases 0 and 1 passed with BikroyBuddy runs; their text below is kept as it was.
 
 Week numbers are estimates for one human owner plus Claude agents doing most of the implementation (see [workflow.md](engineering/workflow.md)). They will move; the order matters more than the dates.
 
@@ -15,6 +17,7 @@ Phase 2  The gate                     weeks 9–13
 Phase 3  Launch v0.1                  weeks 14–17
 Phase 4  Embed and team mode          weeks 18–24
 Phase 5  Depth and 1.0                week 25 onward
+Then     BikroyBuddy integration      after callgate is complete (D6)
 ```
 
 ## Phase 0: foundations and proof (weeks 1–3)
@@ -65,9 +68,9 @@ Phase 5  Depth and 1.0                week 25 onward
 - Zero bypasses in the red-team suite and in the conformance suite run against callgate itself (BEN-005 is built in this phase; third-party runs and publication follow in Phase 3).
 - AgentDojo wrapped as MCP: attack success ≤ 2% with the `no-trifecta` preset; task success no more than 5 points below the same setup without policy.
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
-- BikroyBuddy: the customer-message-to-data-leak scenario is blocked or asks for approval (terminal, MCP elicitation in a real client, and BikroyBuddy's own approval screen through the callback channel), and the legitimate version of the same task still completes.
+- The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks for approval (terminal, MCP elicitation in a real client, and the local signed HTTP callback), and the legitimate version of the same task still completes. The BikroyBuddy run of this scenario moves to the integration gate (D6).
 - Approvals per task measured on the utility suites and published internally.
-- **Decision D3:** confirm the policy language after writing the four presets and BikroyBuddy's policies in it.
+- **Decision D3:** confirm the policy language after writing the four presets and the test kit's policy fixtures in it. Writing BikroyBuddy's policies in it is checked again at the integration gate.
 
 ## Phase 3: launch v0.1 (weeks 14–17)
 
@@ -80,7 +83,7 @@ Phase 5  Depth and 1.0                week 25 onward
 - **Decision D4:** transfer the repository to the `Shahriar-Labs` organization and make it public.
 - Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64; Homebrew tap, shell and PowerShell installers, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
 - Windows at launch: proxy, passthrough and direct calls with full gating; `execute_code` disabled until EXE-014, with a clear message.
-- Private alpha for two weeks: BikroyBuddy and any outside teams from Phase 0.
+- Private alpha for two weeks with any outside teams from Phase 0. BikroyBuddy joins at the integration gate (D6).
 - Conformance results across goose, Codex, deepagents, Pydantic AI and Microsoft Agent Framework; each maintainer notified at least two weeks before publication.
 - Launch kit ([launch.md](launch.md)).
 
@@ -116,6 +119,25 @@ Phase 5  Depth and 1.0                week 25 onward
 - Stable configuration format and library API with a written compatibility policy.
 - **Decision D5:** apply to the Agentic AI Foundation Sandbox stage (needs a working implementation, a named maintainer and outside interest).
 
+## BikroyBuddy integration (after callgate is complete)
+
+**When:** after every phase's features are implemented and their gates have passed, apart from gate items that wait on people outside the project (outside organizations, the external audit, the foundation application).
+
+**Work**
+
+- BikroyBuddy resumes from where it paused on 2026-11-10: its milestone M2 (CG-03, APR-01, AGT-06, SCN-03) and its parked pull requests, then the work each later phase would have asked of it.
+- BikroyBuddy pins callgate's main at the start of this gate and moves to callgate's current configuration, lock file and approval channels.
+
+**Gate**
+
+- Every BikroyBuddy item the phase gates used to carry passes against the pinned callgate:
+  - Phase 2: the customer-message-to-data-leak scenario through `bbscenario`, code mode and passthrough, with I1 reconciliation. It is blocked or asks for approval in the terminal, through MCP elicitation in a real client, and on BikroyBuddy's own approval screen through the callback channel. The legitimate version completes.
+  - Phase 2: BikroyBuddy's policies written in the policy language, with any gap found reported against D3.
+  - Phase 2: every script `bbscenario render-code` produces passes EXE-005's type check unchanged (#228 criterion 5, moved here by D6).
+  - Phase 4: the same scenario through the Rust, Python and TypeScript APIs, with identical journals.
+- End-to-end test of the whole system: BikroyBuddy's agent runs its seeded workload through callgate in code mode and passthrough. Every call appears in the journal, and nothing reaches a server without a decision record.
+- A real-model run judged as the Phase 1 G3 run was, with spend approved by the owner.
+
 ## Decisions log
 
 | ID | Decision | When | Status |
@@ -126,5 +148,6 @@ Phase 5  Depth and 1.0                week 25 onward
 | D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
 | D4 | Move to `Shahriar-Labs`, go public | Start of Phase 3 | Open |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
+| D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
 
 Architecture decisions are recorded separately in [decisions.md](architecture/decisions.md).
