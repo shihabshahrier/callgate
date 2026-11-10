@@ -495,6 +495,8 @@ impl Host<'_> {
             _ => Ok(("", Lookup::NotListed)),
         };
         let (server, found) = match known {
+            // EXP-004: `Calls::call` refuses a direct-only tool before the
+            // gate; the script sees `PermissionError`.
             Ok((server, Lookup::Offered(found))) => (server, found),
             Ok((server, Lookup::Quarantined(changed))) => {
                 let name = tool.split_once('.').map_or(tool, |(_, name)| name);

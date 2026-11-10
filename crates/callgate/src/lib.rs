@@ -19,6 +19,8 @@
 //! ```
 #![warn(missing_docs)]
 
+pub mod calling;
+
 pub mod config;
 
 pub mod doctor;

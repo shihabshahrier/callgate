@@ -390,7 +390,10 @@ fn wire(outcome: ToolOutcome) -> CallOutcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
         ToolOutcome::Error(error) => {
             let kind = match error.code() {
-                ErrorCode::Denied | ErrorCode::ApprovalUnavailable => CallErrorKind::Denied,
+                // A direct-only tool's refusal is a denial too (EXP-004).
+                ErrorCode::Denied
+                | ErrorCode::ApprovalUnavailable
+                | ErrorCode::NotCallableFromCode => CallErrorKind::Denied,
                 ErrorCode::ApprovalExpired => CallErrorKind::ApprovalExpired,
                 ErrorCode::Timeout => CallErrorKind::Timeout,
                 _ => CallErrorKind::ToolError,

@@ -144,11 +144,21 @@ pub fn write_secrets_file(path: &Path, secrets: &[(&str, &str)]) {
 pub trait Listing {
     /// Every tool a `tools/list` gives now, in listing order.
     fn listed_tools(&self) -> Vec<Tool>;
+
+    /// The one revision the mock answers `initialize` with, if it was given
+    /// one (`MockServerBuilder::revision`, a scenario's `revision`).
+    fn revision(&self) -> Option<String> {
+        None
+    }
 }
 
 impl Listing for MockServer {
     fn listed_tools(&self) -> Vec<Tool> {
         MockServer::listed_tools(self)
+    }
+
+    fn revision(&self) -> Option<String> {
+        MockServer::revision(self).map(|version| version.as_str().to_owned())
     }
 }
 
@@ -158,22 +168,48 @@ impl Listing for Scenario {
             .unwrap_or_else(|e| panic!("scenario {}: {e}", self.name))
             .listed_tools()
     }
+
+    fn revision(&self) -> Option<String> {
+        self.revision.clone()
+    }
 }
 
 impl Listing for StdioMock {
     fn listed_tools(&self) -> Vec<Tool> {
         scenario_tools("this mock", &self.scenario_path().display().to_string())
     }
+
+    fn revision(&self) -> Option<String> {
+        scenario_of("this mock", &self.scenario_path().display().to_string()).revision
+    }
+}
+
+/// The scenario in `file`; `server` names it in a panic.
+fn scenario_of(server: &str, file: &str) -> Scenario {
+    let text = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("read the scenario of server {server} ({file}): {e}"));
+    Scenario::from_json(&text)
+        .unwrap_or_else(|e| panic!("the scenario of server {server} ({file}): {e}"))
 }
 
 /// The tools the scenario in `file` lists; `server` names it in a panic.
 fn scenario_tools(server: &str, file: &str) -> Vec<Tool> {
-    let text = std::fs::read_to_string(file)
-        .unwrap_or_else(|e| panic!("read the scenario of server {server} ({file}): {e}"));
-    Scenario::from_json(&text)
-        .and_then(|scenario| scenario.server())
+    scenario_of(server, file)
+        .server()
         .unwrap_or_else(|e| panic!("the scenario of server {server} ({file}): {e}"))
         .listed_tools()
+}
+
+/// `tools` as callgate reads them from a server of `revision`, which is
+/// what it pins: before 2025-06-18 a tool has no `outputSchema`, whatever
+/// the mock sends (CON-001, #269).
+fn as_read(revision: Option<&str>, mut tools: Vec<Tool>) -> Vec<Tool> {
+    if revision.is_some_and(|revision| revision < "2025-06-18") {
+        for tool in &mut tools {
+            tool.output_schema = None;
+        }
+    }
+    tools
 }
 
 /// The tools of each mock `config` names, by server name, in config order.
@@ -188,9 +224,11 @@ fn mock_listings(config: &str, servers: &[(&str, &dyn Listing)]) -> Vec<(String,
     for (name, entry) in entries.iter() {
         let name = name.get_ref().to_string();
         if let Some((_, mock)) = servers.iter().find(|(server, _)| *server == name) {
-            listings.push((name, mock.listed_tools()));
+            let tools = as_read(mock.revision().as_deref(), mock.listed_tools());
+            listings.push((name, tools));
         } else if let Some(file) = scenario_file(entry.get_ref()) {
-            let tools = scenario_tools(&name, &file);
+            let revision = scenario_of(&name, &file).revision;
+            let tools = as_read(revision.as_deref(), scenario_tools(&name, &file));
             listings.push((name, tools));
         }
     }

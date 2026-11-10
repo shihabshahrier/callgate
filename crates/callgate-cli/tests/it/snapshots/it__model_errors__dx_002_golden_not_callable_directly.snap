@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+not_callable_directly: `svc.scripted` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+
+{
+  "code": "not_callable_directly",
+  "message": "`svc.scripted` can be called only from a script.",
+  "next": "Call it in a script with `execute_code`.",
+  "reason": "The operator made it code only, so a direct call is refused and nothing was sent."
+}

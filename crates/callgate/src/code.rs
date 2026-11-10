@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_pinned,
+    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
 };
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -53,6 +53,11 @@ const SEARCH_TOOLS: &str = "search_tools";
 const GET_TOOL: &str = "get_tool";
 const CALL_TOOL: &str = "call_tool";
 const EXECUTE_CODE: &str = "execute_code";
+
+/// Whether `name` is one of code mode's meta-tools (for `hybrid`, EXP-004).
+pub(crate) fn is_meta_tool(name: &str) -> bool {
+    matches!(name, SEARCH_TOOLS | GET_TOOL | CALL_TOOL | EXECUTE_CODE)
+}
 
 /// The code-mode surface.
 pub(crate) struct CodeMode {
@@ -108,11 +113,14 @@ impl CodeMode {
             ));
         };
         match self.calls.lookup(server, tool).await {
-            // The stub is written from the redacted tool (CRD-003).
+            // The stub is written from the redacted tool (CRD-003). It
+            // states the calling mode of the tool's real name (EXP-004), and
+            // its header carries the lock's hash (CON-004).
             Ok(Lookup::Offered(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub_pinned(
+                Some(shown) => Ok(text_result(python_tool_stub_with(
                     server,
                     &shown,
+                    self.calls.note(server, tool).as_ref(),
                     self.calls.lock_hash().as_deref(),
                 ))),
                 None => Err(unknown_tool(
@@ -158,6 +166,10 @@ impl CodeMode {
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
         };
+        // EXP-004: `call_tool` is a direct call, so `Calls::call` refuses a
+        // code-only tool before the gate. Only a tool the server lists gets
+        // there, so a name made up under a code-only pattern stays
+        // `unknown_tool`.
         let output_schema = found
             .output_schema
             .as_ref()

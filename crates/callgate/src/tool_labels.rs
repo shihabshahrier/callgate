@@ -26,7 +26,14 @@ impl ToolLabels {
     /// `server`'s `tool`, as its last listing gave it. Its annotations count
     /// only when the operator trusts `server` (threat-model invariant I5).
     pub(crate) fn resolve(&self, server: &str, tool: &Tool) -> Resolved {
-        let name = format!("{server}.{}", tool.name);
+        self.resolve_as(server, &tool.name, tool)
+    }
+
+    /// [`resolve`](Self::resolve), with the tool's name as its server lists
+    /// it: `callgate tools` shows a tool redacted, and resolves it by its
+    /// real name, as the gate does (EXP-004).
+    pub(crate) fn resolve_as(&self, server: &str, real: &str, tool: &Tool) -> Resolved {
+        let name = format!("{server}.{real}");
         let hints = tool.annotations.as_ref().map(|hints| Hints {
             read_only: hints.read_only_hint,
             destructive: hints.destructive_hint,

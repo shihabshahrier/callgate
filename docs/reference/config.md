@@ -59,10 +59,12 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004 (Phase 2); until then `check` refuses it (#181). |
-| `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
+| `mode` | string | `"code"` | `code`, `passthrough`, `hybrid` | What the model sees: the four meta-tools, every downstream tool as `server__tool`, or the meta-tools plus the tools `direct` names ([interface.md](../architecture/interface.md#modes)). |
+| `direct` | array of tool patterns | none | | The tools `hybrid` lists directly, as `server__tool`, besides the meta-tools. A tool it does not name is still callable through `call_tool` and from scripts; its `server__tool` name is `unknown_tool`. |
+| `code_only` | array of tool patterns | none | | Tools callable only from scripts (EXP-004). They are in no direct listing, and a direct call (`call_tool`, passthrough, `hybrid`'s direct tools) is refused before the gate with `not_callable_directly`. |
+| `direct_only` | array of tool patterns | none | | Tools callable only directly (EXP-004). Their stubs stay, marked "direct only", and a script's call is refused before the gate with `not_callable_from_code`, which the script sees as `PermissionError`. |
 
-**Planned:** `code_only` and `direct_only`, lists of tool patterns that may be called only from scripts or only directly; `check` refuses a tool that both match (EXP-004, Phase 2; #227). `check` refuses both keys until then.
+Every tool neither list matches is `both`. `check` refuses a `code_only` pattern and a `direct_only` pattern that some tool name matches both, and a `direct` pattern that overlaps a `code_only` one, naming both patterns (rulings on #227). A calling mode only removes calls: every call it lets through is still decided by the gate. Modes come only from this config, never from a server's tool definition, annotations or `_meta` (a server's `allowed_callers` is never read).
 
 
 ## `[execute]`
