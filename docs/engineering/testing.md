@@ -74,9 +74,33 @@ A non-published crate that every test layer uses.
 | I3 approval binding | Property test: an approval token verifies only for its exact (tool, arguments hash, run, user) before expiry, and only once |
 | I4 config immutability | Scenarios where tool results and scripts try to write config or policy paths; assert files unchanged and calls denied |
 | I5 annotations | Property test over random annotations on untrusted servers: verdicts never become more permissive |
-| I6 fuzzing coverage | `xtask check-fuzz` fails if a type implementing the untrusted-parser marker trait has no fuzz target |
+| I6 fuzzing coverage | `cargo xtask check-fuzz` fails if a type implementing `callgate_proto::UntrustedParser` has no fuzz target, or if a target names no marked type or nothing (see "Fuzzing") |
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
+
+## Fuzzing
+
+Every parser of untrusted input (what a model, a script, a downstream server or a client controls) is fuzzed (TRU-003, invariant I6; rulings on #232).
+
+- **The mark.** The parser's entry type implements `callgate_proto::UntrustedParser`, an empty trait. A crate marks another crate's type with a local type as the trait's parameter, as `callgate_mcp` marks rmcp's messages with `callgate_mcp::Peer`, because the orphan rule allows no other way.
+- **The target.** Each file in `fuzz/fuzz_targets/` starts with one or more `//! fuzzes: <crate>::<Type>` lines. `<crate>` is the crate the `impl` is in, as Rust names it, and `<Type>` the last segment of the marked type's path.
+- **The check.** `cargo xtask check-fuzz` reads every `impl` in `crates/*/src` with `syn`, so a comment, a string or another trait does not count. It fails for a marked type that no target names, for a target that names no marked type, and for a target with no `fuzzes:` line. CI runs it in the clippy job, and builds every target on the nightly in `nightly.yml` (`fuzz build`).
+- **Allocation.** Targets whose input can claim a size count what one input makes the parser allocate, with `callgate_fuzz::Counting` and `peak_during` (`fuzz/src/lib.rs`), and fail past their bound.
+- **Seeds.** Valid and boundary inputs are committed in `fuzz/seeds/<target>/`, at least two per target. `fuzz/corpus/` is the fuzzer's own and git-ignored, so a run reads the seeds as a second corpus: `cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target>`.
+
+| Target | Fuzzes | What it checks besides "no panic" |
+|---|---|---|
+| `sandbox_host_parser` | `callgate_proto::WorkerMessage` | A worker's byte stream decodes to messages or an error, allocating at most 16 times its size plus 64 KiB, whatever a length prefix claims |
+| `sandbox_round_trip` | `callgate_proto::WorkerMessage` | What decodes encodes back to the same message |
+| `stdio_line_scan` | `callgate_mcp::LineScan` | No line passed on is over the bound, each oversized answer is reported once with the id serde reads, at most 4 times the input plus 64 KiB allocated |
+| `sse_events` | `callgate_mcp::Events` | SSE events split within the bound, with the same allocation bound |
+| `policy_conditions` | `callgate_policy::Policy` | Any condition and pattern load or are refused; evaluation is deterministic and gives a rule's own verdict or the default deny, with only that rule's id |
+| `result_normalizer` | `callgate_catalog::Normalized` | TYP-003: an error message is at most 2,000 characters and the marker, image and audio bytes are never passed on, one text block of JSON is that value, and the output is deterministic |
+| `server_messages` | `callgate_mcp::ServerJsonRpcMessage` | What a downstream server sends parses or is refused, and what parses writes back to the same JSON |
+| `client_messages` | `callgate_mcp::ClientJsonRpcMessage` | The same, for what a client sends the front end |
+| `tools_list_pages` | `callgate_mcp::Tally` | While every page passes, each tool's description and schemas, the number of tools and their bytes are within the listing caps, counted as `ListingLimits` documents |
+| `http_body` | `callgate_mcp::BoundedBody` | A `Content-Length` over the bound reads no chunk, a growing body stops at the chunk that passes it, what is kept is the body, and at most twice the bound and a chunk is allocated |
+| `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
 
 ## Box nightly
 
@@ -183,7 +207,8 @@ cargo insta review                            # review snapshot changes
 cargo test --doc --workspace                  # doctests (nextest does not run them)
 cargo xtask mcp-conformance                   # official MCP conformance, both revisions
 cargo xtask bench-check                       # G7 benches against their budgets (box only)
-cargo xtask fuzz <target> --time 300          # one fuzz target
+cargo xtask check-fuzz                        # every UntrustedParser has a fuzz target (I6)
+cargo +nightly-2026-10-31 fuzz run <target> fuzz/corpus/<target> fuzz/seeds/<target> -- -max_total_time=300   # one fuzz target, 5 minutes
 cargo mutants -p callgate-policy --in-diff origin/main
 cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 ```
