@@ -29,9 +29,16 @@
 //! `impl`s. And since only `crates/*/src` is read, a `#[path]` attribute
 //! (in a `cfg_attr` too) and `include!` (bare, or under `std`, `core` or
 //! `alloc`), which bring in a file the walk never reads, fail as well, at
-//! their `file:line`. So does a macro body that could write either without
-//! the scan seeing it: a metavariable in macro-call position (`$x!`) or in
-//! attribute position (`#[$x]`, in a `cfg_attr` too).
+//! their `file:line`. So does a macro body that writes any of these from a
+//! metavariable (R3.1 on #253): an `impl` (`$x` anywhere in its header, the
+//! trait or the type), a `mod` (`mod $x`), an attribute (`#[$x]`,
+//! `#![$x]`, in a `cfg_attr` too) or a macro call (`$x!`).
+//!
+//! What it guards against: our own code forgetting a fuzz target for a
+//! parser of untrusted input. It is not a boundary against code written to
+//! hide a mark. A mark built by a proc macro, or from a string, is out of
+//! its reach, and code review covers it; a workspace proc-macro crate that
+//! names `UntrustedParser` fails the token scan like any other code.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -228,6 +235,14 @@ const ELSEWHERE_INCLUDE: &str = "`include!` brings in a file check-fuzz never re
 const WRITTEN_ATTRIBUTE: &str = "a macro writes an attribute from a metavariable (`#[$x]`), \
                                  which could be a `#[path]` check-fuzz never sees; write the \
                                  attribute itself in the macro";
+/// `impl` with `$x` in its header, in a macro body, as [`elsewhere`]
+/// reports it.
+const WRITTEN_IMPL: &str = "a macro writes an `impl` from a metavariable (`impl $x for ..` or \
+                            `impl .. for $x`), which could be a mark check-fuzz never sees; \
+                            write the impl itself, outside the macro";
+/// `mod $x` in a macro body, as [`elsewhere`] reports it.
+const WRITTEN_MOD: &str = "a macro writes a `mod` from a metavariable (`mod $x`), whose file \
+                           check-fuzz cannot tell; declare the module itself";
 /// `$x!` in a macro body, as [`elsewhere`] reports it.
 const WRITTEN_CALL: &str = "a macro calls a macro it is given by name (`$x!`), which could be \
                             `include!` check-fuzz never sees; call the macro by its own name";
@@ -263,6 +278,19 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                         }
                     }
                 }
+                // `impl` whose header (up to its body) a macro fills in from a
+                // metavariable, and `mod $x` (R3.1 on #253).
+                TokenTree::Ident(ident)
+                    if unraw(ident) == "impl" && header_has_variable(&trees[at + 1..]) =>
+                {
+                    out.push((ident.span().start(), WRITTEN_IMPL));
+                }
+                TokenTree::Ident(ident)
+                    if unraw(ident) == "mod"
+                        && matches!(trees.get(at + 1), Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$') =>
+                {
+                    out.push((ident.span().start(), WRITTEN_MOD));
+                }
                 TokenTree::Ident(ident)
                     if unraw(ident) == "include"
                         && matches!(trees.get(at + 1), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
@@ -285,6 +313,30 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
     }
     out.sort_by_key(|(at, _)| (at.line, at.column));
     out
+}
+
+/// Whether an `impl` header, the tokens after `impl` up to its body (a
+/// brace group) or a `;`, holds a metavariable (`$x`) at any depth.
+fn header_has_variable(after: &[TokenTree]) -> bool {
+    fn holds(stream: TokenStream) -> bool {
+        stream.into_iter().any(|tree| match tree {
+            TokenTree::Punct(p) => p.as_char() == '$',
+            TokenTree::Group(group) => holds(group.stream()),
+            _ => false,
+        })
+    }
+    for tree in after {
+        match tree {
+            TokenTree::Group(group) if group.delimiter() == proc_macro2::Delimiter::Brace => {
+                return false;
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => return false,
+            TokenTree::Punct(p) if p.as_char() == '$' => return true,
+            TokenTree::Group(group) if holds(group.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether an attribute's tokens are a metavariable a macro fills in
@@ -623,9 +675,17 @@ mod tests {
                        macro_rules! c { ($a:meta) => { #[cfg_attr(unix, $a)] mod m; }; }\n\
                        macro_rules! d { ($a:meta) => { mod m { #![$a] } }; }\n";
         assert_eq!(elsewhere_lines(written), [1, 2, 3, 4]);
+        // R3.1: an `impl` or a `mod` written from a metavariable.
+        let impls = "macro_rules! i { ($tr:path) => { impl $tr for Plain {} }; }\n\
+                     macro_rules! j { ($t:ty) => { impl Default for $t { fn default() -> Self { todo!() } } }; }\n\
+                     macro_rules! k { ($t:ty) => { impl<T> From<($t, T)> for Plain {} }; }\n\
+                     macro_rules! l { ($m:ident) => { pub mod $m; }; }\n";
+        assert_eq!(elsewhere_lines(impls), [1, 2, 3, 4]);
         let fine = "macro_rules! e { ($t:ty, $($x:expr),*) => { println!(\"{}\", $t); }; }\n\
                     macro_rules! f { ($x:ident) => { #[derive(Debug)] struct $x; }; }\n\
-                    macro_rules! g { () => { $crate::h!(); }; }\n";
+                    macro_rules! g { () => { $crate::h!(); }; }\n\
+                    impl Default for Plain { fn default() -> Self { let x = $y; x } }\n\
+                    mod plain;\n";
         assert_eq!(elsewhere_lines(fine), Vec::<usize>::new());
     }
 

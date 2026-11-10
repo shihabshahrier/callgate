@@ -4,8 +4,9 @@
   untrusted input, and `cargo xtask check-fuzz` fails for a marked type with no fuzz target
   and for a target that names no marked type. It also fails for any place the trait's name
   is written other than its definition, a plain `use` and the trait of an `impl`, so no
-  macro, bound, alias or renamed import can hide a mark. CI runs it and builds every fuzz
-  target.
+  macro, bound, alias or renamed import can hide a mark. It refuses `#[path]`, `include!`,
+  and a macro body that writes an `impl`, a `mod`, an attribute or a macro call from a
+  metavariable. CI runs it and builds every fuzz target.
   Eleven targets cover the sandbox protocol, stdio lines, SSE events, the policy, the result
   normalizer, server and client messages, `tools/list` pages, HTTP bodies and the meta-tools'
   arguments, each with committed seeds.
