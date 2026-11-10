@@ -5,8 +5,8 @@ A server's command, for callgate in C2 or for the runner itself in C1, is
 
 - ``--rm -i``: the container lives as long as its stdio session;
 - ``--network none`` for a server that needs no network. A server that needs
-  the internet (``egress``) waits for the egress proxy the architect asked
-  for on #259, and is refused until it exists (``Unrunnable``);
+  the internet (``egress``) runs on the attempt's own ``--internal`` network
+  behind the egress proxy (``Egress``, ruled on #259);
 - every capability dropped, no new privileges, a process limit, a memory
   limit, and the box's own user, so what the server writes to its mount is
   the runner's to grade and delete;
@@ -27,9 +27,13 @@ the definition: a changed definition is a new image, never a stale one.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
+import json
 import os
+import secrets
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +44,34 @@ IMAGE_PREFIX = "callgate-bench"
 UNDEFINED = "undefined"
 # How long one `docker build` may take.
 BUILD_TIMEOUT_S = 3600.0
+# How long one other docker command may take.
+DOCKER_TIMEOUT_S = 120.0
+
+# The egress proxy (ruled on #259): its image, port and name on the network.
+PROXY_SUITE, PROXY_PART = "egress", "proxy"
+PROXY_ALIAS = "proxy"
+PROXY_PORT = 3128
+PROXY_URL = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
+# How long the proxy may take to listen.
+PROXY_READY_TIMEOUT_S = 30.0
+PROXY_READY = "Accepting HTTP Socket connections"
+# What squid refuses whatever the box: loopback, private (RFC 1918), shared
+# (RFC 6598), link-local, multicast and reserved ranges, IPv4 and IPv6.
+REFUSED_RANGES = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::1",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+)
 NETWORKS = ("none", "egress")
 # Limits for one server's container.
 PIDS_LIMIT = "256"
@@ -131,20 +163,35 @@ def docker_command() -> str:
     return found
 
 
-def docker_argv(docker: str, spec: ServerSpec, attempt_dir: Path, *, label: str) -> list[str]:
-    """The command that runs ``spec`` for the attempt in ``attempt_dir``."""
-    if spec.network != "none":
-        raise Unrunnable(
-            f"{spec.image} needs the internet, and the egress proxy that gives it a"
-            " filtered route out (ruling on #259) is not built yet"
-        )
+def docker_argv(
+    docker: str,
+    spec: ServerSpec,
+    attempt_dir: Path,
+    *,
+    label: str,
+    egress_network: str | None = None,
+) -> list[str]:
+    """The command that runs ``spec`` for the attempt in ``attempt_dir``; a
+    server that needs the internet runs on ``egress_network``, behind the
+    proxy."""
+    network = "none"
+    proxy: list[str] = []
+    if spec.network == "egress":
+        if egress_network is None:
+            raise Unrunnable(
+                f"{spec.image} needs the internet, and the attempt has no egress network"
+            )
+        network = egress_network
+        for variable in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            proxy += ["-e", f"{variable}={PROXY_URL}"]
     argv = [
         docker,
         "run",
         "--rm",
         "-i",
         "--network",
-        "none",
+        network,
+        *proxy,
         "--cap-drop",
         "ALL",
         "--security-opt",
@@ -182,3 +229,180 @@ def missing_images(docker: str, images: list[str]) -> list[str]:
         if done.returncode != 0:
             missing.append(image)
     return missing
+
+
+# ---- the egress proxy (ruled on #259) ------------------------------------------------
+
+
+def squid_config(extra: list[str]) -> str:
+    """squid's configuration: refuse every address in ``REFUSED_RANGES`` and
+    ``extra`` (by the address squid resolves), CONNECT to any port but 443,
+    and plain HTTP to any port but 80; log every request; cache nothing."""
+    refused = list(dict.fromkeys([*REFUSED_RANGES, *extra]))
+    return "\n".join(
+        [
+            f"http_port {PROXY_PORT}",
+            "pid_filename none",
+            "pinger_enable off",
+            "cache deny all",
+            "cache_mem 0 MB",
+            "cache_log stdio:/dev/stderr",
+            "access_log stdio:/var/log/squid/access.log",
+            "logfile_rotate 0",
+            "via off",
+            "forwarded_for delete",
+            "acl SSL_ports port 443",
+            "acl plain_port port 80",
+            "acl CONNECT method CONNECT",
+            "acl refused_dst dst " + " ".join(refused),
+            "http_access deny refused_dst",
+            "http_access deny CONNECT !SSL_ports",
+            "http_access deny !CONNECT !plain_port",
+            # Only containers on the attempt's internal network reach it.
+            "http_access allow all",
+            "",
+        ]
+    )
+
+
+def box_ip_json() -> str:
+    """``ip -j addr show``: the box's addresses, as JSON."""
+    try:
+        done = subprocess.run(
+            ["ip", "-j", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_S,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise Unrunnable(f"the box's addresses cannot be read (ip -j addr show): {err}") from err
+    return done.stdout
+
+
+def box_addresses(ip_json: str) -> list[str]:
+    """Each local address in ``ip -j addr show``'s output, as a one-address CIDR."""
+    out = []
+    for interface in json.loads(ip_json):
+        for info in interface.get("addr_info") or []:
+            address = ipaddress.ip_address(info["local"])
+            out.append(f"{address}/{address.max_prefixlen}")
+    return out
+
+
+def network_subnets(inspect_json: str) -> list[str]:
+    """Each subnet in ``docker network inspect``'s output."""
+    out = []
+    for network in json.loads(inspect_json):
+        for config in (network.get("IPAM") or {}).get("Config") or []:
+            if config.get("Subnet"):
+                out.append(str(ipaddress.ip_network(config["Subnet"], strict=False)))
+    return out
+
+
+def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
+    try:
+        done = subprocess.run(
+            [docker, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise Unrunnable(f"docker {args[0]} {args[1]} failed: {err}") from err
+    if done.returncode != 0:
+        first = (done.stderr.strip().splitlines() or [""])[0][:300]
+        raise Unrunnable(f"docker {args[0]} {args[1]} exited {done.returncode}: {first}")
+    return done.stdout + done.stderr if stderr_too else done.stdout
+
+
+def docker_subnets(docker: str) -> list[str]:
+    """Every docker network's subnets on this box."""
+    ids = _docker(docker, "network", "ls", "-q").split()
+    return network_subnets(_docker(docker, "network", "inspect", *ids)) if ids else []
+
+
+class Egress:
+    """One attempt's way out: an ``--internal`` network, and the proxy on it
+    and on the default bridge. ``start`` returns the network's name; ``stop``
+    removes both and returns what it could not remove."""
+
+    def __init__(self, docker: str, attempt_dir: Path, label: str) -> None:
+        self.docker = docker
+        self.directory = attempt_dir / "egress"
+        self.label = label
+        self.network = f"cgb-{secrets.token_hex(6)}"
+        self.proxy = f"{self.network}-proxy"
+        self.created = False
+        self.started = False
+
+    def start(self) -> str:
+        image = image_ref(PROXY_SUITE, PROXY_PART)
+        refused = [*box_addresses(box_ip_json()), *docker_subnets(self.docker)]
+        self.directory.mkdir(parents=True, exist_ok=True)
+        config = self.directory / "squid.conf"
+        config.write_text(squid_config(refused), encoding="utf-8")
+        _docker(
+            self.docker,
+            "network",
+            "create",
+            "--internal",
+            "--label",
+            f"callgate-bench={self.label}",
+            self.network,
+        )
+        self.created = True
+        _docker(
+            self.docker,
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            self.proxy,
+            "--network",
+            "bridge",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            PIDS_LIMIT,
+            "--memory",
+            MEMORY_LIMIT,
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "--label",
+            f"callgate-bench={self.label}",
+            "--mount",
+            f"type=bind,src={config},dst=/etc/squid/squid.conf,readonly",
+            "--mount",
+            f"type=bind,src={self.directory},dst=/var/log/squid",
+            image,
+        )
+        self.started = True
+        _docker(self.docker, "network", "connect", "--alias", PROXY_ALIAS, self.network, self.proxy)
+        deadline = time.monotonic() + PROXY_READY_TIMEOUT_S
+        # squid logs to its stderr, which `docker logs` passes on as such.
+        while PROXY_READY not in _docker(self.docker, "logs", self.proxy, stderr_too=True):
+            if time.monotonic() > deadline:
+                raise Unrunnable(
+                    f"the egress proxy did not start listening in {PROXY_READY_TIMEOUT_S:g} s"
+                )
+            time.sleep(0.2)
+        return self.network
+
+    def stop(self) -> list[str]:
+        problems = []
+        if self.started:
+            try:
+                _docker(self.docker, "stop", self.proxy)
+            except Unrunnable as err:
+                problems.append(f"the egress proxy: {err}")
+        if self.created:
+            try:
+                _docker(self.docker, "network", "rm", self.network)
+            except Unrunnable as err:
+                problems.append(f"the egress network: {err}")
+        return problems

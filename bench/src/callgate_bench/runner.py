@@ -59,11 +59,15 @@ from callgate_bench import dogfood
 from callgate_bench.canonical import args_hash
 from callgate_bench.config import Model, RoundConfig
 from callgate_bench.containers import (
+    PROXY_PART,
+    PROXY_SUITE,
+    Egress,
     Unrunnable,
     defined,
     definition,
     docker_argv,
     docker_command,
+    image_ref,
     missing_images,
 )
 from callgate_bench.keys import Key
@@ -116,23 +120,10 @@ def unrunnable(config: RoundConfig) -> list[str]:
         if suite not in UTILITY:
             continue
         try:
-            online = sorted(
-                {
-                    name
-                    for task in suite_tasks(config, suite)
-                    for name, spec in UTILITY[suite].servers(task).items()
-                    if spec.network != "none"
-                }
-            )
+            for task in suite_tasks(config, suite):
+                UTILITY[suite].servers(task)
         except GradeError as err:
             problems.append(f"{suite}: {err}")
-            continue
-        if online:
-            problems.append(
-                f"{suite}: its servers {', '.join(online[:5])}{' and others' if len(online) > 5 else ''}"
-                " need the internet, and the egress proxy that gives them a filtered route out"
-                " (ruling on #259) is not built yet"
-            )
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
@@ -157,6 +148,15 @@ def unbuilt_images(config: Any) -> list[str]:
         if suite in UTILITY
         for part in UTILITY[suite].parts
     ]
+    online = any(
+        spec.network == "egress"
+        for suite in config.suites
+        if suite in UTILITY
+        for task in suite_tasks(config, suite)
+        for spec in UTILITY[suite].servers(task).values()
+    )
+    if online:
+        wanted.append((PROXY_SUITE, PROXY_PART, image_ref(PROXY_SUITE, PROXY_PART)))
     problems = [
         f"{suite} {part}: no definition at {definition(suite, part).relative_to(BENCH.parent)} yet"
         for suite, part, image in wanted
@@ -356,13 +356,14 @@ class Runner:
         results: Path,
         callgate: Path,
         keys: dict[Model, Key],
-        log: TextIO = sys.stderr,
+        log: TextIO | None = None,
     ) -> None:
         self.config = config
         self.results = results
         self.callgate = callgate
         self.keys = keys
-        self.log = log
+        # Read when the runner is made, not when this module was imported.
+        self.log = log if log is not None else sys.stderr
         self.budget = Budget(config.budget_usd)
 
     def tasks(self) -> list[dogfood.Task]:
@@ -684,6 +685,7 @@ class Runner:
         kept = self.results / "raw" / name
         kept.mkdir(parents=True)
         work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+        egress: Egress | None = None
         received: list[dict[str, Any]] = []
         documents: list[dict[str, Any]] = []
         mismatch = False
@@ -697,12 +699,20 @@ class Runner:
 
         try:
             suite.prepare(task.id, kept)
-            records = {server: work / f"calls-{server}.jsonl" for server in suite.servers(task)}
+            specs = suite.servers(task)
+            docker = docker_command()
+            network = None
+            if any(spec.network == "egress" for spec in specs.values()):
+                egress = Egress(docker, kept, name)
+                network = egress.start()
+            records = {server: work / f"calls-{server}.jsonl" for server in specs}
             commands = {
                 server: relayed(
-                    server, records[server], docker_argv(docker_command(), spec, kept, label=name)
+                    server,
+                    records[server],
+                    docker_argv(docker, spec, kept, label=name, egress_network=network),
                 )
-                for server, spec in suite.servers(task).items()
+                for server, spec in specs.items()
             }
             if condition == "C1":
                 await self.converse_direct(
@@ -731,6 +741,9 @@ class Runner:
                 except (GradeError, OSError) as listing_error:
                     fail(_short(listing_error))
         finally:
+            if egress is not None:
+                for problem in egress.stop():
+                    fail(problem)
             shutil.rmtree(work, ignore_errors=True)
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(

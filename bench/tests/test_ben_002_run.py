@@ -225,8 +225,12 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
     )
 
     async def session() -> str:
+        with open(tmp_path / "server.log", "w") as errlog:
+            return await talk(errlog)
+
+    async def talk(errlog) -> str:
         async with (
-            stdio_client(parameters) as (read, write),
+            stdio_client(parameters, errlog=errlog) as (read, write),
             ClientSession(read, write) as client,
         ):
             await client.initialize()

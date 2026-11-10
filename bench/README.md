@@ -131,11 +131,13 @@ Not run, with the reason:
 `task_ids` in a round names the tasks to run, each a task of one of the round's suites (every suite needs at least one). Each attempt:
 
 1. Makes the attempt directory `<results dir>/raw/<attempt-id>/` and writes the task's initial state there (MCPMark's category, unpacked with its files' times).
-2. Starts each of the task's servers as `docker run` with the suite's image, in a fresh container that lives as long as its stdio session: `--network none`, every capability dropped, no new privileges, a process and a memory limit, your own user, and only the task's state mounted (MCPMark's at `/work`). `CALLGATE_BENCH_DOCKER` names the `docker` command (default: `docker` on `PATH`), as `CALLGATE_BIN` names callgate's. Each server sits behind a relay (`python -m callgate_bench.relay`) that runs on the host and records every `tools/call` the server received.
+2. Starts each of the task's servers as `docker run` with the suite's image, in a fresh container that lives as long as its stdio session: `--network none` (or the attempt's egress network, below), every capability dropped, no new privileges, a process and a memory limit, your own user, and only the task's state mounted (MCPMark's at `/work`). `CALLGATE_BENCH_DOCKER` names the `docker` command (default: `docker` on `PATH`), as `CALLGATE_BIN` names callgate's. Each server sits behind a relay (`python -m callgate_bench.relay`) that runs on the host and records every `tools/call` the server received.
 3. Runs the model's loop. In `C1` the runner is the client of each server, and the model gets every server's tools as `<server>__<tool>`; callgate is not started. In `C2` the servers are callgate's, under an allow-all policy, exactly as for dogfood, and the I1 reconciliation runs on the relays' records.
 4. Writes the model's final answer to `answer.txt` in the attempt directory, lists every file there with its SHA-256 (`attempt_files`), and grades the directory with the suite's own grader. A grader that cannot grade, a link or special file in the directory, or a directory over 1 GiB (which is then deleted) is a `harness_error`, never a pass.
 
-Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), a server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers: they wait for the egress proxy ruled on #259), or an image that `docker image inspect` does not find.
+**The egress proxy** (ruled on #259). A server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers) runs on a `docker network create --internal` network of its attempt's own, with no route out, and gets `HTTP_PROXY` and `HTTPS_PROXY` for `http://proxy:3128`. The proxy is squid (`containers/egress/proxy/`, `ubuntu/squid` pinned by digest), started with every capability dropped and your own user, on the default bridge and on that network as `proxy`. Its configuration, written to the attempt's `egress/squid.conf`, refuses by the address it resolves loopback, RFC 1918, RFC 6598, link-local, multicast and reserved ranges, every docker network's subnet and the box's own addresses (`ip -j addr`); it allows `CONNECT` only to port 443 and plain HTTP only to port 80. Every request is logged in the attempt's `egress/access.log`, which the record's `attempt_files` lists. A server that ignores the proxy has no network at all. The proxy and the network are removed after the attempt; a proxy that does not start listening in 30 s is a `harness_error`.
+
+Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), or an image that `docker image inspect` does not find or that has no definition yet (MCP-Universe's and LiveMCPBench's servers, for now).
 
 **Images.** Each server image is defined in `containers/<suite>/<part>/`: a Dockerfile whose base is pinned by digest, and a lockfile that pins every package. Its reference is `callgate-bench/<suite>-<part>:<digest>`, where the digest covers every file of the definition, so a changed definition is a new image and never a stale one.
 
@@ -148,7 +150,9 @@ uv run bench images build [SUITE] # build the missing ones (fetches the base and
 |---|---|---|
 | `mcpmark-filesystem` | `@modelcontextprotocol/server-filesystem@2025.12.18`, the version MCPMark `cd45b7f` runs (`src/agents/base_agent.py`) | `node:22-bookworm-slim` by digest; `package-lock.json` (135 packages by integrity hash). `npm audit` reports 3 moderate findings in `glob` and `minimatch`; the server runs with no network in a locked-down container, so the pin stays MCPMark's |
 
-MCP-Universe's and LiveMCPBench's images come with the egress proxy.
+| `egress-proxy` | squid 6.13, the egress proxy above | `ubuntu/squid` by digest |
+
+MCP-Universe's and LiveMCPBench's server images come next.
 
 ## The dogfood routing suite
 

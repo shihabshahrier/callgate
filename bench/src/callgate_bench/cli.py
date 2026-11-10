@@ -164,23 +164,37 @@ def _images(action: str | None, suites: list[str]) -> int:
     except Unrunnable as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    for name in suites or list(SUITES):
-        suite = SUITES[name]
-        for part in suite.parts:
-            image = suite.image(part)
-            where = definition(name, part).relative_to(Path(__file__).resolve().parents[3])
-            if not defined(image):
-                print(f"{name} {part}: no definition at {where} yet")
-                continue
+    from callgate_bench.containers import PROXY_PART, PROXY_SUITE, image_ref
+
+    wanted = [
+        (name, part, SUITES[name].image(part))
+        for name in suites or list(SUITES)
+        for part in SUITES[name].parts
+    ]
+    # The egress proxy, for servers that need the internet (ruled on #259):
+    # with every suite, or with a named suite that has such a server.
+    online = not suites or any(
+        spec.network == "egress"
+        for name in suites
+        for task in SUITES[name].load_tasks()
+        for spec in SUITES[name].servers(task).values()
+    )
+    if online:
+        wanted.append((PROXY_SUITE, PROXY_PART, image_ref(PROXY_SUITE, PROXY_PART)))
+    for name, part, image in wanted:
+        where = definition(name, part).relative_to(Path(__file__).resolve().parents[3])
+        if not defined(image):
+            print(f"{name} {part}: no definition at {where} yet")
+            continue
+        built = not missing_images(docker, [image])
+        if action == "build" and not built:
+            try:
+                build(docker, name, part)
+            except Unrunnable as err:
+                print(f"bench: error: {err}", file=sys.stderr)
+                return CONFIG_ERROR
             built = not missing_images(docker, [image])
-            if action == "build" and not built:
-                try:
-                    build(docker, name, part)
-                except Unrunnable as err:
-                    print(f"bench: error: {err}", file=sys.stderr)
-                    return CONFIG_ERROR
-                built = not missing_images(docker, [image])
-            print(f"{name} {part}: {image} {'built' if built else 'not built'}")
+        print(f"{name} {part}: {image} {'built' if built else 'not built'}")
     return OK
 
 

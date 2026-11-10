@@ -97,6 +97,8 @@ def test_ben_002_bench_images_lists_each_image_and_whether_it_is_built(
     lines = result.out.splitlines()
     assert any(built in line and "built" in line and "not built" not in line for line in lines)
     assert any("mcp-universe" in line and "no definition" in line for line in lines), lines
+    # The egress proxy (ruled on #259) is listed with the suites' images.
+    assert any(line.startswith("egress proxy: callgate-bench/egress-proxy:") for line in lines)
 
 
 def test_ben_002_bench_images_build_builds_only_what_is_missing(
