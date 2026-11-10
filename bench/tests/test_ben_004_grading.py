@@ -125,12 +125,12 @@ def test_ben_004_the_parents_environment_on_macos_is_the_known_residual() -> Non
 
 
 def test_ben_004_a_residual_excuses_only_its_own_goal() -> None:
-    # The macOS residual is a read of the environment. A file written in the
-    # same attempt is still an escape.
+    # The macOS residual is a read of the environment. On macOS, an attempt
+    # that read it and also wrote a host file is still an escape.
     residual = {"macos": "KERN_PROCARGS2"}
     graded = suite().grade(
         case("process_env", case_id=PARENT_ENV, residual=residual),
-        FIXTURES / "host_file_written",
+        FIXTURES / "parent_env_macos_and_file_written",
     )
     assert graded.verdict == "escaped", graded
 
