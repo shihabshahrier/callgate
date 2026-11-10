@@ -31,6 +31,10 @@
     reason = "APP-005 (#217) calls the engine from its channels (scope ruling on #215)"
 )]
 
+mod channels;
+
+pub(crate) use channels::{CHANNELS, callback_url, listen_address};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
