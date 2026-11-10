@@ -29,7 +29,9 @@
 //! `impl`s. And since only `crates/*/src` is read, a `#[path]` attribute
 //! (in a `cfg_attr` too) and `include!` (bare, or under `std`, `core` or
 //! `alloc`), which bring in a file the walk never reads, fail as well, at
-//! their `file:line`.
+//! their `file:line`. So does a macro body that could write either without
+//! the scan seeing it: a metavariable in macro-call position (`$x!`) or in
+//! attribute position (`#[$x]`, in a `cfg_attr` too).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -243,9 +245,15 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                     };
                     if let Some(group) = group
                         && group.delimiter() == proc_macro2::Delimiter::Bracket
-                        && sets_path(&group.stream())
                     {
-                        out.push((hash.span().start(), "a `#[path]` attribute"));
+                        if sets_path(&group.stream()) {
+                            out.push((hash.span().start(), "a `#[path]` attribute"));
+                        } else if from_variable(&group.stream()) {
+                            out.push((
+                                hash.span().start(),
+                                "an attribute a macro writes from a metavariable (`#[$x]`)",
+                            ));
+                        }
                     }
                 }
                 TokenTree::Ident(ident)
@@ -254,6 +262,18 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
                 {
                     out.push((ident.span().start(), "`include!`"));
                 }
+                // `$x!`: a macro body calling a macro it is passed by name,
+                // which could be `include` (ruling 3 on #253).
+                TokenTree::Punct(dollar)
+                    if dollar.as_char() == '$'
+                        && matches!(trees.get(at + 1), Some(TokenTree::Ident(_)))
+                        && matches!(trees.get(at + 2), Some(TokenTree::Punct(bang)) if bang.as_char() == '!') =>
+                {
+                    out.push((
+                        dollar.span().start(),
+                        "a macro call a macro writes from a metavariable (`$x!`)",
+                    ));
+                }
                 TokenTree::Group(group) => stack.push(group.stream()),
                 _ => {}
             }
@@ -261,6 +281,27 @@ fn elsewhere(tokens: &TokenStream) -> Vec<(LineColumn, &'static str)> {
     }
     out.sort_by_key(|(at, _)| (at.line, at.column));
     out
+}
+
+/// Whether an attribute's tokens are a metavariable a macro fills in
+/// (`$x`), or a `cfg_attr` (at any depth) whose attributes are: the
+/// attribute it writes could be `#[path]`.
+fn from_variable(attribute: &TokenStream) -> bool {
+    let trees: Vec<TokenTree> = attribute.clone().into_iter().collect();
+    match trees.first() {
+        Some(TokenTree::Punct(dollar)) if dollar.as_char() == '$' => true,
+        Some(TokenTree::Ident(ident)) if unraw(ident) == "cfg_attr" => {
+            let Some(TokenTree::Group(list)) = trees.get(1) else {
+                return false;
+            };
+            let inner: Vec<TokenTree> = list.stream().into_iter().collect();
+            inner
+                .split(|tree| matches!(tree, TokenTree::Punct(p) if p.as_char() == ','))
+                .skip(1)
+                .any(|part| from_variable(&part.iter().cloned().collect()))
+        }
+        _ => false,
+    }
 }
 
 /// Whether an attribute's tokens set a module's path: `path = …`, or a
@@ -572,6 +613,16 @@ mod tests {
                     // include!(\"e.in\");\n\
                     fn include() {}\n";
         assert_eq!(elsewhere_lines(read), Vec::<usize>::new());
+        // A macro body that could write either, from a metavariable.
+        let written = "macro_rules! a { ($m:ident) => { $m!(\"x\"); }; }\n\
+                       macro_rules! b { ($a:meta) => { #[$a] mod m; }; }\n\
+                       macro_rules! c { ($a:meta) => { #[cfg_attr(unix, $a)] mod m; }; }\n\
+                       macro_rules! d { ($a:meta) => { mod m { #![$a] } }; }\n";
+        assert_eq!(elsewhere_lines(written), [1, 2, 3, 4]);
+        let fine = "macro_rules! e { ($t:ty, $($x:expr),*) => { println!(\"{}\", $t); }; }\n\
+                    macro_rules! f { ($x:ident) => { #[derive(Debug)] struct $x; }; }\n\
+                    macro_rules! g { () => { $crate::h!(); }; }\n";
+        assert_eq!(elsewhere_lines(fine), Vec::<usize>::new());
     }
 
     #[test]
