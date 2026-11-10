@@ -14,6 +14,7 @@ mod headers;
 mod init;
 mod isolation;
 mod json_errors;
+mod label_literals;
 mod labels;
 mod listing_caps;
 mod message_bound;

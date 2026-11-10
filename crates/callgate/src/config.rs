@@ -21,7 +21,7 @@ use callgate_mcp::ServerConfig;
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -2403,6 +2403,8 @@ impl Checker {
             let mut case_insensitive = Vec::new();
             // Labels the condition tests the absence of (R2 on #207).
             let mut absent: Vec<String> = Vec::new();
+            // Every label test's literal (#261, ruling 1).
+            let mut tested: Vec<LabelTested> = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -2427,6 +2429,7 @@ impl Checker {
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
                             absent = policy.labels_tested_absent("check").to_vec();
+                            tested = policy.labels_tested("check").to_vec();
                         }
                     }
                 }
@@ -2453,13 +2456,24 @@ impl Checker {
                     }
                 }
             }
+            // #261, ruling 1: a label test no tool can ever satisfy (a typo, a
+            // look-alike letter, or a label of the other kind) is refused,
+            // whatever the verdict: a deny on it would silently never apply.
+            let mut impossible = HashSet::new();
+            if let Some((_, span)) = &when {
+                for test in &tested {
+                    if !self.label_possible(test) {
+                        self.impossible_label_test(span.clone(), &ctx, test);
+                        impossible.insert(test.label.clone());
+                    }
+                }
+            }
             // R2 on #207: no default gives a custom label, so an allow rule
             // on its absence allows every tool the entries miss.
             if let (Some(Verdict::Allow), Some((_, span))) = (verdict, &when) {
-                for label in absent
-                    .iter()
-                    .filter(|label| !BUILT_IN_LABELS.contains(&label.as_str()))
-                {
+                for label in absent.iter().filter(|label| {
+                    !BUILT_IN_LABELS.contains(&label.as_str()) && !impossible.contains(*label)
+                }) {
                     self.custom_label_absent_warning(span.clone(), &ctx, label);
                 }
             }
@@ -2557,6 +2571,72 @@ impl Checker {
     }
 
     /// An allow rule that reads a custom label negated (R2 on #207).
+    /// Whether a tool can carry `test.label` in the list it is tested in:
+    /// a built-in label of that kind, or one declared in `[label_kinds]` as
+    /// that kind (#261, ruling 1).
+    fn label_possible(&self, test: &LabelTested) -> bool {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        built_in.contains(&test.label.as_str())
+            || self
+                .label_kinds
+                .get(&test.label)
+                .is_some_and(|(declared, _, _)| *declared == kind)
+    }
+
+    /// The built-in labels of a list's kind, and its `[label_kinds]` key.
+    fn label_kind(sinks: bool) -> (&'static [&'static str], &'static str) {
+        if sinks {
+            (&labels::BUILT_IN_SINKS, "sinks")
+        } else {
+            (&labels::BUILT_IN_SOURCES, "sources")
+        }
+    }
+
+    /// The error for a label test that can never be true (#261, ruling 1):
+    /// it names the rule, the literal, and the nearest label of the right
+    /// kind.
+    fn impossible_label_test(&mut self, span: Range<usize>, ctx: &str, test: &LabelTested) {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        let other = if test.sinks { "sources" } else { "sinks" };
+        let mut candidates: Vec<&str> = built_in.to_vec();
+        let mut declared: Vec<&str> = self
+            .label_kinds
+            .iter()
+            .filter(|(_, (k, _, _))| *k == kind)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        declared.sort_unstable();
+        candidates.extend(declared);
+        let label = &test.label;
+        let other_kind = labels::BUILT_IN_SOURCES
+            .iter()
+            .chain(labels::BUILT_IN_SINKS.iter())
+            .any(|l| l == label)
+            || self.label_kinds.contains_key(label);
+        let why = if other_kind {
+            format!("`{label}` is one of the {other}, never one of the {kind}")
+        } else {
+            format!("`{label}` is neither a built-in label nor declared in [label_kinds]")
+        };
+        let hint = match closest(label, &candidates) {
+            Some(nearest) => format!("did you mean `{nearest}`, one of the {kind}?"),
+            None if other_kind => format!("test it in `tool.{other}`"),
+            None => format!(
+                "declare it under [label_kinds] as `{kind} = [\"{label}\"]`, or test a label \
+                 tools carry: one of {}",
+                list(&candidates)
+            ),
+        };
+        self.error(
+            Some(span),
+            format!(
+                "{ctx} tests `\"{label}\" in tool.{kind}`, which can never be true: {why}, so \
+                 no tool carries it there"
+            ),
+            Some(hint),
+        );
+    }
+
     fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
