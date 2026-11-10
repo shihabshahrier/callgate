@@ -22,6 +22,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.containers import ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask
 
 # The judge's verdict, as the vendored evaluator reads it.
@@ -46,6 +47,18 @@ class LiveMcpBench(Suite):
         relative = path.strip().removeprefix("/root/")
         candidate = self.root / "annotated_data" / relative
         return candidate if candidate.exists() else None
+
+    def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
+        """Every verified LiveMCPTool server (``all_config.json``), as LiveMCPBench
+        gives its agent the whole tool pool, each from the suite's image. They
+        fetch from the internet, so each needs the egress proxy."""
+        entries = json.loads((self.root / "tools/LiveMCPTool/all_config.json").read_text("utf-8"))
+        specs = {}
+        for entry in entries:
+            for name, server in entry["config"]["mcpServers"].items():
+                argv = (str(server["command"]), *map(str, server.get("args") or ()))
+                specs[name] = ServerSpec(image=self.image("servers"), argv=argv, network="egress")
+        return specs
 
     def load_tasks(self) -> list[SuiteTask]:
         entries = json.loads(

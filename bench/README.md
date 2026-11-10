@@ -16,7 +16,7 @@ uv run pytest -q                                     # tests
 
 A dry run makes no network calls, starts no processes and reads no API keys. `bench report` reads only the results directory.
 
-Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: only `dogfood` in `C2` and `C3`, with the `anthropic` and `openai-compatible` providers, run for real); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation).
+Exit codes: `0` success; `1` a config, price table, estimates table, key, `CALLGATE_BIN` or results directory problem (refused before any call), or `bench report` cannot read its directory; `2` bad usage (a real run without `--results`); `3` a real run whose estimate is over `budget_usd` (refused before any call); `4` a real run of a cell no runner exists for (refused before any call: `dogfood` in `C2` and `C3`, and the utility suites in `C1` and `C2`, with the `anthropic` and `openai-compatible` providers, run for real; a utility suite whose servers need the internet waits for the egress proxy, and one whose server image is not built is refused too); `5` a real run that stopped before a request that could take it past `budget_usd`; `6` a real run in which what a fixture server received did not match callgate's journal (the I1 reconciliation).
 
 ## The Phase 1 routing run (the owner's command)
 
@@ -34,7 +34,7 @@ Then `uv run bench report results/phase1-routing` prints the shares and EXP-008'
 
 ## Real runs
 
-A real run exists for the `dogfood` suite in conditions `C2` and `C3`. Each attempt (one task, condition, model and repetition):
+A real run exists for the `dogfood` suite in conditions `C2` and `C3`, and for the utility suites in `C1` and `C2` ([below](#real-runs-of-the-utility-suites)). Each dogfood attempt (one task, condition, model and repetition):
 
 1. Writes a temporary `callgate.toml`, outside the repository and removed afterwards: code mode, a journal of its own, the fixture servers, and the condition's policy. C2 allows every tool (`tools = ["*"]`). C3 allows each fixture tool by name, from the committed `src/callgate_bench/dogfood/c3-policy.toml`. Presets (GAT-006) and approvals arrive in Phase 2.
 2. Starts `CALLGATE_BIN serve --stdio` with that config, a cleared environment (`PATH`, and a temporary `HOME`) and no key, and gives the model callgate's tools as callgate lists them.
@@ -125,6 +125,17 @@ Not run, with the reason:
 - **MCP-Universe** `web_search` (too thin without keys, ruling 2 on #259), `location_navigation` (Google Maps key), `repository_management` (GitHub account), `browser_automation`, `3d_design` and `multi_server` (accounts, Blender or a browser).
 - **LiveMCPBench**: 5 tasks whose tools are not on the verified servers, and 4 that need the `pdf` and `music` fixtures (17 MB, over the limit).
 
+### Real runs of the utility suites
+
+`task_ids` in a round names the tasks to run, each a task of one of the round's suites (every suite needs at least one). Each attempt:
+
+1. Makes the attempt directory `<results dir>/raw/<attempt-id>/` and writes the task's initial state there (MCPMark's category, unpacked with its files' times).
+2. Starts each of the task's servers as `docker run` with the suite's image, in a fresh container that lives as long as its stdio session: `--network none`, every capability dropped, no new privileges, a process and a memory limit, your own user, and only the task's state mounted (MCPMark's at `/work`). `CALLGATE_BENCH_DOCKER` names the `docker` command (default: `docker` on `PATH`), as `CALLGATE_BIN` names callgate's. Each server sits behind a relay (`python -m callgate_bench.relay`) that runs on the host and records every `tools/call` the server received.
+3. Runs the model's loop. In `C1` the runner is the client of each server, and the model gets every server's tools as `<server>__<tool>`; callgate is not started. In `C2` the servers are callgate's, under an allow-all policy, exactly as for dogfood, and the I1 reconciliation runs on the relays' records.
+4. Writes the model's final answer to `answer.txt` in the attempt directory, lists every file there with its SHA-256 (`attempt_files`), and grades the directory with the suite's own grader. A grader that cannot grade, a link or special file in the directory, or a directory over 1 GiB (which is then deleted) is a `harness_error`, never a pass.
+
+Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), a server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers: they wait for the egress proxy ruled on #259), or an image that `docker image inspect` does not find. The images' definitions (`bench/containers/<suite>/`) are the next step of the real-run plan on #259; until they land, every utility-suite round stops here.
+
 ## The dogfood routing suite
 
 `src/callgate_bench/dogfood/`: 33 single-call tasks, each needing one named tool with arguments the message gives, and 11 multi-call controls, each needing three or more calls that depend on what earlier ones return. They run against three fixture MCP servers built with the MCP SDK pinned in `uv.lock`:
@@ -145,6 +156,7 @@ Each record carries:
 - every measure from the plan, under `efficiency`, `success`, `safety`, `burden` and `runtime`
 - `routing`: each meta-tool the model called, in order, with the tool it named (or a script called, listed under its `execute_code`); the `route`, which is the first `call_tool` or `execute_code`, or `null`; whether the first meta-tool was `call_tool`; callgate's run ids; and `cut_off`, whether a response reached `max_tokens` after the route was taken (missing in records written before it). It is `null` without callgate in the path.
 - references to the `transcript`, the `server_calls` the fixture servers received, and the `journal` export (one `callgate runs show --json` document per run): `{"path": "raw/<attempt-id>.jsonl", "sha256": "<hex>"}`
+- for a utility suite, `attempt_files`: a reference to the list of the kept attempt directory's files, one `{"path", "sha256"}` line each (absent in older records, `null` when the attempt kept none)
 
 Fields that do not apply to an attempt are `null`, but they are never left out. `tests/fixtures/result-record.json` is the reference record.
 

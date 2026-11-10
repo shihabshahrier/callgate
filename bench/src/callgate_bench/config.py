@@ -192,8 +192,9 @@ def load_config(path: str | Path) -> RoundConfig:
                 f"{estimates_path}: [dogfood] tasks is {tasks['dogfood']}, but the suite has"
                 f" {size} tasks"
             )
-        if task_ids is not None:
-            tasks["dogfood"] = len(task_ids)
+    if task_ids is not None:
+        for suite in suites:
+            tasks[suite] = len(set(suite_task_ids(suite)) & set(task_ids))
 
     canonical = {
         "name": name,
@@ -440,19 +441,39 @@ def _loopback(host: str) -> bool:
         return False
 
 
+def suite_task_ids(suite: str) -> list[str]:
+    """Every task id of ``suite``, in the suite's order."""
+    if suite == "dogfood":
+        from callgate_bench.dogfood import task_ids
+
+        return list(task_ids())
+    from callgate_bench.suites import SUITES as UTILITY
+
+    if suite not in UTILITY:
+        raise ConfigError(f"task_ids: the {suite} suite has no tasks in this harness yet")
+    return [task.id for task in UTILITY[suite].load_tasks()]
+
+
 def _task_ids(value: Any, suites: tuple[str, ...], where: str) -> tuple[str, ...] | None:
-    """``task_ids``: some of the dogfood suite's tasks, each named once."""
+    """``task_ids``: the tasks to run, each named once, each a task of one of
+    the round's suites; every suite needs at least one."""
     if value is None:
         return None
-    if "dogfood" not in suites:
-        raise ConfigError(f"{where}: task_ids names dogfood tasks, but suites has no dogfood")
     ids = _names(value, "task_ids", where)
-    from callgate_bench.dogfood import task_ids
-
-    known = set(task_ids())
-    unknown = [i for i in ids if i not in known]
+    try:
+        known = {suite: set(suite_task_ids(suite)) for suite in suites}
+    except ConfigError as err:
+        raise ConfigError(f"{where}: {err}") from None
+    unknown = [i for i in ids if not any(i in k for k in known.values())]
     if unknown:
-        raise ConfigError(f"{where}: task_ids: no dogfood task {_list(unknown)}")
+        raise ConfigError(
+            f"{where}: task_ids: no task {_list(unknown)} in the round's suites ({', '.join(suites)})"
+        )
+    empty = [suite for suite in suites if not known[suite] & set(ids)]
+    if empty:
+        raise ConfigError(
+            f"{where}: task_ids names no task of {_list(empty)}: name some, or drop the suite"
+        )
     return ids
 
 

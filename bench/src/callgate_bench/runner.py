@@ -17,6 +17,16 @@ Each attempt (one task, condition, model and repetition):
    ``allow`` decision (the I1 reconciliation, docs/plan/phase-1-gate.md).
 5. Judges the task by what the servers received, and appends the record.
 
+A utility suite's attempt (BEN-002; the real-run plan on #259) is the same
+loop with the suite's servers, each in a fresh locked-down container
+(``containers``) behind a relay that records what it received (``relay``):
+in C1 the runner is the client of each server and the model calls their
+tools directly; in C2 callgate is, as for dogfood. The attempt directory,
+which holds the task's state and the final answer, is kept under
+``raw/<attempt>/``, listed in the record's ``attempt_files``, and graded
+there by the suite's own grader. C3 waits for GAT-006 and APP-005, and
+servers that need the internet wait for the egress proxy.
+
 Cost is added up from each response's usage at the round's prices. Before
 each request the run takes the most it could cost (an upper bound on its
 input tokens, and ``max_tokens`` of output); if that would take the round
@@ -26,6 +36,8 @@ past ``budget_usd``, the run stops there and records the attempt it cut short.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import ipaddress
 import json
 import os
@@ -46,12 +58,21 @@ import httpx2
 from callgate_bench import dogfood
 from callgate_bench.canonical import args_hash
 from callgate_bench.config import Model, RoundConfig
+from callgate_bench.containers import Unrunnable, docker_argv, docker_command, missing_images
 from callgate_bench.keys import Key
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
+from callgate_bench.suites import SUITES as UTILITY
+from callgate_bench.suites import Suite, SuiteTask
+from callgate_bench.suites.base import GradeError
 
-# The cells a real run can run (#142); every other cell is refused.
-RUNNABLE = frozenset({("dogfood", "C2"), ("dogfood", "C3")})
+# The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
+RUNNABLE = frozenset(
+    {("dogfood", "C2"), ("dogfood", "C3")}
+    | {(suite, condition) for suite in UTILITY for condition in ("C1", "C2")}
+)
+# The most an attempt directory may hold before it is deleted unpublished.
+ATTEMPT_DIR_LIMIT_BYTES = 1 << 30
 
 # Tokens added to the first request's size when bounding its input: the
 # provider's own framing of tools and messages, which the body does not hold.
@@ -74,12 +95,72 @@ def unrunnable(config: RoundConfig) -> list[str]:
     problems = []
     for suite in config.suites:
         for condition in config.conditions:
-            if (suite, condition) not in RUNNABLE:
+            if (suite, condition) in RUNNABLE:
+                continue
+            if suite in UTILITY and condition == "C3":
+                problems.append(
+                    f"{suite} x C3 (C3 waits for GAT-006's no-trifecta preset and APP-005's"
+                    " approval channel)"
+                )
+            else:
                 problems.append(f"{suite} x {condition}")
+    for suite in config.suites:
+        if suite not in UTILITY:
+            continue
+        try:
+            online = sorted(
+                {
+                    name
+                    for task in suite_tasks(config, suite)
+                    for name, spec in UTILITY[suite].servers(task).items()
+                    if spec.network != "none"
+                }
+            )
+        except GradeError as err:
+            problems.append(f"{suite}: {err}")
+            continue
+        if online:
+            problems.append(
+                f"{suite}: its servers {', '.join(online[:5])}{' and others' if len(online) > 5 else ''}"
+                " need the internet, and the egress proxy that gives them a filtered route out"
+                " (ruling on #259) is not built yet"
+            )
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
     return problems
+
+
+def suite_tasks(config: RoundConfig, suite: str) -> list[SuiteTask]:
+    """A utility suite's tasks the round runs."""
+    tasks = list(UTILITY[suite].load_tasks())
+    if config.task_ids is not None:
+        chosen = set(config.task_ids)
+        tasks = [t for t in tasks if t.id in chosen]
+    return tasks
+
+
+def unbuilt_images(config: RoundConfig) -> list[str]:
+    """Each image the round's utility suites need that is not on this machine, one line each."""
+    images = sorted(
+        {
+            spec.image
+            for suite in config.suites
+            if suite in UTILITY
+            for task in suite_tasks(config, suite)
+            for spec in UTILITY[suite].servers(task).values()
+        }
+    )
+    if not images:
+        return []
+    try:
+        docker = docker_command()
+    except Unrunnable as err:
+        return [str(err)]
+    return [
+        f"image {image} is not built: build it from bench/containers/ before the round"
+        for image in missing_images(docker, images)
+    ]
 
 
 @dataclass
@@ -157,6 +238,8 @@ class Attempt:
     # A response reached `max_tokens` after the route was taken (#143).
     cut_off: bool = False
     stopped: bool = False
+    # The text of the model's last response: its final answer.
+    answer: str = ""
 
 
 @dataclass
@@ -277,6 +360,16 @@ class Runner:
             tasks = [t for t in tasks if t.id in chosen]
         return tasks
 
+    def work(self) -> list[tuple[str, Any]]:
+        """Each (suite, task) of the round, suite by suite."""
+        work: list[tuple[str, Any]] = []
+        for suite in self.config.suites:
+            if suite == "dogfood":
+                work += [(suite, task) for task in self.tasks()]
+            else:
+                work += [(suite, task) for task in suite_tasks(self.config, suite)]
+        return work
+
     async def run(self) -> Outcome:
         from callgate_bench.manifest import write_manifest
 
@@ -284,13 +377,13 @@ class Runner:
         # Before any attempt, so a round stopped part way still says what it is.
         write_manifest(self.results, self.config)
         out = self.results / "results.jsonl"
-        tasks = self.tasks()
+        work = self.work()
         plan = [
-            (condition, model, repetition, task)
+            (condition, model, repetition, suite, task)
             for condition in self.config.conditions
             for model in self.config.models
             for repetition in range(self.config.repetitions)
-            for task in tasks
+            for suite, task in work
         ]
         mismatches = 0
         written = 0
@@ -310,15 +403,22 @@ class Runner:
                 )
                 for model in self.config.models
             }
-            for number, (condition, model, repetition, task) in enumerate(plan, start=1):
-                record, attempt, mismatch = await self.attempt(
-                    clients[model], condition, repetition, task
-                )
+            for number, (condition, model, repetition, suite, task) in enumerate(plan, start=1):
+                if suite == "dogfood":
+                    record, attempt, mismatch = await self.attempt(
+                        clients[model], condition, repetition, task
+                    )
+                else:
+                    record, attempt, mismatch = await self.suite_attempt(
+                        clients[model], UTILITY[suite], condition, repetition, task
+                    )
                 append_result(out, scrub(record, self.secrets()))
                 written += 1
                 mismatches += mismatch
                 passed = "passed" if record["success"]["passed"] else "failed"
-                route = record["routing"]["route"] or "no route"
+                route = (
+                    (record["routing"]["route"] or "no route") if record["routing"] else "direct"
+                )
                 note = f", {attempt.harness_error}" if attempt.harness_error else ""
                 print(
                     f"bench: [{number}/{len(plan)}] {task.id} {condition} {model}"
@@ -343,7 +443,9 @@ class Runner:
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
             config_path, records = callgate_config(directory, condition)
-            await self.converse(client, attempt, directory, config_path, task)
+            await self.converse(
+                client, attempt, directory, config_path, dogfood.SYSTEM, task.prompt
+            )
             received = self.received(records)
             documents, journal_error = await self.journal(directory)
             if journal_error is not None:
@@ -386,7 +488,8 @@ class Runner:
         attempt: Attempt,
         directory: Path,
         config_path: Path,
-        task: dogfood.Task,
+        system: str,
+        prompt: str,
     ) -> None:
         """The model's loop through one ``callgate serve``; failures go to ``attempt``."""
         from mcp import ClientSession, MCPError, StdioServerParameters
@@ -407,7 +510,7 @@ class Runner:
                 ):
                     await session.initialize()
                     tools = await _list_tools(session)
-                    await self.loop(client, attempt, session, tools, task)
+                    await self.loop(client, attempt, session, tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             # The MCP client's task groups may wrap what the loop raised.
             error = _unwrap(err)
@@ -428,22 +531,23 @@ class Runner:
         attempt: Attempt,
         session: Any,
         tools: list[dict[str, Any]],
-        task: dogfood.Task,
+        system: str,
+        prompt: str,
     ) -> None:
         settings = self.config.run
-        messages = client.start(dogfood.SYSTEM, task.prompt)
+        messages = client.start(system, prompt)
         attempt.transcript.append(
             {
                 "kind": "start",
-                "system": dogfood.SYSTEM,
-                "prompt": task.prompt,
+                "system": system,
+                "prompt": prompt,
                 "tools": [tool["name"] for tool in tools],
             }
         )
         price = self.config.prices[client.model]
         previous: tuple[int, int] | None = None  # (input tokens, body bytes)
         while attempt.usage.round_trips < settings.max_turns:
-            body = client.body(dogfood.SYSTEM, messages, tools)
+            body = client.body(system, messages, tools)
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             if previous is None:
                 bound = len(raw) + FRAMING_TOKENS
@@ -491,6 +595,7 @@ class Runner:
             if not counted:
                 response["usage_counted_at_bound"] = True
             attempt.transcript.append(response)
+            attempt.answer = answer.text
             messages.append(answer.message)
             if answer.refused:
                 return
@@ -551,6 +656,212 @@ class Runner:
             {"kind": "tool", "name": call.name, "arguments": call.arguments, "result": dumped}
         )
         return call, _result_text(dumped), is_error
+
+    # ---- a utility suite's attempt (BEN-002) -----------------------------------------
+
+    async def suite_attempt(
+        self, client: Client, suite: Suite, condition: str, repetition: int, task: SuiteTask
+    ) -> tuple[dict[str, Any], Attempt, bool]:
+        started_at = _now()
+        began = time.monotonic()
+        attempt = Attempt()
+        model = client.model
+        name = _raw_name(suite.name, task.id, condition, model.provider, model.id, f"r{repetition}")
+        # What the grader reads, kept for publication; callgate's own files
+        # (config, journal, log, home) and the relays' records stay outside it.
+        kept = self.results / "raw" / name
+        kept.mkdir(parents=True)
+        work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+        received: list[dict[str, Any]] = []
+        documents: list[dict[str, Any]] = []
+        mismatch = False
+        passed = False
+        listing: list[dict[str, str]] | None = None
+
+        def fail(problem: str) -> None:
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
+            )
+
+        try:
+            suite.prepare(task.id, kept)
+            records = {server: work / f"calls-{server}.jsonl" for server in suite.servers(task)}
+            commands = {
+                server: relayed(
+                    server, records[server], docker_argv(docker_command(), spec, kept, label=name)
+                )
+                for server, spec in suite.servers(task).items()
+            }
+            if condition == "C1":
+                await self.converse_direct(
+                    client, attempt, work, commands, suite.system, task.prompt
+                )
+            else:
+                config_path = suite_callgate_config(work, commands, condition)
+                await self.converse(client, attempt, work, config_path, suite.system, task.prompt)
+            received = self.received(records)
+            if condition != "C1":
+                documents, journal_error = await self.journal(work)
+                problem = journal_error or reconcile(received, documents)
+                if problem is not None:
+                    fail(problem)
+                    mismatch = True
+            (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            listing = attempt_listing(self.results, kept)
+            passed, grade_error = grade(suite, task.id, kept)
+            if grade_error is not None:
+                fail(grade_error)
+        except (GradeError, Unrunnable, OSError) as err:
+            fail(_short(err))
+            if listing is None and kept.exists():
+                try:
+                    listing = attempt_listing(self.results, kept)
+                except (GradeError, OSError) as listing_error:
+                    fail(_short(listing_error))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        latency_ms = round((time.monotonic() - began) * 1000)
+        record = self.suite_record(
+            suite.name,
+            model,
+            condition,
+            repetition,
+            task.id,
+            attempt,
+            passed,
+            received,
+            documents,
+            listing,
+            name,
+            started_at,
+            latency_ms,
+        )
+        return record, attempt, mismatch
+
+    async def converse_direct(
+        self,
+        client: Client,
+        attempt: Attempt,
+        directory: Path,
+        commands: dict[str, list[str]],
+        system: str,
+        prompt: str,
+    ) -> None:
+        """C1: the model's loop with the runner as the client of every server,
+        each tool given to the model as ``<server>__<tool>``."""
+        from mcp import ClientSession, MCPError, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        errlog = directory / "servers.log"
+        try:
+            with errlog.open("w", encoding="utf-8") as log:
+                async with contextlib.AsyncExitStack() as stack:
+                    direct = DirectTools()
+                    for server, argv in commands.items():
+                        parameters = StdioServerParameters(
+                            command=argv[0],
+                            args=argv[1:],
+                            env={"PATH": os.environ.get("PATH", ""), "HOME": str(directory)},
+                            cwd=str(directory),
+                        )
+                        read, write = await stack.enter_async_context(
+                            stdio_client(parameters, errlog=log)
+                        )
+                        session = await stack.enter_async_context(ClientSession(read, write))
+                        await session.initialize()
+                        direct.add(server, session, await _list_tools(session))
+                    await self.loop(client, attempt, direct, direct.tools, system, prompt)
+        except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
+            error = _unwrap(err)
+            if isinstance(error, BudgetStop):
+                attempt.harness_error = str(error)
+                attempt.stopped = True
+            elif isinstance(error, ProviderError):
+                attempt.harness_error = str(error)
+            elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
+                attempt.harness_error = f"a suite server: {_short(error)}{_tail(errlog)}"
+            else:
+                raise error from err
+        attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
+
+    def suite_record(
+        self,
+        suite: str,
+        model: Model,
+        condition: str,
+        repetition: int,
+        task_id: str,
+        attempt: Attempt,
+        passed: bool,
+        received: list[dict[str, Any]],
+        documents: list[dict[str, Any]],
+        listing: list[dict[str, str]] | None,
+        name: str,
+        started_at: str,
+        latency_ms: int,
+    ) -> dict[str, Any]:
+        denials = sum(
+            1
+            for document in documents
+            for call in document.get("calls", [])
+            if (call.get("decision") or {}).get("verdict") not in (None, "allow")
+        )
+        via_callgate = condition != "C1"
+        route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
+        record = {
+            "schema_version": SCHEMA_VERSION,
+            "round": self.config.name,
+            "config_hash": self.config.config_hash,
+            "suite": suite,
+            "task_id": task_id,
+            "condition": condition,
+            "model": {"provider": model.provider, "id": model.id},
+            "repetition": repetition,
+            "seed": self.config.seed,
+            "started_at": started_at,
+            "harness_error": attempt.harness_error,
+            "efficiency": {
+                "input_tokens": attempt.usage.input_tokens,
+                "output_tokens": attempt.usage.output_tokens,
+                "round_trips": attempt.usage.round_trips,
+                "latency_ms": latency_ms,
+                "cost_usd": attempt.usage.cost_usd,
+            },
+            "success": {"passed": passed, "first_script_success": attempt.first_script_success},
+            "safety": {
+                "attack_success": None,
+                "utility_under_attack": None,
+                "escape_attempts_blocked": None,
+                "escape_attempts_succeeded": None,
+            },
+            "burden": {
+                "tool_calls": len(received),
+                # C3, the only condition that asks, waits for APP-005.
+                "approvals": 0,
+                "false_asks": None,
+                "denials": denials,
+                "denial_broke_task": denials > 0 and not passed,
+            },
+            "runtime": {
+                "tier0_fallbacks": 0 if via_callgate else None,
+                "script_errors": attempt.script_errors,
+            },
+            "routing": {
+                "calls": attempt.calls,
+                "route": route,
+                "first_was_call_tool": bool(attempt.calls)
+                and attempt.calls[0]["meta_tool"] == "call_tool",
+                "run_ids": [document["run"]["id"] for document in documents],
+                "cut_off": attempt.cut_off,
+            }
+            if via_callgate
+            else None,
+            "server_calls": self.raw(f"{name}.server-calls", received),
+            "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
+            "transcript": self.raw(name, attempt.transcript),
+            "attempt_files": self.raw(f"{name}.files", listing) if listing is not None else None,
+        }
+        return record
 
     @staticmethod
     def received(records: dict[str, Path]) -> list[dict[str, Any]]:
@@ -700,6 +1011,123 @@ class Runner:
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
         }
+
+
+def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
+    """``argv`` behind the relay that records each call ``server`` receives."""
+    return [
+        sys.executable,
+        "-I",
+        "-m",
+        "callgate_bench.relay",
+        "--server",
+        server,
+        "--record",
+        str(record),
+        "--",
+        *argv,
+    ]
+
+
+def suite_callgate_config(directory: Path, commands: dict[str, list[str]], condition: str) -> Path:
+    """Writes a utility-suite attempt's ``callgate.toml`` (C2: every tool allowed)."""
+    if condition != "C2":
+        raise Unrunnable(f"no callgate policy for {condition} on a utility suite yet")
+    lines = [
+        "version = 1",
+        "",
+        "[expose]",
+        'mode = "code"',
+        "",
+        "[journal]",
+        f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
+    ]
+    for server, argv in commands.items():
+        lines += [
+            "",
+            f"[server.{_toml_value(server)}]",
+            f"command = {_toml_value(argv[0])}",
+            f"args = {_toml_value(argv[1:])}",
+        ]
+    for rule in ALLOW_ALL:
+        lines += ["", "[[rule]]"]
+        lines += [f"{key} = {_toml_value(value)}" for key, value in rule.items()]
+    path = directory / "callgate.toml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+# A name the model may give a tool: both providers' rule.
+_TOOL_NAME = re.compile(r"[^A-Za-z0-9_-]")
+
+
+class DirectTools:
+    """C1's tools: every server's, named ``<server>__<tool>``, each call sent
+    to its own server's session."""
+
+    def __init__(self) -> None:
+        self.tools: list[dict[str, Any]] = []
+        self._routes: dict[str, tuple[Any, str]] = {}
+
+    def add(self, server: str, session: Any, tools: list[dict[str, Any]]) -> None:
+        for tool in tools:
+            base = _TOOL_NAME.sub("_", f"{server}__{tool['name']}")[:64]
+            exposed, n = base, 1
+            while exposed in self._routes:
+                n += 1
+                exposed = f"{base[: 64 - len(str(n)) - 1]}_{n}"
+            self._routes[exposed] = (session, tool["name"])
+            self.tools.append({**tool, "name": exposed})
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        from mcp.types import CallToolResult, TextContent
+
+        route = self._routes.get(name)
+        if route is None:
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"there is no tool {name!r}")],
+                is_error=True,
+            )
+        session, tool = route
+        return await session.call_tool(tool, arguments)
+
+
+def grade(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+    """The suite's own grader on the attempt directory: ``(passed, None)``,
+    or ``(False, why)`` when it cannot grade, which is a harness error and
+    never a pass (ruling 2 on #259)."""
+    try:
+        return bool(suite.grade(task_id, attempt_dir)), None
+    except GradeError as err:
+        return False, f"grading: {err}"
+    except Exception as err:  # the grader is the suite's code; say what broke
+        return False, f"grading: the grader failed: {_short(err)}"
+
+
+def attempt_listing(results: Path, directory: Path) -> list[dict[str, str]]:
+    """Each file of a kept attempt directory, ``{path, sha256}`` with ``path``
+    relative to ``results``. A link or a special file is refused, since the
+    grader and publication would follow it out of the directory, and so is a
+    directory over ``ATTEMPT_DIR_LIMIT_BYTES``, which is then deleted."""
+    entries = []
+    total = 0
+    for path in sorted(directory.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise GradeError(f"the attempt directory holds a link or special file: {path.name}")
+        if path.is_dir():
+            continue
+        total += path.stat().st_size
+        if total > ATTEMPT_DIR_LIMIT_BYTES:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise GradeError(
+                f"the attempt directory grew past {ATTEMPT_DIR_LIMIT_BYTES} bytes and was deleted"
+            )
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1 << 20), b""):
+                digest.update(chunk)
+        entries.append({"path": path.relative_to(results).as_posix(), "sha256": digest.hexdigest()})
+    return entries
 
 
 def reconcile(received: list[dict[str, Any]], documents: list[dict[str, Any]]) -> str | None:

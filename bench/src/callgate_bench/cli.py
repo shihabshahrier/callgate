@@ -62,14 +62,21 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return OVER_BUDGET
-    from callgate_bench.runner import unrunnable
+    from callgate_bench.runner import unbuilt_images, unrunnable
 
     missing = unrunnable(config)
     if missing:
         print(
-            f"bench: error: round {config.name!r} refused: a real run exists only for the"
-            f" dogfood suite in C2 and C3, with the anthropic and openai-compatible providers;"
-            f" this round also has: {', '.join(missing)}",
+            f"bench: error: round {config.name!r} refused: a real run exists for the dogfood"
+            " suite in C2 and C3 and for the utility suites in C1 and C2, with the anthropic"
+            " and openai-compatible providers; this round also has: " + "; ".join(missing),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    unbuilt = unbuilt_images(config)
+    if unbuilt:
+        print(
+            f"bench: error: round {config.name!r} refused: " + "; ".join(unbuilt),
             file=sys.stderr,
         )
         return NOT_AVAILABLE

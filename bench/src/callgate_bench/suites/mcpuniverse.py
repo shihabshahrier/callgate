@@ -20,11 +20,21 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.containers import ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask
 from callgate_bench.suites.yahoo import RECORDING, yahoo
 
 ANSWER = "answer.txt"
 _IMPORT = threading.Lock()
+
+
+# MCP-Universe's own servers (its mcp/configs/server_list.json), each run as a
+# module of the package installed in the suite's image, and whether it needs
+# the internet.
+SERVERS = {
+    "yfinance": (("python3", "-m", "mcpuniverse.mcp.servers.yfinance"), "egress"),
+    "calculator": (("python3", "-m", "mcpuniverse.mcp.servers.calculator"), "none"),
+}
 
 
 class McpUniverse(Suite):
@@ -102,6 +112,16 @@ class McpUniverse(Suite):
             return True
 
         return asyncio.run(run())
+
+    def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
+        """The servers the task names (``mcp_servers``), from the suite's image."""
+        specs = {}
+        for name in task.meta["servers"]:
+            if name not in SERVERS:
+                raise GradeError(f"mcp-universe: task {task.id} names an unknown server {name!r}")
+            argv, network = SERVERS[name]
+            specs[name] = ServerSpec(image=self.image("servers"), argv=argv, network=network)
+        return specs
 
     def record(self, task_id: str, attempt_dir: Path) -> bool:
         """Grades live, writing the graders' responses to the attempt's

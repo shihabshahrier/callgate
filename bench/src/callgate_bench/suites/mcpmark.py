@@ -18,6 +18,7 @@ import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 
+from callgate_bench.containers import ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask
 from callgate_bench.suites.inprocess import run_script
 
@@ -47,6 +48,19 @@ class McpMark(Suite):
                 )
             )
         return tasks
+
+    def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
+        """MCPMark's filesystem service: the reference filesystem server,
+        serving the task's state at ``/work``, with no network."""
+        category = task.meta["category"]
+        return {
+            "filesystem": ServerSpec(
+                image=self.image("filesystem"),
+                argv=("/work",),
+                network="none",
+                mounts=((f"state/{category}", "/work"),),
+            )
+        }
 
     def state_zip(self, category: str) -> Path:
         path = self.root / "state" / "filesystem" / f"{category}.zip"

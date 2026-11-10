@@ -8,7 +8,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.containers import ServerSpec
+
 VENDORED = Path(__file__).resolve().parents[3] / "suites"
+# Images are built from bench/containers/<suite>/ (the real-run plan on #259).
+IMAGE_PREFIX = "callgate-bench"
+# What the model is told in every utility suite, the task's own text aside.
+SYSTEM = (
+    "You are an agent working on a task with the tools you have. Use them to do"
+    " the task, then reply with your final answer and nothing else."
+)
 
 
 class GradeError(RuntimeError):
@@ -28,9 +37,10 @@ class SuiteTask:
 
 class Suite:
     """A vendored suite. Subclasses set ``name`` and implement
-    ``load_tasks`` and ``grade``."""
+    ``load_tasks``, ``servers`` and ``grade``."""
 
     name: str = ""
+    system: str = SYSTEM
 
     @property
     def root(self) -> Path:
@@ -59,6 +69,17 @@ class Suite:
             if task.id == task_id:
                 return task
         raise GradeError(f"{self.name} has no task {task_id!r}")
+
+    def image(self, part: str) -> str:
+        """The image built from ``bench/containers/<suite>/``, at the suite's pin."""
+        return f"{IMAGE_PREFIX}/{self.name}-{part}:{self.commit[:12]}"
+
+    def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
+        """The servers an attempt of ``task`` gets, by name."""
+        raise NotImplementedError
+
+    def prepare(self, task_id: str, attempt_dir: Path) -> None:
+        """Writes the task's initial state into ``attempt_dir``; nothing by default."""
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         raise NotImplementedError
