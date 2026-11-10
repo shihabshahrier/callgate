@@ -219,7 +219,11 @@ class Adapter(BaseAdapter):
         ]
         if fresh:
             command.append("--fresh")
-        self.lines = queue.Queue()
+        # Each process gets its own queue: after a restart, the old process's
+        # reader may still deliver its end of output, and it must not reach
+        # the new process's queue.
+        lines: queue.Queue = queue.Queue()
+        self.lines = lines
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.PIPE,
@@ -237,8 +241,8 @@ class Adapter(BaseAdapter):
             assert process.stdout is not None
             for line in process.stdout:
                 self.out_log.append(line)
-                self.lines.put(line)
-            self.lines.put(None)
+                lines.put(line)
+            lines.put(None)
 
         def read_err() -> None:
             assert process.stderr is not None
