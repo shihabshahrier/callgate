@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, SqliteStore};
+use callgate_journal::{Journal, JournalConfig, PendingTools, SqliteStore};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -25,6 +25,7 @@ use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
 use crate::outputs::Outputs;
 use crate::passthrough::Passthrough;
+use crate::pins::Pins;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
 use crate::tool_labels::ToolLabels;
@@ -219,6 +220,24 @@ impl Service {
     }
 }
 
+/// Creates the directory of the journal at `path` when it is missing,
+/// readable only by this user (the journal holds call arguments).
+pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir).map_err(|error| {
+            format!(
+                "cannot create the journal directory {}: {error}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
 pub(crate) async fn open(
@@ -256,6 +275,22 @@ pub(crate) async fn open(
     })?;
     let store = open_store(path, loaded.journal.durability).await?;
     let journal = Arc::new(Journal::new(Arc::new(store), config));
+    // The pins of the servers' tools (CON-004): a lock that does not parse
+    // stops `serve`, naming the file and the place.
+    let pending = PendingTools::open(path).await.map_err(|error| {
+        ServeError(format!(
+            "cannot open the journal at {}: {error}",
+            path.display()
+        ))
+    })?;
+    let pins = Arc::new(
+        Pins::load(
+            loaded.lock_path.clone(),
+            loaded.lock_bound(),
+            Arc::new(pending),
+        )
+        .map_err(ServeError)?,
+    );
 
     let names = loaded
         .servers
@@ -277,6 +312,7 @@ pub(crate) async fn open(
         names,
         run_ids,
         secrets_loaded,
+        pins,
     )
     .labels(labels);
     Ok((
@@ -366,18 +402,7 @@ async fn open_store(
     path: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(|error| {
-            ServeError(format!(
-                "cannot create the journal directory {}: {error}",
-                dir.display()
-            ))
-        })?;
-    }
+    journal_dir(path).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await
         .map_err(|error| {

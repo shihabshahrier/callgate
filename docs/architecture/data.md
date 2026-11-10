@@ -260,6 +260,16 @@ When a script fails, the model's error lists the calls that completed (`ok` and 
 
 `callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the run's recorded results (the sealed result store, not the journal), and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
 
+### Pending tools (CON-004)
+
+Beside the journal, the store's `pending_tools` table holds what an operator would accept for each tool a listing did not match against `callgate.lock` (interface.md, "Pinning"; ruling 3 on #224). One row per tool:
+- its server and name, and whether it is changed, new or removed;
+- the pin of its listed definition;
+- that definition with every loaded secret redacted, and the changed keys;
+- whether redaction changed it.
+
+Each listing of a server (`serve`, or `callgate tools`) replaces that server's rows, and writes only when they differ from what it wrote last. `callgate tools diff` reads the rows, and `callgate tools accept` removes those it pins. The rows are not journal entries: they hold no call, are not chained, and are replaced, not appended. A definition that held a secret's value is kept redacted, and cannot be accepted, since the lock would keep the secret.
+
 ## Storage
 
 ```rust

@@ -40,7 +40,7 @@ const MIN_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_TOOL_PAGES: usize = 100;
 
 /// What a server answered [`Dispatcher::probe`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Answer {
     /// The protocol revision the connection negotiated (#139).
@@ -49,6 +49,8 @@ pub struct Answer {
     pub tools: usize,
     /// How long listing them took.
     pub round_trip: Duration,
+    /// The tools, as listed (for `callgate doctor`'s pin check, CON-004).
+    pub listed: Vec<rmcp::model::Tool>,
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -385,11 +387,12 @@ impl Dispatcher {
                 .and_then(|info| Revision::of(&info.protocol_version))
         };
         let began = std::time::Instant::now();
-        let tools = self.list_tools(name).await?.len();
+        let listed = self.list_tools(name).await?;
         Ok(Answer {
             revision,
-            tools,
+            tools: listed.len(),
             round_trip: began.elapsed(),
+            listed,
         })
     }
 

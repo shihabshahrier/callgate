@@ -27,7 +27,8 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
-use crate::listing::Listings;
+use crate::listing::{Listings, Lookup};
+use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::tool_labels::ToolLabels;
 
@@ -72,9 +73,10 @@ impl Calls {
         servers: Vec<String>,
         run_ids: RunIds,
         secrets: Arc<LoadedSecrets>,
+        pins: Arc<Pins>,
     ) -> Self {
         Self {
-            listings: Listings::new(dispatcher.clone(), servers, secrets.clone()),
+            listings: Listings::new(dispatcher.clone(), servers, secrets.clone(), pins),
             dispatcher,
             gate,
             journal,
@@ -114,12 +116,13 @@ impl Calls {
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
-    pub(crate) async fn lookup(
-        &self,
-        server: &str,
-        tool: &str,
-    ) -> Result<Option<Tool>, DispatchError> {
+    pub(crate) async fn lookup(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
         self.listings.lookup(server, tool).await
+    }
+
+    /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
+    pub(crate) fn lock_hash(&self) -> Option<String> {
+        self.listings.pins().hash()
     }
 
     /// The catalog of every server's tools, redacted ([`Listings::catalog`]).
@@ -584,6 +587,20 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// A call to `server`'s `tool`, which is quarantined (CON-004): `changed`
+/// says what changed ([`Pinning::summary`](callgate_catalog::lock::Pinning)),
+/// never the new values. The name is a listed tool's, not the model's text.
+pub(crate) fn quarantined_tool(server: &str, tool: &str, changed: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ToolQuarantined,
+        format!("`{server}.{tool}` is quarantined: {changed}."),
+        "callgate offers a tool that is new, or changed since an operator pinned it, only after \
+         an operator reviews it, so the call was not made.",
+        "Use another tool, or tell the user that an operator must review the change \
+         (`callgate tools diff`) and accept it (`callgate tools accept`).",
+    )
 }
 
 /// The longest text of the model's own (a tool or server name, a JSON

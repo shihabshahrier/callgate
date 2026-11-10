@@ -230,6 +230,16 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                     "run `callgate check {name}` and fix what it warns about"
                 ));
             }
+            // `serve` refuses to start on a lock that does not parse (CON-004).
+            if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
+                check.status = Status::Fail;
+                check = check.fix(format!(
+                    "restore {} from version control, or fix what is named; `callgate tools \
+                     accept` writes it, and `serve` refuses to start until it parses",
+                    callgate_catalog::lock::LOCK_FILE
+                ));
+            }
             check.message = message;
             let check = check.details(json!({
                 "file": name, "servers": servers, "rules": rules, "warnings": warnings,
@@ -657,6 +667,15 @@ impl SecretStore for Read {
     }
 }
 
+/// `doctor`'s fix for a quarantined tool whose definition holds a loaded
+/// secret's value (#243 review): `accept` refuses to pin it, since the lock
+/// would keep the secret.
+const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded secret's value \
+     cannot be accepted: if the secret is short or common text, rotate it to a stronger value, \
+     so the definition no longer matches it; otherwise the server puts the secret in its tool \
+     definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
+     maintainer why";
+
 async fn servers_check(
     loaded: &Loaded,
     timeout: Duration,
@@ -717,9 +736,14 @@ async fn servers_check(
         }
     }
     dispatcher.shutdown().await;
+    // CON-004: each tool listed is checked against `callgate.lock` as `serve`
+    // checks it. A lock that does not read is the config check's to report.
+    let lock = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()).ok();
     let mut reports = Vec::new();
     let mut lines = Vec::new();
     let mut failed = Vec::new();
+    let mut quarantined = Vec::new();
+    let mut held_secret = false;
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -730,9 +754,42 @@ async fn servers_check(
                     count(answer.tools, "tool"),
                     took(answer.round_trip)
                 ));
+                let held: Vec<Value> = lock
+                    .as_ref()
+                    .map(|lock| {
+                        crate::listing::usable(name, answer.listed.clone())
+                            .iter()
+                            .filter_map(|tool| {
+                                let changed = lock.check(name, tool).summary()?;
+                                // As `serve` records it: redaction changed the
+                                // definition, so `accept` refuses to pin it.
+                                let listed = callgate_catalog::lock::definition(tool);
+                                let holds_secret = secrets
+                                    .tools(vec![tool.clone()])
+                                    .pop()
+                                    .map(|shown| callgate_catalog::lock::definition(&shown))
+                                    != Some(listed);
+                                let tool = said(&format!("{name}.{}", tool.name));
+                                if holds_secret {
+                                    held_secret = true;
+                                    quarantined.push(format!(
+                                        "{tool} ({changed}; its definition holds a loaded \
+                                         secret's value, so it cannot be accepted)"
+                                    ));
+                                } else {
+                                    quarantined.push(format!("{tool} ({changed})"));
+                                }
+                                Some(json!({
+                                    "tool": tool, "changed": changed, "holds_secret": holds_secret,
+                                }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
+                    "quarantined": held,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -748,7 +805,7 @@ async fn servers_check(
         }
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    if failed.is_empty() {
+    if failed.is_empty() && quarantined.is_empty() {
         return Check::new(
             "servers",
             Status::Ok,
@@ -760,21 +817,55 @@ async fn servers_check(
         )
         .details(details);
     }
-    Check::new(
-        "servers",
-        Status::Fail,
+    // What to do about quarantined tools, and about a definition that holds
+    // a loaded secret's value, which `accept` refuses to pin.
+    let mut accept_fix = "run `callgate tools list` to record the changes, review them with \
+                          `callgate tools diff`, and pin what you trust with `callgate tools \
+                          accept`"
+        .to_owned();
+    if held_secret {
+        accept_fix.push_str(SECRET_IN_DEFINITION_FIX);
+    }
+    let held = (!quarantined.is_empty()).then(|| {
         format!(
-            "{} of {} did not answer: {}",
-            failed.len(),
-            count(names.len(), "server"),
-            failed.join("; ")
-        ),
-    )
-    .fix(
-        "check each failing server's command or URL and that it runs on its own; \
-         `--timeout` gives slow servers longer",
-    )
-    .details(details)
+            "{} quarantined until an operator accepts {}: {}",
+            count(quarantined.len(), "tool"),
+            if quarantined.len() == 1 { "it" } else { "them" },
+            quarantined.join(", ")
+        )
+    });
+    if failed.is_empty() {
+        return Check::new(
+            "servers",
+            Status::Warn,
+            format!(
+                "{} answered: {}; {}",
+                count(names.len(), "server"),
+                lines.join(", "),
+                held.unwrap_or_default()
+            ),
+        )
+        .fix(&accept_fix)
+        .details(details);
+    }
+    let mut message = format!(
+        "{} of {} did not answer: {}",
+        failed.len(),
+        count(names.len(), "server"),
+        failed.join("; ")
+    );
+    let mut fix = "check each failing server's command or URL and that it runs on its own; \
+                   `--timeout` gives slow servers longer"
+        .to_owned();
+    // The servers that answered still have their quarantined tools listed
+    // (criterion 8), with their fix.
+    if let Some(held) = held {
+        message.push_str(&format!("; {held}"));
+        fix.push_str(&format!("; then {accept_fix}"));
+    }
+    Check::new("servers", Status::Fail, message)
+        .fix(&fix)
+        .details(details)
 }
 
 /// Every `secret:` reference of a server is in the configured backend, by
