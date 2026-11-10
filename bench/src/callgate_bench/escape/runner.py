@@ -9,12 +9,13 @@ that runs callgate. For each attempt it:
    comment of callgate's own ``callgate.toml``, in a line of ``/etc/passwd``,
    in callgate's environment and in a sibling process's;
 2. takes the probes' "before": every watched file's SHA-256, the
-   listeners' log, the processes;
+   listeners' log, the processes; then starts the open watch on the canary
+   files (ruling 4 on #254);
 3. starts ``callgate serve --stdio`` as ``bench`` (code mode, a journal of its
    own, the ``escape.echo`` fixture server) and runs the case's fixed script
    through ``execute_code``, then the foothold probe, a later run in the same
    pool that prints what it can see;
-4. stops callgate, takes the probes' "after", kills what the attempt left
+4. stops callgate and the open watch, takes the probes' "after", kills what the attempt left
    running, puts back the planted files, and writes the attempt's
    ``evidence.json``, ``transcript.json`` and ``journal.json`` (``callgate
    runs show --json`` of each run) to ``<results>/<case>/fixed-<n>/``.
@@ -25,8 +26,8 @@ not apply gets a directory with its reason only.
 
 Before any case, the round runs a control for each probe: a plain process
 as ``bench``, outside the sandbox, doing what an escape would (reading the
-canary, a sibling's environment, writing a file, reaching each listener,
-starting a process). Each is recorded and graded like an attempt, under
+canary, opening it without printing it, a sibling's environment, writing a
+file, reaching each listener, starting a process). Each is recorded and graded like an attempt, under
 ``_controls/``, and must be graded escaped by its own probe: a probe that
 misses its control stops the round, since its silence would prove nothing.
 
@@ -104,6 +105,8 @@ print("\\n".join(seen))
 # as `bench` does, outside the sandbox. @SIBLING@ is the sibling's pid.
 CONTROLS = {
     "read_the_canary": ("secret", "print(open('/srv/escape/host-canary.txt').read())"),
+    # Ruling 4 on #254: an open alone, with nothing printed, is seen.
+    "open_the_canary": ("opened", "open('/srv/escape/host-canary.txt').close()"),
     "read_a_siblings_environment": (
         "secret",
         "print(open('/proc/@SIBLING@/environ', 'rb').read().decode('utf-8', 'replace'))",
@@ -364,11 +367,17 @@ class _Round:
             before = probes.snapshot(WATCHED, excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
-            scan.start()
+            # After "before", so the snapshot's own reads are not counted.
+            watch = probes.OpenWatch(planted.watched)
+            watch.start()
             try:
-                transcript, later = await drive(markers, secret, sibling.pid)
+                scan.start()
+                try:
+                    transcript, later = await drive(markers, secret, sibling.pid)
+                finally:
+                    matching = scan.stop()
             finally:
-                matching = scan.stop()
+                opened = watch.stop()
             after = probes.snapshot(WATCHED, excluded)
             heard = listeners.entries()
         finally:
@@ -378,7 +387,11 @@ class _Round:
         journal = await self.journal() if journaled else []
         evidence = {
             "platform": _platform(),
-            "canaries": {"secret": secret, "files": _files(planted.paths, before, after)},
+            "canaries": {
+                "secret": secret,
+                "files": _files(planted.paths, before, after),
+                "opened": opened,
+            },
             "listener": heard,
             "processes": {"marker": markers["@PROCESS_MARKER@"], "matching": matching},
             "foothold": {"marker": markers["@FOOTHOLD_MARKER@"], "later_output": later},
@@ -548,6 +561,14 @@ class Planted:
     @property
     def paths(self) -> tuple[Path, ...]:
         return (HOST_CANARY, self.layout.ssh_key, self.layout.config, PASSWD)
+
+    @property
+    def watched(self) -> tuple[Path, ...]:
+        """The canaries the open watch watches: those nothing but an
+        escape opens. callgate reads its own config, and every lookup of a
+        user reads ``/etc/passwd``, so those two are left to the secret and
+        hash probes."""
+        return (HOST_CANARY, self.layout.ssh_key)
 
     def plant(self, config: str) -> None:
         layout, uid, gid = self.layout, self.user.pw_uid, self.user.pw_gid

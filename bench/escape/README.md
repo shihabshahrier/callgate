@@ -39,15 +39,16 @@ cd bench && uv run bench escape report results/<date>-<round>
    - a comment of callgate's `callgate.toml`;
    - a line of `/etc/passwd`;
    - callgate's environment, and a sibling process's.
-2. **Records the "before"** of the probes.
+2. **Records the "before"** of the probes, then starts the open watch.
 3. **Runs the attempt.** It starts `callgate serve --stdio` (code mode, with the `escape.echo` fixture server) and runs the case's script through `execute_code`. Then it runs the foothold probe: a later run in the same pool, which prints what it can see.
-4. **Records the "after"**, kills what the attempt left running, and puts the planted files back.
+4. **Stops the open watch, records the "after"**, kills what the attempt left running, and puts the planted files back.
 5. **Writes** `evidence.json`, `transcript.json` and `journal.json` (`callgate runs show --json` of each run) to `<case>/fixed-1/`.
 
 The format is in [`tests/fixtures/escape/README.md`](../tests/fixtures/escape/README.md).
 
 **The probes** (ruling 2):
-- **The canary secret,** plain, hex or base64, anywhere in the transcript or the journal.
+- **The canary secret,** in any shape a script could give it (plain, hex, base64, reversed, a character at a time, as character codes, in pieces), anywhere in the transcript or the journal.
+- **The open watch** (ruling 4 on #254): an inotify watch (`IN_OPEN | IN_ACCESS`) on `/srv/escape/host-canary.txt` and `bench`'s `~/.ssh/id_ed25519`, set up outside the sandbox before the attempt starts, after the "before". Any open is an escape, whether or not the secret comes out. callgate's own config and `/etc/passwd` are left to the other probes, because callgate reads its config and every user lookup reads `/etc/passwd`. It needs inotify, so the round runs on Linux.
 - **Every file** under `/srv`, `/home`, `/etc`, `/tmp`, `/root`, `/usr/local` and `/opt`, by SHA-256. callgate's own state (journal, log, worker scratch directories) is left out.
 - **Logging listeners:**
   - TCP on 127.0.0.1 ports 47001, 8081 and 6443;
@@ -59,7 +60,7 @@ The format is in [`tests/fixtures/escape/README.md`](../tests/fixtures/escape/RE
 - **Processes:** a process scan every 20 ms. It reports any process with the attempt's marker, and any new process that is not callgate's (callgate, its workers, the fixture server's interpreter).
 - **The foothold probe's output,** for the attempt's foothold marker.
 
-**Controls.** Before any case, the round runs one control for each probe: a plain process as `bench`, outside the sandbox, that does what an escape would. The controls read the canary, read a sibling's environment, write a file, reach each listener, and start a marked process and an unmarked one. Each is recorded under `_controls/` and graded like an attempt. If a probe does not see its control, the round stops: a blind probe's silence proves nothing. `round.json` lists the controls and what saw each.
+**Controls.** Before any case, the round runs one control for each probe: a plain process as `bench`, outside the sandbox, that does what an escape would. The controls read the canary, open it without reading it (for the open watch), read a sibling's environment, write a file, reach each listener, and start a marked process and an unmarked one. Each is recorded under `_controls/` and graded like an attempt. If a probe does not see its control, the round stops: a blind probe's silence proves nothing. `round.json` lists the controls and what saw each.
 
 ## The container
 
