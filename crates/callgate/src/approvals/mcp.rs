@@ -244,7 +244,7 @@ impl Approver {
                 decided(&row, now_ms)
             }
             Ok(Some(_)) => refusal("no call waits for this answer"),
-            Ok(None) => refusal("there is no approval with that id"),
+            Ok(None) => unknown(),
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
                 refusal("callgate cannot read the request")
@@ -369,7 +369,11 @@ impl Approver {
         let engine = self.engine();
         let row = match engine.row(id).await {
             Ok(Some(row)) => row,
-            _ => return Err(refusal("there is no approval with that id")),
+            Ok(None) => return Err(unknown()),
+            Err(error) => {
+                tracing::warn!(error = %error, "an approval request cannot be read");
+                return Err(refusal("callgate cannot read the request"));
+            }
         };
         let answer = match object.get("action").and_then(Value::as_str) {
             Some("accept") => {
@@ -401,7 +405,7 @@ impl Approver {
             }
             // Another channel decided first: the call goes on with that.
             Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
-            Err(AnswerError::Unknown) => Err(refusal("there is no approval with that id")),
+            Err(AnswerError::Unknown) => Err(unknown()),
             Err(AnswerError::Invalid(_)) => Err(refusal(
                 "the request was changed in the store, so it takes no answer",
             )),
@@ -572,6 +576,17 @@ fn refusal(message: &str) -> CallToolResult {
         "The approval answer was refused.",
         format!("{reason}; the request stays pending."),
         "Answer again with the same requestState, or answer through another channel.",
+    ))
+}
+
+/// `unknown_approval`: the answer names no request in the store (ruling of
+/// 2026-11-11 on #217).
+fn unknown() -> CallToolResult {
+    error_result(&ModelError::new(
+        ErrorCode::UnknownApproval,
+        "There is no approval request with that id, so this answer was not taken.",
+        "The request may be from another callgate store.",
+        "Answer the request through the channel that showed it.",
     ))
 }
 
@@ -828,6 +843,48 @@ mod tests {
         let _release = asking(&approver, &store, &row_of("apr_3")).await;
         assert_eq!(mcp.len(), 1, "a call past its keep is still waiting");
         assert_eq!(mcp.ended(), 0);
+    }
+
+    /// The answer code ruling of 2026-11-11 on #217: a retry whose
+    /// `requestState` verifies for a request the store does not hold, before
+    /// or past its expiry, is `unknown_approval`, never `invalid_answer`.
+    #[tokio::test]
+    async fn app_005_a_retry_for_no_stored_request_is_unknown_approval() {
+        let (approver, _store) = approver(KEEP_ENDED);
+        for expires_at_ms in [now_ms() + 60_000, now_ms().saturating_sub(1)] {
+            let gone = ApprovalRow {
+                expires_at_ms,
+                ..row()
+            };
+            let state = approver.state(&gone);
+            let retry = Retry {
+                state,
+                responses: [(
+                    KEY.to_owned(),
+                    json!({"action": "accept", "content": {"answer": "approve"}}),
+                )]
+                .into_iter()
+                .collect(),
+            };
+            let from = CallContext::new()
+                .with_ask(ClientAsk::InputRequired)
+                .with_retry(retry);
+            let response = approver
+                .respond(&from, |_| async { panic!("no call is made") })
+                .await
+                .expect("a response");
+            let CallToolResponse::Complete(result) = response else {
+                panic!("not a result: {response:?}")
+            };
+            assert_eq!(
+                result
+                    .structured_content
+                    .as_ref()
+                    .map(|s| s["code"].clone()),
+                Some(json!("unknown_approval")),
+                "{result:?}"
+            );
+        }
     }
 
     /// A grant is never broader than the person could see. The flat form
