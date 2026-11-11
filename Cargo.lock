@@ -719,7 +719,6 @@ dependencies = [
  "callgate-proto",
  "hmac",
  "insta",
- "jiff",
  "proc-macro2",
  "proptest",
  "serde_json",

@@ -543,7 +543,7 @@ async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRi
 }
 
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {
-    KeyRing::parse(text).map_err(|error| ServeError(approval_key_message(&error)))
+    crate::approvals::parse_key_ring(text).map_err(|error| ServeError(approval_key_message(&error)))
 }
 
 /// A key ring error, naming the secret and the line, never the value.
@@ -554,7 +554,7 @@ fn approval_key_message(error: &KeyRingError) -> String {
 /// Why `text` is not an approval key ring `serve` can start with now, if it
 /// is not one: the message naming the secret and the line, never the value.
 pub fn approval_key_problem(text: &str) -> Option<String> {
-    match KeyRing::parse(text) {
+    match crate::approvals::parse_key_ring(text) {
         Err(error) => Some(approval_key_message(&error)),
         Ok(ring) => ring
             .check(now_ms())

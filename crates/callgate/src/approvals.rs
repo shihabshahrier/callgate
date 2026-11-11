@@ -52,6 +52,8 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub(crate) use key_ring::parse_key_ring;
+
 /// What a request asks about: one call, or the sites of a plan (APP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
