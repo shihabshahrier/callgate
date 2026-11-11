@@ -41,6 +41,7 @@ mod server_lists;
 mod server_processes;
 mod smoke;
 mod support;
+mod telemetry;
 mod tool_error_cuts;
 mod tools;
 mod version;

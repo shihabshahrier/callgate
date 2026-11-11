@@ -137,6 +137,17 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 - **Why:** the suites we reuse (MCPMark, MCP-Universe, AgentDojo, Progent's `agentdojo-mcp`, Inspect-based MCPTox and SandboxEscapeBench) are Python; reusing their graders unchanged matters more than language consistency. The harnesses talk to callgate over MCP, like any client.
 
+## ADR-018: our own OTLP exporter on `opentelemetry-proto`
+
+**Status:** Accepted (JRN-006; ruling 3 of the review of #252)
+
+- **Context:** JRN-006 exports one span per run and one per call. Ruling 3 on #223 bounds what exporting may cost a call: a queue of 2,048 finished spans that drops and counts when full, a timeout on each export, and at most one `warn` a minute. The stack planned `opentelemetry` with `tracing-opentelemetry`, whose batch processor keeps its own queue, timer and export task.
+- **Decision:** callgate builds each span itself from `opentelemetry-proto`'s generated messages (0.33, messages only, no SDK), encodes them with `prost` (0.14) and sends them with `reqwest`, which callgate-mcp already uses, as OTLP/HTTP with protobuf.
+- **Why:**
+  - callgate owns the queue and the timeout: the drop count by cause (queue full, export failed), the warning on the host's clock, no proxy, and the 5 s flush at stop;
+  - a span holds only the ruled attributes, because it is not made from `tracing` spans, whose fields any crate could add to.
+- **Cost:** callgate keeps the OTLP encoding up to date itself. It sends only traces, only over HTTP with protobuf, and has no gRPC.
+
 ## Crate stack (2026-11-01)
 
 | Purpose | Crate | Version | License |
@@ -158,7 +169,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Vault, AWS | vaultrs, aws-sdk-secretsmanager | 0.8, 1.x | MIT; Apache-2.0 |
 | Storage | sqlx (sqlite, postgres) | 0.9 | MIT OR Apache-2.0 |
 | Notifications | redis | 1.8 | BSD-3-Clause |
-| Telemetry | tracing, opentelemetry, tracing-opentelemetry | —, 0.33, 0.34 | MIT; Apache-2.0 |
+| Telemetry | tracing; opentelemetry-proto (messages only) and prost for OTLP spans, not the SDK or tracing-opentelemetry (ADR-018) | —, 0.33, 0.14 | MIT; Apache-2.0 |
 | Crypto | hmac, sha2, chacha20poly1305, ed25519-dalek | 0.13, 0.11, 0.11, 3.0 | MIT OR Apache-2.0; BSD-3-Clause |
 | CLI | clap | latest 4.x | MIT OR Apache-2.0 |
 | Python bindings | pyo3 (abi3-py310), maturin | 0.30, 1.16 | MIT OR Apache-2.0 |

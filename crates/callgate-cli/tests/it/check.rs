@@ -641,15 +641,11 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
                 19,
                 "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
             ),
-            (
-                "callgate.toml",
-                22,
-                "`otlp_endpoint` in [telemetry] has no effect until JRN-006 (Phase 2)",
-            ),
+            // `otlp_endpoint` (line 22) is in effect since JRN-006.
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 6, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 5, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
