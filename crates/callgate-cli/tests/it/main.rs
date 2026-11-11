@@ -3,6 +3,7 @@
 
 mod approval_key;
 mod calling_modes;
+mod catalog_cache;
 mod check;
 mod closed_output;
 mod config_defaults;
