@@ -503,3 +503,51 @@ async fn app_005_a_2025_client_answers_elicitation() {
         stop(child, client).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_retry_after_another_channel_answered_gets_the_result() {
+    // The first answer decides (criterion 8). When the terminal approves a
+    // call that asked a 2026-07-28 client through `input_required`, the call
+    // is made, and the client's retry is the only way its result reaches
+    // the model: the retry gets the result, not `approval_decided`, as long
+    // as the request is unexpired. A second retry reuses the requestState
+    // after the result went out, and is `approval_decided`, naming the
+    // terminal (ruling 3 on #217).
+    let setup = Setup::new("channels = [\"mcp\", \"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let (_, state) = the_request(&input_required(once(&client, refund()).await));
+    let id = setup.one_pending().await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    assert_eq!(setup.callgate(&["approvals", "approve", &id]).code, Some(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while setup.received("refund") == 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        setup.received("refund"),
+        1,
+        "the approved call was not made"
+    );
+    // Long enough for the call to end before the client retries.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let result = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_eq!(
+        texts(&result),
+        "refunded",
+        "the result of a call that was made did not reach the client: {result:?}"
+    );
+    let again = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_eq!(
+        code(&again).as_deref(),
+        Some("approval_decided"),
+        "{again:?}"
+    );
+    assert!(texts(&again).contains("terminal"), "{again:?}");
+    assert_eq!(setup.received("refund"), 1, "made twice");
+    stop(child, client).await;
+}
