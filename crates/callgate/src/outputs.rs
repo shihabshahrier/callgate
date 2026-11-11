@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use callgate_gate::approvals::Taint;
 use callgate_mcp::{CallContext, Session};
 
 use crate::calls::CROCKFORD;
@@ -71,9 +72,10 @@ pub(crate) struct Page {
     pub(crate) offset: u64,
     /// The run that printed the output.
     pub(crate) run_id: String,
-    /// That run's taint at its end (GAT-004), which reading the output adds
-    /// to the reading run's.
-    pub(crate) taint: Vec<String>,
+    /// That run's taint at its end, each label with the call that first
+    /// added it (GAT-004), which reading the output adds to the reading
+    /// run's.
+    pub(crate) taint: Vec<Taint>,
 }
 
 /// The outputs of every scope.
@@ -119,7 +121,7 @@ struct Output {
     text: Arc<str>,
     run_id: String,
     /// The run's taint at its end (ruling 4 on #208).
-    taint: Vec<String>,
+    taint: Vec<Taint>,
     /// When it was stored or last read.
     at: Instant,
     /// The tick of that use.
@@ -242,7 +244,7 @@ impl Outputs {
         scope: Scope,
         run_id: &str,
         text: String,
-        taint: &[String],
+        taint: &[Taint],
     ) -> Option<String> {
         let bytes = text.len();
         if bytes > MAX_SESSION_BYTES.min(self.budget) {

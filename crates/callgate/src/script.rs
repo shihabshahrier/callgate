@@ -34,6 +34,7 @@ use callgate_exec::{
     Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
     Violation, WorkerPool,
 };
+use callgate_gate::approvals::Taint;
 use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -202,7 +203,7 @@ impl Scripts {
         // The whole output, redacted, under a handle (EXE-004).
         // With the run's taint at its end, which a read adds (GAT-004).
         let keep = |output: String| {
-            let taint = calls.run_taint(&run_id);
+            let taint = calls.run_why(&run_id);
             self.outputs.store(scope.clone(), &run_id, output, &taint)
         };
         let outcome = pool.run(request, &host).await;
@@ -468,8 +469,16 @@ impl ToolHost for Host<'_> {
         {
             Some(page) => {
                 let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
-                // The source run's taint enters this run's (ruling 4 on #208).
-                self.calls.taint(self.run_id, &page.taint);
+                // The source run's taint enters this run's (ruling 4 on #208),
+                // each label naming the source run and its call.
+                let labels: Vec<String> = page.taint.iter().map(|t| t.label.clone()).collect();
+                self.calls.taint(
+                    self.run_id,
+                    page.taint.into_iter().map(|taint| Taint {
+                        run_id: Some(taint.run_id.unwrap_or_else(|| page.run_id.clone())),
+                        ..taint
+                    }),
+                );
                 let record = ReadRecord::read(
                     self.run_id,
                     seq,
@@ -478,7 +487,7 @@ impl ToolHost for Host<'_> {
                     page.offset,
                     bytes,
                 )
-                .labels_added(page.taint);
+                .labels_added(labels);
                 self.calls.read_output(record).await;
                 ToolOutcome::Result(Value::String(page.text))
             }

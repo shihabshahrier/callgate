@@ -8,6 +8,7 @@ mod approval_flows;
 mod approval_key;
 mod approval_mcp;
 mod approval_processes;
+mod approval_taint;
 mod approval_wall_time;
 mod calling_modes;
 mod check;

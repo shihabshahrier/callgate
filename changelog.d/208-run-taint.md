@@ -9,6 +9,8 @@
 - Each decision record lists the run taint it read (`run_taint`, also in `runs show --json`),
   each result the labels it added (`labels_added`), and a `callgate.read_output` record the
   source run's taint the read added.
+- An approval request's `why` names, for each label of the run's taint, the call that first
+  added it.
 
 ### Changed
 

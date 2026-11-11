@@ -10,7 +10,7 @@
 //! decide on, and the attempt is journaled as a run with a rejected call
 //! (#74).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
 use callgate_exec::ToolOutcome;
+use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
@@ -78,7 +79,8 @@ pub(crate) struct Calls {
     /// labels of the results it has received, kept in memory until the run
     /// ends. The gate decides each call with its run's taint, and never
     /// reads taint from the journal.
-    taints: Mutex<HashMap<String, BTreeSet<String>>>,
+    /// Each label maps to the call that first added it.
+    taints: Mutex<HashMap<String, BTreeMap<String, Taint>>>,
 }
 
 impl fmt::Debug for Calls {
@@ -496,29 +498,37 @@ impl Calls {
         shown
     }
 
-    /// One call of a run: checked against its tool's input schema,
-    /// journaled, decided by the gate, made with the gate's permit (the only
-    /// way to the dispatcher), and its result journaled. Arguments the
-    /// schema refuses, or a schema that does not compile, end it before the
-    /// gate: a rejected call with reason `schema` (#113).
     /// Run `run_id`'s taint so far, sorted (GAT-004).
     pub(crate) fn run_taint(&self, run_id: &str) -> Vec<String> {
         lock(&self.taints)
             .get(run_id)
-            .map(|taint| taint.iter().cloned().collect())
+            .map(|taint| taint.keys().cloned().collect())
             .unwrap_or_default()
     }
 
-    /// Adds `labels` to run `run_id`'s taint: a result's source labels, or
-    /// a read output's run's taint. Taint never shrinks within a run.
-    pub(crate) fn taint(&self, run_id: &str, labels: &[String]) {
-        if labels.is_empty() {
-            return;
-        }
+    /// Each label of run `run_id`'s taint with the call that first added
+    /// it, sorted by label: what an approval request names as its `why`
+    /// (ruling 5 on #215), and what a kept output carries to a run that
+    /// reads it.
+    pub(crate) fn run_why(&self, run_id: &str) -> Vec<Taint> {
         lock(&self.taints)
-            .entry(run_id.to_owned())
-            .or_default()
-            .extend(labels.iter().cloned());
+            .get(run_id)
+            .map(|taint| taint.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Adds `added` to run `run_id`'s taint: a result's source labels, or
+    /// a read output's run's taint. A label keeps the call that first added
+    /// it, and taint never shrinks within a run.
+    pub(crate) fn taint(&self, run_id: &str, added: impl IntoIterator<Item = Taint>) {
+        let mut taints = lock(&self.taints);
+        for taint in added {
+            taints
+                .entry(run_id.to_owned())
+                .or_default()
+                .entry(taint.label.clone())
+                .or_insert(taint);
+        }
     }
 
     /// Forgets run `run_id`'s taint: the run has ended.
@@ -526,6 +536,11 @@ impl Calls {
         lock(&self.taints).remove(run_id);
     }
 
+    /// One call of a run: checked against its tool's input schema,
+    /// journaled, decided by the gate, made with the gate's permit (the only
+    /// way to the dispatcher), and its result journaled. Arguments the
+    /// schema refuses, or a schema that does not compile, end it before the
+    /// gate: a rejected call with reason `schema` (#113).
     pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
         let Dispatch {
             run_id,
@@ -660,6 +675,7 @@ impl Calls {
                                 tool: &namespaced,
                                 arguments: call.args(),
                                 decision: ticket.decision(),
+                                why: self.run_why(run_id),
                                 pause,
                                 client,
                             })
@@ -736,7 +752,14 @@ impl Calls {
             Err(error) => error.code() == "protocol_error",
         };
         let labels_added = if from_server { sources } else { Vec::new() };
-        self.taint(run_id, &labels_added);
+        self.taint(
+            run_id,
+            labels_added.iter().map(|label| Taint {
+                label: label.clone(),
+                tool: namespaced.clone(),
+                run_id: None,
+            }),
+        );
         let (status, recorded, code, end) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
