@@ -356,13 +356,17 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
 }
 
 /// `content`, the flat form's answer, as the answer it is: only the form's
-/// keys, each of its type.
+/// keys, each of its type. A grant keeps every constraint offered, and drops
+/// only one the form shows and the person unticked: a constraint the form
+/// cannot show stays in, so no grant made through it is broader than what
+/// was offered and shown (finding 2 of the review of #273).
 fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, String> {
     let offered = form_offer(row);
-    let mut constraints = Map::new();
-    for (key, value) in &offered {
-        constraints.insert(key.clone(), value.clone());
-    }
+    let mut constraints = row
+        .items
+        .first()
+        .map(|item| offer(&item.detail["arguments"]))
+        .unwrap_or_default();
     for (key, value) in content {
         match key.as_str() {
             "answer" | "scope" | "expires" if value.is_string() => {}
@@ -516,7 +520,11 @@ mod tests {
             item, constraints, ..
         } = &grants[0];
         assert_eq!(*item, 1);
-        assert_eq!(Value::Object(constraints.clone()), json!({"order": "o-1"}));
+        // `n` is unticked; `odd key` has no box, so it stays.
+        assert_eq!(
+            Value::Object(constraints.clone()),
+            json!({"order": "o-1", "odd key": "x"})
+        );
         grant.check(&row, CONVERSATION_TTL).expect("offered");
         for refused in [
             json!({}),
