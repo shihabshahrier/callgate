@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+tool_quarantined: `svc.changed` is quarantined: its description changed. callgate offers a tool that is new, or changed since an operator pinned it, only after an operator reviews it, so the call was not made. Use another tool, or tell the user that an operator must review the change (`callgate tools diff`) and accept it (`callgate tools accept`).
+
+{
+  "code": "tool_quarantined",
+  "message": "`svc.changed` is quarantined: its description changed.",
+  "next": "Use another tool, or tell the user that an operator must review the change (`callgate tools diff`) and accept it (`callgate tools accept`).",
+  "reason": "callgate offers a tool that is new, or changed since an operator pinned it, only after an operator reviews it, so the call was not made."
+}

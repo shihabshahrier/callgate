@@ -55,6 +55,9 @@ getrandom = "0.4.3"
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+# General Category and Default_Ignorable_Code_Point for the fail-safe view of
+# untrusted text (R7.3 on #241). Already in the tree through url and Monty.
+icu_properties = "2.4.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or its
@@ -67,8 +70,10 @@ regex = "1.13.1"
 # meaning (#149). Already in the tree through `regex`.
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
 # A test parses the sources of the crates that decide calls and refuses every
-# path to a clock, I/O or randomness (GAT-003 criterion 11), with line numbers
-# from proc-macro2's span locations. Both already in the tree through derives.
+# path to a clock, I/O or randomness (GAT-003 criterion 11), and `cargo xtask
+# check-fuzz` (TRU-003) reads Rust source as syntax and scans its tokens for
+# the marker trait (ruling 3 on #253), both with line numbers from
+# proc-macro2's span locations. Both already in the tree through derives.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }

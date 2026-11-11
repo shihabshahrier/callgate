@@ -20,6 +20,7 @@ mod line;
 mod listing;
 mod progress;
 mod server;
+mod server_lists;
 mod sse;
 mod stderr;
 
@@ -31,11 +32,30 @@ pub use front::{
     Surface, error_result,
 };
 pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
+// TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.
+#[doc(hidden)]
+pub use http::BoundedBody;
 #[doc(hidden)]
 pub use line::scan_lines as scan_stdio_lines;
 pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
+// TRU-003's fuzz target `tools_list_pages` counts pages as listings do.
+#[doc(hidden)]
+pub use listing::{Over as ListingOver, Tally};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
+pub use server_lists::{Admission, Entry as ServerEntry, ServerLists, UrlEntry};
 #[doc(hidden)]
 pub use sse::split_events as split_sse_events;
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};
+
+/// The local type of this crate's marks on rmcp's message types (TRU-003):
+/// what a downstream server sends is read as rmcp's `ServerJsonRpcMessage`
+/// and what a client sends as its `ClientJsonRpcMessage`. The orphan rule
+/// lets a crate mark another crate's type only with a type of its own in
+/// the `impl` ([`callgate_proto::UntrustedParser`]).
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum Peer {}
+
+impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ServerJsonRpcMessage {}
+impl callgate_proto::UntrustedParser<Peer> for rmcp::model::ClientJsonRpcMessage {}

@@ -62,6 +62,8 @@ verdict = "allow"
 
 `callgate tools list` shows the tools by `server.tool` name, with the labels the gate sees.
 
+`init` also pins every tool it found in `callgate.lock`, beside the config. A tool that changes later, or the tools of a server you add, are quarantined: hidden from agents and refused, until you list them (`callgate tools list`), review the change (`callgate tools diff`) and accept it (`callgate tools accept <tool>`, or `--all`). Keep the lock in version control with the config.
+
 **4. Use it.** Restart the client. It now sees callgate's four tools (`search_tools`, `get_tool`, `call_tool`, `execute_code`), and every call, direct or from a script, passes the gate and is journaled:
 
 ```sh

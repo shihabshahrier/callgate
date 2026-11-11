@@ -8,6 +8,9 @@
 // (GAT-003, ruling 3 on #207); these tests read the files they check.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod approval_text;
+mod approval_tokens;
+mod approvals;
 mod args_hash;
 mod budgets;
 mod check;

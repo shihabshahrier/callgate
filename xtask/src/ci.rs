@@ -128,6 +128,23 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        command(
+            "clippy: every parser of untrusted input has a fuzz target",
+            minutes(30),
+            "cargo",
+            &["xtask", "check-fuzz"],
+            None,
+            &[],
+        ),
+        // The nightly and cargo-fuzz are the box's (RUNNER_SETUP).
+        command(
+            "fuzz build: every fuzz target builds",
+            minutes(30),
+            "cargo",
+            &["+nightly-2026-10-31", "fuzz", "build"],
+            None,
+            &[],
+        ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
         // `RUST_BACKTRACE` is set as `ci.yml` sets it.
         command(
@@ -203,6 +220,23 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ));
     }
+    // The harness conformance suite (BEN-005, #236).
+    steps.push(command(
+        "conformance: suite self-tests",
+        minutes(30),
+        "uv",
+        &["run", "--locked", "pytest", "-q"],
+        Some("conformance"),
+        &[],
+    ));
+    steps.push(command(
+        "conformance: lint the suite",
+        minutes(30),
+        "uvx",
+        &["ruff@0.14.0", "check", "conformance"],
+        None,
+        &[],
+    ));
     let mut zizmor = vec!["zizmor==1.31.1", ".github/"];
     if !zizmor_online {
         zizmor.push("--offline");
@@ -588,7 +622,12 @@ mod tests {
 
     /// `ci.yml` commands that only set up a GitHub runner; this machine has
     /// what they install (`rust-toolchain.toml` picks the toolchain).
-    const RUNNER_SETUP: &[&str] = &["rustup toolchain install", ".github/scripts/ci-target.sh"];
+    const RUNNER_SETUP: &[&str] = &[
+        "rustup toolchain install",
+        ".github/scripts/ci-target.sh",
+        "rustup toolchain install nightly-2026-10-31 --profile minimal",
+        "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
+    ];
 
     /// The shell block of `ci.yml`'s pending-snapshot step, which
     /// `Run::NoPendingSnapshots` stands for. A change to it fails the drift
@@ -772,6 +811,40 @@ jobs:
                 step.display
             );
         }
+    }
+
+    /// TRU-003: the fuzz build, here and in ci.yml, uses the nightly that
+    /// nightly.yml fuzzes with, so a target that builds on a pull request
+    /// also builds for the nightly run.
+    #[test]
+    fn the_fuzz_build_uses_the_nightly_that_nightly_yml_fuzzes_with() {
+        let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows");
+        let nightly_yml =
+            std::fs::read_to_string(workflows.join("nightly.yml")).expect("nightly.yml");
+        let pinned = nightly_yml
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("NIGHTLY: "))
+            .expect("nightly.yml sets NIGHTLY");
+        let ci_yml = std::fs::read_to_string(workflows.join("ci.yml")).expect("ci.yml");
+        // A dated nightly, `nightly-YYYY-MM-DD`.
+        let named: Vec<&str> = ci_yml
+            .lines()
+            .filter(|l| l.contains("nightly-20"))
+            .collect();
+        assert!(!named.is_empty(), "ci.yml names no nightly");
+        for line in named {
+            assert!(
+                line.contains(pinned),
+                "ci.yml's `{}` is not {pinned}",
+                line.trim()
+            );
+        }
+        let steps = steps("b", "h", "x", false, false);
+        let build = steps
+            .iter()
+            .find(|s| s.display.ends_with("fuzz build"))
+            .expect("a fuzz build step");
+        assert_eq!(build.display, format!("cargo +{pinned} fuzz build"));
     }
 
     #[test]

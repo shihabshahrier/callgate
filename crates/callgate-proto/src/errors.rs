@@ -37,6 +37,9 @@ pub enum ErrorCode {
     /// The policy asks for a person's approval, and approvals are not
     /// available yet, so the call is refused.
     ApprovalUnavailable,
+    /// The policy asked for a person's approval, and the request expired
+    /// before anyone answered it, so the call is refused (APP-003).
+    ApprovalExpired,
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
@@ -53,6 +56,14 @@ pub enum ErrorCode {
     ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
+    /// The tool is direct only, and a script called it (EXP-004); the script
+    /// sees `PermissionError`.
+    NotCallableFromCode,
+    /// The tool is code only, and it was called directly (EXP-004).
+    NotCallableDirectly,
+    /// The tool changed, or is new, since an operator pinned the server's
+    /// tools, and waits for an operator to accept it (CON-004).
+    ToolQuarantined,
     /// The tool ran and reported an error (`isError: true`).
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
@@ -89,12 +100,16 @@ impl ErrorCode {
     pub const ALL: &[ErrorCode] = &[
         ErrorCode::Denied,
         ErrorCode::ApprovalUnavailable,
+        ErrorCode::ApprovalExpired,
         ErrorCode::BudgetExceeded,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
+        ErrorCode::NotCallableFromCode,
+        ErrorCode::NotCallableDirectly,
+        ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
@@ -113,12 +128,16 @@ impl ErrorCode {
         match self {
             ErrorCode::Denied => "denied",
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
+            ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::NotCallableFromCode => "not_callable_from_code",
+            ErrorCode::NotCallableDirectly => "not_callable_directly",
+            ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",

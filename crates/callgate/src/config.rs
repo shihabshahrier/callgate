@@ -44,6 +44,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "version",
     "include",
     "server",
+    "servers",
     "expose",
     "execute",
     "label",
@@ -86,10 +87,9 @@ const RESERVED_HEADERS: &[&str] = &[
     "mcp-protocol-version",
     "origin",
 ];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-/// `hybrid` is refused until EXP-004 (#181).
-const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
+const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
@@ -196,7 +196,6 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
@@ -286,6 +285,10 @@ const JOURNAL_KEYS: &[&str] = &[
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
+/// `[servers]`: the allow and deny lists (CON-006).
+const SERVERS_KEYS: &[&str] = &["allow", "deny"];
+/// The kinds of a `[servers]` entry; each entry has exactly one.
+const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -555,13 +558,20 @@ fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 /// nobody writes to blocks forever, and a device such as `/dev/zero` never
 /// ends. The bound also covers a file that grows while it is read.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    read_file(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads at most `max` + 1 bytes of the regular file `path`, as
+/// [`read_config`] reads the config (the lock is read this way too, with its
+/// own bound).
+pub(crate) fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file (a directory, pipe or device)",
         ));
     }
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -741,11 +751,49 @@ pub struct Loaded {
     pub secrets: SecretsSettings,
     /// Whether a server setting refers to a `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[servers]`: which servers may start (CON-006).
+    pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
+    /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
+    pub calling_modes: crate::calling::CallingModes,
+    /// `[approvals] channels`, as written.
+    pub approval_channels: Vec<String>,
+    /// `callgate.lock`, next to the main config file: the pins of the
+    /// servers' tools (CON-004).
+    pub lock_path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
 
 impl Loaded {
+    /// Whether approvals are in use: the policy can ask and `[approvals]
+    /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
+    /// `doctor` and `check` agree without a listing (ruling 3 on #221).
+    pub fn approvals_in_use(&self) -> bool {
+        self.policy.can_ask() && !self.approval_channels.is_empty()
+    }
+
+    /// Whether `serve` needs the approval binding key,
+    /// `callgate.approval-key`: exactly when approvals are in use, so a
+    /// config without them starts with the secrets it has today (#206
+    /// ruling 4). `doctor` checks the key by the same rule.
+    pub fn needs_approval_key(&self) -> bool {
+        self.approvals_in_use()
+    }
+
+    /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
+    /// server's whole listing within its `listing_mb` cap, four times over
+    /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
+    /// longer file, like a pipe or a device, is refused, so reading the lock
+    /// never hangs or runs without end.
+    pub fn lock_bound(&self) -> usize {
+        self.servers
+            .len()
+            .max(1)
+            .saturating_mul(self.listing.listing_bytes)
+            .saturating_mul(4)
+            .saturating_add(MAX_CONFIG_BYTES)
+    }
+
     /// Whether `serve` needs the journal MAC key: when redaction can apply,
     /// that is, `[journal] redact` is set or a server refers to a secret
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
@@ -875,6 +923,18 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "journal.durability".into(),
         toml_text(loaded.journal.durability.as_str()),
     );
+    // `[servers]` (CON-006): each entry as an inline table.
+    let entries = |list: &[callgate_mcp::ServerEntry]| {
+        let shown: Vec<String> = list
+            .iter()
+            .map(|entry| format!("{{ {} = {} }}", entry.kind(), toml_text(&entry.value())))
+            .collect();
+        format!("[{}]", shown.join(", "))
+    };
+    if let Some(allow) = loaded.server_lists.allow() {
+        map.insert("servers.allow".into(), entries(allow));
+    }
+    map.insert("servers.deny".into(), entries(loaded.server_lists.deny()));
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(
@@ -1062,6 +1122,15 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let calling_modes = {
+        let expose = table(root, "expose");
+        let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
+        crate::calling::CallingModes::new(
+            &patterns("code_only"),
+            &patterns("direct_only"),
+            &patterns("direct"),
+        )
+    };
     let section = table(root, "journal");
     let store = section.and_then(|t| text(t, "store"));
     let path = match store.as_deref() {
@@ -1131,8 +1200,45 @@ pub fn load_with(
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets,
+        calling_modes,
+        approval_channels: table(root, "approvals")
+            .map(|t| strings(t, "channels"))
+            .unwrap_or_default(),
+        lock_path: main
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(callgate_catalog::lock::LOCK_FILE),
+        server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
     })
+}
+
+/// `[servers]`' lists in `root`, which `check` accepted (CON-006): an
+/// entry it would refuse is left out.
+fn server_lists(root: &DeTable<'_>) -> callgate_mcp::ServerLists {
+    let Some(table) = root.get("servers").and_then(|v| v.get_ref().as_table()) else {
+        return callgate_mcp::ServerLists::default();
+    };
+    let entries = |key: &str| -> Option<Vec<callgate_mcp::ServerEntry>> {
+        let items = table.get(key)?.get_ref().as_array()?;
+        Some(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let entry = item.get_ref().as_table()?;
+                    let (kind, value) = entry.iter().next()?;
+                    let text = value.get_ref().as_str()?;
+                    match kind.get_ref().as_ref() {
+                        "name" => callgate_mcp::ServerEntry::name(text).ok(),
+                        "command" => callgate_mcp::ServerEntry::command(text).ok(),
+                        "url" => callgate_mcp::ServerEntry::url(text).ok(),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    };
+    callgate_mcp::ServerLists::new(entries("allow"), entries("deny").unwrap_or_default())
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -1446,28 +1552,23 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if text == "hybrid" {
-                    // `serve` refuses it, so a config with it never starts
-                    // (#181, the ruling on #177).
-                    self.error(
-                        Some(mode.span()),
-                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
-                         EXP-004 (Phase 2)"
-                            .to_owned(),
-                        Some(format!("use {} for now", either(EXPOSE_MODES))),
-                    );
-                } else if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is {}", either(EXPOSE_MODES))),
+                );
+            }
+            for key in ["direct", "code_only", "direct_only"] {
+                if let Some(patterns) = table.get(key) {
+                    self.tool_patterns(patterns, &format!("`{key}` in [expose]"));
                 }
             }
-            if let Some(direct) = table.get("direct") {
-                self.tool_patterns(direct, "`direct` in [expose]");
-            }
+            // EXP-004, ruling 1 on #227: no tool may have two modes, and a
+            // code-only tool is never one `hybrid` lists directly.
+            self.mode_conflicts(table, "code_only", "direct_only");
+            self.mode_conflicts(table, "direct", "code_only");
         }
         if let Some(value) = root.get("execute") {
             self.execute(value);
@@ -1570,6 +1671,44 @@ impl Checker {
                         either(&names)
                     )),
                 );
+            }
+        }
+        if let Some(value) = root.get("servers")
+            && let Some(table) = self.table(value, "`servers`")
+        {
+            let errors = self.diagnostics.len();
+            // `[servers.<name>]` is a server written in the wrong table.
+            let mut misplaced = false;
+            for (key, value) in table.iter() {
+                let name = key.get_ref();
+                if !SERVERS_KEYS.contains(&name.as_ref()) && value.get_ref().as_table().is_some() {
+                    misplaced = true;
+                    self.error(
+                        Some(key.span()),
+                        format!(
+                            "`[servers.{name}]` is not a server: [servers] holds only `allow` \
+                             and `deny`, and each server is `[server.<name>]`"
+                        ),
+                        Some(format!("did you mean `[server.{name}]`?")),
+                    );
+                }
+            }
+            if !misplaced {
+                self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            }
+            let allow = table
+                .get("allow")
+                .map(|list| self.server_entries(list, "allow"));
+            let deny = table
+                .get("deny")
+                .map(|list| self.server_entries(list, "deny"));
+            // Only lists with no error say which servers they exclude.
+            if self.diagnostics.len() == errors {
+                let lists = std::sync::Arc::new(callgate_mcp::ServerLists::new(
+                    allow.map(|entries| entries.into_iter().flatten().collect()),
+                    deny.into_iter().flatten().flatten().collect(),
+                ));
+                self.excluded_servers(root, &lists);
             }
         }
         if let Some(value) = root.get("telemetry")
@@ -2695,6 +2834,131 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// The entries of `[servers]`' `key` list, each checked: `None` for one
+    /// refused, at its place.
+    fn server_entries(
+        &mut self,
+        list: &Value<'_>,
+        key: &str,
+    ) -> Vec<Option<callgate_mcp::ServerEntry>> {
+        let what = format!("`{key}` in [servers]");
+        let Some(items) = self.array_of(list, &what, "an array of inline tables") else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let Some(entry) = self.table(item, &format!("each entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let kinds: Vec<(&str, &Value<'_>)> = entry
+                .iter()
+                .map(|(name, value)| (name.get_ref().as_ref(), value))
+                .collect();
+            let known: Vec<&(&str, &Value<'_>)> = kinds
+                .iter()
+                .filter(|(name, _)| SERVER_ENTRY_KINDS.contains(name))
+                .collect();
+            if kinds.len() != 1 || known.len() != 1 {
+                self.error(
+                    Some(item.span()),
+                    format!(
+                        "each entry of {what} has exactly one of `name`, `command` and `url`, \
+                         found {}",
+                        if kinds.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            kinds
+                                .iter()
+                                .map(|(name, _)| format!("`{name}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    ),
+                    Some(
+                        "write one entry per kind, such as `{ name = \"github*\" }` or \
+                         `{ command = \"/usr/bin/npx\" }`"
+                            .into(),
+                    ),
+                );
+                entries.push(None);
+                continue;
+            }
+            let (kind, value) = *known[0];
+            let Some(text) = self.string(value, &format!("`{kind}` of an entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let parsed = match kind {
+                "name" => callgate_mcp::ServerEntry::name(text),
+                "command" => callgate_mcp::ServerEntry::command(text),
+                _ => callgate_mcp::ServerEntry::url(text),
+            };
+            match parsed {
+                Ok(entry) => entries.push(Some(entry)),
+                Err(message) => {
+                    self.error(Some(value.span()), format!("{message}, in {what}"), None);
+                    entries.push(None);
+                }
+            }
+        }
+        entries
+    }
+
+    /// Warns, for each configured server `lists` exclude, that it is never
+    /// started (CON-006).
+    fn excluded_servers(
+        &mut self,
+        root: &DeTable<'_>,
+        lists: &std::sync::Arc<callgate_mcp::ServerLists>,
+    ) {
+        let Some(DeValue::Table(servers)) = root.get("server").map(|v| v.get_ref()) else {
+            return;
+        };
+        let path = std::env::var_os("PATH");
+        for (name, entry) in servers.iter() {
+            let Some(table) = entry.get_ref().as_table() else {
+                continue;
+            };
+            let name = name.get_ref().to_string();
+            let text = |table: &DeTable<'_>, key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.get_ref().as_str())
+                    .map(str::to_owned)
+            };
+            let server = if let Some(command) = text(table, "command") {
+                let mut server = callgate_mcp::ServerConfig::stdio(&name, command);
+                if let Some(vars) = table.get("env").and_then(|v| v.get_ref().as_table())
+                    && let Some(value) = text(vars, "PATH")
+                {
+                    server = server.env("PATH", value);
+                }
+                server
+            } else if let Some(url) = text(table, "url") {
+                callgate_mcp::ServerConfig::http(&name, url)
+            } else {
+                continue;
+            };
+            if let callgate_mcp::Admission::Excluded { reason, .. } =
+                lists.admit(server, path.as_deref())
+            {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), entry.span().start)),
+                    message: format!(
+                        "server `{name}` is excluded: {reason}, so callgate never starts it"
+                    ),
+                    hint: Some(
+                        "change [servers] to allow it, or remove the server if it is not wanted"
+                            .into(),
+                    ),
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
+        }
+    }
+
     /// Warns that the condition at `span` reads what callgate does not track
     /// yet, so the gate evaluates it fail-closed (#31).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
@@ -2969,6 +3233,50 @@ impl Checker {
                 Some(format!("this callgate reads version {CONFIG_VERSION}")),
             ),
             _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    /// Refuses each pattern of `[expose] first` that some tool name matches
+    /// together with a pattern of `second`, naming both (EXP-004).
+    fn mode_conflicts(&mut self, table: &DeTable<'_>, first: &str, second: &str) {
+        let patterns = |key: &str| -> Vec<(String, Range<usize>)> {
+            table
+                .get(key)
+                .and_then(|v| v.get_ref().as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let text = item.get_ref().as_str()?;
+                            check_tool_pattern(text).ok()?;
+                            Some((text.to_owned(), item.span()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let others = patterns(second);
+        for (pattern, span) in patterns(first) {
+            for (other, _) in &others {
+                if callgate_policy::labels::patterns_overlap(&pattern, other) {
+                    let why = if first == "direct" {
+                        format!(
+                            "`{pattern}` in `direct` and `{other}` in `code_only` can match the \
+                             same tool, which `hybrid` would list directly though it is code only"
+                        )
+                    } else {
+                        format!(
+                            "`{pattern}` in `{first}` and `{other}` in `{second}` can match the \
+                             same tool, which would have two calling modes"
+                        )
+                    };
+                    self.error(
+                        Some(span.clone()),
+                        format!("{why} (in [expose])"),
+                        Some("narrow one of the patterns so that no tool name matches both".into()),
+                    );
+                }
+            }
         }
     }
 
@@ -3464,9 +3772,10 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 15] = [
+        let tables: [(&str, &[&str]); 16] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
+            ("`[servers]`", SERVERS_KEYS),
             ("`[expose]`", EXPOSE_KEYS),
             ("`[execute]`", EXECUTE_KEYS),
             ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
@@ -4049,7 +4358,7 @@ mod tests {
     #[test]
     fn dx_001_typo_hints() {
         assert_eq!(closest("arg", SERVER_KEYS), Some("args"));
-        assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
+        assert_eq!(closest("sever", TOP_LEVEL_KEYS), Some("server"));
         assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
         assert_eq!(closest("zzz", SERVER_KEYS), None);
     }

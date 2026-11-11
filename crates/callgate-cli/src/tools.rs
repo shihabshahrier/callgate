@@ -3,17 +3,22 @@
 //! servers, started as `serve` starts them (their secrets loaded, so
 //! redacted from everything shown). Descriptions and schemas come from the
 //! servers and are untrusted: text views escape them, one line per field.
+//!
+//! `tools diff [<tool>]` and `tools accept <tool> | --all` (CON-004) review
+//! and pin the quarantined tools that listings recorded, from the store and
+//! `callgate.lock` alone: they start no server and resolve no secret.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use callgate::config;
+use callgate::review::{Change, Review, ReviewError, Target};
 use callgate::tools::{
     self, DEFAULT_SEARCH_LIMIT, Listed, MAX_QUERY_CHARS, MAX_SEARCH_LIMIT, ServerListing,
     ShowError, Shown, Tools,
 };
-use clap::{Arg, ArgMatches, Command, value_parser};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
 use crate::{Output, codes as code, escape};
@@ -25,14 +30,19 @@ const TOOLS_HELP: &str = "\
 The servers are the config's (found as for every command: --config FILE,
 $CALLGATE_CONFIG, ./callgate.toml, then the user config directory). Each is
 started as callgate serve starts it, with the secrets it refers to, and asked
-for its tools; no tool is called and no journal is opened. Tool names are
-server.tool. Descriptions and schemas are the servers' own text, redacted and
-shown escaped.
+for its tools; no tool is called. Tool names are server.tool. Descriptions
+and schemas are the servers' own text, redacted and shown escaped.
+
+Tools are pinned in callgate.lock, next to the config. A tool that is new, or
+changed since it was pinned, is quarantined: not shown, and refused by serve.
+Each listing records what changed in the journal's store; tools diff shows
+it and tools accept pins it, starting no server.
 
 Exit status:
   0    done
-  1    the config is not valid, a secret cannot be resolved, a server could
-       not list its tools (list), or there is no such tool (show)
+  1    the config or callgate.lock is not valid, a secret cannot be resolved,
+       a server could not list its tools (list), there is no such tool, or it
+       is quarantined (show), or accept refused the tool (see cli.md)
   2    usage error
   130  stopped by Ctrl-C (143: by SIGTERM); the servers it started were stopped";
 
@@ -85,6 +95,41 @@ pub(crate) fn command() -> Command {
                         .value_name("TOOL")
                         .required(true)
                         .help("The tool, as server.tool"),
+                ),
+        )
+        .subcommand(
+            Command::new("diff")
+                .about("Show what changed in each quarantined tool, as it was last listed")
+                .after_help(TOOLS_HELP)
+                .arg(
+                    Arg::new("tool")
+                        .value_name("TOOL")
+                        .help("Only this tool, as server.tool"),
+                ),
+        )
+        .subcommand(
+            Command::new("accept")
+                .about("Pin a quarantined tool in callgate.lock, as tools diff shows it")
+                .after_help(TOOLS_HELP)
+                .arg(
+                    Arg::new("tool")
+                        .value_name("TOOL")
+                        .required_unless_present("all")
+                        .conflicts_with("all")
+                        .help("The tool, as server.tool"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Every tool tools diff lists"),
+                )
+                .arg(
+                    Arg::new("hash")
+                        .long("hash")
+                        .value_name("PIN")
+                        .conflicts_with("all")
+                        .help("Refuse unless the tool's pending pin is PIN, the one reviewed"),
                 ),
         )
 }
@@ -142,6 +187,21 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     // Ctrl-C or SIGTERM stops the command (#138). The servers it started
     // are in process groups of their own, so the signal does not reach
     // them: every group is ended before it exits 130 (143 on SIGTERM).
+    if matches!(name, "diff" | "accept") {
+        let review = Review::new(&loaded);
+        let done = runtime.block_on(async {
+            if name == "diff" {
+                diff(&review, sub, output).await
+            } else {
+                accept(&review, sub, output).await
+            }
+        });
+        runtime.shutdown_background();
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(failure) => fail(&what, &failure, output),
+        };
+    }
     let ended = runtime.block_on(async {
         // One listener for all three stages: a listener made anew for each
         // could miss a signal sent between one stage's end and the next's
@@ -320,7 +380,7 @@ fn tool_json(tool: &Listed) -> Value {
         "labels": tool.labels,
         "conditional_labels": conditional,
         "labels_in_effect": tools::LABELS_IN_EFFECT,
-        "calling_mode": tools::CALLING_MODE,
+        "calling_mode": tool.calling_mode,
     })
 }
 
@@ -347,6 +407,10 @@ fn servers_json(servers: &[ServerListing]) -> Vec<Value> {
         .iter()
         .map(|server| match &server.tools {
             Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
+            // CON-006: excluded by `[servers]`, not a failure.
+            Err(error) if error.code == tools::NOT_ALLOWED => {
+                json!({"name": server.name, "status": "excluded", "reason": error.message})
+            }
             Err(error) => json!({"name": server.name, "status": "fail", "error": error.message}),
         })
         .collect()
@@ -364,16 +428,29 @@ fn finish(
     output: Output,
     printed: &mut Printed,
 ) -> Result<(), Failure> {
+    for server in servers {
+        if let Err(error) = &server.tools
+            && error.code == tools::NOT_ALLOWED
+        {
+            let _ = writeln!(
+                printed.stderr,
+                "{what}: {}: {}; its tools are left out (not_allowed)",
+                output.label("note"),
+                escape::line(&error.message)
+            );
+        }
+    }
     let failed: Vec<(&str, &str)> = servers
         .iter()
         .filter_map(|server| match &server.tools {
             Ok(_) => None,
+            Err(error) if error.code == tools::NOT_ALLOWED => None,
             Err(error) => Some((server.name.as_str(), error.message.as_str())),
         })
         .collect();
     let too_large = servers.iter().all(|server| match &server.tools {
         Ok(_) => true,
-        Err(error) => error.code == code::LISTING_TOO_LARGE,
+        Err(error) => error.code == code::LISTING_TOO_LARGE || error.code == tools::NOT_ALLOWED,
     });
     if failed.is_empty() {
         if let Some(document) = document {
@@ -420,7 +497,7 @@ fn list_text(listed: &[Listed]) -> String {
             [
                 escape::line(&tool.name),
                 labels_text(tool),
-                tools::CALLING_MODE.to_owned(),
+                tool.calling_mode.to_owned(),
                 one_line(&tool.description),
             ]
         })
@@ -533,6 +610,8 @@ async fn show(
         ShowError::NoSuchTool(message) => Failure::new(code::NO_SUCH_TOOL, message),
         ShowError::Unavailable(message) => Failure::new(code::LISTING_FAILED, message),
         ShowError::TooLarge(message) => Failure::new(code::LISTING_TOO_LARGE, message),
+        ShowError::NotAllowed(message) => Failure::new(code::NOT_ALLOWED, message),
+        ShowError::Quarantined(message) => Failure::new(code::QUARANTINED, message),
     })?;
     if output.json {
         let mut document = tool_json(&shown.listed);
@@ -553,7 +632,7 @@ fn show_text(shown: &Shown) -> String {
     let _ = writeln!(out, "tool:         {}", escape::line(&tool.name));
     let _ = writeln!(out, "server:       {}", escape::line(&tool.server));
     let _ = writeln!(out, "labels:       {}", labels_text(tool));
-    let _ = writeln!(out, "calling mode: {}", tools::CALLING_MODE);
+    let _ = writeln!(out, "calling mode: {}", tool.calling_mode);
     let _ = writeln!(out, "description:  {}", escape::line(&tool.description));
     let _ = writeln!(out, "\nstub:\n{}", escape::text(shown.stub.trim_end()));
     let _ = writeln!(out, "\ninput schema:\n{}", schema_text(&shown.input_schema));
@@ -570,6 +649,128 @@ fn show_text(shown: &Shown) -> String {
 fn schema_text(schema: &Value) -> String {
     let pretty = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
     escape::json(&pretty)
+}
+
+// --- `tools diff` and `tools accept` (CON-004) ------------------------------------------------
+
+/// A review command's failure, with its CLI code.
+fn review_failure(error: ReviewError) -> Failure {
+    let code = match error {
+        ReviewError::Lock(_) => code::LOCK_INVALID,
+        ReviewError::Io(_) => code::IO_ERROR,
+        ReviewError::NoSuchTool(_) => code::NO_SUCH_TOOL,
+        ReviewError::NotQuarantined(_) => code::NOT_QUARANTINED,
+        ReviewError::StaleHash(_) => code::STALE_PIN,
+        ReviewError::HoldsSecret(_) => code::HOLDS_SECRET,
+    };
+    Failure::new(code, error.to_string())
+}
+
+/// A pinned or listed value, as one line of JSON text.
+fn value_text(value: Option<&Value>) -> String {
+    value.map_or_else(|| "(none)".to_owned(), |value| value.to_string())
+}
+
+/// `callgate tools diff [<tool>]`.
+async fn diff(review: &Review, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let only = args.get_one::<String>("tool").map(String::as_str);
+    let changes = review.changes(only).await.map_err(review_failure)?;
+    if output.json {
+        let tools: Vec<Value> = changes.iter().map(change_json).collect();
+        outln!("{}", escape::json(&json!({"tools": tools}).to_string()));
+        return Ok(());
+    }
+    if output.quiet {
+        return Ok(());
+    }
+    if changes.is_empty() {
+        outln!("No tool is quarantined.");
+        return Ok(());
+    }
+    let mut text = String::new();
+    for change in &changes {
+        let what = match change.kind.as_str() {
+            "changed" => {
+                let keys: Vec<&str> = change.fields.iter().map(|f| f.key.as_str()).collect();
+                format!("changed: {}", keys.join(", "))
+            }
+            kind => kind.to_owned(),
+        };
+        let _ = writeln!(text, "{}  {what}", escape::line(&change.tool));
+        if let Some(pin) = &change.pin {
+            let _ = writeln!(text, "  pending pin: {pin}");
+        }
+        if change.holds_secret {
+            let _ = writeln!(
+                text,
+                "  not acceptable: its listed definition holds a loaded secret's value"
+            );
+        }
+        for field in &change.fields {
+            let _ = writeln!(text, "  {}", escape::line(&field.key));
+            let _ = writeln!(
+                text,
+                "    pinned: {}",
+                escape::line(&value_text(field.pinned.as_ref()))
+            );
+            let _ = writeln!(
+                text,
+                "    listed: {}",
+                escape::line(&value_text(field.listed.as_ref()))
+            );
+        }
+    }
+    out!("{text}");
+    Ok(())
+}
+
+/// One pending tool, for `tools diff --json`.
+fn change_json(change: &Change) -> Value {
+    let fields: Vec<Value> = change
+        .fields
+        .iter()
+        .map(|field| json!({"key": field.key, "pinned": field.pinned, "listed": field.listed}))
+        .collect();
+    json!({
+        "tool": change.tool,
+        "change": change.kind.as_str(),
+        "pin": change.pin,
+        "pinned_pin": change.pinned_pin,
+        "holds_secret": change.holds_secret,
+        "fields": fields,
+    })
+}
+
+/// `callgate tools accept <tool> [--hash <pin>] | --all`.
+async fn accept(review: &Review, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+    let target = if args.get_flag("all") {
+        Target::All
+    } else {
+        let tool = args.get_one::<String>("tool").map_or("", String::as_str);
+        Target::One(tool, args.get_one::<String>("hash").map(String::as_str))
+    };
+    let accepted = review.accept(target).await.map_err(review_failure)?;
+    if output.json {
+        let tools: Vec<Value> = accepted
+            .iter()
+            .map(|accepted| json!({"tool": accepted.tool, "pin": accepted.pin}))
+            .collect();
+        outln!("{}", escape::json(&json!({"accepted": tools}).to_string()));
+        return Ok(());
+    }
+    if output.quiet {
+        return Ok(());
+    }
+    if accepted.is_empty() {
+        outln!("No tool is quarantined; callgate.lock is unchanged.");
+    }
+    for accepted in &accepted {
+        match &accepted.pin {
+            Some(pin) => outln!("pinned {} at {pin}", escape::line(&accepted.tool)),
+            None => outln!("dropped the pin of {}", escape::line(&accepted.tool)),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

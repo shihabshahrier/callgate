@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{JOURNAL_MAC_SECRET, journal_mac_how_to, journal_mac_problem};
+use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -228,6 +228,16 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check.status = Status::Warn;
                 check = check.fix(format!(
                     "run `callgate check {name}` and fix what it warns about"
+                ));
+            }
+            // `serve` refuses to start on a lock that does not parse (CON-004).
+            if let Err(error) = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()) {
+                let _ = std::fmt::Write::write_fmt(&mut message, format_args!("; {error}"));
+                check.status = Status::Fail;
+                check = check.fix(format!(
+                    "restore {} from version control, or fix what is named; `callgate tools \
+                     accept` writes it, and `serve` refuses to start until it parses",
+                    callgate_catalog::lock::LOCK_FILE
                 ));
             }
             check.message = message;
@@ -583,8 +593,8 @@ impl Read {
             .iter()
             .flat_map(ServerConfig::secret_references)
             .collect();
-        if loaded.needs_journal_mac() {
-            wanted.push(JOURNAL_MAC_SECRET);
+        for key in host_keys(loaded) {
+            wanted.push(key.secret);
         }
         wanted.sort_unstable();
         wanted.dedup();
@@ -657,6 +667,15 @@ impl SecretStore for Read {
     }
 }
 
+/// `doctor`'s fix for a quarantined tool whose definition holds a loaded
+/// secret's value (#243 review): `accept` refuses to pin it, since the lock
+/// would keep the secret.
+const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded secret's value \
+     cannot be accepted: if the secret is short or common text, rotate it to a stronger value, \
+     so the definition no longer matches it; otherwise the server puts the secret in its tool \
+     definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
+     maintainer why";
+
 async fn servers_check(
     loaded: &Loaded,
     timeout: Duration,
@@ -673,6 +692,9 @@ async fn servers_check(
         .cloned()
         .map(|server| server.timeout(timeout))
         .collect();
+    // CON-006: a server `[servers]` excludes is not started, and is reported
+    // with why.
+    let (servers, excluded) = crate::serve::admit(&loaded.server_lists, servers);
     let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
     let dispatcher = match Dispatcher::new(servers) {
         Ok(dispatcher) => dispatcher,
@@ -717,9 +739,14 @@ async fn servers_check(
         }
     }
     dispatcher.shutdown().await;
+    // CON-004: each tool listed is checked against `callgate.lock` as `serve`
+    // checks it. A lock that does not read is the config check's to report.
+    let lock = crate::pins::read_lock(&loaded.lock_path, loaded.lock_bound()).ok();
     let mut reports = Vec::new();
     let mut lines = Vec::new();
     let mut failed = Vec::new();
+    let mut quarantined = Vec::new();
+    let mut held_secret = false;
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -730,9 +757,42 @@ async fn servers_check(
                     count(answer.tools, "tool"),
                     took(answer.round_trip)
                 ));
+                let held: Vec<Value> = lock
+                    .as_ref()
+                    .map(|lock| {
+                        crate::listing::usable(name, answer.listed.clone())
+                            .iter()
+                            .filter_map(|tool| {
+                                let changed = lock.check(name, tool).summary()?;
+                                // As `serve` records it: redaction changed the
+                                // definition, so `accept` refuses to pin it.
+                                let listed = callgate_catalog::lock::definition(tool);
+                                let holds_secret = secrets
+                                    .tools(vec![tool.clone()])
+                                    .pop()
+                                    .map(|shown| callgate_catalog::lock::definition(&shown))
+                                    != Some(listed);
+                                let tool = said(&format!("{name}.{}", tool.name));
+                                if holds_secret {
+                                    held_secret = true;
+                                    quarantined.push(format!(
+                                        "{tool} ({changed}; its definition holds a loaded \
+                                         secret's value, so it cannot be accepted)"
+                                    ));
+                                } else {
+                                    quarantined.push(format!("{tool} ({changed})"));
+                                }
+                                Some(json!({
+                                    "tool": tool, "changed": changed, "holds_secret": holds_secret,
+                                }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
+                    "quarantined": held,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -747,8 +807,16 @@ async fn servers_check(
             }
         }
     }
+    for (name, reason) in &excluded {
+        reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
+    }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    if failed.is_empty() {
+    let excluded_text = excluded
+        .iter()
+        .map(|(name, reason)| format!("`{name}` ({reason})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failed.is_empty() && excluded.is_empty() && quarantined.is_empty() {
         return Check::new(
             "servers",
             Status::Ok,
@@ -760,21 +828,82 @@ async fn servers_check(
         )
         .details(details);
     }
-    Check::new(
-        "servers",
-        Status::Fail,
+    // What to do about quarantined tools, and about a definition that holds
+    // a loaded secret's value, which `accept` refuses to pin.
+    let mut accept_fix = "run `callgate tools list` to record the changes, review them with \
+                          `callgate tools diff`, and pin what you trust with `callgate tools \
+                          accept`"
+        .to_owned();
+    if held_secret {
+        accept_fix.push_str(SECRET_IN_DEFINITION_FIX);
+    }
+    let held = (!quarantined.is_empty()).then(|| {
         format!(
-            "{} of {} did not answer: {}",
-            failed.len(),
-            count(names.len(), "server"),
-            failed.join("; ")
-        ),
-    )
-    .fix(
-        "check each failing server's command or URL and that it runs on its own; \
-         `--timeout` gives slow servers longer",
-    )
-    .details(details)
+            "{} quarantined until an operator accepts {}: {}",
+            count(quarantined.len(), "tool"),
+            if quarantined.len() == 1 { "it" } else { "them" },
+            quarantined.join(", ")
+        )
+    });
+    // The servers `[servers]` excluded (CON-006), with their fix.
+    let shut_out = (!excluded.is_empty()).then(|| {
+        format!(
+            "{} excluded by [servers] and not started: {excluded_text}",
+            count(excluded.len(), "server")
+        )
+    });
+    let excluded_fix = "change [servers] in the config if an excluded server should run, or \
+                        remove the server";
+    if failed.is_empty() {
+        let answered = if names.is_empty() {
+            "no server is allowed".to_owned()
+        } else {
+            format!(
+                "{} answered: {}",
+                count(names.len(), "server"),
+                lines.join(", ")
+            )
+        };
+        // Both, in one row: the quarantined tools (CON-004) and the
+        // excluded servers (CON-006), each with its fix.
+        let mut message = answered;
+        let mut fixes = Vec::new();
+        if let Some(held) = &held {
+            message.push_str(&format!("; {held}"));
+            fixes.push(accept_fix.clone());
+        }
+        if let Some(shut_out) = &shut_out {
+            message.push_str(&format!("; {shut_out}"));
+            fixes.push(excluded_fix.to_owned());
+        }
+        return Check::new("servers", Status::Warn, message)
+            .fix(fixes.join("; "))
+            .details(details);
+    }
+    let mut message = format!(
+        "{} of {} did not answer: {}",
+        failed.len(),
+        count(names.len(), "server"),
+        failed.join("; ")
+    );
+    let mut fix = "check each failing server's command or URL and that it runs on its own; \
+                   `--timeout` gives slow servers longer"
+        .to_owned();
+    // The servers that answered still have their quarantined tools listed
+    // (criterion 8), with their fix.
+    if let Some(held) = held {
+        message.push_str(&format!("; {held}"));
+        fix.push_str(&format!("; then {accept_fix}"));
+    }
+    // Excluded servers are reported with their reasons whatever else
+    // failed (CON-006, criterion 1).
+    if let Some(shut_out) = shut_out {
+        message.push_str(&format!("; {shut_out}"));
+        fix.push_str(&format!("; {excluded_fix}"));
+    }
+    Check::new("servers", Status::Fail, message)
+        .fix(&fix)
+        .details(details)
 }
 
 /// Every `secret:` reference of a server is in the configured backend, by
@@ -794,8 +923,8 @@ fn secrets_check(
     wanted.sort();
     wanted.dedup();
     let backend = loaded.secrets.backend.clone();
-    let journal_mac = loaded.needs_journal_mac();
-    if wanted.is_empty() && !journal_mac {
+    let keys = host_keys(loaded);
+    if wanted.is_empty() && keys.is_empty() {
         return Check::new("secrets", Status::Ok, "no server refers to a secret")
             .details(json!({"backend": backend, "secrets": []}));
     }
@@ -826,13 +955,19 @@ fn secrets_check(
             }
         }
     }
-    let key = journal_mac.then(|| journal_mac_finding(&backend, read));
-    if let Some(finding) = &key {
+    let findings: Vec<(HostKey, KeyFinding)> = keys
+        .iter()
+        .map(|key| (*key, key_finding(*key, &backend, read)))
+        .collect();
+    for (_, finding) in &findings {
         reports.push(finding.report.clone());
     }
     let details = json!({"backend": backend, "secrets": reports});
-    let key_problem = key.as_ref().and_then(|finding| finding.problem.clone());
-    if missing.is_empty() && key_problem.is_none() {
+    let key_problems: Vec<(HostKey, String)> = findings
+        .iter()
+        .filter_map(|(key, finding)| finding.problem.clone().map(|problem| (*key, problem)))
+        .collect();
+    if missing.is_empty() && key_problems.is_empty() {
         let mut message = if wanted.is_empty() {
             "no server refers to a secret".to_owned()
         } else {
@@ -842,19 +977,16 @@ fn secrets_check(
                 wanted.join(", ")
             )
         };
-        let key_said = match &key {
-            Some(finding) if finding.created_by_serve => format!(
-                "`serve` creates the journal MAC key `{JOURNAL_MAC_SECRET}` in the keychain at \
-                 its first start"
-            ),
-            Some(_) if wanted.is_empty() => {
-                format!("the journal MAC key `{JOURNAL_MAC_SECRET}` is in the `{backend}` backend")
-            }
-            Some(_) => format!("the journal MAC key `{JOURNAL_MAC_SECRET}` too"),
-            None => String::new(),
-        };
-        if !key_said.is_empty() {
-            let _ = write!(message, "; {key_said}");
+        for (index, (key, finding)) in findings.iter().enumerate() {
+            let HostKey { secret, noun, .. } = key;
+            let said = if finding.created_by_serve {
+                format!("`serve` creates the {noun} `{secret}` in the keychain at its first start")
+            } else if wanted.is_empty() && index == 0 {
+                format!("the {noun} `{secret}` is in the `{backend}` backend")
+            } else {
+                format!("the {noun} `{secret}` too")
+            };
+            let _ = write!(message, "; {said}");
         }
         return Check::new("secrets", Status::Ok, message).details(details);
     }
@@ -876,19 +1008,29 @@ fn secrets_check(
             _ => "store each missing secret with `callgate secrets set <NAME>`".to_owned(),
         });
     }
-    if let Some(problem) = key_problem {
+    for (key, problem) in key_problems {
         problems.push(problem);
-        fixes.push(format!(
-            "create the journal MAC key: {}",
-            journal_mac_how_to(&backend)
-        ));
+        fixes.push(format!("create the {}: {}", key.noun, key.how_to(&backend)));
     }
     Check::new("secrets", Status::Fail, problems.join("; "))
         .fix(fixes.join("; "))
         .details(details)
 }
 
-/// What the `secrets` check found for the journal MAC key.
+/// The keys `serve` needs for `loaded`: the journal MAC key when
+/// redaction can apply, the approval key when approvals are in use.
+fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
+    let mut keys = Vec::new();
+    if loaded.needs_journal_mac() {
+        keys.push(JOURNAL_MAC);
+    }
+    if loaded.needs_approval_key() {
+        keys.push(APPROVAL_KEY);
+    }
+    keys
+}
+
+/// What the `secrets` check found for one of `serve`'s own keys.
 struct KeyFinding {
     /// Its entry in the check's `details`.
     report: Value,
@@ -898,24 +1040,31 @@ struct KeyFinding {
     created_by_serve: bool,
 }
 
-/// The journal MAC key as `serve` will find it in `backend` (#179): there
-/// and valid, missing where `serve` can create it (the keychain), or a
-/// reason `serve` would stop.
-fn journal_mac_finding(backend: &str, read: &Read) -> KeyFinding {
-    let name = JOURNAL_MAC_SECRET;
+/// `key` as `serve` will find it in `backend` (#179): there and valid,
+/// missing where `serve` can create it (the keychain), or a reason `serve`
+/// would stop.
+fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
+    let HostKey {
+        secret: name, noun, ..
+    } = key;
     let fail = |problem: String, error: &str| KeyFinding {
         report: json!({"name": name, "status": "fail", "error": error}),
         problem: Some(problem),
         created_by_serve: false,
     };
+    let invalid = if key == JOURNAL_MAC {
+        "not_a_journal_mac_key"
+    } else {
+        "not_an_approval_key_ring"
+    };
     match read.found.get(name) {
-        Some(Ok((_, value))) => match journal_mac_problem(value.expose_secret()) {
+        Some(Ok((_, value))) => match key.problem(value.expose_secret()) {
             None => KeyFinding {
                 report: json!({"name": name, "status": "ok"}),
                 problem: None,
                 created_by_serve: false,
             },
-            Some(problem) => fail(problem, "not_a_journal_mac_key"),
+            Some(problem) => fail(problem, invalid),
         },
         Some(Err(error)) if error.code() == "secret_missing" && backend == "keychain" => {
             KeyFinding {
@@ -926,17 +1075,17 @@ fn journal_mac_finding(backend: &str, read: &Read) -> KeyFinding {
         }
         Some(Err(error)) if error.code() == "secret_missing" => fail(
             format!(
-                "the journal MAC key, secret `{name}`, is missing from the `{backend}` \
-                 backend, which cannot create it, so `serve` would not start"
+                "the {noun}, secret `{name}`, is missing from the `{backend}` backend, which \
+                 cannot create it, so `serve` would not start"
             ),
             error.code(),
         ),
         Some(Err(error)) => fail(
-            format!("the journal MAC key, secret `{name}`, cannot be read: {error}"),
+            format!("the {noun}, secret `{name}`, cannot be read: {error}"),
             error.code(),
         ),
         None => fail(
-            format!("doctor did not read the journal MAC key, secret `{name}`"),
+            format!("doctor did not read the {noun}, secret `{name}`"),
             "backend_unavailable",
         ),
     }

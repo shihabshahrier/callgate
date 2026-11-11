@@ -1,3 +1,5 @@
+//! fuzzes: callgate_mcp::LineScan
+//!
 //! CON-003 (#162), CON-001 (#170): callgate's reader under rmcp scans every
 //! line a stdio server writes, which the server controls, for the `id` of
 //! an answer over the bound on one message, and cuts such a line at the
@@ -8,6 +10,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+
+// Ruling 3 on #232: what one input may make the parser allocate.
+#[global_allocator]
+static ALLOCATOR: callgate_fuzz::Counting = callgate_fuzz::Counting;
 use serde_json::Value;
 
 fuzz_target!(|data: &[u8]| {
@@ -16,7 +22,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let bound = usize::from(bound);
-    let (passed, reports) = callgate_mcp::scan_stdio_lines(bytes, bound);
+    let ((passed, reports), peak) =
+        callgate_fuzz::peak_during(|| callgate_mcp::scan_stdio_lines(bytes, bound));
+    // What it passes on is at most the input, and each report an id.
+    assert!(
+        peak <= 4 * bytes.len() + 64 * 1024,
+        "{peak} bytes allocated to scan {} bytes",
+        bytes.len()
+    );
     for line in passed.split_inclusive(|b| *b == b'\n') {
         assert!(line.len() <= bound.max(1), "a line of {} bytes passed, over {bound}", line.len());
     }

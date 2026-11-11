@@ -437,11 +437,18 @@ async fn connect(
     let started = match &config.transport {
         Transport::Stdio {
             command,
+            arg0,
             args,
             env,
             inherit,
         } => {
             let mut process = tokio::process::Command::new(command);
+            #[cfg(unix)]
+            if let Some(arg0) = arg0 {
+                process.arg0(arg0);
+            }
+            #[cfg(not(unix))]
+            let _ = arg0;
             process
                 .args(args)
                 .env_clear()
@@ -507,7 +514,14 @@ async fn connect(
             }
             // callgate's own client, which bounds every body and SSE event
             // at 16 MiB (#170).
-            let client = crate::http::BoundedHttp::new(name, oversized).map_err(|error| {
+            let refused = Arc::new(crate::http::Refused::default());
+            let client = crate::http::BoundedHttp::new(
+                name,
+                oversized,
+                config.lists.clone(),
+                Arc::clone(&refused),
+            )
+            .map_err(|error| {
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
@@ -515,14 +529,23 @@ async fn connect(
                 inner: transport,
                 routes,
             };
-            client_config()
+            let served = client_config()
                 .serve_with_lifecycle(transport, lifecycle())
-                .await
+                .await;
+            // A redirect outside `[servers]` (CON-006) says so.
+            if served.is_err()
+                && let Some(url) = refused.take()
+            {
+                return Err(DispatchError::not_allowed(name, &url));
+            }
+            served
         }
     };
     let running = started.map_err(|error| init_error(name, error, stderr.map(|r| r.as_ref())))?;
-    // #139: the revision must be one callgate offered. A server that answers
-    // with another is disconnected, as the MCP lifecycle says.
+    // #139: the revision must be one callgate accepts: 2026-07-28, or any
+    // 2025-era revision a server answers a 2025-11-25 `initialize` with
+    // (#269). A server that answers with another is disconnected, as the
+    // MCP lifecycle says.
     let negotiated = running
         .peer()
         .peer_info()
@@ -546,7 +569,7 @@ async fn connect(
             format!(
                 "it answered with protocol version `{shown}`, which callgate does not support \
                  (it supports {}), so callgate disconnected",
-                Revision::ALL.map(Revision::as_str).join(" and ")
+                Revision::all_shown()
             ),
         ));
     }
@@ -559,12 +582,16 @@ async fn connect(
     Ok((running, group))
 }
 
-/// A protocol revision callgate's client speaks with a server: one of the
-/// two it offers (#139). A connection's revision is kept as this, never as
-/// the server's own string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A protocol revision callgate's client speaks with a server: one of those
+/// it accepts (#139; every 2025-era revision since #269). A connection's
+/// revision is kept as this, never as the server's own string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Revision {
+    /// 2025-03-26, with an `initialize` session: no structured output.
+    V2025_03_26,
+    /// 2025-06-18, with an `initialize` session.
+    V2025_06_18,
     /// 2025-11-25, with an `initialize` session.
     V2025_11_25,
     /// 2026-07-28, stateless.
@@ -572,22 +599,47 @@ pub enum Revision {
 }
 
 impl Revision {
-    /// Every revision callgate's client offers, oldest first.
-    pub const ALL: [Revision; 2] = [Revision::V2025_11_25, Revision::V2026_07_28];
+    /// Every revision callgate's client accepts, oldest first.
+    pub const ALL: [Revision; 4] = [
+        Revision::V2025_03_26,
+        Revision::V2025_06_18,
+        Revision::V2025_11_25,
+        Revision::V2026_07_28,
+    ];
 
-    /// `2025-11-25` or `2026-07-28`.
+    /// The revision as MCP names it, such as `2025-06-18`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::V2025_03_26 => "2025-03-26",
+            Self::V2025_06_18 => "2025-06-18",
             Self::V2025_11_25 => "2025-11-25",
             Self::V2026_07_28 => "2026-07-28",
         }
     }
 
-    /// The revision `version` names, if callgate offers it.
+    /// The revision `version` names, if callgate accepts it.
     pub(crate) fn of(version: &ProtocolVersion) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|revision| version.as_str() == revision.as_str())
+    }
+
+    /// Whether the revision has structured output, a tool's `outputSchema`
+    /// and a result's `structuredContent`: from 2025-06-18 (#269). Before
+    /// it, a server's listing and results are read without them, even when
+    /// the server sends them.
+    pub fn has_structured_output(self) -> bool {
+        self >= Self::V2025_06_18
+    }
+
+    /// Every accepted revision, for a message: `2025-03-26, 2025-06-18,
+    /// 2025-11-25 and 2026-07-28`.
+    pub(crate) fn all_shown() -> String {
+        let names = Self::ALL.map(Self::as_str);
+        match names.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => names.concat(),
+        }
     }
 }
 

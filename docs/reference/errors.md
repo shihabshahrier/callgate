@@ -37,6 +37,14 @@ The policy asks for a person's approval, and approvals do not exist yet (Phase 2
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+### approval_expired
+
+The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.
+
+```text
+approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
+```
+
 ### budget_exceeded
 
 A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
@@ -93,6 +101,36 @@ No connected server offers a tool by that name.
 
 ```text
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
+```
+
+### not_callable_from_code
+
+The tool is direct only (`[expose] direct_only`, EXP-004), and a script called it. callgate refuses the call before the gate and sends nothing; the script sees `PermissionError`, which it can catch, and the run goes on.
+
+```text
+not_callable_from_code: `svc.ping` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`.
+```
+
+### not_callable_directly
+
+The tool is code only (`[expose] code_only`, EXP-004), and it was called directly: through `call_tool`, passthrough, or `hybrid`'s direct tools. callgate refuses the call before the gate and sends nothing.
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+```
+
+Passthrough offers no scripts, so there the next step says so instead:
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Scripts are not offered in this mode, so this tool cannot be called here; tell the user it needs a mode with scripts (`code` or `hybrid`).
+```
+
+### tool_quarantined
+
+The tool is new, or changed since an operator pinned it in `callgate.lock` (CON-004), so callgate hides it and refuses every call to it before the gate, until an operator reviews the change with `callgate tools diff` and runs `callgate tools accept`. The error names the tool and which of its pinned fields changed, never their new values.
+
+```text
+tool_quarantined: `weather.get_weather` is quarantined: its description changed. callgate offers a tool that is new, or changed since an operator pinned it, only after an operator reviews it, so the call was not made. Use another tool, or tell the user that an operator must review the change (`callgate tools diff`) and accept it (`callgate tools accept`).
 ```
 
 ### tool_error
@@ -155,6 +193,12 @@ server_unavailable: The call to `big__t1` failed: server `big` is unavailable. I
 server_unavailable: The call to `big__t1` failed: server `big` is unavailable. A message of its tool listing is over the MCP transport's 16 MiB bound on one message (listing_too_large), so callgate does not offer its tools. The call was not sent. Ask the user to check the server.
 ```
 
+A server that `[servers]` in the config excludes (CON-006) is never started; a call to its tools is `server_unavailable` with `details.cause: "not_allowed"`, and nothing is sent:
+
+```text
+server_unavailable: The call to `b__ping` was not made: server `b` is not allowed. The config's [servers] lists exclude it: the deny entry { name = "b" } in [servers] matches it. callgate never starts it. Use another tool; only an operator can change [servers] in the config.
+```
+
 ### timeout
 
 The tool's server did not answer within its `timeout`.
@@ -210,11 +254,8 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 | Code | When | Feature |
 |---|---|---|
 | `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
-| `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
-| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
-| `tool_quarantined` | The tool changed and waits for the operator to accept it | CON-004 (#224) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
 | `unknown_outcome` | A call was sent but its result was never recorded; the run stops and names it | JRN-004 (#221) |
