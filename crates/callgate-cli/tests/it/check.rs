@@ -47,25 +47,13 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do [approvals] (the rulings on #177). `direct` is in effect since
-    // EXP-004, and its `[[label]]` entries and `trust_annotations` give
-    // none: labels decide calls since GAT-003 (criterion 9).
+    // `direct` is in effect since EXP-004, and [approvals] since APP-005
+    // (#217, criterion 7). Its `[[label]]` entries and `trust_annotations`
+    // give none: labels decide calls since GAT-003 (criterion 9).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
-        &[
-            ("full.toml", 50, "`no-trifecta` has no effect yet"),
-            (
-                "full.toml",
-                54,
-                "`channels` in [approvals] has no effect until APP-005",
-            ),
-            (
-                "full.toml",
-                55,
-                "`timeout` in [approvals] has no effect until APP-005",
-            ),
-        ],
+        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
     );
 }
 
@@ -80,13 +68,15 @@ fn dx_001_check_accepts_policy_example() {
     // servers. Its taint condition loads with a fail-closed warning (#31):
     // `no-public-after-untrusted`. Its label conditions give none since
     // GAT-003 (criterion 7). Its preset warns that it has no effect yet
-    // (#149).
+    // (#149). Its ask rule, with no `[approvals] channels`, warns that
+    // every ask is refused at once (APP-005, #217).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
             ("policy.toml", 12, "`no-trifecta` has no effect yet"),
             ("policy.toml", 28, "fail-closed"),
+            ("policy.toml", 29, "names no channel"),
             // Denial limits have no effect yet either (the ruling on #177).
             (
                 "policy.toml",
@@ -631,21 +621,13 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
                 15,
                 "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
             ),
-            (
-                "callgate.toml",
-                18,
-                "`channels` in [approvals] has no effect until APP-005 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                19,
-                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
-            ),
-            // `otlp_endpoint` (line 22) is in effect since JRN-006.
+            // `channels` and `timeout` are in effect since APP-005 (no
+            // warning for lines 18 and 19), and `otlp_endpoint` since
+            // JRN-006 (line 22).
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 5, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 3, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
@@ -720,15 +702,8 @@ fn dx_001_check_approvals_timeout_takes_1s_to_30d() {
             "[approvals]\ntimeout = \"{good}\"\n"
         )));
 
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[(
-                "callgate.toml",
-                7,
-                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
-            )],
-        );
+        // In effect since APP-005: no warning.
+        assert_valid(&result, "callgate.toml");
     }
     for bad in ["721h", "43201m", "2592001s"] {
         let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
@@ -1041,8 +1016,14 @@ fn dx_001_check_include_accepts_a_split_config() {
     ]);
 
     // `shop-reads` reads labels, and the included files set label settings:
-    // neither warns since GAT-003 (criteria 7 and 9).
-    assert_valid(&result, "callgate.toml");
+    // neither warns since GAT-003 (criteria 7 and 9). `shop-replies` asks,
+    // and the main file lists no approval channel: that warns, in the
+    // included file, at its verdict (APP-005, #217).
+    assert_valid_with_warnings_saying(
+        &result,
+        "callgate.toml",
+        &[("policy/shop.toml", 10, "names no channel")],
+    );
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
 }
@@ -1061,9 +1042,14 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    // No warning since GAT-003 (criteria 7 and 9), so a path problem would
-    // show as an error.
-    assert_valid(&result, "conf/callgate.toml");
+    // No label warning since GAT-003 (criteria 7 and 9), so a path problem
+    // would show as an error. The one warning is the ask rule's with no
+    // approval channel (APP-005, #217), at its place in the included file.
+    assert_valid_with_warnings_saying(
+        &result,
+        "conf/callgate.toml",
+        &[("conf/policy/shop.toml", 10, "names no channel")],
+    );
 }
 
 #[test]
