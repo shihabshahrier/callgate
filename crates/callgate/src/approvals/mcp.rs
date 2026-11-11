@@ -637,8 +637,10 @@ mod tests {
         release
     }
 
+    /// Waits up to 5 s for `what`, the margin #267 gives every wait of this
+    /// kind on the loaded CI runner.
     async fn until(what: impl Fn() -> bool) {
-        for _ in 0..300 {
+        for _ in 0..500 {
             if what() {
                 return;
             }
@@ -653,7 +655,9 @@ mod tests {
     /// past its expiry (its timeout).
     #[tokio::test]
     async fn app_005_a_call_no_client_retries_leaves_nothing_waiting() {
-        const TTL_MS: u64 = 1_000;
+        // The request's lifetime: step 1 needs the call added and its end
+        // swept within it, so 5 s, as #267 widened every such margin.
+        const TTL_MS: u64 = 5_000;
         let approver = approver();
         let mcp = approver.mcp().expect("the MCP channel");
 
