@@ -117,6 +117,14 @@ const CRATES_ALLOWED: &[(&str, &str)] = &[
         "the host's `DecisionLog` and `BudgetLedger` traits",
     ),
     ("sha2", "`args_hash`, the canonical arguments' hash"),
+    (
+        "base64",
+        "approval tokens and seals carry their tag in base64url",
+    ),
+    (
+        "hmac",
+        "approval tokens and seals, and `args_mac`: HMAC-SHA256, pure computation",
+    ),
 ];
 
 /// Crates refused by name, whether or not the lockfile holds them.
