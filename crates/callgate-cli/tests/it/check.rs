@@ -77,16 +77,15 @@ fn dx_001_check_accepts_minimal_config() {
 #[test]
 fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
-    // servers. Its taint condition loads with a fail-closed warning (#31):
-    // `no-public-after-untrusted`. Its label conditions give none since
-    // GAT-003 (criterion 7). Its preset warns that it has no effect yet
-    // (#149).
+    // servers. Its run-taint condition (`no-public-after-untrusted`) gives
+    // no warning since GAT-004 (#208 criterion 8), as its label conditions
+    // give none since GAT-003 (criterion 7). Its preset warns that it has
+    // no effect yet (#149).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
             ("policy.toml", 12, "`no-trifecta` has no effect yet"),
-            ("policy.toml", 28, "fail-closed"),
             // Denial limits have no effect yet either (the ruling on #177).
             (
                 "policy.toml",

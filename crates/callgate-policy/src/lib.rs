@@ -1948,15 +1948,16 @@ mod tests {
 
     /// #31: taint (`run.seen`, `conv.seen`) compiles, and until it is tracked
     /// a condition on it is fail-closed: an allow never matches, an ask or a
-    /// deny always applies.
+    /// deny always applies. GAT-004 tracks run taint, so only conversation
+    /// taint is fail-closed until GAT-005 (#208 criterion 8).
     #[test]
     fn gat_002_taint_conditions_evaluate_fail_closed() {
         let call = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
         for when in [
-            r#"run.seen("untrusted")"#,
+            r#"conv.seen("untrusted")"#,
             r#"!conv.seen("private")"#,
-            r#"run.seen("untrusted") || true"#,
-            r#""public" in tool.sinks && run.seen("untrusted")"#,
+            r#"conv.seen("untrusted") || true"#,
+            r#""public" in tool.sinks && conv.seen("untrusted")"#,
         ] {
             assert_eq!(
                 verdict_of(Verdict::Allow, when, &call),
@@ -1974,7 +1975,7 @@ mod tests {
                 "{when}"
             );
         }
-        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"run.seen("x")"#)])
+        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"conv.seen("x")"#)])
             .expect("taint compiles");
         assert_eq!(
             policy.needs("t"),
@@ -2511,16 +2512,15 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
+        // Conversation taint, until GAT-005 tracks it. Run taint is tracked
+        // since GAT-004 (#208 criterion 8): its forms are in
+        // `gat_004_every_form_of_run_seen_reads_the_run_taint`.
         for condition in [
-            r#""pii" in run.seen"#,
-            "run.seen.size() > 0",
-            "has(run.seen)",
-            r#"run.seen("pii")"#,
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
             "has(conv.seen)",
             r#"conv.seen("pii")"#,
-            r#"run.calls > 3 && "pii" in run.seen"#,
+            r#"run.calls > 3 && "pii" in conv.seen"#,
         ] {
             let needs = needs(condition);
             assert!(needs.taint, "{condition}: {needs:?}");
@@ -2567,13 +2567,13 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
+        // Conversation taint only, since GAT-004 tracks run taint (#208
+        // criterion 8).
         for condition in [
-            r#""pii" in run["seen"]"#,
-            "size(run.seen) > 0",
-            r#"size(run["seen"]) > 0"#,
             r#""pii" in conv["seen"]"#,
             "size(conv.seen) > 0",
-            "run != null",
+            r#"size(conv["seen"]) > 0"#,
+            "conv != null",
         ] {
             let needs = needs(condition);
             assert!(needs.taint, "{condition}: {needs:?}");
@@ -2588,17 +2588,19 @@ mod tests {
         }
     }
 
-    /// #163: a deny rule on `run.seen` read as a field applies (fail-closed),
-    /// as the gate always did; an allow rule on it does not.
+    /// #163: a deny rule on `conv.seen` read as a field applies (fail-closed),
+    /// as the gate always did; an allow rule on it does not. Since GAT-004,
+    /// `run.seen` read as a field evaluates over the run taint (#208
+    /// criterion 8), so this holds for conversation taint until GAT-005.
     #[test]
-    fn gat_002_a_field_read_of_run_seen_is_fail_closed() {
+    fn gat_002_a_field_read_of_conv_seen_is_fail_closed() {
         let call = CallFacts::new("a.b", serde_json::json!({}));
         assert_eq!(
-            verdict_of(Verdict::Deny, r#""pii" in run.seen"#, &call),
+            verdict_of(Verdict::Deny, r#""pii" in conv.seen"#, &call),
             Verdict::Deny
         );
         let allow = Policy::new(vec![
-            Rule::new("r", Verdict::Allow).when(r#"!("pii" in run.seen)"#),
+            Rule::new("r", Verdict::Allow).when(r#"!("pii" in conv.seen)"#),
         ])
         .expect("valid");
         assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
