@@ -10,13 +10,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use callgate_journal::{ApprovalRow, ApprovalState, SqliteStore};
+use callgate_journal::{ApprovalRow, SqliteStore};
 use serde_json::{Value, json};
 
 use super::answer::{AnswerForm, Verdict};
 use super::ask::now_ms;
 use super::body::request_body;
-use super::{Answer, AnswerError, Approvals};
+use super::{Answer, AnswerError, Approvals, decided_how};
 use crate::config::Loaded;
 
 /// Who answers through the terminal, until team mode (ruling 5 on #217).
@@ -253,12 +253,7 @@ impl Terminal {
             None => None,
         };
         let how = match row {
-            Some(row) if row.state == ApprovalState::Expired => "it expired".to_owned(),
-            Some(row) => format!(
-                "it was {} through the {} channel",
-                row.state.as_str(),
-                row.channel.as_deref().unwrap_or("unknown")
-            ),
+            Some(row) => decided_how(&row, now_ms()),
             None => "it is no longer pending".to_owned(),
         };
         Refusal::new(

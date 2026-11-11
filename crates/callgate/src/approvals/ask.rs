@@ -121,8 +121,13 @@ impl Approver {
     }
 
     /// Asks clients that can answer too (`mcp` in `channels`).
-    pub(crate) fn asking_clients(mut self) -> Self {
-        self.mcp = Some(McpChannel::default());
+    pub(crate) fn asking_clients(self) -> Self {
+        self.asking(McpChannel::default())
+    }
+
+    /// Asks clients through `mcp`.
+    pub(crate) fn asking(mut self, mcp: McpChannel) -> Self {
+        self.mcp = Some(mcp);
         self
     }
 
@@ -214,8 +219,10 @@ impl Approver {
                     )));
                 }
                 Some(ClientAsk::InputRequired) => {
+                    // Never waits on the client: a request no retry took is
+                    // replaced (finding 1 of the review of #273).
                     if let (Some(input), Some(asked)) = (client.input(), self.input_required(row)) {
-                        let _ = input.send(asked).await;
+                        input.send_replace(Some(asked));
                     }
                 }
                 None => {}

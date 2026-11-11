@@ -29,7 +29,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use callgate_journal::{ApprovalState, DeliveryFailed, Journal};
+use callgate_journal::{ApprovalRow, ApprovalState, DeliveryFailed, Journal};
 use callgate_secrets::{ExposeSecret, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ use sha2::Sha256;
 
 use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict};
 use super::ask::{Approver, now_ms};
-use super::{Answer, AnswerError};
+use super::{Answer, AnswerError, decided_how};
 
 /// Who answers through the callback, until team mode (ruling 5 on #217):
 /// the operator's own screen.
@@ -297,7 +297,7 @@ async fn answer(
         }
     };
     if row.state != ApprovalState::Pending || row.expires_at_ms <= now_ms() {
-        return decided(&row.state, row.channel.as_deref());
+        return decided(&row);
     }
     if let Err(error) = form.check(&row, CONVERSATION_TTL) {
         return invalid(error.message());
@@ -320,8 +320,12 @@ async fn answer(
             "there is no approval with that id",
         ),
         Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.row(&id).await {
-            Ok(Some(row)) => decided(&row.state, row.channel.as_deref()),
-            _ => decided(&ApprovalState::Expired, None),
+            Ok(Some(row)) => decided(&row),
+            _ => refused(
+                StatusCode::CONFLICT,
+                "approval_decided",
+                &format!("approval {id} is decided already"),
+            ),
         },
         Err(AnswerError::Invalid(_)) => {
             invalid("the request was changed in the store, so it takes no answer")
@@ -338,17 +342,12 @@ async fn answer(
 }
 
 /// 409 `approval_decided`, saying how and through which channel.
-fn decided(state: &ApprovalState, channel: Option<&str>) -> Response {
-    let message = match (state, channel) {
-        (ApprovalState::Expired, _) => "the approval expired".to_owned(),
-        (state, Some(channel)) => {
-            format!(
-                "the approval was {} through the {channel} channel",
-                state.as_str()
-            )
-        }
-        (state, None) => format!("the approval is {}", state.as_str()),
-    };
+fn decided(row: &ApprovalRow) -> Response {
+    let message = format!(
+        "approval {} is decided already: {}",
+        row.approval_id,
+        decided_how(row, now_ms())
+    );
     refused(StatusCode::CONFLICT, "approval_decided", &message)
 }
 

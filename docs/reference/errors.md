@@ -55,10 +55,10 @@ approval_denied: `shop__orders_refund` was refused by the person asked to approv
 
 ### invalid_answer
 
-An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify or has expired, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: the same `requestState` can still answer it, and so can another channel. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
 
 ```text
-invalid_answer: The approval answer was refused. The requestState does not verify, or has expired; the request stays pending. Answer again with the same requestState, or answer through another channel.
+invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
 ```
 
 ### approval_decided

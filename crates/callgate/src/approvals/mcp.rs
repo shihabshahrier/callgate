@@ -14,15 +14,18 @@
 //!   `decline` is a denial; `cancel` leaves the request to the other
 //!   channels until its timeout. The content is the client's: parsed
 //!   strictly, at most 64 KiB, with only the form's keys, each of its type.
-//! - **A bad `requestState`** is a tool result with `isError`: one that does
-//!   not verify, or has expired, is `invalid_answer` and the request stays
-//!   pending. One whose request was decided elsewhere gets the call's
-//!   result, until its request expires; once a retry has had the result, or
-//!   when no call waits, it is `approval_decided`, naming the channel that
-//!   decided it. Nothing goes downstream again either way.
+//! - **A `requestState`** that does not verify is `invalid_answer`, a tool
+//!   result with `isError`, and the request stays pending. One that
+//!   verifies gets its call's result while the call is kept: a call that
+//!   has ended is kept until the later of its request's expiry and
+//!   [`KEEP_ENDED`] after it ended. A retry past the request's expiry takes
+//!   no answer (ruling (a) of the architect's review of #273). Once a retry
+//!   has had the result, or when no call is kept here, a decided or expired
+//!   request is `approval_decided`, saying how it was decided. Nothing goes
+//!   downstream again either way.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -33,12 +36,12 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, CallToolResult, InputRequest, InputRequiredResult};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict, offer};
 use super::ask::{Approver, now_ms};
-use super::{Answer, AnswerError};
+use super::{Answer, AnswerError, decided_how};
 
 /// Who answers through the client, until team mode (ruling 5 on #217).
 const APPROVER: &str = "local";
@@ -56,22 +59,48 @@ const PURPOSE: &str = "mcp_request_state";
 /// most this many characters (the other channels offer every one).
 const MAX_FORM_KEY_CHARS: usize = 64;
 
+/// How long a call that has ended is kept for its client's retry, at
+/// least: a request that expired while the call ran still gives the client
+/// its result (ruling (a) of the architect's review of #273).
+const KEEP_ENDED: u64 = 60_000;
+
 /// A call waiting for a 2026-07-28 client's answer: its task, and where
 /// it hands its next input request.
 pub(crate) struct Waiting {
     task: JoinHandle<Result<CallToolResult, ErrorData>>,
-    input: mpsc::Receiver<InputRequiredResult>,
-    /// Set when the call has ended. A retry still gets its result until
-    /// `expires_at_ms`.
-    done: Arc<AtomicBool>,
+    input: watch::Receiver<Option<InputRequiredResult>>,
+    /// When the call ended, in milliseconds since 1970; 0 while it runs.
+    ended_ms: Arc<AtomicU64>,
     /// When the request it asked expires, and its `requestState` with it.
     expires_at_ms: u64,
 }
 
+impl Waiting {
+    /// Whether a retry can still use this call at `now_ms`: it runs, or it
+    /// ended and is kept, for `keep_ended` after it ended at least
+    /// (ruling (a)).
+    fn kept(&self, now_ms: u64, keep_ended: u64) -> bool {
+        match self.ended_ms.load(Ordering::SeqCst) {
+            0 => true,
+            ended => now_ms < self.expires_at_ms.max(ended.saturating_add(keep_ended)),
+        }
+    }
+}
+
 /// The calls waiting for their client's answer, by request.
-#[derive(Default)]
 pub(crate) struct McpChannel {
     waiting: Mutex<HashMap<String, Waiting>>,
+    /// How long a call that has ended is kept at least: [`KEEP_ENDED`].
+    keep_ended: u64,
+}
+
+impl Default for McpChannel {
+    fn default() -> Self {
+        Self {
+            waiting: Mutex::default(),
+            keep_ended: KEEP_ENDED,
+        }
+    }
 }
 
 impl std::fmt::Debug for McpChannel {
@@ -81,14 +110,21 @@ impl std::fmt::Debug for McpChannel {
 }
 
 impl McpChannel {
-    /// Drops every call that has ended and that no retry can use any more:
-    /// its request has expired by `now_ms`, so its `requestState` does not
-    /// verify (finding 1 and R1 of the reviews of #273). A call that has
-    /// ended keeps its result for the client's retry until then.
+    /// Drops every call that has ended and is no longer kept at `now_ms`
+    /// (R1 and ruling (a) of the reviews of #273): a call that has ended
+    /// keeps its result for the client's retry until the later of its
+    /// request's expiry and [`KEEP_ENDED`] after it ended.
     pub(crate) fn sweep(&self, now_ms: u64) {
-        lock(&self.waiting).retain(|_, waiting| {
-            !waiting.done.load(Ordering::SeqCst) || waiting.expires_at_ms > now_ms
-        });
+        lock(&self.waiting).retain(|_, waiting| waiting.kept(now_ms, self.keep_ended));
+    }
+
+    /// The channel, keeping a call that has ended for `keep_ended` at least.
+    #[cfg(test)]
+    pub(crate) fn keeping(keep_ended: u64) -> Self {
+        Self {
+            keep_ended,
+            ..Self::default()
+        }
     }
 
     /// How many calls wait for their client's retry.
@@ -102,7 +138,7 @@ impl McpChannel {
     fn ended(&self) -> usize {
         lock(&self.waiting)
             .values()
-            .filter(|waiting| waiting.done.load(Ordering::SeqCst))
+            .filter(|waiting| waiting.ended_ms.load(Ordering::SeqCst) != 0)
             .count()
     }
 }
@@ -137,25 +173,25 @@ impl Approver {
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
         }
-        let (sender, input) = mpsc::channel(1);
-        let done = Arc::new(AtomicBool::new(false));
-        let ended = done.clone();
+        let (sender, input) = watch::channel(None);
+        let ended_ms = Arc::new(AtomicU64::new(0));
+        let ended = ended_ms.clone();
         let approver = self.clone();
         let call = call(from.clone().with_input(sender));
         let task = tokio::spawn(async move {
             let result = call.await;
-            // A call ended by its timeout leaves nothing waiting; one answered
-            // through another channel waits for its retry until it expires.
-            ended.store(true, Ordering::SeqCst);
+            // Kept for its retry a while yet; calls no longer kept go.
+            let now = now_ms();
+            ended.store(now.max(1), Ordering::SeqCst);
             if let Some(mcp) = approver.mcp() {
-                mcp.sweep(now_ms());
+                mcp.sweep(now);
             }
             result
         });
         let waiting = Waiting {
             task,
             input,
-            done,
+            ended_ms,
             expires_at_ms: 0,
         };
         self.drive(mcp, waiting).await
@@ -168,15 +204,28 @@ impl Approver {
         retry: &Retry,
     ) -> Result<CallToolResponse, ErrorData> {
         let Some(state) = self.verified(&retry.state) else {
-            return Ok(refusal("the requestState does not verify, or has expired").into());
+            return Ok(refusal("the requestState does not verify").into());
         };
         let id = state.approval_id;
+        let now = now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        if state.expires_at_ms <= now {
+            // Too late to answer: the call's result while it is kept, and
+            // how its request ended otherwise (ruling (a)).
+            return match waiting {
+                Some(waiting) => self.drive(mcp, waiting).await,
+                None => Ok(self.ended(&id, now).await.into()),
+            };
+        }
         let Some(waiting) = waiting else {
-            // No call waits here for this answer: the request was decided.
-            return Ok(match self.engine().row(&id).await {
-                Ok(Some(row)) if row.state != ApprovalState::Pending => decided(&row).into(),
-                _ => refusal("no call waits for this answer").into(),
+            // No call of this process waits: the answer is stored all the
+            // same, and the process whose call waits takes it from there
+            // (finding 4).
+            return Ok(match self.take(&id, retry.responses.get(KEY)).await {
+                Ok(Took::Stored) => stored_elsewhere().into(),
+                Ok(Took::Left) => left_elsewhere().into(),
+                Ok(Took::Decided) => self.ended(&id, now).await.into(),
+                Err(refused) => refused.into(),
             });
         };
         if let Err(refused) = self.take(&id, retry.responses.get(KEY)).await {
@@ -186,39 +235,79 @@ impl Approver {
         self.drive(mcp, waiting).await
     }
 
-    /// The call's result, or `input_required` as soon as it asks.
+    /// How request `id` ended, for a retry no call is kept for at `now_ms`:
+    /// `approval_decided`, or `unknown_approval` when there is no such
+    /// request.
+    async fn ended(&self, id: &str, now_ms: u64) -> CallToolResult {
+        match self.engine().row(id).await {
+            Ok(Some(row)) if row.state != ApprovalState::Pending || row.expires_at_ms <= now_ms => {
+                decided(&row, now_ms)
+            }
+            Ok(Some(_)) => refusal("no call waits for this answer"),
+            Ok(None) => refusal("there is no approval with that id"),
+            Err(error) => {
+                tracing::warn!(error = %error, "an approval request cannot be read");
+                refusal("callgate cannot read the request")
+            }
+        }
+    }
+
+    /// The call's result, or `input_required` as soon as it asks about a
+    /// request that is still pending. An input request whose request was
+    /// decided or expired meanwhile is skipped, so the client is never asked
+    /// about a decided request (finding 1).
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
         mut waiting: Waiting,
     ) -> Result<CallToolResponse, ErrorData> {
-        tokio::select! {
-            joined = &mut waiting.task => match joined {
-                Ok(result) => result.map(Into::into),
-                Err(error) => {
-                    tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
-                    Ok(error_result(&ModelError::new(
-                        ErrorCode::InternalError,
-                        "The call failed inside callgate.",
-                        "This is not caused by the call.",
-                        "Tell the user; callgate's log has the details.",
-                    ))
-                    .into())
-                }
-            },
-            Some(asked) = waiting.input.recv() => {
-                let state = asked
-                    .request_state
-                    .as_deref()
-                    .and_then(|state| self.verified(state));
-                if let Some(state) = state {
+        let mut asking = true;
+        loop {
+            tokio::select! {
+                biased;
+                joined = &mut waiting.task => return match joined {
+                    Ok(result) => result.map(Into::into),
+                    Err(error) => {
+                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
+                        Ok(error_result(&ModelError::new(
+                            ErrorCode::InternalError,
+                            "The call failed inside callgate.",
+                            "This is not caused by the call.",
+                            "Tell the user; callgate's log has the details.",
+                        ))
+                        .into())
+                    }
+                },
+                changed = waiting.input.changed(), if asking => {
+                    if changed.is_err() {
+                        // The call can ask no more; its result comes.
+                        asking = false;
+                        continue;
+                    }
+                    let Some(asked) = waiting.input.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let Some(state) = asked
+                        .request_state
+                        .as_deref()
+                        .and_then(|state| self.verified(state))
+                    else {
+                        continue;
+                    };
+                    let now = now_ms();
+                    let pending = matches!(
+                        self.engine().row(&state.approval_id).await,
+                        Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > now
+                    );
+                    if !pending {
+                        continue;
+                    }
                     waiting.expires_at_ms = state.expires_at_ms;
                     lock(&mcp.waiting).insert(state.approval_id, waiting);
-                    // Calls past their request's expiry go as one is added,
-                    // so the map holds only calls a retry can still use.
-                    mcp.sweep(now_ms());
+                    // Calls no longer kept go as one is added.
+                    mcp.sweep(now);
+                    return Ok(CallToolResponse::InputRequired(asked));
                 }
-                Ok(CallToolResponse::InputRequired(asked))
             }
         }
     }
@@ -260,9 +349,9 @@ impl Approver {
     }
 
     /// Takes `response`, the client's answer to the `approval` input
-    /// request, for request `id`: the answer is stored, or a `cancel`
-    /// leaves the request pending. `Err` is the refusal to return.
-    async fn take(&self, id: &str, response: Option<&Value>) -> Result<(), CallToolResult> {
+    /// request, for request `id`: what became of it, or the refusal to
+    /// return.
+    async fn take(&self, id: &str, response: Option<&Value>) -> Result<Took, CallToolResult> {
         let response =
             response.ok_or_else(|| refusal("the retry carries no answer to `approval`"))?;
         if response.to_string().len() > MAX_ANSWER_BYTES {
@@ -298,7 +387,7 @@ impl Approver {
             }
             Some("decline") => Answer::Deny,
             // Left to the other channels, until the timeout (ruling 2).
-            Some("cancel") => return Ok(()),
+            Some("cancel") => return Ok(Took::Left),
             _ => {
                 return Err(refusal(
                     "the answer's `action` is not accept, decline or cancel",
@@ -308,10 +397,10 @@ impl Approver {
         match engine.answer(id, answer, APPROVER, CHANNEL, now_ms()).await {
             Ok(()) => {
                 self.answered(id);
-                Ok(())
+                Ok(Took::Stored)
             }
             // Another channel decided first: the call goes on with that.
-            Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(()),
+            Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
             Err(AnswerError::Unknown) => Err(refusal("there is no approval with that id")),
             Err(AnswerError::Invalid(_)) => Err(refusal(
                 "the request was changed in the store, so it takes no answer",
@@ -331,8 +420,9 @@ impl Approver {
         format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
     }
 
-    /// The claims of `state`, if it is one [`state`](Self::state) made and
-    /// it has not expired.
+    /// The claims of `state`, if it is one [`state`](Self::state) made,
+    /// expired or not: the caller decides what an expired one gets
+    /// (ruling (a)).
     fn verified(&self, state: &str) -> Option<State> {
         let (claims, token) = state.split_once('.')?;
         let claims = String::from_utf8(URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
@@ -343,13 +433,24 @@ impl Approver {
         if claims != self::claims(&approval_id, expires_at_ms) {
             return None;
         }
-        let now = now_ms();
-        self.engine().check_for(PURPOSE, token, &claims, now).ok()?;
-        (expires_at_ms > now).then_some(State {
+        self.engine()
+            .check_for(PURPOSE, token, &claims, now_ms())
+            .ok()?;
+        Some(State {
             approval_id,
             expires_at_ms,
         })
     }
+}
+
+/// What became of a client's answer.
+enum Took {
+    /// It decided the request.
+    Stored,
+    /// A `cancel`: the request stays pending, for the other channels.
+    Left,
+    /// Another channel, or the timeout, decided the request first.
+    Decided,
 }
 
 fn claims(approval_id: &str, expires_at_ms: u64) -> String {
@@ -474,21 +575,37 @@ fn refusal(message: &str) -> CallToolResult {
     ))
 }
 
-/// `approval_decided`, naming how and through which channel.
-fn decided(row: &ApprovalRow) -> CallToolResult {
-    let how = match (row.state, row.channel.as_deref()) {
-        (ApprovalState::Expired, _) => "It expired.".to_owned(),
-        (state, Some(channel)) => {
-            format!("It was {} through the {channel} channel.", state.as_str())
-        }
-        (state, None) => format!("It is {}.", state.as_str()),
-    };
+/// `approval_decided`, saying how `row` was decided at `now_ms`.
+fn decided(row: &ApprovalRow, now_ms: u64) -> CallToolResult {
+    let how = decided_how(row, now_ms);
+    let mut chars = how.chars();
+    let how: String = chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
     error_result(&ModelError::new(
         ErrorCode::ApprovalDecided,
         "The approval request was decided already, so this answer was not taken.",
-        how,
+        format!("{how}."),
         "Do not answer it again; the call went on with its decision.",
     ))
+}
+
+/// A retry whose answer was stored, with no call of this process waiting
+/// for it (finding 4): the process whose call waits takes it from the store.
+fn stored_elsewhere() -> CallToolResult {
+    CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+        "The approval answer was stored. The call that asked waits in another callgate \
+         process, and goes on there with it; its result does not come back through this retry.",
+    )])
+}
+
+/// A `cancel` retry with no call of this process waiting: nothing changed.
+fn left_elsewhere() -> CallToolResult {
+    CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+        "The approval request stays pending for the other channels until its timeout. The \
+         call that asked waits in another callgate process.",
+    )])
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -596,7 +713,9 @@ mod tests {
         }
     }
 
-    fn approver() -> Arc<Approver> {
+    /// An approver asking clients, whose ended calls are kept for
+    /// `keep_ended` at least, and its store of requests.
+    fn approver(keep_ended: u64) -> (Arc<Approver>, Arc<callgate_journal::MemoryStore>) {
         use base64::engine::general_purpose::STANDARD;
         use callgate_journal::{Journal, JournalConfig, MemoryStore};
 
@@ -606,28 +725,35 @@ mod tests {
             Arc::new(MemoryStore::new()),
             JournalConfig::default(),
         ));
+        let store = Arc::new(MemoryStore::new());
         let engine = crate::approvals::Approvals::new(
             Arc::new(keys),
-            Arc::new(MemoryStore::new()),
+            store.clone(),
             journal.clone(),
             std::time::Duration::from_secs(60),
         );
-        Arc::new(Approver::new(Arc::new(engine), journal).asking_clients())
+        let approver =
+            Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(keep_ended));
+        (Arc::new(approver), store)
     }
 
-    /// A call that asks about `row` through `input_required`, and ends when
-    /// the returned sender is used.
+    /// A call that asks about `row`, stored pending, through
+    /// `input_required`, and ends when the returned sender is used.
     async fn asking(
         approver: &Arc<Approver>,
+        store: &callgate_journal::MemoryStore,
         row: &ApprovalRow,
     ) -> tokio::sync::oneshot::Sender<()> {
+        use callgate_journal::ApprovalStore as _;
+
+        store.insert_approval(row).await.expect("stored");
         let asked = approver.input_required(row).expect("an input request");
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
             .respond(&from, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
-                input.send(asked).await.expect("asked");
+                input.send_replace(Some(asked));
                 let _ = released.await;
                 Ok(CallToolResult::success(Vec::new()))
             })
@@ -648,24 +774,28 @@ mod tests {
         }
     }
 
-    /// Finding 1 and R1 of the reviews of #273: a call that returned
-    /// `input_required` keeps its result for the client's retry until its
-    /// request expires, even once it has ended; after that, nothing of it
-    /// waits. It goes when a call is added past its expiry, or when it ends
-    /// past its expiry (its timeout).
+    /// Finding 1 and R1 of the reviews of #273, and ruling (a): a call that
+    /// returned `input_required` keeps its result for the client's retry
+    /// until the later of its request's expiry and a while after it ended
+    /// (a minute; a second here); after that, nothing of it waits. It goes
+    /// when a call is added then.
     #[tokio::test]
     async fn app_005_a_call_no_client_retries_leaves_nothing_waiting() {
         // The request's lifetime: step 1 needs the call added and its end
-        // swept within it, so 5 s, as #267 widened every such margin.
+        // seen within it, so 5 s, as #267 widened every such margin.
         const TTL_MS: u64 = 5_000;
-        let approver = approver();
+        const KEEP_MS: u64 = 1_000;
+        let (approver, store) = approver(KEEP_MS);
         let mcp = approver.mcp().expect("the MCP channel");
-
-        let first = ApprovalRow {
+        let sleep = |ms: u64| tokio::time::sleep(std::time::Duration::from_millis(ms));
+        let row_of = |id: &str| ApprovalRow {
+            approval_id: id.into(),
             expires_at_ms: now_ms() + TTL_MS,
             ..row()
         };
-        let release = asking(&approver, &first).await;
+
+        // 1. Ended before its request expired: kept.
+        let release = asking(&approver, &store, &row_of("apr_1")).await;
         assert_eq!(mcp.len(), 1, "the call waits for its retry");
         release.send(()).expect("released");
         until(|| mcp.ended() == 1).await;
@@ -676,30 +806,28 @@ mod tests {
             "an ended call lost its result before its request expired"
         );
 
-        // Past the first request's expiry, adding a call sweeps it.
-        tokio::time::sleep(std::time::Duration::from_millis(TTL_MS + 100)).await;
-        let second = ApprovalRow {
-            approval_id: "apr_2".into(),
-            expires_at_ms: now_ms() + TTL_MS,
-            ..row()
-        };
-        let release = asking(&approver, &second).await;
+        // 2. Past its request's expiry and the keep, adding a call sweeps it.
+        sleep(TTL_MS + 100).await;
+        let release = asking(&approver, &store, &row_of("apr_2")).await;
+        assert_eq!(mcp.len(), 1, "a call no longer kept is still waiting");
+        assert_eq!(mcp.ended(), 0);
+
+        // 3. Ended past its request's expiry (its timeout): kept a while,
+        // for a late retry to learn how it ended.
+        sleep(TTL_MS + 100).await;
+        release.send(()).expect("released");
+        until(|| mcp.ended() == 1).await;
         assert_eq!(
             mcp.len(),
             1,
-            "a call past its request's expiry is still waiting"
+            "a call that ended past its expiry was not kept for a late retry"
         );
-        assert_eq!(mcp.ended(), 0);
 
-        // A call that ends past its request's expiry sweeps itself.
-        tokio::time::sleep(std::time::Duration::from_millis(TTL_MS + 100)).await;
-        release.send(()).expect("released");
-        until(|| mcp.len() == 0).await;
-        assert_eq!(
-            mcp.len(),
-            0,
-            "a call that ended past its expiry is still waiting"
-        );
+        // 4. Past the keep, adding a call sweeps it.
+        sleep(KEEP_MS + 100).await;
+        let _release = asking(&approver, &store, &row_of("apr_3")).await;
+        assert_eq!(mcp.len(), 1, "a call past its keep is still waiting");
+        assert_eq!(mcp.ended(), 0);
     }
 
     /// A grant is never broader than the person could see. The flat form

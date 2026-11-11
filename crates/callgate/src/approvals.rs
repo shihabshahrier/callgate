@@ -611,6 +611,22 @@ impl Approvals {
     }
 }
 
+/// How `row`, which takes no answer, was decided, as every channel says it
+/// at `now_ms`: "it expired" for an expired request, and for a pending one
+/// past its expiry that no process has marked yet (finding 8 of the
+/// architect's review of #273); otherwise how, and through which channel.
+pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
+    match (row.state, row.channel.as_deref()) {
+        (ApprovalState::Expired, _) => "it expired".to_owned(),
+        (ApprovalState::Pending, _) if row.expires_at_ms <= now_ms => "it expired".to_owned(),
+        (ApprovalState::Pending, _) => "it is still pending".to_owned(),
+        (state, Some(channel)) => {
+            format!("it was {} through the {channel} channel", state.as_str())
+        }
+        (state, None) => format!("it was {}", state.as_str()),
+    }
+}
+
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()

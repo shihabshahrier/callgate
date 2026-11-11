@@ -80,8 +80,11 @@ pub struct Retry {
 }
 
 /// Where a waiting call hands its input request, which the call then
-/// answers with `input_required` while it waits on.
-pub type InputSender = tokio::sync::mpsc::Sender<rmcp::model::InputRequiredResult>;
+/// answers with `input_required` while it waits on. It holds the latest
+/// request only, so handing one never waits on the client (finding 1 of the
+/// architect's review of #273): a newer request replaces one no retry has
+/// taken.
+pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
 
 /// What the front end knows about who sent a call.
 #[derive(Clone, Default)]
