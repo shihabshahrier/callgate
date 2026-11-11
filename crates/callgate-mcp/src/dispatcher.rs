@@ -30,6 +30,9 @@ use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
 use crate::stderr::LineRedactor;
 
+/// The `_meta` key a call's idempotency key goes downstream under (JRN-004).
+pub const IDEMPOTENCY_KEY_META: &str = "io.callgate/idempotency-key";
+
 /// How often started stdio servers are health-checked, unless
 /// [`Dispatcher::with_health_interval`] says otherwise.
 const DEFAULT_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
@@ -308,13 +311,24 @@ impl Dispatcher {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
+        let mut meta = RequestMetaObject::new();
+        // JRN-004: the key goes downstream on every call, so a server that
+        // honours it can deduplicate a call callgate sent but never saw
+        // complete.
+        if let Some(key) = call.key() {
+            meta.0.0.insert(
+                IDEMPOTENCY_KEY_META.to_owned(),
+                Value::String(key.to_owned()),
+            );
+        }
         // The call span's trace context (JRN-006), when telemetry is on.
         if let Some(traceparent) = call.trace_context() {
-            let mut meta = RequestMetaObject::new();
             meta.0.0.insert(
                 "traceparent".to_owned(),
                 Value::String(traceparent.to_owned()),
             );
+        }
+        if !meta.0.0.is_empty() {
             params.meta = Some(meta);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.

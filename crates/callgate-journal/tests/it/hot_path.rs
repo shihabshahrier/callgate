@@ -88,8 +88,11 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     let checking = tokio::spawn({
         let gate = gate.clone();
         async move {
-            gate.check(&Call::new("a.b", json!({})), &RunState::new("run_1"))
-                .await
+            gate.check(
+                &Call::new("a.b", json!({})).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await
         }
     });
     tokio::time::timeout(Duration::from_secs(10), store.entered.notified())

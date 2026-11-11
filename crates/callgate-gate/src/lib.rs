@@ -160,6 +160,8 @@ pub struct Call {
     tool: String,
     args: Value,
     caller: Caller,
+    sequence: Option<u64>,
+    idempotency_key: Option<String>,
     /// The W3C `traceparent` of the call's span, sent downstream in `_meta`
     /// (JRN-006); none with telemetry off.
     traceparent: Option<String>,
@@ -173,9 +175,33 @@ impl Call {
             tool: tool.into(),
             args,
             caller: Caller::Direct,
+            sequence: None,
+            idempotency_key: None,
             traceparent: None,
             labels: None,
         }
+    }
+
+    /// The call's sequence in its run, which its decision carries, so the
+    /// journal writes the decision at that call and no other (finding 1 of
+    /// the review of #242): two identical calls in flight can be decided
+    /// differently.
+    pub fn sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
+    }
+
+    /// The call's idempotency key (JRN-004; data.md, "Idempotency"), which
+    /// the dispatcher sends downstream as
+    /// `_meta["io.callgate/idempotency-key"]`.
+    pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+
+    /// The key [`idempotency_key`](Self::idempotency_key) set, if any.
+    pub fn key(&self) -> Option<&str> {
+        self.idempotency_key.as_deref()
     }
 
     /// The call, carrying `traceparent` downstream (JRN-006). It plays no
@@ -270,6 +296,10 @@ pub struct Decision {
     /// by label, then by where it came from (GAT-003; data.md, "Phase 2
     /// records").
     pub labels: Vec<LabelUse>,
+    /// The call's sequence in its run, as the host gave it
+    /// ([`Call::sequence`]): the call record the journal writes this
+    /// decision at.
+    pub sequence: Option<u64>,
     /// The rule that decided a deny or an ask, when a rule did: the one a
     /// denial names to the model (DX-002).
     pub rule: Option<String>,
@@ -467,6 +497,7 @@ impl Gate {
             rules: evaluation.matched,
             reason: evaluation.reason,
             labels: used,
+            sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,

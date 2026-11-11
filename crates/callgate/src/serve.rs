@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, SqliteStore};
+use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -44,9 +44,15 @@ pub const APPROVAL_KEY_SECRET: &str = "callgate.approval-key";
 /// [`APPROVAL_KEY_SECRET`] as the `env` backend's variable.
 pub const APPROVAL_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY";
 
+/// The secret that holds the result key, which seals recorded results:
+/// 32 random bytes, base64 (data.md, "Recorded results"; JRN-004).
+pub use callgate_journal::RESULT_KEY_SECRET;
+/// [`RESULT_KEY_SECRET`] as the `env` backend's variable.
+pub const RESULT_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_RESULT_KEY";
+
 /// A key `serve` needs and generates itself where the secrets backend can
 /// store it, or names, with how to create it, where it cannot: the journal
-/// MAC key and the approval key.
+/// MAC key, the approval key and the result key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostKey {
     /// The secret's name.
@@ -69,6 +75,13 @@ pub const APPROVAL_KEY: HostKey = HostKey {
     secret: APPROVAL_KEY_SECRET,
     variable: APPROVAL_KEY_VARIABLE,
     noun: "approval key",
+};
+
+/// The result key.
+pub const RESULT_KEY: HostKey = HostKey {
+    secret: RESULT_KEY_SECRET,
+    variable: RESULT_KEY_VARIABLE,
+    noun: "result key",
 };
 
 impl HostKey {
@@ -100,7 +113,7 @@ impl HostKey {
         if *self == APPROVAL_KEY {
             approval_key_problem(text)
         } else {
-            journal_mac_problem(text)
+            decode_key(*self, text).err().map(|error| error.0)
         }
     }
 }
@@ -277,12 +290,19 @@ pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
-    // data.md: the MAC key is needed only when redaction can apply, and
-    // the approval key only when approvals are in use (#206 ruling 4).
+    // data.md: the MAC key is needed only when redaction can apply, the
+    // approval key only when approvals are in use, and the result key only
+    // when results are recorded (#206 ruling 4).
     let redaction = loaded.needs_journal_mac();
     let approvals = loaded.needs_approval_key();
+    let recording = loaded.needs_result_key();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals).await?;
+    let secrets = open_secrets(
+        &loaded,
+        &secrets_loaded,
+        redaction || approvals || recording,
+    )
+    .await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     if let (Some(store), true) = (&secrets, approvals) {
@@ -299,6 +319,10 @@ pub(crate) async fn open(
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)
             .secret_values(secrets_loaded.clone());
+    }
+    if let (Some(store), true) = (&secrets, recording) {
+        let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
+        config = config.result_key(ResultKey::new(decode_key(RESULT_KEY, key.expose_secret())?));
     }
     let path = loaded.journal.path.as_deref().ok_or_else(|| {
         ServeError(
@@ -353,6 +377,7 @@ pub(crate) async fn open(
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
+    .recording(recording)
     .excluding(excluded);
     Ok((
         Arc::new(calls),
@@ -657,12 +682,18 @@ pub fn journal_mac_how_to(backend: &str) -> String {
 /// Why `text` is not a journal MAC key, if it is not one: the message
 /// `serve` would stop with, naming the secret, never the value.
 pub fn journal_mac_problem(text: &str) -> Option<String> {
-    decode_mac_key(text).err().map(|error| error.0)
+    JOURNAL_MAC.problem(text)
 }
 
-/// `text`, base64 of exactly 32 bytes, surrounding whitespace ignored. The
-/// error names the secret, never the value.
+/// `text` as the journal MAC key ([`decode_key`]).
 fn decode_mac_key(text: &str) -> Result<[u8; 32], ServeError> {
+    decode_key(JOURNAL_MAC, text)
+}
+
+/// `text`, `key`'s value, as base64 of exactly 32 bytes, surrounding
+/// whitespace ignored: the journal MAC key or the result key. The error
+/// names the secret, never the value.
+fn decode_key(key: HostKey, text: &str) -> Result<[u8; 32], ServeError> {
     let text = text.trim();
     let bytes = STANDARD
         .decode(text)
@@ -671,7 +702,8 @@ fn decode_mac_key(text: &str) -> Result<[u8; 32], ServeError> {
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
     bytes.ok_or_else(|| {
         ServeError(format!(
-            "secret `{JOURNAL_MAC_SECRET}` is not a journal MAC key: it must be 32 bytes, base64"
+            "secret `{}` is not a {}: it must be 32 bytes, base64",
+            key.secret, key.noun
         ))
     })
 }
@@ -686,6 +718,23 @@ mod tests {
     fn jrn_001_the_journal_key_variable_is_the_env_backends_name_for_it() {
         let name = SecretName::parse(JOURNAL_MAC_SECRET).expect("a valid name");
         assert_eq!(env_var_name(&name), JOURNAL_MAC_VARIABLE);
+    }
+
+    /// JRN-004: the result key is the `env` backend's variable for
+    /// `callgate.result-key`, and a value that is not 32 bytes of base64 is
+    /// refused naming the secret, never the value.
+    #[test]
+    fn jrn_004_the_result_key_is_32_bytes_of_base64_under_its_variable() {
+        let name = SecretName::parse(RESULT_KEY_SECRET).expect("a valid name");
+        assert_eq!(env_var_name(&name), RESULT_KEY_VARIABLE);
+        assert_eq!(RESULT_KEY.problem(&STANDARD.encode([7u8; 32])), None);
+        let short = STANDARD.encode([7u8; 16]);
+        let problem = RESULT_KEY.problem(&short).expect("16 bytes");
+        assert!(
+            problem.contains("`callgate.result-key` is not a result key"),
+            "{problem}"
+        );
+        assert!(!problem.contains(&short), "{problem}");
     }
 
     /// A writable store in memory.
