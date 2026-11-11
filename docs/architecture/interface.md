@@ -340,7 +340,7 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | `callgate runs list \| show <id>` | Inspect the journal. `runs stats` (APP-009) is planned for Phase 2 |
 | `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
 | `callgate policy test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |
-| `callgate approvals watch \| list \| approve <id> \| deny <id>` | Planned for Phase 2: handle approvals from a terminal |
+| `callgate approvals watch \| list \| approve <id> \| deny <id>` | Answer approval requests from a terminal of your own (APP-005) |
 | `callgate replay <run-id>` | Planned: re-run a recorded script against recorded results (JRN-005) |
 | `callgate bench run \| report` | Planned: the benchmark harness wrapper |
 
@@ -361,7 +361,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
  "text": "Approval needed · run r_8f2c · …"}
 ```
 
-- Each value in `arguments` is redacted, escaped and cut at 200 characters (APP-003). `args_hash` is always there.
+- Each key and value in `arguments` is redacted, escaped and cut at 200 characters, as the text's are (APP-003); an object or array value is its compact JSON, escaped and cut. An item binds its arguments by `args_hash`, or by `args_mac` when anything in them is redacted (R7.2 on #241), so no plain hash of a redacted value is shown.
 - `why` names the call that first added each label of the taint (#215 item 5).
 - `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values (APP-004).
 - `text` is the request as APP-003 renders it, the same text every channel shows.
@@ -377,7 +377,14 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 
 - A grant names the request item it answers, because a plan request has several. It may keep any subset of the offered constraints, none included ("any arguments").
 - A constraint or value callgate did not offer is refused with `invalid_answer`, and so is an `expires` past the cap: the run's end for `run`, and for `conversation` `1h` by default and at most `[taint] conversation_ttl`. The request then stays pending.
-- The terminal (`approvals watch --json`) and the MCP elicitation schema carry the same answer form.
+- The terminal (`approvals watch --json`) takes this same form, one answer per line, parsed by the same code, and the MCP channel maps its flat form onto it (below). Every channel's answer is parsed strictly, at most 64 KiB, with only the keys its form has, each of its type, and held to its request the same way.
+
+**The MCP channel** (rulings 2 and 3 on #217). A client that declared elicitation is asked in the protocol; one that did not is not, and another channel decides.
+- A 2026-07-28 client's call returns `input_required` with one input request, `approval`: an `elicitation/create` whose `message` is the request's text, and an authenticated `requestState`. The call waits on, live. The client retries the same call with `inputResponses.approval` and the same `requestState`, and gets the call's result, or the next `input_required`.
+- A 2025-era client is sent the same `elicitation/create` while the call waits.
+- MCP allows an elicitation schema only flat, primitive properties, so `requestedSchema` is the answer form flattened: `answer` (required: `approve`, `deny` or `grant`), and for a grant `scope` (`run` or `conversation`), `expires`, and a `keep.<key>` boolean per offered constraint whose key is a plain word, true by default. A grant is for the request's first item. Several grants in one answer (`grants`) are the terminal's and the callback's.
+- `accept` with content is the answer, `decline` a denial, and `cancel` leaves the request to the other channels until its timeout: a 2026-07-28 retry with `cancel` waits live, as a call from a client that cannot answer does.
+- The `requestState` is the request's id and expiry, signed under the approval key ring's signing key for this purpose alone. One that does not verify, or has expired, gets a tool result with `isError` and `invalid_answer`, and the request stays pending; one whose request is decided gets `approval_decided`, naming the channel. Nothing is sent downstream either way.
 
 **Signature.** Both directions carry `Callgate-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`. The HMAC is computed under `[approvals.callback] secret` (a `secret:<name>` reference, never logged) over `"<direction>.<t>.<raw body>"`, where `<direction>` is `request` or `answer`, so a signed request cannot be replayed as an answer. A missing or bad signature, or a `t` more than 5 minutes from callgate's clock, gets `invalid_answer`.
 

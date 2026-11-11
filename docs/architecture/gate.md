@@ -328,7 +328,7 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 
 | Channel | When | How |
 |---|---|---|
-| MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
+| MCP elicitation | Client declared elicitation (2026-07-28 `input_required`, or 2025-era elicitation) | The call (`execute_code`, `call_tool` or a passthrough call) returns `input_required` with the request and an authenticated `requestState`, and waits on; the client retries with the answer and gets the call's result. A 2025-era client is sent the elicitation during the call. The answer is a flat form of the callback's (interface.md, "Approval callback") |
 | Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <approval id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
 | Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url`: `http` or `https` to a literal loopback address (`127.0.0.0/8` or `[::1]`). A host name is refused, `localhost` included, with a hint to write `127.0.0.1`, so nothing is resolved; redirects are not followed. The approver answers with a POST to `/approvals/<id>` on `[approvals.callback] listen`, a loopback listener of its own, or with `callgate approvals approve <id>`. Both directions are signed with `Callgate-Signature` under `[approvals.callback] secret`, bounded and parsed strictly (interface.md, "Approval callback"; decisions on #217). A URL on another host is Phase 4's webhook |
@@ -341,6 +341,8 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
 
 ### Suspension
+
+In Phase 2 a run waits live until an answer or `[approvals] timeout`: it keeps its worker, and its wall time does not count the wait (ruling 1 on #217; APP-005). Every answer is taken by compare-and-set in the store, so the first valid one, from any channel, decides; the answer is journaled once, by the process the run is in. An approval becomes a permit only through the approval engine, which verifies the item's token against the call and spends it (invariant I3), and the gate's second decision allows it with `allowed_by: "approval"`. Suspension and `resume_run` are APP-006's.
 
 Waiting for a person must not hold resources or break on restarts (APP-006). The run's state and its results so far are in the store before any approval request goes out. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read, and an answer within it continues the live run. A longer wait releases the worker (see [runtime.md](runtime.md#suspend-and-resume)); resuming replays the run on any replica (decisions on #214 and #218).
 
