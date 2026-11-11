@@ -768,6 +768,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "sse-stream",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

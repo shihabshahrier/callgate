@@ -181,6 +181,12 @@ server_unavailable: The call to `big__t1` failed: server `big` is unavailable. I
 server_unavailable: The call to `big__t1` failed: server `big` is unavailable. A message of its tool listing is over the MCP transport's 16 MiB bound on one message (listing_too_large), so callgate does not offer its tools. The call was not sent. Ask the user to check the server.
 ```
 
+A server that `[servers]` in the config excludes (CON-006) is never started; a call to its tools is `server_unavailable` with `details.cause: "not_allowed"`, and nothing is sent:
+
+```text
+server_unavailable: The call to `b__ping` was not made: server `b` is not allowed. The config's [servers] lists exclude it: the deny entry { name = "b" } in [servers] matches it. callgate never starts it. Use another tool; only an operator can change [servers] in the config.
+```
+
 ### timeout
 
 The tool's server did not answer within its `timeout`.

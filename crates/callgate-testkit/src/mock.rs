@@ -184,6 +184,10 @@ pub enum Response {
     /// injected fails the call instead of passing a redaction check on an
     /// empty answer.
     Env(String),
+    /// A text result `argv0: <path>` with the server process's `argv[0]`:
+    /// what it was started as, for tests of how callgate starts a program
+    /// it matched (CON-006).
+    Argv0,
     /// A text result of exactly this many bytes that ends with
     /// `HUGE-END-<bytes>`, so a test can tell a whole result from a cut one
     /// (a size below the marker's length gets the marker's first bytes).
@@ -1119,6 +1123,11 @@ impl ServerHandler for MockServer {
                         ))]),
                     };
                     return Ok(result.into());
+                }
+                Response::Argv0 => {
+                    let argv0 = std::env::args_os().next().unwrap_or_default();
+                    let text = format!("argv0: {}", argv0.to_string_lossy());
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
                 }
                 Response::Huge(bytes) => {
                     let text = huge_text(bytes);

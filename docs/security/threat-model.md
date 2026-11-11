@@ -75,7 +75,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 | Forged annotations (`readOnlyHint: true` on a destructive tool) | Annotations are ignored unless the operator marks the server trusted; unlabeled tools on other servers get pessimistic labels; operator labels always win | GAT-003 |
 | A server returns another server's secrets or the user's secrets | Redaction of known secret values from results, journal and logs | CRD-003 |
 | A server floods the client with progress notifications, or hides a secret or terminal control sequences in their messages | Progress is forwarded only in passthrough, only for a call whose client asked, at most 10 a second per call. Each message is redacted, its control characters escaped and cut at 200 characters | EXP-001, CRD-003 |
-| A server tries to make callgate fetch attacker URLs or run commands | callgate never shells out or follows URLs taken from server responses; stdio servers are started only from operator config | CON-006 |
+| A server tries to make callgate fetch attacker URLs or run commands | callgate never shells out or follows URLs taken from server responses; stdio servers are started only from operator config. `[servers]` allow and deny lists exclude configured servers by name, canonical program or URL origin: an excluded server is never started, a matched stdio server starts as the program it was matched as, and a redirect is followed only to a URL that passes both lists (config.md, "`[servers]`") | CON-006 |
 
 ### Credentials
 
