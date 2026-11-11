@@ -883,3 +883,70 @@ async fn app_006_resume_run_is_listed_with_its_golden_description() {
         tool.description.as_deref().unwrap_or_default()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_tool_quarantined_while_the_run_waited_is_refused_at_resume() {
+    // Ruling 6: the pending call is checked again against the current
+    // catalog and pins. While the run waits, `svc.refund` changes its
+    // definition and the lock still pins the old one, so it is quarantined:
+    // the resume refuses the refund and sends nothing, approval or not.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+
+    let changed = StdioMock::new(
+        &Scenario::from_json(
+            &json!({
+                "name": "svc",
+                "tools": [
+                    {"name": "ping", "description": "The ping tool.", "inputSchema": {"type": "object"}},
+                    {"name": "refund", "description": "The refund tool, changed.",
+                     "inputSchema": {"type": "object"}},
+                    {"name": "fetch", "description": "The fetch tool.", "inputSchema": {"type": "object"}}
+                ],
+                "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                              "fetch": {"json": {"n": 7}}}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario"),
+    );
+    let config = std::fs::read_to_string(setup.path().join("callgate.toml")).expect("config");
+    let lock = std::fs::read(setup.path().join("callgate.lock")).expect("lock");
+    let moved = config
+        .replace(
+            &format!("command = {:?}", setup.svc.program().display().to_string()),
+            &format!("command = {:?}", changed.program().display().to_string()),
+        )
+        .replace(
+            &format!("args = {:?}", setup.svc.args()),
+            &format!("args = {:?}", changed.args()),
+        );
+    assert_ne!(
+        moved, config,
+        "the config did not move to the changed server"
+    );
+    std::fs::write(setup.path().join("callgate.toml"), moved).expect("config");
+    std::fs::write(setup.path().join("callgate.lock"), lock).expect("keep the old lock");
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    let refunds = changed
+        .requests()
+        .iter()
+        .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("refund"))
+        .count();
+    assert_eq!(
+        refunds + setup.received("refund"),
+        0,
+        "a quarantined tool was called"
+    );
+    assert!(
+        resumed.to_string().contains("tool_quarantined"),
+        "the refund was not refused as quarantined: {resumed}"
+    );
+}
