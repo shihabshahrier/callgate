@@ -27,8 +27,8 @@ pub use connection::{Health, INHERITED_ENV, Revision};
 pub use dispatcher::{Answer, Dispatcher, inheritable};
 pub use error::DispatchError;
 pub use front::{
-    CallContext, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, MAX_CLIENT_NAME_CHARS, Session,
-    Surface, error_result,
+    CallContext, ClientAsk, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,
+    MAX_CLIENT_NAME_CHARS, Retry, Session, Surface, error_result,
 };
 pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
 // TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.

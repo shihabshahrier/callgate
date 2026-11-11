@@ -23,11 +23,13 @@ use std::time::{Duration, Instant};
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Decision};
 use callgate_journal::{ApprovalState, Journal};
+use callgate_mcp::{CallContext, ClientAsk};
 use serde_json::Value;
 use tokio::sync::Notify;
 
 use super::body::request_body;
 use super::callback::Callback;
+use super::mcp::McpChannel;
 use super::{Approvals, Asked, Called, Kind, PermitError};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -86,6 +88,9 @@ pub(crate) struct Ask<'a> {
     /// The run's clock, paused while it waits; `None` for a call that is a
     /// run of its own, which has no wall time.
     pub(crate) pause: Option<&'a PauseClock>,
+    /// The call that brought it, and so its client, when one is to be
+    /// asked: a direct or passthrough call's, or a script's run's.
+    pub(crate) client: Option<&'a CallContext>,
 }
 
 /// Asks people, through the channels in use, and waits for their answer.
@@ -96,6 +101,8 @@ pub(crate) struct Approver {
     journal: Arc<Journal>,
     /// The local callback, when `channels` lists it.
     callback: Option<Arc<Callback>>,
+    /// The MCP channel's waiting calls, when `channels` lists `mcp`.
+    mcp: Option<McpChannel>,
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
@@ -108,8 +115,20 @@ impl Approver {
             engine,
             journal,
             callback: None,
+            mcp: None,
             waiting: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Asks clients that can answer too (`mcp` in `channels`).
+    pub(crate) fn asking_clients(mut self) -> Self {
+        self.mcp = Some(McpChannel::default());
+        self
+    }
+
+    /// The MCP channel, when it is in use.
+    pub(crate) fn mcp(&self) -> Option<&McpChannel> {
+        self.mcp.as_ref()
     }
 
     /// Asks through the local callback too: each request is delivered to it.
@@ -171,18 +190,37 @@ impl Approver {
         let approval_id = pending.approval_id;
         let _paused = ask.pause.map(PauseClock::start);
         // The callback gets the request until it is answered or expires.
-        let delivery = match (&self.callback, self.engine.row(&approval_id).await) {
-            (Some(callback), Ok(Some(row))) => {
+        let row = self.engine.row(&approval_id).await.ok().flatten();
+        let delivery = match (&self.callback, &row) {
+            (Some(callback), Some(row)) => {
                 Some(AbortOnDrop(tokio::spawn(callback.clone().deliver(
                     self.clone(),
                     self.journal.clone(),
                     ask.run_id.to_owned(),
                     approval_id.clone(),
-                    request_body(&row),
+                    request_body(row),
                 ))))
             }
             _ => None,
         };
+        // The client, when it can answer (the MCP channel): a 2025-era one
+        // is sent an elicitation; a 2026-07-28 one gets `input_required`.
+        let mut elicitation = None;
+        if let (Some(_), Some(client), Some(row)) = (&self.mcp, ask.client, &row) {
+            match client.ask() {
+                Some(ClientAsk::Elicit(peer)) => {
+                    elicitation = Some(AbortOnDrop(tokio::spawn(
+                        self.clone().elicit(peer.clone(), row.clone()),
+                    )));
+                }
+                Some(ClientAsk::InputRequired) => {
+                    if let (Some(input), Some(asked)) = (client.input(), self.input_required(row)) {
+                        let _ = input.send(asked).await;
+                    }
+                }
+                None => {}
+            }
+        }
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.clone(), woken.clone());
         let call = Called {
@@ -193,6 +231,7 @@ impl Approver {
         let answered = self.wait(&approval_id, &call, &woken).await;
         lock(&self.waiting).remove(&approval_id);
         drop(delivery);
+        drop(elicitation);
         answered
     }
 

@@ -36,6 +36,7 @@ mod ask;
 mod body;
 mod callback;
 mod channels;
+mod mcp;
 pub mod terminal;
 
 pub use answer::{
@@ -278,6 +279,23 @@ impl Approvals {
             timeout_ms: 0,
             journaled: std::sync::Mutex::default(),
         }
+    }
+
+    /// [`sign_for`](callgate_gate::approvals::sign_for)'s token for `bytes`
+    /// with `purpose`, under the ring's signing key.
+    pub(crate) fn sign_for(&self, purpose: &str, bytes: &str) -> String {
+        callgate_gate::approvals::sign_for(&self.keys, purpose, bytes)
+    }
+
+    /// Whether `token` is [`Self::sign_for`]'s for `purpose` and `bytes`.
+    pub(crate) fn check_for(
+        &self,
+        purpose: &str,
+        token: &str,
+        bytes: &str,
+        now_ms: u64,
+    ) -> Result<(), Invalid> {
+        callgate_gate::approvals::check_for(&self.keys, purpose, token, bytes, now_ms)
     }
 
     /// The journal, for what only `serve`'s engine does.

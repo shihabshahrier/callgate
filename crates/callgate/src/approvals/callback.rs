@@ -342,7 +342,10 @@ fn decided(state: &ApprovalState, channel: Option<&str>) -> Response {
     let message = match (state, channel) {
         (ApprovalState::Expired, _) => "the approval expired".to_owned(),
         (state, Some(channel)) => {
-            format!("the approval was {} through the {channel}", state.as_str())
+            format!(
+                "the approval was {} through the {channel} channel",
+                state.as_str()
+            )
         }
         (state, None) => format!("the approval is {}", state.as_str()),
     };

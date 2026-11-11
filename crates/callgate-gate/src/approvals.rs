@@ -505,6 +505,34 @@ impl Spend for HashSet<(String, u32)> {
     }
 }
 
+/// A token for `bytes` with `purpose`, in the token's form under `ring`'s
+/// signing key: what callgate hands a client to echo back, such as an MCP
+/// `requestState` (APP-005). The purpose is part of what is signed, so it is
+/// never a binding's token or a seal, and one purpose's token is not
+/// another's.
+pub fn sign_for(ring: &KeyRing, purpose: &str, bytes: &str) -> String {
+    signed(ring, &purpose_bytes(purpose, bytes))
+}
+
+/// Whether `token` is [`sign_for`]'s token for `purpose` and `bytes` under a
+/// key of `ring` that is unexpired at `now_ms`.
+pub fn check_for(
+    ring: &KeyRing,
+    purpose: &str,
+    token: &str,
+    bytes: &str,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &purpose_bytes(purpose, bytes))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)
+}
+
+fn purpose_bytes(purpose: &str, bytes: &str) -> String {
+    canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
+}
+
 /// A token's or a seal's key and tag: its form (at most
 /// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
 /// then its key, which must be in `ring` and unexpired at `now_ms`.

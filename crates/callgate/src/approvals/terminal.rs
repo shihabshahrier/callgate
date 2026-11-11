@@ -255,9 +255,9 @@ impl Terminal {
         let how = match row {
             Some(row) if row.state == ApprovalState::Expired => "it expired".to_owned(),
             Some(row) => format!(
-                "it was {} through the {}",
+                "it was {} through the {} channel",
                 row.state.as_str(),
-                row.channel.as_deref().unwrap_or("unknown channel")
+                row.channel.as_deref().unwrap_or("unknown")
             ),
             None => "it is no longer pending".to_owned(),
         };

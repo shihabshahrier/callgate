@@ -197,6 +197,7 @@ impl Scripts {
             outputs: &self.outputs,
             scope: &scope,
             pause: PauseClock::default(),
+            client: from,
         };
         // The whole output, redacted, under a handle (EXE-004).
         let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
@@ -370,6 +371,8 @@ struct Host<'a> {
     /// The time the run waits for people, which its wall time does not
     /// count (APP-005).
     pause: PauseClock,
+    /// The `execute_code` call the run is, whose client an approval can ask.
+    client: &'a CallContext,
 }
 
 impl Host<'_> {
@@ -545,6 +548,7 @@ impl Host<'_> {
             // (decision on #19).
             progress: None,
             pause: Some(&self.pause),
+            client: Some(self.client),
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).

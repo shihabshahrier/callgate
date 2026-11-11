@@ -313,11 +313,14 @@ pub(crate) async fn open(
             journal.clone(),
             loaded.approvals.timeout,
         );
-        let approver = Approver::new(Arc::new(engine), journal.clone());
-        Arc::new(match &callback {
-            Some(callback) => approver.callback(callback.clone()),
-            None => approver,
-        })
+        let mut approver = Approver::new(Arc::new(engine), journal.clone());
+        if let Some(callback) = &callback {
+            approver = approver.callback(callback.clone());
+        }
+        if loaded.approvals.channels.iter().any(|c| c == "mcp") {
+            approver = approver.asking_clients();
+        }
+        Arc::new(approver)
     });
     let listener = match (&callback, &approver) {
         (Some(callback), Some(approver)) => Some(
@@ -373,7 +376,7 @@ pub(crate) async fn open(
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels);
     let calls = match approver {
-        Some(approver) => calls.approver(approver),
+        Some(approver) => calls.with_approver(approver),
         None => calls,
     };
     Ok((

@@ -53,6 +53,22 @@ The policy asked for a person's approval, and the person refused the call, throu
 approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
 ```
 
+### invalid_answer
+
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify or has expired, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: the same `requestState` can still answer it, and so can another channel. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+
+```text
+invalid_answer: The approval answer was refused. The requestState does not verify, or has expired; the request stays pending. Answer again with the same requestState, or answer through another channel.
+```
+
+### approval_decided
+
+An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+```text
+approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).

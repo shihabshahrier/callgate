@@ -108,9 +108,14 @@ impl Calls {
 
     /// Calls whose asks go to `approver` (APP-005); without, an ask the
     /// gate waits on is refused with `approval_unavailable`.
-    pub(crate) fn approver(mut self, approver: Arc<Approver>) -> Self {
+    pub(crate) fn with_approver(mut self, approver: Arc<Approver>) -> Self {
         self.approver = Some(approver);
         self
+    }
+
+    /// Who asks go to, when approvals are in use.
+    pub(crate) fn approver(&self) -> Option<&Arc<Approver>> {
+        self.approver.as_ref()
     }
 
     /// The calls of a surface that offers scripts, or not (passthrough).
@@ -389,6 +394,7 @@ impl Calls {
             caller: Caller::Direct,
             progress,
             pause: None,
+            client: Some(from),
         };
         let (shown, end) = match self.call(call, arguments).await {
             CallEnd::Answered(result) => (answer(result), RunEnd::Done),
@@ -424,6 +430,7 @@ impl Calls {
             caller,
             progress,
             pause,
+            client,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -515,6 +522,7 @@ impl Calls {
                                 arguments: call.args(),
                                 decision: ticket.decision(),
                                 pause,
+                                client,
                             })
                             .await
                     }
@@ -679,6 +687,9 @@ pub(crate) struct Dispatch<'a> {
     /// The run's clock, which a wait for an approval pauses (APP-005): a
     /// script's; `None` for a call that is a run of its own.
     pub(crate) pause: Option<&'a PauseClock>,
+    /// The call that brought it, whose client an approval can ask
+    /// (APP-005's MCP channel): the direct call's, or the script's.
+    pub(crate) client: Option<&'a CallContext>,
 }
 
 /// How one call ended.

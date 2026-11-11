@@ -26,7 +26,9 @@ use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
 use rmcp::ErrorData;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject, Tool,
+};
 use serde_json::{Value, json};
 
 use crate::calls::{Calls, dispatch_error, not_listed, quarantined_tool, quotable, unknown_tool};
@@ -60,6 +62,7 @@ pub(crate) fn is_meta_tool(name: &str) -> bool {
 }
 
 /// The code-mode surface.
+#[derive(Clone)]
 pub(crate) struct CodeMode {
     calls: Arc<Calls>,
     scripts: Arc<Scripts>,
@@ -219,7 +222,25 @@ impl Surface for CodeMode {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
+        // A call can wait for its client's answer to an approval (APP-005).
+        match self.calls.approver() {
+            Some(approver) => {
+                let mode = self.clone();
+                approver
+                    .respond(from, move |from| async move {
+                        Ok(mode.answer(request, &from).await)
+                    })
+                    .await
+            }
+            None => Ok(self.answer(request, from).await.into()),
+        }
+    }
+}
+
+impl CodeMode {
+    /// The answer to one `tools/call`, redacted.
+    async fn answer(&self, request: CallToolRequestParams, from: &CallContext) -> CallToolResult {
         let arguments = request.arguments.clone().unwrap_or_default();
         // The arguments are checked before any meta-tool acts.
         let answer = match MetaToolCall::parse(request.name.as_ref(), &arguments) {
@@ -245,7 +266,7 @@ impl Surface for CodeMode {
         // Whatever the answer (search results, stubs, a tool's result or an
         // error), a loaded secret in it does not reach the model (CRD-003).
         let answer = answer.unwrap_or_else(|error| error_result(&error));
-        Ok(self.calls.secrets().result(answer))
+        self.calls.secrets().result(answer)
     }
 }
 

@@ -30,8 +30,10 @@ http.workspace = true
 # MCP clients for downstream servers (data.md, "Downstream connections"):
 # child processes, Streamable HTTP over reqwest, and TLS through rustls. And
 # the MCP server side of the front end (EXP-001): stdio and Streamable HTTP.
+# And elicitation, to ask a 2025-era client for an approval (APP-005).
 rmcp = { workspace = true, features = [
     "client",
+    "elicitation",
     "reqwest",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
