@@ -621,17 +621,13 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
                 15,
                 "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
             ),
-            // `channels` and `timeout` are in effect since APP-005: no
-            // warning for lines 18 and 19.
-            (
-                "callgate.toml",
-                22,
-                "`otlp_endpoint` in [telemetry] has no effect until JRN-006 (Phase 2)",
-            ),
+            // `channels` and `timeout` are in effect since APP-005 (no
+            // warning for lines 18 and 19), and `otlp_endpoint` since
+            // JRN-006 (line 22).
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 4, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 3, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and

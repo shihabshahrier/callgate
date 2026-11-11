@@ -46,6 +46,11 @@ getrandom.workspace = true
 # `callgate runs` (JRN-002): run start times as RFC 3339 in UTC, and
 # `--since <time>` parsed strictly.
 jiff.workspace = true
+# OpenTelemetry export (JRN-006): OTLP/HTTP protobuf messages, encoded with
+# prost and sent with reqwest, which the approval callback needs in every
+# build (APP-005).
+opentelemetry-proto = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
 # The MCP types a passthrough surface lists and answers with; no features.
 rmcp.workspace = true
 # An answer's JSON is read once more, for a repeated key at any depth
@@ -54,7 +59,7 @@ serde.workspace = true
 serde_json.workspace = true
 # Listing every downstream server at once, one listing of a server at a
 # time (CON-004).
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 toml.workspace = true
 
@@ -86,6 +91,10 @@ name = "gate_check"
 harness = false
 
 [features]
+# OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
+# Without it, `check` refuses a set `[telemetry] otlp_endpoint`.
+default = ["telemetry"]
+telemetry = ["dep:opentelemetry-proto", "dep:prost"]
 # The mock keychain for tests (#32), the protocol log (CRD-002) and the
 # group member count (#152); see callgate-secrets', callgate-exec's,
 # callgate-journal's and callgate-mcp's `test-hooks`.

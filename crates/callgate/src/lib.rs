@@ -48,6 +48,7 @@ pub use code::MetaToolCall;
 
 mod approvals;
 mod calls;
+pub mod clock;
 mod code;
 mod listing;
 mod outputs;
@@ -56,6 +57,7 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod telemetry;
 mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
