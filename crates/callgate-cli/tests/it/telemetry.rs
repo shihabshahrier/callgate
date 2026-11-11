@@ -674,6 +674,31 @@ async fn jrn_006_each_downstream_call_carries_its_call_spans_traceparent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_006_a_downstream_call_carries_its_traceparent_beside_its_idempotency_key() {
+    // JRN-004 and JRN-006 share the downstream `_meta`: with telemetry on, a
+    // call carries both its idempotency key and its span's traceparent.
+    let collector = Collector::start().await;
+    let setup = Setup::new();
+    setup.config("code", &telemetry(&collector, ""));
+    let serve = setup.serve(&[], &[], None).await;
+    script(&serve.client, "svc.echo(text='a')\n").await;
+    serve.stop().await;
+
+    let metas = setup.downstream_metas();
+    assert_eq!(metas.len(), 1, "{metas:?}");
+    assert!(
+        traceparent(&metas[0]["traceparent"]).is_some(),
+        "no traceparent beside the key: {metas:?}"
+    );
+    assert!(
+        metas[0]["io.callgate/idempotency-key"]
+            .as_str()
+            .is_some_and(|key| !key.is_empty()),
+        "no idempotency key beside the traceparent: {metas:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jrn_006_telemetry_is_off_unless_an_endpoint_is_set() {
     // Criterion 5 and OQ3: without `[telemetry]`, and with an empty
     // `otlp_endpoint`, nothing is exported, not even where OpenTelemetry's
