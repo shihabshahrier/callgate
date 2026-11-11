@@ -50,8 +50,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use callgate_gate::approvals::{
-    Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, check_seal, render, seal,
-    sign, verify,
+    Approval, Binding, BoundArgs, Invalid, Item, KeyRing, Request, Spend, Taint, approve, check,
+    check_seal, render, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
@@ -215,13 +215,13 @@ impl From<StoreError> for PermitError {
     }
 }
 
-/// A spend that keeps nothing: [`verify`] checks a token, and the store's
-/// compare-and-set spends it.
-struct CheckOnly;
+/// The store's compare-and-set spend, done before the gate makes the proof
+/// ([`approve`]): whether it spent the item.
+struct Spent(bool);
 
-impl Spend for CheckOnly {
+impl Spend for Spent {
     fn spend(&mut self, _approval_id: &str, _item: u32) -> bool {
-        true
+        self.0
     }
 }
 
@@ -475,16 +475,17 @@ impl Approvals {
         Ok(())
     }
 
-    /// Whether item `item` of request `approval_id` permits `call` at
-    /// `now_ms`, spending it if so. A token that does not verify, or binds
-    /// another call, is journaled as `approval_invalid`.
+    /// The proof that item `item` of request `approval_id` permits `call`
+    /// at `now_ms`, which spends it ([`approve`]; finding 11 of the review
+    /// of #273). A token that does not verify, or binds another call, is
+    /// journaled as `approval_invalid`.
     pub(crate) async fn permit(
         &self,
         approval_id: &str,
         item: u32,
         call: &Called<'_>,
         now_ms: u64,
-    ) -> Result<(), PermitError> {
+    ) -> Result<Approval, PermitError> {
         let row = self
             .store
             .approval(approval_id)
@@ -497,6 +498,17 @@ impl Approvals {
             .journal()?
             .bind_arguments(call.arguments)
             .map_err(PermitError::Unbound)?;
+        // The approval is for this call, and no other.
+        let called = callgate_gate::approvals::Called {
+            tool: call.tool,
+            arguments: call.arguments,
+            args_mac: match args {
+                BoundArgs::Mac(mac) => Some(mac),
+                BoundArgs::Hash(_) => None,
+            },
+            run_id: call.run_id,
+            user: LOCAL_USER,
+        };
         let checked = row
             .items
             .iter()
@@ -505,23 +517,11 @@ impl Approvals {
             .and_then(|stored| stored_binding(&row, stored))
             .and_then(|bound| {
                 let token = row.tokens.get(&item).ok_or(Invalid::Malformed)?;
-                verify(&self.keys, token, &bound, now_ms, &mut CheckOnly)?;
-                Ok(bound)
-            })
-            .and_then(|bound| {
-                // The approval is for this call, and no other.
-                let same = bound.tool == call.tool
-                    && bound.args == args
-                    && bound.run_id == call.run_id
-                    && bound.user == LOCAL_USER;
-                if same {
-                    Ok(())
-                } else {
-                    Err(Invalid::WrongBinding)
-                }
+                check(&self.keys, token, &bound, called, now_ms)?;
+                Ok((bound, token))
             });
-        match checked {
-            Ok(()) => {}
+        let (bound, token) = match checked {
+            Ok(checked) => checked,
             Err(Invalid::Expired) => {
                 // Journaled like any refusal (finding 11 on #241), and
                 // still `approval_expired` for the call.
@@ -532,12 +532,21 @@ impl Approvals {
                 self.invalid(&row, invalid).await;
                 return Err(PermitError::Invalid(invalid));
             }
+        };
+        // The store spends the item by compare-and-set; then the gate makes
+        // the proof, only if it did.
+        let spent = self.store.spend_approval(approval_id, item).await?;
+        match approve(&self.keys, token, &bound, called, now_ms, &mut Spent(spent)) {
+            Ok(approval) => Ok(approval),
+            Err(Invalid::Expired) => {
+                self.invalid(&row, Invalid::Expired).await;
+                Err(PermitError::Expired)
+            }
+            Err(invalid) => {
+                self.invalid(&row, invalid).await;
+                Err(PermitError::Invalid(invalid))
+            }
         }
-        if !self.store.spend_approval(approval_id, item).await? {
-            self.invalid(&row, Invalid::AlreadyUsed).await;
-            return Err(PermitError::Invalid(Invalid::AlreadyUsed));
-        }
-        Ok(())
     }
 
     /// Expires request `approval_id` if it is still pending at its expiry,

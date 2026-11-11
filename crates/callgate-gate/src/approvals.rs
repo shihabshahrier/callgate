@@ -31,7 +31,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{ArgsHash, ArgsMac, canonical_json};
+use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
 
 /// Most keys a ring holds.
 pub const MAX_KEYS: usize = 8;
@@ -587,6 +587,106 @@ pub fn verify(
         return Err(Invalid::AlreadyUsed);
     }
     Ok(())
+}
+
+/// The call an approval is held to, as the host made it.
+#[derive(Debug, Clone, Copy)]
+pub struct Called<'a> {
+    /// The tool, as `server.tool`.
+    pub tool: &'a str,
+    /// The call's real arguments.
+    pub arguments: &'a Value,
+    /// Their MAC under the journal MAC key, which the host holds: what a
+    /// binding of redacted arguments is held to (R7.2 on #241).
+    pub args_mac: Option<ArgsMac>,
+    /// The run.
+    pub run_id: &'a str,
+    /// The user the run acts for.
+    pub user: &'a str,
+}
+
+/// Proof that a person's approval was verified and spent for one call
+/// (APP-005; finding 11 of the architect's review of #273). Only
+/// [`approve`] makes one, once the item's token verified for its binding,
+/// the binding matched the call and the item was spent.
+/// [`Gate::answer`](crate::Gate::answer) allows an ask with it only for that
+/// call. No crate outside the gate can build or copy one, so none turns an
+/// ask into a permit without a token.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Approval {
+    approval_id: String,
+    tool: String,
+    args_hash: ArgsHash,
+    run_id: String,
+}
+
+impl Approval {
+    /// The approval request it proves.
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    /// Whether it proves an approval of the call `tool`, with arguments
+    /// hashing to `args_hash`, in run `run_id`.
+    pub(crate) fn proves(&self, tool: &str, args_hash: &ArgsHash, run_id: &str) -> bool {
+        self.tool == tool && &self.args_hash == args_hash && self.run_id == run_id
+    }
+}
+
+/// Whether `token` authorizes `binding` for `call` at `now_ms`, spending
+/// nothing: [`verify`]'s checks of its form, its key, its binding and the
+/// approval's expiry, then the binding against the call. The tool, the run
+/// and the user must be the call's. The arguments must be the call's by
+/// hash, or by the host's MAC when the binding is a MAC.
+pub fn check(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    let same_args = match binding.args {
+        BoundArgs::Hash(hash) => hash == args_hash(call.arguments),
+        BoundArgs::Mac(mac) => call.args_mac == Some(mac),
+    };
+    let same = binding.tool == call.tool
+        && same_args
+        && binding.run_id == call.run_id
+        && binding.user == call.user;
+    if same {
+        Ok(())
+    } else {
+        Err(Invalid::WrongBinding)
+    }
+}
+
+/// The proof that `token` approves `call`: [`check`], then the item spent
+/// through `spend`. A token that does not pass spends nothing.
+pub fn approve(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<Approval, Invalid> {
+    check(ring, token, binding, call, now_ms)?;
+    if !spend.spend(&binding.approval_id, binding.item) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(Approval {
+        approval_id: binding.approval_id.clone(),
+        tool: call.tool.to_owned(),
+        args_hash: args_hash(call.arguments),
+        run_id: call.run_id.to_owned(),
+    })
 }
 
 // --- the request text ---------------------------------------------------------------

@@ -2166,6 +2166,32 @@ mod tests {
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
+    /// A real proof that `svc.refund` with `args`, in run `run_1`, was
+    /// approved in `apr_7` (finding 11 of the review of #273).
+    fn approval(args: &Value) -> callgate_gate::approvals::Approval {
+        use callgate_gate::approvals::{Binding, BoundArgs, Called, KeyRing, approve, sign};
+        // 32 bytes of 7, in base64.
+        let ring = KeyRing::parse("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("a ring");
+        let binding = Binding {
+            approval_id: "apr_7".into(),
+            item: 1,
+            tool: "svc.refund".into(),
+            args: BoundArgs::Hash(callgate_gate::args_hash(args)),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 2,
+        };
+        let token = sign(&ring, &binding);
+        let called = Called {
+            tool: "svc.refund",
+            arguments: args,
+            args_mac: None,
+            run_id: "run_1",
+            user: "local",
+        };
+        approve(&ring, &token, &binding, called, 1, &mut HashSet::new()).expect("approved")
+    }
+
     /// APP-005: an answered ask is two decision records at the ask's own
     /// call: the ask, then the answer, which carries `allowed_by` and the
     /// approval's id. An identical call decided in between keeps its own.
@@ -2205,12 +2231,7 @@ mod tests {
             .await;
         assert!(matches!(second, Outcome::Allowed(_)), "{second:?}");
         let answered = gate
-            .answer(
-                ticket,
-                Answered::Approved {
-                    approval_id: "apr_7".into(),
-                },
-            )
+            .answer(ticket, Answered::Approved(approval(&args)))
             .await;
         assert!(matches!(answered, Outcome::Allowed(_)), "{answered:?}");
         journal.flush().await.expect("stored");

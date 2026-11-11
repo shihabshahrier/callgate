@@ -376,6 +376,8 @@ pub struct Gate { /* compiled policy, label resolver, approvals, limits */ }
 impl Gate {
     /// Decide on a call. Writes the decision record before returning.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome;
+    /// Decide an ask again with its answer (APP-005). Writes the decision record before returning.
+    pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome;
 }
 
 pub enum Outcome {
@@ -384,8 +386,22 @@ pub enum Outcome {
     NeedsApproval(ApprovalTicket),   // resolved later into Allowed or Denied
 }
 
+pub enum Answered {
+    Approved(approvals::Approval),   // the only answer that allows
+    Denied { approval_id: String },
+    Expired { approval_id: String },
+    Unavailable,
+}
+
 /// Proof that the gate allowed this exact call. Not Clone; cannot be built outside this crate.
 pub struct Permit { decision: DecisionId, run: RunId, tool: ToolName, args_hash: ArgsHash, _private: () }
+
+/// Proof that a person's approval of this exact call was verified and spent: only
+/// `approvals::approve` makes one, after the item's token verified for its binding,
+/// the binding matched the call, and the host spent the item. Not Clone; cannot be built
+/// outside this crate. `Gate::answer` allows an ask with it only for the call it proves
+/// (finding 11 of the review of #273).
+pub struct Approval { approval_id: String, tool: String, args_hash: ArgsHash, run_id: String }
 ```
 
 The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.

@@ -279,7 +279,7 @@ impl Approver {
                 ApprovalState::Approved => {
                     self.engine.journal_decided(&row, now).await;
                     return match self.engine.permit(approval_id, 1, call, now).await {
-                        Ok(()) => Answered::Approved { approval_id: id },
+                        Ok(approval) => Answered::Approved(approval),
                         Err(PermitError::Expired) => Answered::Expired { approval_id: id },
                         Err(error) => {
                             // Journaled as `approval_invalid` where the token
