@@ -20,6 +20,7 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 
+use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
@@ -116,6 +117,8 @@ pub struct Service {
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
+    /// The local callback's answer listener, when it runs (APP-005).
+    pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -213,6 +216,9 @@ impl Service {
         let Some(parts) = self.parts else {
             return Ok(());
         };
+        if let Some(listener) = &parts.listener {
+            listener.abort();
+        }
         parts.dispatcher.shutdown().await;
         parts
             .journal
@@ -278,7 +284,28 @@ pub(crate) async fn open(
     })?;
     let store = open_store(path, loaded.journal.durability).await?;
     let journal = Arc::new(Journal::new(Arc::new(store.clone()), config));
-    // APP-005: asks wait for a person, through the store the journal is in.
+    // APP-005: asks wait for a person, through the store the journal is in,
+    // and go to the local callback when `channels` lists it.
+    let callback = match (&secrets, &loaded.approvals.callback, approvals) {
+        (Some(secret_store), Some(settings), true)
+            if loaded.approvals.channels.iter().any(|c| c == "callback") =>
+        {
+            let key = secret_store
+                .get(&settings.secret, None)
+                .await
+                .map_err(|error| {
+                    ServeError(format!(
+                        "cannot read the callback's secret, `secret:{}` ([approvals.callback] \
+                         secret): {error}",
+                        settings.secret
+                    ))
+                })?;
+            Some(Arc::new(
+                Callback::new(&settings.url, settings.listen, key).map_err(ServeError)?,
+            ))
+        }
+        _ => None,
+    };
     let approver = ring.map(|ring| {
         let engine = crate::approvals::Approvals::new(
             ring,
@@ -286,8 +313,22 @@ pub(crate) async fn open(
             journal.clone(),
             loaded.approvals.timeout,
         );
-        Arc::new(crate::approvals::Approver::new(Arc::new(engine)))
+        let approver = Approver::new(Arc::new(engine), journal.clone());
+        Arc::new(match &callback {
+            Some(callback) => approver.callback(callback.clone()),
+            None => approver,
+        })
     });
+    let listener = match (&callback, &approver) {
+        (Some(callback), Some(approver)) => Some(
+            callback
+                .clone()
+                .listen(approver.clone())
+                .await
+                .map_err(ServeError)?,
+        ),
+        _ => None,
+    };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
     let pending = PendingTools::open(path).await.map_err(|error| {
@@ -340,6 +381,7 @@ pub(crate) async fn open(
         Parts {
             dispatcher,
             journal,
+            listener,
         },
     ))
 }

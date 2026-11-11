@@ -33,6 +33,13 @@ callgate-gate.workspace = true
 callgate-journal.workspace = true
 callgate-proto.workspace = true
 async-trait.workspace = true
+# The local approval callback's answer listener on loopback (APP-005).
+axum.workspace = true
+# The local approval callback's deliveries, to a loopback URL (APP-005).
+reqwest.workspace = true
+# `Callgate-Signature`, HMAC-SHA256 both ways (APP-005).
+hmac.workspace = true
+sha2.workspace = true
 # The journal MAC key is stored base64 (data.md, "Redaction").
 base64.workspace = true
 getrandom.workspace = true
@@ -59,9 +66,6 @@ criterion.workspace = true
 callgate-testkit = { path = "../callgate-testkit" }
 # Answers checked against `execute_code`'s output schema (script.rs tests).
 jsonschema.workspace = true
-# The approval tests' search of every 6-digit code (R7.2 on #241), hashing
-# the canonical text directly so it runs in seconds.
-sha2.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

@@ -618,6 +618,7 @@ name = "callgate"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "callgate",
  "callgate-catalog",
@@ -631,8 +632,10 @@ dependencies = [
  "callgate-testkit",
  "criterion",
  "getrandom 0.4.3",
+ "hmac",
  "jiff",
  "jsonschema",
+ "reqwest",
  "rmcp",
  "serde_json",
  "sha2 0.11.1",

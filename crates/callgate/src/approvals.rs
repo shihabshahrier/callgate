@@ -34,6 +34,7 @@
 mod answer;
 mod ask;
 mod body;
+mod callback;
 mod channels;
 pub mod terminal;
 
@@ -43,6 +44,7 @@ pub use answer::{
 };
 
 pub(crate) use ask::{Approver, Ask, PauseClock};
+pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 
 use std::collections::BTreeMap;

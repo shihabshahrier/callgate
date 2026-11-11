@@ -584,7 +584,10 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
-            EntryKind::RunStarted | EntryKind::RunFinished | EntryKind::ReadOutput => {}
+            EntryKind::RunStarted
+            | EntryKind::RunFinished
+            | EntryKind::ReadOutput
+            | EntryKind::ApprovalDeliveryFailed => {}
         }
     }
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {

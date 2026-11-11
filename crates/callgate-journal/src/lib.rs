@@ -510,6 +510,24 @@ pub struct ApprovalInvalid {
     pub reason: String,
 }
 
+/// A request a channel could not deliver (APP-005; data.md, "Phase 2
+/// records"): one `approval_delivery_failed` record per failed attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryFailed {
+    /// The run that asked.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// The channel, such as `callback`.
+    pub channel: String,
+    /// What failed, in callgate's words, such as `status 500`; never the
+    /// URL, which a query may give a token.
+    pub error: String,
+}
+
+/// Longest error a [`DeliveryFailed`] keeps, in characters.
+const MAX_DELIVERY_ERROR_CHARS: usize = 256;
+
 /// Longest handle an [`OutputRead`] keeps, in characters.
 const MAX_HANDLE_CHARS: usize = 128;
 
@@ -609,11 +627,14 @@ pub enum EntryKind {
     Approval,
     /// An answer whose token authorized nothing (APP-003).
     ApprovalInvalid,
+    /// A request a channel could not deliver (APP-005).
+    ApprovalDeliveryFailed,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
-    /// `run_finished`, `read_output`, `approval` or `approval_invalid`.
+    /// `run_finished`, `read_output`, `approval`, `approval_invalid` or
+    /// `approval_delivery_failed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -624,6 +645,7 @@ impl EntryKind {
             Self::ReadOutput => "read_output",
             Self::Approval => "approval",
             Self::ApprovalInvalid => "approval_invalid",
+            Self::ApprovalDeliveryFailed => "approval_delivery_failed",
         }
     }
 }
@@ -641,6 +663,7 @@ impl FromStr for EntryKind {
             "read_output" => Self::ReadOutput,
             "approval" => Self::Approval,
             "approval_invalid" => Self::ApprovalInvalid,
+            "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -839,6 +862,7 @@ enum Body {
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
+    DeliveryFailed(DeliveryFailed),
     Decision(Box<Decision>, Stored),
 }
 
@@ -961,6 +985,13 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records a failed delivery of an approval request. Does not wait for
+    /// the store; waits only while the queue is full.
+    pub async fn approval_delivery_failed(&self, failed: DeliveryFailed) {
+        let run_id = failed.run_id.clone();
+        self.enqueue(run_id, Body::DeliveryFailed(failed)).await;
     }
 
     /// How many hot-path writes found the queue full and waited for a slot
@@ -1433,6 +1464,16 @@ impl Writer {
                 json!({
                     "approval_id": invalid.approval_id,
                     "reason": invalid.reason,
+                    "at_ms": at_ms,
+                }),
+                None,
+            ),
+            Body::DeliveryFailed(failed) => (
+                EntryKind::ApprovalDeliveryFailed,
+                json!({
+                    "approval_id": failed.approval_id,
+                    "channel": failed.channel,
+                    "error": self.shown(&failed.error, MAX_DELIVERY_ERROR_CHARS),
                     "at_ms": at_ms,
                 }),
                 None,

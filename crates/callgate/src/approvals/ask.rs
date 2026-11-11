@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Decision};
-use callgate_journal::ApprovalState;
+use callgate_journal::{ApprovalState, Journal};
 use serde_json::Value;
 use tokio::sync::Notify;
 
+use super::body::request_body;
+use super::callback::Callback;
 use super::{Approvals, Asked, Called, Kind, PermitError};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -90,18 +92,30 @@ pub(crate) struct Ask<'a> {
 #[derive(Debug)]
 pub(crate) struct Approver {
     engine: Arc<Approvals>,
+    /// The journal, for what a channel journals itself (a failed delivery).
+    journal: Arc<Journal>,
+    /// The local callback, when `channels` lists it.
+    callback: Option<Arc<Callback>>,
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
 impl Approver {
-    /// Asks through `engine`'s store.
-    pub(crate) fn new(engine: Arc<Approvals>) -> Self {
+    /// Asks through `engine`'s store, journaling to `journal`.
+    pub(crate) fn new(engine: Arc<Approvals>, journal: Arc<Journal>) -> Self {
         Self {
             engine,
+            journal,
+            callback: None,
             waiting: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Asks through the local callback too: each request is delivered to it.
+    pub(crate) fn callback(mut self, callback: Arc<Callback>) -> Self {
+        self.callback = Some(callback);
+        self
     }
 
     /// The engine, for the channels that take answers in this process.
@@ -121,7 +135,7 @@ impl Approver {
     /// the answer is what [`Gate::answer`](callgate_gate::Gate::answer)
     /// decides with. A request that cannot be made or read is
     /// [`Answered::Unavailable`].
-    pub(crate) async fn ask(&self, ask: Ask<'_>) -> Answered {
+    pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Answered {
         let mut labels: Vec<String> = ask
             .decision
             .labels
@@ -156,6 +170,19 @@ impl Approver {
         };
         let approval_id = pending.approval_id;
         let _paused = ask.pause.map(PauseClock::start);
+        // The callback gets the request until it is answered or expires.
+        let delivery = match (&self.callback, self.engine.row(&approval_id).await) {
+            (Some(callback), Ok(Some(row))) => {
+                Some(AbortOnDrop(tokio::spawn(callback.clone().deliver(
+                    self.clone(),
+                    self.journal.clone(),
+                    ask.run_id.to_owned(),
+                    approval_id.clone(),
+                    request_body(&row),
+                ))))
+            }
+            _ => None,
+        };
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.clone(), woken.clone());
         let call = Called {
@@ -165,6 +192,7 @@ impl Approver {
         };
         let answered = self.wait(&approval_id, &call, &woken).await;
         lock(&self.waiting).remove(&approval_id);
+        drop(delivery);
         answered
     }
 
@@ -218,6 +246,16 @@ impl Approver {
                 () = tokio::time::sleep(POLL.min(left)) => {}
             }
         }
+    }
+}
+
+/// A task that stops when this drops: a delivery, once its request is
+/// answered.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
