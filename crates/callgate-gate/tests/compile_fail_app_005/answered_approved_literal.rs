@@ -4,7 +4,10 @@
 // the run. A crate outside the gate cannot build one, so it cannot turn an
 // ask into a permit without a token.
 fn main() {
-    let _answered = callgate_gate::Answered::Approved {
+    let _answered = callgate_gate::Answered::Approved(callgate_gate::approvals::Approval {
         approval_id: "apr_1".to_owned(),
-    };
+        tool: "svc.refund".to_owned(),
+        args_hash: callgate_gate::args_hash(&serde_json::json!({"order": "o-1"})),
+        run_id: "run_1".to_owned(),
+    });
 }

@@ -975,8 +975,11 @@ mod tests {
             journal_decided(&fixture, id, NOW_MS + 1_000).await;
             let args = asked().arguments;
             assert_eq!(
-                engine.permit(id, 1, &call(&args), NOW_MS + 2_000).await,
-                Ok(()),
+                engine
+                    .permit(id, 1, &call(&args), NOW_MS + 2_000)
+                    .await
+                    .map(|approval| approval.approval_id().to_owned()),
+                Ok(id.clone()),
                 "{name}"
             );
             assert_eq!(
@@ -1050,7 +1053,7 @@ mod tests {
             let mut granted = 0;
             for task in tasks {
                 match task.await.expect("the task") {
-                    Ok(()) => granted += 1,
+                    Ok(_) => granted += 1,
                     Err(PermitError::Invalid(Invalid::AlreadyUsed)) => {}
                     Err(other) => panic!("{name}: {other:?}"),
                 }
@@ -1192,8 +1195,11 @@ mod tests {
                 "{name}: an item the request does not have"
             );
             assert_eq!(
-                engine.permit(&id, 1, &call(&args), NOW_MS + 1).await,
-                Ok(()),
+                engine
+                    .permit(&id, 1, &call(&args), NOW_MS + 1)
+                    .await
+                    .map(|approval| approval.approval_id().to_owned()),
+                Ok(id.clone()),
                 "{name}"
             );
 
@@ -1475,8 +1481,12 @@ mod tests {
                 "{name}: another code"
             );
             assert_eq!(
-                fixture.engine.permit(id, 1, &call(&real), NOW_MS + 1).await,
-                Ok(()),
+                fixture
+                    .engine
+                    .permit(id, 1, &call(&real), NOW_MS + 1)
+                    .await
+                    .map(|approval| approval.approval_id().to_owned()),
+                Ok(id.clone()),
                 "{name}: the real call"
             );
 
