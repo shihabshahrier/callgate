@@ -248,6 +248,40 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
 
+## `callgate approvals`
+
+Answers approval requests from a terminal of your own (APP-005; gate.md, "Channels"), while a client owns `serve`'s terminal. The requests are in the discovered config's `[journal] store`, beside the journal; an answer goes into the store, where `serve`'s waiting call takes it, journals it and goes on. The first answer from any channel decides; a later one is refused with `approval_decided`. `approvals` journals nothing itself. Answering needs the approval key, the secret `callgate.approval-key`, read from the config's secrets backend, which it never creates: `serve` does.
+
+### `callgate approvals list [--config <FILE>] [--json]`
+
+Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`), run, expiry and tools. With `--json`, a JSON array of `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`, `expires_at` in RFC 3339 UTC.
+
+### `callgate approvals approve <ID> [--config <FILE>] [--json]`
+
+Approves the pending request `ID` (`apr_…`), and prints the id. The call is then made once. A run id is refused, with a hint naming that run's pending approval id.
+
+### `callgate approvals deny <ID> [--config <FILE>] [--json]`
+
+Denies the pending request `ID`, and prints the id. The call is never made, and the model gets `approval_denied`.
+
+### `callgate approvals watch [--config <FILE>] [--json]`
+
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. It reads its answers from stdin and stops when stdin ends.
+
+With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `unknown_approval` | 1 | `approve`, `deny`: no request has the id; for a run id, the hint names its pending approval |
+| `approval_decided` | 1 | `approve`, `deny`: the request is decided already, or expired; the message says how, and through which channel |
+| `invalid_answer` | 1 | The answer is refused: it does not name the request, or the request was changed in the store |
+| `config_invalid` | 1 | The discovered config is not valid |
+| `io_error` | 1 | The store or the approval key cannot be read |
+
+A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
+
 ## `callgate tools`
 
 Lists, searches and shows the tools of the discovered config's servers (DX-001). Each server is started as `serve` starts it, and only the servers the command needs: `show` starts the tool's server, `list` and `search` start every server. A server reads the secrets it refers to when it starts, so a command reads only the secrets of the servers it starts (on macOS, the keychain can prompt for each). Every value read is redacted from everything shown (CRD-003). A server whose secret cannot be resolved, or whose secrets backend cannot be opened, fails alone, as a server that cannot list its tools does (`listing_failed`), and the error names the server, the secret and the store's code. Each server started is then asked for its tools. No tool is called and no journal entry is written, and the servers are stopped before the command exits.

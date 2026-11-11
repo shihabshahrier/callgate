@@ -45,6 +45,14 @@ The policy asked for a person's approval, and the request expired before anyone 
 approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
 ```
 
+### approval_denied
+
+The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
+
+```text
+approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -235,7 +243,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 
 | Code | When | Feature |
 |---|---|---|
-| `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |

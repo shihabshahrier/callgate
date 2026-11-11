@@ -852,3 +852,53 @@ fn escape_units(text: &str) -> Vec<String> {
 fn line_text(text: &str) -> String {
     escape_units(text).concat()
 }
+
+/// A request's arguments as its JSON body shows them (interface.md,
+/// "Approval callback"; APP-005): each key and string value escaped by the
+/// fail-safe rule, as the text is, and cut at [`MAX_VALUE_CHARS`] escaped
+/// characters ending with `…`; an object or array as its compact JSON, so
+/// escaped and cut the same way; a number, `true`, `false` or `null` as it
+/// is. JSON quotes `"` and `\` itself, so only what the rule does not show
+/// raw is escaped here.
+pub fn shown_arguments(arguments: &Value) -> Value {
+    let Value::Object(map) = arguments else {
+        return shown_value(arguments);
+    };
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (shown_text(key), shown_value(value)))
+            .collect(),
+    )
+}
+
+fn shown_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(shown_text(text)),
+        Value::Object(_) | Value::Array(_) => Value::String(shown_text(&value.to_string())),
+        literal => literal.clone(),
+    }
+}
+
+fn shown_text(text: &str) -> String {
+    let units: Vec<String> = raw_chars(text)
+        .map(|(c, raw)| match c {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            shown.push('…');
+            return shown;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    shown
+}

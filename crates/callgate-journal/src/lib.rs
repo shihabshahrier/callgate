@@ -880,6 +880,7 @@ impl Journal {
             config: config.clone(),
             chains: HashMap::new(),
             unmatched_calls: HashMap::new(),
+            asked: HashMap::new(),
         };
         tokio::spawn(writer.run());
         Journal {
@@ -1108,6 +1109,9 @@ struct Writer {
     /// Per run: call records no decision has used yet, by tool and plain args
     /// hash.
     unmatched_calls: HashMap<String, HashMap<(String, String), Unmatched>>,
+    /// Per run: the calls whose ask waits for its answer, by the ask's
+    /// decision id.
+    asked: HashMap<String, HashMap<String, (CallArgs, u64)>>,
 }
 
 /// Call records with the same tool and arguments that wait for decisions,
@@ -1435,6 +1439,7 @@ impl Writer {
             ),
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
+                self.asked.remove(run_id);
                 let mut data = json!({
                     "state": finished.end.as_str(),
                     "output_size": finished.output_size,
@@ -1457,6 +1462,24 @@ impl Writer {
     /// how the decision refers to the call's arguments, and the call's
     /// sequence.
     fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
+        // The answer to an ask follows the ask's own call (APP-005).
+        if let Some(ask) = &decision.answers {
+            return self.asked.get_mut(run_id)?.remove(&ask.to_string());
+        }
+        let taken = self.take_waiting(run_id, decision)?;
+        // An ask that waits for its answer leaves its call open to one more
+        // decision: the answer's.
+        if decision.verdict == callgate_policy::Verdict::Ask && decision.code.is_none() {
+            self.asked
+                .entry(run_id.to_owned())
+                .or_default()
+                .insert(decision.id.to_string(), taken.clone());
+        }
+        Some(taken)
+    }
+
+    /// Uses up the earliest waiting call record `decision` is about.
+    fn take_waiting(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
         let calls = self.unmatched_calls.get_mut(run_id)?;
         let key = (decision.tool.clone(), decision.args_hash.to_string());
         let unmatched = calls.get_mut(&key)?;
@@ -1673,6 +1696,13 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // An answered ask (APP-005): what allowed it, and the approval.
+    if let Some(allowed_by) = &decision.allowed_by {
+        data["allowed_by"] = json!(allowed_by);
+    }
+    if let Some(approval_id) = &decision.approval_id {
+        data["approval_id"] = json!(approval_id);
+    }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
     match args {
@@ -1758,6 +1788,75 @@ mod tests {
     use super::*;
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
+
+    /// APP-005: an answered ask is two decision records at the ask's own
+    /// call: the ask, then the answer, which carries `allowed_by` and the
+    /// approval's id. An identical call decided in between keeps its own.
+    #[tokio::test]
+    async fn app_005_an_answer_is_written_at_the_call_that_asked() {
+        use callgate_gate::Answered;
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let policy = Policy::new(vec![
+            Rule::new("ask", Verdict::Ask).when("run.calls == 0"),
+            Rule::new("allow", Verdict::Allow).when("run.calls > 0"),
+        ])
+        .expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let args = json!({"order": "o-1"});
+        for seq in [1, 2] {
+            journal
+                .call(CallRecord::new("run_1", seq, "svc.refund", args.clone()))
+                .await;
+        }
+        let Outcome::NeedsApproval(ticket) = gate
+            .check(
+                &Call::new("svc.refund", args.clone()),
+                &RunState::new("run_1"),
+            )
+            .await
+        else {
+            panic!("the first call asks")
+        };
+        let second = gate
+            .check(
+                &Call::new("svc.refund", args.clone()),
+                &RunState::new("run_1").calls(1),
+            )
+            .await;
+        assert!(matches!(second, Outcome::Allowed(_)), "{second:?}");
+        let answered = gate
+            .answer(
+                ticket,
+                Answered::Approved {
+                    approval_id: "apr_7".into(),
+                },
+            )
+            .await;
+        assert!(matches!(answered, Outcome::Allowed(_)), "{answered:?}");
+        journal.flush().await.expect("stored");
+        assert!(journal.ensure_writable("run_1").is_ok());
+        let decisions: Vec<Value> = journal
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::Decision)
+            .map(|entry| entry.data)
+            .collect();
+        let at = |seq: u64| -> Vec<&Value> {
+            decisions.iter().filter(|d| d["sequence"] == seq).collect()
+        };
+        assert_eq!(at(1).len(), 2, "{decisions:?}");
+        assert_eq!(at(1)[0]["verdict"], "ask");
+        assert_eq!(at(1)[1]["verdict"], "allow");
+        assert_eq!(at(1)[1]["allowed_by"], "approval");
+        assert_eq!(at(1)[1]["approval_id"], "apr_7");
+        assert_eq!(at(2).len(), 1, "{decisions:?}");
+        assert!(at(2)[0].get("allowed_by").is_none());
+    }
 
     #[tokio::test]
     async fn jrn_001_a_decision_about_a_redacted_call_stores_its_mac_not_the_plain_hash() {

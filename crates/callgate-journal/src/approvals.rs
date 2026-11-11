@@ -213,6 +213,11 @@ pub trait ApprovalStore: Send + Sync {
     /// expired and returned as stored now. Decided requests are left as
     /// they are.
     async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+
+    /// Every request pending and unexpired at `now_ms`, oldest first (by
+    /// when it was made, then its id): what `callgate approvals list`
+    /// shows (APP-005).
+    async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
 }
 
 /// The approval rows of a [`MemoryStore`].
@@ -276,6 +281,18 @@ impl ApprovalStore for MemoryStore {
         }
         expired.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
         Ok(expired)
+    }
+
+    async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+        let approvals = self.approvals();
+        let mut pending: Vec<ApprovalRow> = approvals
+            .rows
+            .values()
+            .filter(|row| row.state == ApprovalState::Pending && row.expires_at_ms > now_ms)
+            .cloned()
+            .collect();
+        pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
+        Ok(pending)
     }
 }
 
@@ -391,5 +408,21 @@ impl ApprovalStore for SqliteStore {
         }
         transaction.commit().await.map_err(sql)?;
         Ok(expired)
+    }
+
+    async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT data FROM approvals WHERE state = 'pending' AND expires_at_ms > ?1",
+        )
+        .bind(millis(now_ms)?)
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        let mut pending = rows
+            .iter()
+            .map(|row| ApprovalRow::from_json(&row.get::<String, _>("data")))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
+        Ok(pending)
     }
 }

@@ -97,6 +97,7 @@ impl Bench {
             tool,
             caller: Caller::Direct,
             progress: None,
+            pause: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
@@ -236,6 +237,7 @@ mod tests {
             tool: &ping,
             caller: Caller::Code,
             progress: None,
+            pause: None,
         };
         match bench.calls.call(dispatch, json!({})).await {
             CallEnd::Rejected(error) => {

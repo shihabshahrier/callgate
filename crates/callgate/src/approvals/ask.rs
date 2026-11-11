@@ -1,0 +1,237 @@
+//! Asking a person (APP-005; gate.md, "Channels" and "Suspension"; rulings
+//! on #217). A call the gate asks about, with approvals in use, becomes a
+//! request in the store (APP-003's engine), goes out to the channels that
+//! push it, and waits live: the run keeps its worker and its wall time is
+//! paused, until an answer or `[approvals] timeout`.
+//!
+//! - **Answers** come from any channel into the store, by compare-and-set,
+//!   so the first valid one decides. The terminal answers from another
+//!   process; the callback listener and the MCP channel answer in this
+//!   one, and wake the wait at once. Otherwise the wait reads the request
+//!   again every [`POLL`].
+//! - **The journal** gets one `approval` record per request, from this
+//!   process, whoever answered ([`Approvals::journal_decided`]).
+//! - **An approval** becomes a permit only through the engine's
+//!   [`Approvals::permit`], which verifies the item's token against the
+//!   call and spends it once (invariant I3). A token that does not verify
+//!   refuses the call.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use callgate_gate::approvals::Taint;
+use callgate_gate::{Answered, Decision};
+use callgate_journal::ApprovalState;
+use serde_json::Value;
+use tokio::sync::Notify;
+
+use super::{Approvals, Asked, Called, Kind, PermitError};
+
+/// How often a waiting call reads its request again, for an answer another
+/// process stored.
+pub(crate) const POLL: Duration = Duration::from_millis(100);
+
+/// The time a run has spent waiting for people: what its wall time does not
+/// count (ruling 1 on #217).
+#[derive(Debug, Default)]
+pub(crate) struct PauseClock {
+    /// The waits that ended, and when the one in progress began.
+    state: Mutex<(Duration, Option<Instant>)>,
+}
+
+impl PauseClock {
+    /// The time paused so far, the wait in progress included.
+    pub(crate) fn paused(&self) -> Duration {
+        let (done, since) = *lock(&self.state);
+        done + since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Pauses the clock until the guard drops. Waits do not nest: a run
+    /// waits for one call's answer at a time, and a second start while one
+    /// is in progress keeps the first.
+    fn start(&self) -> Paused<'_> {
+        let mut state = lock(&self.state);
+        if state.1.is_none() {
+            state.1 = Some(Instant::now());
+        }
+        Paused(self)
+    }
+}
+
+/// A pause in progress.
+struct Paused<'c>(&'c PauseClock);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        if let Some(since) = state.1.take() {
+            state.0 += since.elapsed();
+        }
+    }
+}
+
+/// One call to ask about.
+pub(crate) struct Ask<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) seq: u64,
+    /// The tool, as `server.tool`.
+    pub(crate) tool: &'a str,
+    /// The call's real arguments: the engine redacts and binds them.
+    pub(crate) arguments: &'a Value,
+    /// The gate's decision to ask.
+    pub(crate) decision: &'a Decision,
+    /// The run's clock, paused while it waits; `None` for a call that is a
+    /// run of its own, which has no wall time.
+    pub(crate) pause: Option<&'a PauseClock>,
+}
+
+/// Asks people, through the channels in use, and waits for their answer.
+#[derive(Debug)]
+pub(crate) struct Approver {
+    engine: Arc<Approvals>,
+    /// The waits in progress, by request: an answer taken in this process
+    /// wakes its wait at once.
+    waiting: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl Approver {
+    /// Asks through `engine`'s store.
+    pub(crate) fn new(engine: Arc<Approvals>) -> Self {
+        Self {
+            engine,
+            waiting: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The engine, for the channels that take answers in this process.
+    pub(crate) fn engine(&self) -> &Arc<Approvals> {
+        &self.engine
+    }
+
+    /// Wakes the wait for request `approval_id`, once an answer to it was
+    /// stored in this process.
+    pub(crate) fn answered(&self, approval_id: &str) {
+        if let Some(woken) = lock(&self.waiting).get(approval_id) {
+            woken.notify_one();
+        }
+    }
+
+    /// The answer to `ask`: a request is made, the run waits for it, and
+    /// the answer is what [`Gate::answer`](callgate_gate::Gate::answer)
+    /// decides with. A request that cannot be made or read is
+    /// [`Answered::Unavailable`].
+    pub(crate) async fn ask(&self, ask: Ask<'_>) -> Answered {
+        let mut labels: Vec<String> = ask
+            .decision
+            .labels
+            .iter()
+            .map(|used| used.label.clone())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        let asked = Asked {
+            tool: ask.tool.to_owned(),
+            arguments: ask.arguments.clone(),
+            labels,
+            verdict: "ask".to_owned(),
+            rules: ask.decision.rules.clone(),
+            rule: ask.decision.rule.clone(),
+            reason: ask.decision.reason.clone(),
+            // Which call added each label of the run's taint comes with
+            // GAT-004's taint tracking; until then a request names none.
+            why: Vec::<Taint>::new(),
+            sequence: Some(ask.seq),
+        };
+        let pending = match self
+            .engine
+            .request(ask.run_id, Kind::Call, vec![asked], now_ms())
+            .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
+                return Answered::Unavailable;
+            }
+        };
+        let approval_id = pending.approval_id;
+        let _paused = ask.pause.map(PauseClock::start);
+        let woken = Arc::new(Notify::new());
+        lock(&self.waiting).insert(approval_id.clone(), woken.clone());
+        let call = Called {
+            run_id: ask.run_id,
+            tool: ask.tool,
+            arguments: ask.arguments,
+        };
+        let answered = self.wait(&approval_id, &call, &woken).await;
+        lock(&self.waiting).remove(&approval_id);
+        answered
+    }
+
+    /// Waits for request `approval_id`'s answer, or its expiry.
+    async fn wait(&self, approval_id: &str, call: &Called<'_>, woken: &Notify) -> Answered {
+        loop {
+            let now = now_ms();
+            let row = match self.engine.row(approval_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return Answered::Unavailable,
+                Err(error) => {
+                    tracing::warn!(approval_id, error = %error, "an approval request cannot be read");
+                    return Answered::Unavailable;
+                }
+            };
+            let id = approval_id.to_owned();
+            match row.state {
+                ApprovalState::Pending if now >= row.expires_at_ms => {
+                    if let Err(error) = self.engine.expire(now).await {
+                        tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
+                        return Answered::Unavailable;
+                    }
+                    continue;
+                }
+                ApprovalState::Pending => {}
+                ApprovalState::Approved => {
+                    self.engine.journal_decided(&row, now).await;
+                    return match self.engine.permit(approval_id, 1, call, now).await {
+                        Ok(()) => Answered::Approved { approval_id: id },
+                        Err(PermitError::Expired) => Answered::Expired { approval_id: id },
+                        Err(error) => {
+                            // Journaled as `approval_invalid` where the token
+                            // was refused; the call is not made.
+                            tracing::warn!(approval_id, error = ?error, "an approval permits nothing");
+                            Answered::Unavailable
+                        }
+                    };
+                }
+                ApprovalState::Denied => {
+                    self.engine.journal_decided(&row, now).await;
+                    return Answered::Denied { approval_id: id };
+                }
+                ApprovalState::Expired => {
+                    self.engine.journal_decided(&row, now).await;
+                    return Answered::Expired { approval_id: id };
+                }
+            }
+            let left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));
+            tokio::select! {
+                () = woken.notified() => {}
+                () = tokio::time::sleep(POLL.min(left)) => {}
+            }
+        }
+    }
+}
+
+/// Milliseconds since 1970, from the host's clock.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}

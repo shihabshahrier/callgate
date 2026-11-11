@@ -254,9 +254,10 @@ pub(crate) async fn open(
     let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals).await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
-    if let (Some(store), true) = (&secrets, approvals) {
-        approval_key_ring(store.as_ref(), now_ms()).await?;
-    }
+    let ring = match (&secrets, approvals) {
+        (Some(store), true) => Some(Arc::new(approval_key_ring(store.as_ref(), now_ms()).await?)),
+        _ => None,
+    };
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
@@ -276,7 +277,17 @@ pub(crate) async fn open(
         )
     })?;
     let store = open_store(path, loaded.journal.durability).await?;
-    let journal = Arc::new(Journal::new(Arc::new(store), config));
+    let journal = Arc::new(Journal::new(Arc::new(store.clone()), config));
+    // APP-005: asks wait for a person, through the store the journal is in.
+    let approver = ring.map(|ring| {
+        let engine = crate::approvals::Approvals::new(
+            ring,
+            Arc::new(store),
+            journal.clone(),
+            loaded.approvals.timeout,
+        );
+        Arc::new(crate::approvals::Approver::new(Arc::new(engine)))
+    });
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
     let pending = PendingTools::open(path).await.map_err(|error| {
@@ -300,7 +311,7 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
-    let gate = Gate::new(loaded.policy, journal.clone());
+    let gate = Gate::new(loaded.policy, journal.clone()).approvals(approvals);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
@@ -320,6 +331,10 @@ pub(crate) async fn open(
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels);
+    let calls = match approver {
+        Some(approver) => calls.approver(approver),
+        None => calls,
+    };
     Ok((
         Arc::new(calls),
         Parts {
@@ -511,6 +526,28 @@ async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRi
         );
     }
     Ok(ring)
+}
+
+/// The approval key ring `loaded`'s secrets backend holds, read only: for
+/// another process than `serve` (`callgate approvals`, APP-005), which
+/// answers with the ring `serve` signs with and never makes one. Missing,
+/// it is an error naming the secret.
+pub(crate) async fn read_approval_key_ring(loaded: &Loaded) -> Result<KeyRing, ServeError> {
+    let seen = LoadedSecrets::shared();
+    let store = secrets_store(loaded, &seen).map_err(|error| {
+        ServeError(format!(
+            "cannot open the `{}` secrets backend: {error}",
+            loaded.secrets.backend
+        ))
+    })?;
+    let name = SecretName::parse(APPROVAL_KEY_SECRET)
+        .map_err(|error| ServeError(format!("secret `{APPROVAL_KEY_SECRET}`: {error}")))?;
+    let value = store.get(&name, None).await.map_err(|error| {
+        ServeError(format!(
+            "cannot read the approval key, secret `{APPROVAL_KEY_SECRET}`: {error}"
+        ))
+    })?;
+    parse_approval_key(value.expose_secret())
 }
 
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {

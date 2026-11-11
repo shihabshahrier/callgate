@@ -261,6 +261,15 @@ pub struct Decision {
     pub args_hash: ArgsHash,
     /// The hash of the policy that decided.
     pub policy_hash: PolicyHash,
+    /// What allowed an allow that was not a rule's own: `approval` for an
+    /// answered ask (APP-005; data.md, "Phase 2 records").
+    pub allowed_by: Option<String>,
+    /// The approval that answered this call's ask: approved, denied or
+    /// expired.
+    pub approval_id: Option<String>,
+    /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
+    /// journal writes the answer at the call the ask was about.
+    pub answers: Option<DecisionId>,
 }
 
 /// Proof that the gate allowed one exact call (its tool and its arguments),
@@ -306,11 +315,37 @@ impl Permit {
     }
 }
 
-/// A call waiting for an approval. Approvals arrive in Phase 2; until then
-/// [`Gate::check`] never returns one.
+/// A call waiting for an approval (APP-005): what [`Gate::check`] gives for
+/// an ask when approvals are in use ([`Gate::approvals`]). Not `Clone`,
+/// and with no public constructor: only [`Gate::answer`] turns it into a
+/// permit or a refusal, once.
 #[derive(Debug)]
 pub struct ApprovalTicket {
     decision: Decision,
+}
+
+/// How an ask was answered, for [`Gate::answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answered {
+    /// A person approved it, in approval `approval_id`, and the approval
+    /// engine verified the item's token and spent it (APP-003).
+    Approved {
+        /// The approval request.
+        approval_id: String,
+    },
+    /// A person denied it.
+    Denied {
+        /// The approval request.
+        approval_id: String,
+    },
+    /// Nobody answered before the request expired.
+    Expired {
+        /// The approval request.
+        approval_id: String,
+    },
+    /// No request could be made or kept (the approval key cannot sign, the
+    /// store failed): refused as if no channel were configured.
+    Unavailable,
 }
 
 impl ApprovalTicket {
@@ -400,6 +435,8 @@ pub struct Gate {
     policy_hash: PolicyHash,
     log: Arc<dyn DecisionLog>,
     next_id: AtomicU64,
+    /// Whether an ask waits for an answer (APP-005), or is refused at once.
+    approvals: bool,
 }
 
 impl fmt::Debug for Gate {
@@ -419,6 +456,84 @@ impl Gate {
             policy_hash,
             log,
             next_id: AtomicU64::new(1),
+            approvals: false,
+        }
+    }
+
+    /// A gate whose asks wait for a person's answer when `in_use` (approvals
+    /// in use: the policy can ask and a channel is configured; APP-005):
+    /// [`check`](Self::check) gives an [`Outcome::NeedsApproval`], and
+    /// [`answer`](Self::answer) decides the call again with the answer.
+    /// Without, an ask is refused at once with `approval_unavailable`
+    /// (gate.md, "Channels").
+    pub fn approvals(mut self, in_use: bool) -> Gate {
+        self.approvals = in_use;
+        self
+    }
+
+    /// The call `ticket` holds, decided again with `answered` (data.md,
+    /// "Phase 2 records", an answered ask): a second decision record, after
+    /// the ask's. An approval is an allow with `allowed_by: "approval"` and
+    /// the approval's id, and the only way an ask gets a permit; a denial,
+    /// an expiry and a request that could not be made are denies with
+    /// `approval_denied`, `approval_expired` and `approval_unavailable`. As
+    /// for [`check`](Self::check), the record is written before this
+    /// returns, and a permit is issued only when it was.
+    pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome {
+        let asked = ticket.decision;
+        let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (verdict, code, allowed_by, approval_id) = match answered {
+            Answered::Approved { approval_id } => (
+                Verdict::Allow,
+                None,
+                Some("approval".to_owned()),
+                Some(approval_id),
+            ),
+            Answered::Denied { approval_id } => (
+                Verdict::Deny,
+                Some("approval_denied".to_owned()),
+                None,
+                Some(approval_id),
+            ),
+            Answered::Expired { approval_id } => (
+                Verdict::Deny,
+                Some("approval_expired".to_owned()),
+                None,
+                Some(approval_id),
+            ),
+            Answered::Unavailable => (
+                Verdict::Deny,
+                Some("approval_unavailable".to_owned()),
+                None,
+                None,
+            ),
+        };
+        let answers = Some(asked.id.clone());
+        let mut decision = Decision {
+            id: DecisionId(format!("dec_{sequence}")),
+            verdict,
+            code,
+            allowed_by,
+            approval_id,
+            answers,
+            ..asked
+        };
+        if self.log.record(&decision).await.is_err() {
+            // I1: no record, no permit.
+            decision.verdict = Verdict::Deny;
+            decision.allowed_by = None;
+            decision.code = Some("decision_log_unavailable".to_owned());
+            return Outcome::Denied(decision);
+        }
+        match decision.verdict {
+            Verdict::Allow => Outcome::Allowed(Permit {
+                decision: decision.id,
+                run: decision.run_id,
+                tool: decision.tool,
+                args_hash: decision.args_hash,
+                rules: decision.rules,
+            }),
+            Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }
     }
 
@@ -436,7 +551,9 @@ impl Gate {
         let code = match (evaluation.verdict, evaluation.code) {
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
-            // gate.md, step 3: until approvals exist, an ask is enforced as a deny.
+            // gate.md, step 3: with no channel, an ask is enforced as a deny
+            // at once; with approvals in use it waits for an answer.
+            (Verdict::Ask, None) if self.approvals => None,
             (Verdict::Ask, None) => Some("approval_unavailable"),
             (Verdict::Allow | Verdict::Deny, None) => None,
         };
@@ -454,6 +571,9 @@ impl Gate {
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,
+            allowed_by: None,
+            approval_id: None,
+            answers: None,
         };
 
         if self.log.record(&decision).await.is_err() {
@@ -469,6 +589,9 @@ impl Gate {
                 args_hash: decision.args_hash,
                 rules: decision.rules,
             }),
+            Verdict::Ask if decision.code.is_none() => {
+                Outcome::NeedsApproval(ApprovalTicket { decision })
+            }
             Verdict::Ask | Verdict::Deny => Outcome::Denied(decision),
         }
     }
@@ -480,6 +603,73 @@ mod tests {
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// APP-005: with approvals in use an ask waits ([`Outcome::NeedsApproval`],
+    /// its record an ask with no code), and the answer is a second decision:
+    /// an approval allows with `allowed_by: "approval"` and the approval's
+    /// id, and a denial, an expiry and an unavailable request deny with their
+    /// codes. Without approvals an ask is `approval_unavailable` at once.
+    #[tokio::test]
+    async fn app_005_an_answered_ask_is_decided_again() {
+        let asks = || Policy::new(vec![Rule::new("ask", Verdict::Ask)]).expect("policy");
+        let call = Call::new("svc.refund", json!({"order": "o-1"}));
+        let run = RunState::new("run_1");
+
+        let off = Gate::new(asks(), Arc::new(MemoryDecisionLog::new()));
+        let Outcome::Denied(refused) = off.check(&call, &run).await else {
+            panic!("without approvals an ask is refused")
+        };
+        assert_eq!(refused.code.as_deref(), Some("approval_unavailable"));
+
+        for (answered, code) in [
+            (
+                Answered::Approved {
+                    approval_id: "apr_1".into(),
+                },
+                None,
+            ),
+            (
+                Answered::Denied {
+                    approval_id: "apr_1".into(),
+                },
+                Some("approval_denied"),
+            ),
+            (
+                Answered::Expired {
+                    approval_id: "apr_1".into(),
+                },
+                Some("approval_expired"),
+            ),
+            (Answered::Unavailable, Some("approval_unavailable")),
+        ] {
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(asks(), log.clone()).approvals(true);
+            let Outcome::NeedsApproval(ticket) = gate.check(&call, &run).await else {
+                panic!("with approvals an ask waits")
+            };
+            assert_eq!(ticket.decision().verdict, Verdict::Ask);
+            assert_eq!(ticket.decision().code, None);
+            let asked = ticket.decision().id.clone();
+            let outcome = gate.answer(ticket, answered.clone()).await;
+            let records = log.records();
+            assert_eq!(records.len(), 2, "{answered:?}");
+            let decided = &records[1];
+            assert_eq!(decided.answers.as_ref(), Some(&asked));
+            assert_eq!(decided.code.as_deref(), code, "{answered:?}");
+            match (&outcome, code) {
+                (Outcome::Allowed(permit), None) => {
+                    assert_eq!(permit.tool(), "svc.refund");
+                    assert_eq!(decided.allowed_by.as_deref(), Some("approval"));
+                    assert_eq!(decided.approval_id.as_deref(), Some("apr_1"));
+                }
+                (Outcome::Denied(_), Some(_)) => {
+                    assert_eq!(decided.verdict, Verdict::Deny);
+                    assert_eq!(decided.allowed_by, None);
+                }
+                (other, _) => panic!("{answered:?}: {other:?}"),
+            }
+        }
+    }
 
     /// #30: a permit names the namespaced tool it was issued for, next to the
     /// arguments' hash, so the dispatcher can refuse any other tool.

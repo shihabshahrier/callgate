@@ -103,6 +103,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `http_body` | `callgate_mcp::BoundedBody` | A `Content-Length` over the bound reads no chunk, a growing body stops at the chunk that passes it, what is kept is the body, and at most twice the bound and a chunk is allocated |
 | `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
 | `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
+| `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
 
 ## Box nightly
 

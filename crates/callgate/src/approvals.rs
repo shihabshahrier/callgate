@@ -31,8 +31,18 @@
     reason = "APP-005 (#217) calls the engine from its channels (scope ruling on #215)"
 )]
 
+mod answer;
+mod ask;
+mod body;
 mod channels;
+pub mod terminal;
 
+pub use answer::{
+    AnswerForm, AnswerRefused, Grant as AnswerGrant, MAX_ANSWER_BYTES, Scope as AnswerScope,
+    Verdict as AnswerVerdict,
+};
+
+pub(crate) use ask::{Approver, Ask, PauseClock};
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 
 use std::collections::BTreeMap;
@@ -217,8 +227,14 @@ impl Spend for CheckOnly {
 pub(crate) struct Approvals {
     keys: Arc<KeyRing>,
     store: Arc<dyn ApprovalStore>,
-    journal: Arc<Journal>,
+    /// The journal of the runs that ask: `serve`'s. An engine without one
+    /// only answers (`callgate approvals`, another process), and the run's
+    /// own process journals the answer ([`Approvals::journal_decided`]), so
+    /// no run's chain has two writers.
+    journal: Option<Arc<Journal>>,
     timeout_ms: u64,
+    /// The requests whose `approval` record this engine has journaled.
+    journaled: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl fmt::Debug for Approvals {
@@ -243,8 +259,56 @@ impl Approvals {
         Self {
             keys,
             store,
-            journal,
+            journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            journaled: std::sync::Mutex::default(),
+        }
+    }
+
+    /// An engine that only answers and lists requests, for another process
+    /// than the one whose runs asked (`callgate approvals`): it journals
+    /// nothing, and makes no request or permit.
+    pub(crate) fn answering(keys: Arc<KeyRing>, store: Arc<dyn ApprovalStore>) -> Self {
+        Self {
+            keys,
+            store,
+            journal: None,
+            timeout_ms: 0,
+            journaled: std::sync::Mutex::default(),
+        }
+    }
+
+    /// The journal, for what only `serve`'s engine does.
+    fn journal(&self) -> Result<&Arc<Journal>, StoreError> {
+        self.journal
+            .as_ref()
+            .ok_or_else(|| StoreError::new("this approval engine only answers"))
+    }
+
+    /// The request `approval_id`, as stored.
+    pub(crate) async fn row(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError> {
+        self.store.approval(approval_id).await
+    }
+
+    /// Every request pending and unexpired at `now_ms`, oldest first.
+    pub(crate) async fn pending(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+        self.store.pending_approvals(now_ms).await
+    }
+
+    /// Journals the `approval` record of `row`, decided, once: in `serve`,
+    /// for an answer another process stored (APP-005), unless this engine
+    /// journaled it already. A request whose seals do not verify is
+    /// journaled as `approval_invalid` instead.
+    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        if !lock(&self.journaled).insert(row.approval_id.clone()) {
+            return;
+        }
+        if let Ok(bindings) = self.sealed(row, now_ms).await {
+            let at = row.decided_ms.unwrap_or(now_ms);
+            journal.approval(record(row, &bindings, at)).await;
         }
     }
 
@@ -257,6 +321,7 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
             RequestError::Key(format!(
@@ -268,7 +333,7 @@ impl Approvals {
         let expires_at_ms = now_ms.saturating_add(self.timeout_ms);
         let bound = items
             .iter()
-            .map(|asked| self.journal.bind_arguments(&asked.arguments))
+            .map(|asked| journal.bind_arguments(&asked.arguments))
             .collect::<Result<Vec<(Value, BoundArgs)>, NoMacKey>>()
             .map_err(RequestError::Unbound)?;
         let request = Request {
@@ -393,9 +458,10 @@ impl Approvals {
                 None => AnswerError::Unknown,
             });
         }
-        self.journal
-            .approval(record(&decided, &bindings, now_ms))
-            .await;
+        if let Some(journal) = &self.journal {
+            lock(&self.journaled).insert(decided.approval_id.clone());
+            journal.approval(record(&decided, &bindings, now_ms)).await;
+        }
         Ok(())
     }
 
@@ -418,7 +484,7 @@ impl Approvals {
             return Err(PermitError::NotApproved(row.state));
         }
         let (_, args) = self
-            .journal
+            .journal()?
             .bind_arguments(call.arguments)
             .map_err(PermitError::Unbound)?;
         let checked = row
@@ -467,13 +533,15 @@ impl Approvals {
     /// Expires every pending request past its expiry at `now_ms`, each
     /// journaled with response `expired`; their ids.
     pub(crate) async fn expire(&self, now_ms: u64) -> Result<Vec<String>, StoreError> {
+        let journal = self.journal()?;
         let expired = self.store.expire_approvals(now_ms).await?;
         let mut ids = Vec::with_capacity(expired.len());
         for row in expired {
             // A request changed in the store is journaled as
             // `approval_invalid`, never with its changed text.
             if let Ok(bindings) = self.sealed(&row, now_ms).await {
-                self.journal.approval(record(&row, &bindings, now_ms)).await;
+                lock(&self.journaled).insert(row.approval_id.clone());
+                journal.approval(record(&row, &bindings, now_ms)).await;
             }
             ids.push(row.approval_id);
         }
@@ -508,7 +576,12 @@ impl Approvals {
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
-        self.journal
+        // An answering engine journals nothing; `serve` finds the same
+        // refusal when it checks the request.
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        journal
             .approval_invalid(ApprovalInvalid {
                 run_id: row.run_id.clone(),
                 approval_id: row.approval_id.clone(),
@@ -516,6 +589,12 @@ impl Approvals {
             })
             .await;
     }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What one item binds.
@@ -680,6 +759,13 @@ mod tests {
         }
         async fn expire_approvals(&self, now: u64) -> Result<Vec<ApprovalRow>, StoreError> {
             let mut rows = self.inner.expire_approvals(now).await?;
+            for row in &mut rows {
+                self.show_harmless(row);
+            }
+            Ok(rows)
+        }
+        async fn pending_approvals(&self, now: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+            let mut rows = self.inner.pending_approvals(now).await?;
             for row in &mut rows {
                 self.show_harmless(row);
             }

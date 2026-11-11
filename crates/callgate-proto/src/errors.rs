@@ -40,6 +40,9 @@ pub enum ErrorCode {
     /// The policy asked for a person's approval, and the request expired
     /// before anyone answered it, so the call is refused (APP-003).
     ApprovalExpired,
+    /// The policy asked for a person's approval, and the person refused
+    /// the call (APP-005).
+    ApprovalDenied,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -98,6 +101,7 @@ impl ErrorCode {
         ErrorCode::Denied,
         ErrorCode::ApprovalUnavailable,
         ErrorCode::ApprovalExpired,
+        ErrorCode::ApprovalDenied,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::InvalidArguments,
@@ -125,6 +129,7 @@ impl ErrorCode {
             ErrorCode::Denied => "denied",
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::ApprovalExpired => "approval_expired",
+            ErrorCode::ApprovalDenied => "approval_denied",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::InvalidArguments => "invalid_arguments",

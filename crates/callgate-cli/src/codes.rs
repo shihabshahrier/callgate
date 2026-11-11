@@ -107,6 +107,11 @@ pub(crate) const ALL: &[&str] = &[
     NOT_QUARANTINED,
     STALE_PIN,
     HOLDS_SECRET,
+    // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
+    // has the id, it is decided already, the answer is refused.
+    "unknown_approval",
+    "approval_decided",
+    "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
