@@ -3,6 +3,7 @@
 //!
 //! The API these tests expect is listed in the pull request description.
 
+mod approvals;
 mod chain;
 mod fail_closed;
 mod hot_path;

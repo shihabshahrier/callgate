@@ -530,4 +530,33 @@ mod tests {
             assert!(form(&row, &content(refused.clone())).is_err(), "{refused}");
         }
     }
+
+    /// A grant is never broader than the person could see. The flat form
+    /// shows a `keep.` box only for a constraint whose key is a plain word,
+    /// so a constraint it cannot show (`odd key`) is one the person cannot
+    /// drop: a grant through the form keeps it, or the form takes no grant.
+    #[test]
+    fn app_005_a_flat_grant_keeps_what_the_form_cannot_show() {
+        let row = row();
+        for answer in [
+            json!({"answer": "grant"}),
+            json!({"answer": "grant", "keep.order": true, "keep.n": true}),
+            json!({"answer": "grant", "keep.n": false}),
+        ] {
+            let Ok(grant) = form(&row, &content(answer.clone())) else {
+                continue;
+            };
+            let Verdict::Approve(grants) = &grant.verdict else {
+                panic!("{answer}: {grant:?}")
+            };
+            for granted in grants {
+                assert_eq!(
+                    granted.constraints.get("odd key"),
+                    Some(&json!("x")),
+                    "{answer}: a constraint the form does not show was dropped: {:?}",
+                    granted.constraints
+                );
+            }
+        }
+    }
 }
