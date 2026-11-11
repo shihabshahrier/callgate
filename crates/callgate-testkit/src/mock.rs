@@ -283,6 +283,11 @@ pub enum Notice {
     },
     /// A pause of this many milliseconds before the next notice.
     Wait(u64),
+    /// `notifications/tools/list_changed`, with no change to the tools: a
+    /// server that says its list changed (CON-005). A stateless 2026-07-28
+    /// request has no channel for it, so give the scenario a 2025-era
+    /// `revision`.
+    ListChanged,
 }
 
 impl Notice {
@@ -1176,6 +1181,9 @@ impl ServerHandler for MockServer {
                                     );
                                     let _ = context.peer.notify_logging_message(params).await;
                                 }
+                            }
+                            Notice::ListChanged => {
+                                let _ = context.peer.notify_tool_list_changed().await;
                             }
                             Notice::Wait(ms) => {
                                 tokio::select! {

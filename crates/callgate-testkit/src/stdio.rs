@@ -86,6 +86,12 @@ pub struct Scenario {
     /// ([`MockServerBuilder::generated_tools`](crate::MockServerBuilder::generated_tools)).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_tools: Option<crate::mock::GeneratedTools>,
+    /// Fields written into every `tools/list` result as sent, over stdio
+    /// only: the 2026-07-28 caching hints `ttlMs` and `cacheScope` (CON-005),
+    /// valid or not (`-5`, `1.5`, `"60s"`), since they are put in the JSON
+    /// after the server has built its typed result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_result: Option<serde_json::Map<String, Value>>,
 }
 
 /// A tool that changes when the server receives its `after_calls`-th
@@ -384,8 +390,14 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         Ok(server) => server,
         Err(error) => return usage(&error),
     };
-    if http.is_some() && (scenario.crash.is_some() || scenario.freeze_after_calls.is_some()) {
-        return usage("`crash` and `freeze_after_calls` work over stdio only, not with --http");
+    if http.is_some()
+        && (scenario.crash.is_some()
+            || scenario.freeze_after_calls.is_some()
+            || scenario.list_result.is_some())
+    {
+        return usage(
+            "`crash`, `freeze_after_calls` and `list_result` work over stdio only, not with --http",
+        );
     }
     exit_when_orphaned();
     let file = match std::fs::OpenOptions::new()
@@ -445,13 +457,61 @@ pub async fn run_mock_process(args: Vec<String>) -> ExitCode {
         });
         hook
     });
+    let Some(fields) = scenario.list_result.clone() else {
+        let transport = rmcp::transport::IntoTransport::<
+            rmcp::RoleServer,
+            std::io::Error,
+            rmcp::transport::async_rw::TransportAdapterAsyncRW,
+        >::into_transport(rmcp::transport::stdio());
+        server.serve_recorded(transport, on_call).await;
+        return ExitCode::SUCCESS;
+    };
+    // The server writes into a pipe; each line it writes goes to stdout with
+    // `fields` merged into it when it is a `tools/list` result.
+    let (writer, reader) = tokio::io::duplex(1 << 20);
+    let pump = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        let mut stdout = tokio::io::stdout();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let line = with_list_fields(&line, &fields);
+            if stdout
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+                || stdout.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
     let transport = rmcp::transport::IntoTransport::<
         rmcp::RoleServer,
         std::io::Error,
         rmcp::transport::async_rw::TransportAdapterAsyncRW,
-    >::into_transport(rmcp::transport::stdio());
+    >::into_transport((tokio::io::stdin(), writer));
     server.serve_recorded(transport, on_call).await;
+    let _ = pump.await;
     ExitCode::SUCCESS
+}
+
+/// `line`, a JSON-RPC message, with `fields` merged into its result when it
+/// is a `tools/list` result (a result with a `tools` array); any other line
+/// as it is.
+fn with_list_fields(line: &str, fields: &serde_json::Map<String, Value>) -> String {
+    let Ok(mut message) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) else {
+        return line.to_owned();
+    };
+    if !result.get("tools").is_some_and(Value::is_array) {
+        return line.to_owned();
+    }
+    for (key, value) in fields {
+        result.insert(key.clone(), value.clone());
+    }
+    message.to_string()
 }
 
 async fn serve_http(server: &MockServer, address: &str) -> ExitCode {
@@ -734,5 +794,38 @@ fn process_command_line(pid: u32) -> Option<String> {
             .to_ascii_lowercase()
             .ends_with(".exe")
             .then(|| image.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, Value, json};
+
+    use super::with_list_fields;
+
+    /// CON-005: `list_result`'s fields go into a `tools/list` result as they
+    /// are, invalid ones included, and into nothing else.
+    #[test]
+    fn list_result_fields_go_into_listings_as_they_are() {
+        let fields: Map<String, Value> =
+            serde_json::from_value(json!({"ttlMs": -5, "cacheScope": "private", "extra": 1.5}))
+                .expect("fields");
+        let listing = json!({"jsonrpc": "2.0", "id": 3,
+                             "result": {"tools": [], "nextCursor": "2"}})
+        .to_string();
+        let merged: Value =
+            serde_json::from_str(&with_list_fields(&listing, &fields)).expect("json");
+        assert_eq!(
+            merged["result"],
+            json!({"tools": [], "nextCursor": "2", "ttlMs": -5,
+                   "cacheScope": "private", "extra": 1.5})
+        );
+        for other in [
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"content": []}}).to_string(),
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+            "not json".to_owned(),
+        ] {
+            assert_eq!(with_list_fields(&other, &fields), other);
+        }
     }
 }
