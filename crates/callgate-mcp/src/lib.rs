@@ -20,6 +20,7 @@ mod line;
 mod listing;
 mod progress;
 mod server;
+mod server_lists;
 mod sse;
 mod stderr;
 
@@ -42,6 +43,7 @@ pub use listing::{ListingLimits, MAX_MESSAGE_BYTES};
 pub use listing::{Over as ListingOver, Tally};
 pub use progress::{MAX_MESSAGE_CHARS, MAX_PER_SECOND, ProgressSink, Update};
 pub use server::{Configured, DEFAULT_CONCURRENCY, DEFAULT_TIMEOUT, ServerConfig};
+pub use server_lists::{Admission, Entry as ServerEntry, ServerLists, UrlEntry};
 #[doc(hidden)]
 pub use sse::split_events as split_sse_events;
 pub use stderr::{LINES_PER_SECOND, LineRedactor, MAX_LINE_BYTES};

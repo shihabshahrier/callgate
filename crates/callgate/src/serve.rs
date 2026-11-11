@@ -235,6 +235,32 @@ impl Service {
     }
 }
 
+/// The servers `lists` admit, as they will start (CON-006), and each one
+/// they exclude, with why, in config order. An excluded server is logged
+/// once and never started.
+pub(crate) fn admit(
+    lists: &Arc<callgate_mcp::ServerLists>,
+    servers: Vec<callgate_mcp::ServerConfig>,
+) -> (Vec<callgate_mcp::ServerConfig>, Vec<(String, String)>) {
+    let path = std::env::var_os("PATH");
+    let mut allowed = Vec::new();
+    let mut excluded = Vec::new();
+    for server in servers {
+        match lists.admit(server, path.as_deref()) {
+            callgate_mcp::Admission::Allowed(server) => allowed.push(server),
+            callgate_mcp::Admission::Excluded { server, reason } => {
+                tracing::info!(
+                    server = %server,
+                    reason = %reason,
+                    "the server is excluded by [servers] and is not started",
+                );
+                excluded.push((server, reason));
+            }
+        }
+    }
+    (allowed, excluded)
+}
+
 /// Creates the directory of the journal at `path` when it is missing,
 /// readable only by this user (the journal holds call arguments).
 pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
@@ -318,12 +344,12 @@ pub(crate) async fn open(
         .map_err(ServeError)?,
     );
 
-    let names = loaded
-        .servers
+    let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
+    let names = servers
         .iter()
         .map(|server| server.name().to_owned())
         .collect();
-    let dispatcher = dispatcher(loaded.servers, secrets, &secrets_loaded, loaded.listing)?;
+    let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     let gate = Gate::new(loaded.policy, journal.clone());
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new().map_err(|error| {
@@ -344,7 +370,8 @@ pub(crate) async fn open(
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
-    .recording(recording);
+    .recording(recording)
+    .excluding(excluded);
     Ok((
         Arc::new(calls),
         Parts {

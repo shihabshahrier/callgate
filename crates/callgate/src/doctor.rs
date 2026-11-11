@@ -692,6 +692,9 @@ async fn servers_check(
         .cloned()
         .map(|server| server.timeout(timeout))
         .collect();
+    // CON-006: a server `[servers]` excludes is not started, and is reported
+    // with why.
+    let (servers, excluded) = crate::serve::admit(&loaded.server_lists, servers);
     let names: Vec<String> = servers.iter().map(|s| s.name().to_owned()).collect();
     let dispatcher = match Dispatcher::new(servers) {
         Ok(dispatcher) => dispatcher,
@@ -804,8 +807,16 @@ async fn servers_check(
             }
         }
     }
+    for (name, reason) in &excluded {
+        reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
+    }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
-    if failed.is_empty() && quarantined.is_empty() {
+    let excluded_text = excluded
+        .iter()
+        .map(|(name, reason)| format!("`{name}` ({reason})"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if failed.is_empty() && excluded.is_empty() && quarantined.is_empty() {
         return Check::new(
             "servers",
             Status::Ok,
@@ -834,19 +845,40 @@ async fn servers_check(
             quarantined.join(", ")
         )
     });
-    if failed.is_empty() {
-        return Check::new(
-            "servers",
-            Status::Warn,
-            format!(
-                "{} answered: {}; {}",
-                count(names.len(), "server"),
-                lines.join(", "),
-                held.unwrap_or_default()
-            ),
+    // The servers `[servers]` excluded (CON-006), with their fix.
+    let shut_out = (!excluded.is_empty()).then(|| {
+        format!(
+            "{} excluded by [servers] and not started: {excluded_text}",
+            count(excluded.len(), "server")
         )
-        .fix(&accept_fix)
-        .details(details);
+    });
+    let excluded_fix = "change [servers] in the config if an excluded server should run, or \
+                        remove the server";
+    if failed.is_empty() {
+        let answered = if names.is_empty() {
+            "no server is allowed".to_owned()
+        } else {
+            format!(
+                "{} answered: {}",
+                count(names.len(), "server"),
+                lines.join(", ")
+            )
+        };
+        // Both, in one row: the quarantined tools (CON-004) and the
+        // excluded servers (CON-006), each with its fix.
+        let mut message = answered;
+        let mut fixes = Vec::new();
+        if let Some(held) = &held {
+            message.push_str(&format!("; {held}"));
+            fixes.push(accept_fix.clone());
+        }
+        if let Some(shut_out) = &shut_out {
+            message.push_str(&format!("; {shut_out}"));
+            fixes.push(excluded_fix.to_owned());
+        }
+        return Check::new("servers", Status::Warn, message)
+            .fix(fixes.join("; "))
+            .details(details);
     }
     let mut message = format!(
         "{} of {} did not answer: {}",
@@ -862,6 +894,12 @@ async fn servers_check(
     if let Some(held) = held {
         message.push_str(&format!("; {held}"));
         fix.push_str(&format!("; then {accept_fix}"));
+    }
+    // Excluded servers are reported with their reasons whatever else
+    // failed (CON-006, criterion 1).
+    if let Some(shut_out) = shut_out {
+        message.push_str(&format!("; {shut_out}"));
+        fix.push_str(&format!("; {excluded_fix}"));
     }
     Check::new("servers", Status::Fail, message)
         .fix(&fix)

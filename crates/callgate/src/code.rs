@@ -29,7 +29,9 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, dispatch_error, not_listed, quarantined_tool, quotable, unknown_tool};
+use crate::calls::{
+    Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
+};
 use crate::listing::Lookup;
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
@@ -105,6 +107,9 @@ impl CodeMode {
     }
 
     async fn get_tool(&self, name: &str) -> Result<CallToolResult, ModelError> {
+        if let Some((server, why)) = self.excluded(name) {
+            return Err(not_allowed(name, server, why));
+        }
         let Some((server, tool)) = self.route(name) else {
             return Err(unknown_tool(
                 name,
@@ -143,6 +148,11 @@ impl CodeMode {
     ) -> CallToolResult {
         let call_arguments = Value::Object(arguments.cloned().unwrap_or_default());
         let calls = &self.calls;
+        if let Some((server, why)) = self.excluded(name) {
+            // `[servers]` excludes it (CON-006): never started, nothing sent.
+            let error = not_allowed(name, server, why);
+            return calls.reject(MODE, name, call_arguments, &error, from).await;
+        }
         let Some((server, tool)) = self.route(name) else {
             let error = unknown_tool(
                 name,
@@ -206,6 +216,13 @@ impl CodeMode {
         let (server, tool) = name.split_once('.')?;
         (!tool.is_empty() && self.calls.servers().iter().any(|known| known == server))
             .then_some((server, tool))
+    }
+
+    /// The server of `name` (`server.tool`) and why, when `[servers]`
+    /// excludes it (CON-006).
+    fn excluded<'n>(&self, name: &'n str) -> Option<(&'n str, &str)> {
+        let (server, _) = name.split_once('.')?;
+        self.calls.excluded(server).map(|why| (server, why))
     }
 }
 
