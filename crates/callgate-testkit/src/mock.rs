@@ -441,6 +441,7 @@ pub struct MockServerBuilder {
     name: String,
     tools: Vec<MockTool>,
     legacy_only: bool,
+    revision: Option<ProtocolVersion>,
     freeze_after_calls: Option<u64>,
     page_size: Option<usize>,
     generated: Option<GeneratedTools>,
@@ -536,6 +537,20 @@ impl MockServerBuilder {
         self
     }
 
+    /// A server of one 2025-era revision (`2025-03-26`, `2025-06-18` or
+    /// `2025-11-25`, or any other string, for a server callgate must
+    /// refuse): it answers `initialize` with `revision` whatever the client
+    /// asked for, and supports no other. Implies
+    /// [`legacy_only`](Self::legacy_only). The server sends what its tools and
+    /// responses hold, whatever the revision allows, so a test can check
+    /// what callgate does with a field the revision does not have (CON-001,
+    /// #269).
+    pub fn revision(mut self, revision: ProtocolVersion) -> Self {
+        self.legacy_only = true;
+        self.revision = Some(revision);
+        self
+    }
+
     /// Hangs the whole server, not one tool: when a `tools/call` arrives after
     /// `calls` calls on a connection, the server records it and then stops
     /// reading, so neither that call nor any later request (a `ping`
@@ -567,6 +582,7 @@ impl MockServerBuilder {
                 state: Mutex::new(State::default()),
                 recorder: Recorder::new(),
                 legacy_only: self.legacy_only,
+                revision: self.revision,
                 freeze_after_calls: self.freeze_after_calls,
                 page_size: self.page_size,
                 generated: self.generated,
@@ -606,6 +622,7 @@ struct Inner {
     state: Mutex<State>,
     recorder: Recorder,
     legacy_only: bool,
+    revision: Option<ProtocolVersion>,
     freeze_after_calls: Option<u64>,
     page_size: Option<usize>,
     generated: Option<GeneratedTools>,
@@ -636,6 +653,7 @@ impl MockServer {
             name: name.into(),
             tools: Vec::new(),
             legacy_only: false,
+            revision: None,
             freeze_after_calls: None,
             page_size: None,
             generated: None,
@@ -645,6 +663,12 @@ impl MockServer {
     /// The request log.
     pub fn recorder(&self) -> &Recorder {
         &self.inner.recorder
+    }
+
+    /// The one revision this server answers `initialize` with, when it was
+    /// built with one ([`MockServerBuilder::revision`]).
+    pub fn revision(&self) -> Option<&ProtocolVersion> {
+        self.inner.revision.as_ref()
     }
 
     /// Every tool a `tools/list` gives now, in listing order: the server's
@@ -982,14 +1006,22 @@ pub async fn connect_http(
 
 impl ServerHandler for MockServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(self.inner.name.clone(), "0.0.0"))
+        let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(self.inner.name.clone(), "0.0.0"));
+        // A server of one revision answers `initialize` with it (#269).
+        match &self.inner.revision {
+            Some(revision) => config.with_protocol_version(revision.clone()),
+            None => config,
+        }
     }
 
     /// A [`legacy_only`](MockServerBuilder::legacy_only) server knows no
     /// revision after 2025-11-25, so a request in a session that names
     /// 2026-07-28 is refused.
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        if let Some(revision) = &self.inner.revision {
+            return Cow::Owned(vec![revision.clone()]);
+        }
         if self.inner.legacy_only {
             Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
         } else {
