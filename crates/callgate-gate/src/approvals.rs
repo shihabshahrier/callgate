@@ -33,7 +33,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::{ArgsHash, ArgsMac, canonical_json};
+use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
 
 /// Most keys a ring holds.
 pub const MAX_KEYS: usize = 8;
@@ -420,6 +420,34 @@ impl Spend for HashSet<(String, u32)> {
     }
 }
 
+/// A token for `bytes` with `purpose`, in the token's form under `ring`'s
+/// signing key: what callgate hands a client to echo back, such as an MCP
+/// `requestState` (APP-005). The purpose is part of what is signed, so it is
+/// never a binding's token or a seal, and one purpose's token is not
+/// another's.
+pub fn sign_for(ring: &KeyRing, purpose: &str, bytes: &str) -> String {
+    signed(ring, &purpose_bytes(purpose, bytes))
+}
+
+/// Whether `token` is [`sign_for`]'s token for `purpose` and `bytes` under a
+/// key of `ring` that is unexpired at `now_ms`.
+pub fn check_for(
+    ring: &KeyRing,
+    purpose: &str,
+    token: &str,
+    bytes: &str,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &purpose_bytes(purpose, bytes))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)
+}
+
+fn purpose_bytes(purpose: &str, bytes: &str) -> String {
+    canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
+}
+
 /// A token's or a seal's key and tag: its form (at most
 /// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
 /// then its key, which must be in `ring` and unexpired at `now_ms`.
@@ -474,6 +502,106 @@ pub fn verify(
         return Err(Invalid::AlreadyUsed);
     }
     Ok(())
+}
+
+/// The call an approval is held to, as the host made it.
+#[derive(Debug, Clone, Copy)]
+pub struct Called<'a> {
+    /// The tool, as `server.tool`.
+    pub tool: &'a str,
+    /// The call's real arguments.
+    pub arguments: &'a Value,
+    /// Their MAC under the journal MAC key, which the host holds: what a
+    /// binding of redacted arguments is held to (R7.2 on #241).
+    pub args_mac: Option<ArgsMac>,
+    /// The run.
+    pub run_id: &'a str,
+    /// The user the run acts for.
+    pub user: &'a str,
+}
+
+/// Proof that a person's approval was verified and spent for one call
+/// (APP-005; finding 11 of the architect's review of #273). Only
+/// [`approve`] makes one, once the item's token verified for its binding,
+/// the binding matched the call and the item was spent.
+/// [`Gate::answer`](crate::Gate::answer) allows an ask with it only for that
+/// call. No crate outside the gate can build or copy one, so none turns an
+/// ask into a permit without a token.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Approval {
+    approval_id: String,
+    tool: String,
+    args_hash: ArgsHash,
+    run_id: String,
+}
+
+impl Approval {
+    /// The approval request it proves.
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    /// Whether it proves an approval of the call `tool`, with arguments
+    /// hashing to `args_hash`, in run `run_id`.
+    pub(crate) fn proves(&self, tool: &str, args_hash: &ArgsHash, run_id: &str) -> bool {
+        self.tool == tool && &self.args_hash == args_hash && self.run_id == run_id
+    }
+}
+
+/// Whether `token` authorizes `binding` for `call` at `now_ms`, spending
+/// nothing: [`verify`]'s checks of its form, its key, its binding and the
+/// approval's expiry, then the binding against the call. The tool, the run
+/// and the user must be the call's. The arguments must be the call's by
+/// hash, or by the host's MAC when the binding is a MAC.
+pub fn check(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    let same_args = match binding.args {
+        BoundArgs::Hash(hash) => hash == args_hash(call.arguments),
+        BoundArgs::Mac(mac) => call.args_mac == Some(mac),
+    };
+    let same = binding.tool == call.tool
+        && same_args
+        && binding.run_id == call.run_id
+        && binding.user == call.user;
+    if same {
+        Ok(())
+    } else {
+        Err(Invalid::WrongBinding)
+    }
+}
+
+/// The proof that `token` approves `call`: [`check`], then the item spent
+/// through `spend`. A token that does not pass spends nothing.
+pub fn approve(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<Approval, Invalid> {
+    check(ring, token, binding, call, now_ms)?;
+    if !spend.spend(&binding.approval_id, binding.item) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(Approval {
+        approval_id: binding.approval_id.clone(),
+        tool: call.tool.to_owned(),
+        args_hash: args_hash(call.arguments),
+        run_id: call.run_id.to_owned(),
+    })
 }
 
 // --- the request text ---------------------------------------------------------------
@@ -766,6 +894,56 @@ fn escape_units(text: &str) -> Vec<String> {
 /// `text` escaped for a line of the request.
 fn line_text(text: &str) -> String {
     escape_units(text).concat()
+}
+
+/// A request's arguments as its JSON body shows them (interface.md,
+/// "Approval callback"; APP-005): each key and string value escaped by the
+/// fail-safe rule, as the text is, and cut at [`MAX_VALUE_CHARS`] escaped
+/// characters ending with `…`; an object or array as its compact JSON, so
+/// escaped and cut the same way; a number, `true`, `false` or `null` as it
+/// is. JSON quotes `"` and `\` itself, so only what the rule does not show
+/// raw is escaped here.
+pub fn shown_arguments(arguments: &Value) -> Value {
+    let Value::Object(map) = arguments else {
+        return shown_value(arguments);
+    };
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (shown_text(key), shown_value(value)))
+            .collect(),
+    )
+}
+
+fn shown_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(shown_text(text)),
+        Value::Object(_) | Value::Array(_) => Value::String(shown_text(&value.to_string())),
+        literal => literal.clone(),
+    }
+}
+
+fn shown_text(text: &str) -> String {
+    let units: Vec<String> = raw_chars(text)
+        .map(|(c, raw)| match c {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            shown.push('…');
+            return shown;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    shown
 }
 
 #[cfg(test)]

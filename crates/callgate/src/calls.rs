@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
 use callgate_exec::ToolOutcome;
-use callgate_gate::{Call, Decision, Gate, Outcome, RunState, args_hash};
+use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
     RunRecord, idempotency_key,
@@ -29,6 +29,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Value, json};
 
+use crate::approvals::{Approver, Ask, PauseClock};
 use crate::calling::{CallingMode, CallingModes};
 use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
@@ -69,6 +70,8 @@ pub(crate) struct Calls {
     scripts: bool,
     /// What gives each call its labels (GAT-003).
     labels: ToolLabels,
+    /// Who an ask goes to when approvals are in use (APP-005).
+    approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
     recording: bool,
 }
@@ -104,6 +107,7 @@ impl Calls {
             modes: Arc::new(CallingModes::default()),
             scripts: true,
             labels: ToolLabels::default(),
+            approver: None,
             recording: false,
         }
     }
@@ -131,6 +135,18 @@ impl Calls {
     pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
         self.labels = labels;
         self
+    }
+
+    /// Calls whose asks go to `approver` (APP-005); without, an ask the
+    /// gate waits on is refused with `approval_unavailable`.
+    pub(crate) fn with_approver(mut self, approver: Arc<Approver>) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    /// Who asks go to, when approvals are in use.
+    pub(crate) fn approver(&self) -> Option<&Arc<Approver>> {
+        self.approver.as_ref()
     }
 
     /// Calls that record each script call's outcome when `recording`
@@ -452,6 +468,8 @@ impl Calls {
             tool,
             caller: Caller::Direct,
             progress,
+            pause: None,
+            client: Some(from),
         };
         let (shown, end) = match self.call(call, arguments).await {
             CallEnd::Answered(result) => (answer(result), RunEnd::Done),
@@ -486,6 +504,8 @@ impl Calls {
             tool,
             caller,
             progress,
+            pause,
+            client,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -591,24 +611,58 @@ impl Calls {
                 return CallEnd::Denied(error);
             }
             Outcome::NeedsApproval(ticket) => {
-                let decision = ticket.decision();
-                let verdict = decision.verdict.as_str();
-                log_call(
-                    run_id,
-                    &namespaced,
-                    verdict,
-                    &decision.rules,
-                    begun,
-                    "denied",
-                );
-                let error = denial(name, decision);
-                span.end(SpanEnd {
-                    verdict: Some(verdict),
-                    rules: decision.rules.clone(),
-                    error_code: Some(error.code().as_str()),
-                    ..SpanEnd::default()
-                });
-                return CallEnd::Denied(error);
+                // APP-005: a person decides, and the gate decides again
+                // with the answer.
+                let answered = match &self.approver {
+                    Some(approver) => {
+                        approver
+                            .ask(Ask {
+                                run_id,
+                                seq,
+                                tool: &namespaced,
+                                arguments: call.args(),
+                                decision: ticket.decision(),
+                                pause,
+                                client,
+                            })
+                            .await
+                    }
+                    None => Answered::Unavailable,
+                };
+                match self.gate.answer(ticket, answered).await {
+                    Outcome::Allowed(permit) => permit,
+                    Outcome::Denied(decision) => {
+                        let verdict = decision.verdict.as_str();
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            verdict,
+                            &decision.rules,
+                            begun,
+                            "denied",
+                        );
+                        let error = denial(name, &decision);
+                        span.end(SpanEnd {
+                            verdict: Some(verdict),
+                            rules: decision.rules.clone(),
+                            error_code: Some(error.code().as_str()),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Denied(error);
+                    }
+                    // `answer` decides once: it never asks again.
+                    Outcome::NeedsApproval(ticket) => {
+                        let decision = ticket.decision();
+                        let error = denial(name, decision);
+                        span.end(SpanEnd {
+                            verdict: Some(decision.verdict.as_str()),
+                            rules: decision.rules.clone(),
+                            error_code: Some(error.code().as_str()),
+                            ..SpanEnd::default()
+                        });
+                        return CallEnd::Denied(error);
+                    }
+                }
             }
         };
         let rules = permit.rules().to_vec();
@@ -786,6 +840,12 @@ pub(crate) struct Dispatch<'a> {
     /// passthrough call that asked for it; `None` otherwise (decision on
     /// #19).
     pub(crate) progress: Option<&'a dyn ProgressSink>,
+    /// The run's clock, which a wait for an approval pauses (APP-005): a
+    /// script's; `None` for a call that is a run of its own.
+    pub(crate) pause: Option<&'a PauseClock>,
+    /// The call that brought it, whose client an approval can ask
+    /// (APP-005's MCP channel): the direct call's, or the script's.
+    pub(crate) client: Option<&'a CallContext>,
 }
 
 /// How one call ended.
@@ -911,11 +971,31 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
                 None => format!("`{name}` needs a person's approval."),
             },
             decision.reason.clone().unwrap_or_else(|| {
-                "Approvals are not available in this version of callgate, so the call was not \
-                 made."
+                "No approval channel can take the request (`[approvals] channels`), so the call \
+                 was not made."
                     .to_owned()
             }),
             "Do not retry this call; ask the user to make it, or to change the policy.",
+        ),
+        Some("approval_denied") => ModelError::new(
+            ErrorCode::ApprovalDenied,
+            match rule {
+                Some(rule) => format!(
+                    "`{name}` was refused by the person asked to approve it (rule `{rule}`)."
+                ),
+                None => format!("`{name}` was refused by the person asked to approve it."),
+            },
+            "The approver denied the call, so it was not made.",
+            "Do not retry this call; ask the user.",
+        ),
+        Some("approval_expired") => ModelError::new(
+            ErrorCode::ApprovalExpired,
+            match rule {
+                Some(rule) => format!("`{name}` was not approved in time (rule `{rule}`)."),
+                None => format!("`{name}` was not approved in time."),
+            },
+            "Nobody answered the approval request before it expired, so the call was not made.",
+            "Do not retry this call on your own; ask the user to approve it or to make it.",
         ),
         Some("budget_exceeded") => {
             // GAT-007: the reason names the first spent budget and, for a

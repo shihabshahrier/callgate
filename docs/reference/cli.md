@@ -7,7 +7,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **Exit status:** `0` done; `1` the command ran and failed (a store refused, the config is not valid, a file could not be changed); `2` usage error (an unknown flag, a missing argument, an argument that breaks a rule); `130` stopped by Ctrl-C and `143` by SIGTERM, for a command whose section says so (`interrupted`, below). `141`: stdout or stderr closed (below).
 - **`--json`** prints exactly one JSON document on stdout, on success and on failure. The message for people still goes to stderr. `serve` is the exception: its stdout is the MCP protocol (or the `listening` line), so there `--json` makes its logs JSON lines, and its own errors stay text on stderr.
 - **A closed stdout or stderr** (#155), as when `| head` has read what it wanted and gone, is not a crash: the command stops writing, stops any server it still runs (as on a signal), and exits `141` (128 + SIGPIPE, what a shell reports for a process SIGPIPE ended), with no message and whether or not its work was done. Help, `--version` and usage errors follow it too. `serve --stdio` is the exception for stdout, which is its MCP transport: a closed stdout there means the client left, and the session ends as when its input closes (exit `0`). A closed stderr does not end a running `serve`: its logs are dropped and it keeps serving. What `serve` writes to stderr itself, such as a config warning before it serves or the error it ends with, follows the rule above and exits `141`. Any other failed write (a full disk under a redirected stdout) is said on stderr and is exit `1`.
-- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls. Three are shared:
+- **Failures with `--json`** (decision on #108): the document holds `"error": {"code": "<snake_case>", "message": "…"}` next to the command's own fields. `code` is one of the command's codes, listed in its section, for scripts to branch on; `message` is for people and may change. These codes are the CLI's own and none of them is a model-facing code ([errors.md](errors.md)), which describe tool calls, except the three approval answer codes, `invalid_answer`, `approval_decided` and `unknown_approval` (APP-005; ruling of 2026-11-11 on #217): one event has one name in every channel, so a script and a model read the same code for what became of an answer. Three are shared by every command:
 
 | Code | Exit | Meaning |
 |---|---|---|
@@ -247,6 +247,40 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 | `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
+
+## `callgate approvals`
+
+Answers approval requests from a terminal of your own (APP-005; gate.md, "Channels"), while a client owns `serve`'s terminal. The requests are in the discovered config's `[journal] store`, beside the journal; an answer goes into the store, where `serve`'s waiting call takes it, journals it and goes on. The first answer from any channel decides; a later one is refused with `approval_decided`. `approvals` journals nothing itself. Answering needs the approval key, the secret `callgate.approval-key`, read from the config's secrets backend, which it never creates: `serve` does.
+
+### `callgate approvals list [--config <FILE>] [--json]`
+
+Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`), run, expiry and tools. With `--json`, a JSON array of `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`, `expires_at` in RFC 3339 UTC.
+
+### `callgate approvals approve <ID> [--config <FILE>] [--json]`
+
+Approves the pending request `ID` (`apr_…`), and prints the id. The call is then made once. A run id is refused, with a hint naming that run's pending approval id.
+
+### `callgate approvals deny <ID> [--config <FILE>] [--json]`
+
+Denies the pending request `ID`, and prints the id. The call is never made, and the model gets `approval_denied`.
+
+### `callgate approvals watch [--config <FILE>] [--json]`
+
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. It reads its answers from stdin and stops when stdin ends.
+
+With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `unknown_approval` | 1 | `approve`, `deny`: no request has the id; for a run id, the hint names its pending approval |
+| `approval_decided` | 1 | `approve`, `deny`: the request is decided already, or expired; the message says how, and through which channel |
+| `invalid_answer` | 1 | The answer is refused: it does not name the request, or the request was changed in the store |
+| `config_invalid` | 1 | The discovered config is not valid |
+| `io_error` | 1 | The store or the approval key cannot be read |
+
+A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
 
 ## `callgate tools`
 

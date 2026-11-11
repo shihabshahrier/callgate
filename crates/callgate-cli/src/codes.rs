@@ -110,6 +110,11 @@ pub(crate) const ALL: &[&str] = &[
     NOT_QUARANTINED,
     STALE_PIN,
     HOLDS_SECRET,
+    // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
+    // has the id, it is decided already, the answer is refused.
+    "unknown_approval",
+    "approval_decided",
+    "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
@@ -132,11 +137,19 @@ mod tests {
 
     use super::*;
 
-    /// Decision on #108: a CLI code never collides with a model-facing one.
+    /// Decision on #108: a CLI code never collides with a model-facing one,
+    /// but for the three approval answer codes (APP-005, the architect's
+    /// ruling of 2026-11-11 on #217): what happened to an answer has one
+    /// name in every channel, the CLI's and the MCP channel's tool results
+    /// alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
+        const ANSWER_CODES: [&str; 3] = ["invalid_answer", "approval_decided", "unknown_approval"];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
-        let shared: Vec<&&str> = ALL.iter().filter(|code| model.contains(**code)).collect();
+        let shared: Vec<&&str> = ALL
+            .iter()
+            .filter(|code| model.contains(**code) && !ANSWER_CODES.contains(code))
+            .collect();
         assert!(shared.is_empty(), "model-facing codes: {shared:?}");
     }
 

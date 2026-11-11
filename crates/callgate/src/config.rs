@@ -206,8 +206,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
-    later("approvals", "channels", &[], "APP-005", 2),
-    later("approvals", "timeout", &[], "APP-005", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -277,7 +275,15 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
 ];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+/// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
+/// "Approval callback").
+const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
+/// The channels of later phases, which `check` refuses until then (ruling
+/// 3 on #217).
+const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
+/// `[approvals] timeout` when it is not set (gate.md, "Channels").
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -644,6 +650,7 @@ fn analyze(
     }
     checker.policy();
     checker.budget_server_warnings();
+    checker.ask_without_channel();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
@@ -774,8 +781,8 @@ pub struct Loaded {
     pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
     /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
     pub calling_modes: crate::calling::CallingModes,
-    /// `[approvals] channels`, as written.
-    pub approval_channels: Vec<String>,
+    /// `[approvals]` (APP-005).
+    pub approvals: ApprovalSettings,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -788,7 +795,7 @@ impl Loaded {
     /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
     /// `doctor` and `check` agree without a listing (ruling 3 on #221).
     pub fn approvals_in_use(&self) -> bool {
-        self.policy.can_ask() && !self.approval_channels.is_empty()
+        self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
     /// Whether `serve` needs the approval binding key,
@@ -837,6 +844,31 @@ impl Loaded {
     pub fn needs_journal_mac(&self) -> bool {
         !self.journal.redact.is_empty() || self.uses_secrets
     }
+}
+
+/// `[approvals]`, as `check` accepted it (APP-005; gate.md, "Channels").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    /// `channels`: `terminal`, `mcp` and `callback`, in the order written;
+    /// none means every ask is `approval_unavailable` at once.
+    pub channels: Vec<String>,
+    /// `timeout`: how long a request waits for an answer, 10 minutes by
+    /// default.
+    pub timeout: Duration,
+    /// `[approvals.callback]`, when set.
+    pub callback: Option<CallbackSettings>,
+}
+
+/// `[approvals.callback]` (interface.md, "Approval callback"): where
+/// requests go, where answers come, and the secret both are signed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSettings {
+    /// `url`: `http` or `https` to a literal loopback address.
+    pub url: String,
+    /// `listen`: the loopback address and port answers come to.
+    pub listen: std::net::SocketAddr,
+    /// `secret`: the secret the HMAC key is read from.
+    pub secret: SecretName,
 }
 
 /// The values `serve` applies for the settings that have a default in
@@ -939,6 +971,22 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         ("tool_schema_kb", listing.schema_bytes / 1_024),
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
+    }
+    let approvals = &loaded.approvals;
+    map.insert("approvals.channels".into(), toml_array(&approvals.channels));
+    map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    if let Some(callback) = &approvals.callback {
+        // The URL is the operator's own, to loopback, with no credential:
+        // `check` refuses one with a user name or password.
+        map.insert("approvals.callback.url".into(), toml_text(&callback.url));
+        map.insert(
+            "approvals.callback.listen".into(),
+            toml_text(&callback.listen.to_string()),
+        );
+        map.insert(
+            "approvals.callback.secret".into(),
+            toml_text(&format!("secret:{}", callback.secret)),
+        );
     }
     if let Some(path) = &loaded.journal.path {
         map.insert(
@@ -1282,9 +1330,26 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
-        approval_channels: table(root, "approvals")
-            .map(|t| strings(t, "channels"))
-            .unwrap_or_default(),
+        approvals: ApprovalSettings {
+            channels: table(root, "approvals")
+                .map(|t| strings(t, "channels"))
+                .unwrap_or_default(),
+            timeout: table(root, "approvals")
+                .and_then(|t| duration(t, "timeout"))
+                .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            callback: table(root, "approvals")
+                .and_then(|t| table(t, "callback"))
+                .and_then(|t| {
+                    let listen = crate::approvals::listen_address(&text(t, "listen")?).ok()?;
+                    let secret = text(t, "secret")?;
+                    let secret = SecretName::parse(secret.strip_prefix("secret:")?).ok()?;
+                    Some(CallbackSettings {
+                        url: text(t, "url")?,
+                        listen,
+                        secret,
+                    })
+                }),
+        },
         lock_path: main
             .parent()
             .unwrap_or(Path::new(""))
@@ -1485,6 +1550,18 @@ struct Checker {
     compiled_labels: Option<Labels>,
     /// Warnings, by file order like the errors.
     warnings: Vec<(usize, Diagnostic)>,
+    /// The first rule whose verdict is `ask`, in file order.
+    first_ask: Option<FirstAsk>,
+    /// Whether `[approvals] channels` names a channel.
+    channels_listed: bool,
+}
+
+/// Where the first `ask` rule is, for the warning when no channel is listed.
+struct FirstAsk {
+    order: usize,
+    file: Option<PathBuf>,
+    position: Position,
+    ctx: String,
 }
 
 impl Checker {
@@ -1508,6 +1585,8 @@ impl Checker {
             compiled: None,
             compiled_labels: None,
             warnings: Vec::new(),
+            first_ask: None,
+            channels_listed: false,
         }
     }
 
@@ -1767,11 +1846,28 @@ impl Checker {
             && let Some(table) = self.table(value, "`approvals`")
         {
             self.unknown_keys(table, "in [approvals]", APPROVALS_KEYS);
-            if let Some(channels) = table.get("channels") {
-                self.strings(channels, "`channels` in [approvals]");
-            }
+            let channels = table
+                .get("channels")
+                .map(|channels| self.channels(channels))
+                .unwrap_or_default();
+            self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            match table.get("callback") {
+                Some(callback) => self.callback(callback),
+                None if channels.iter().any(|c| c == "callback") => self.error(
+                    table.get("channels").map(Value::span),
+                    "`channels` in [approvals] lists `callback`, and there is no \
+                     [approvals.callback] table"
+                        .into(),
+                    Some(
+                        "add [approvals.callback] with `url`, `listen` and `secret` \
+                         (interface.md, \"Approval callback\")"
+                            .into(),
+                    ),
+                ),
+                None => {}
             }
         }
         if let Some(value) = root.get("journal")
@@ -2321,6 +2417,110 @@ impl Checker {
         }
     }
 
+    /// `[approvals] channels`: each a channel of Phase 2, once (ruling 3 on
+    /// #217). The valid names, in order.
+    fn channels(&mut self, value: &Value<'_>) -> Vec<String> {
+        let Some(items) = self.array_of(value, "`channels` in [approvals]", "an array of strings")
+        else {
+            return Vec::new();
+        };
+        let mut channels: Vec<String> = Vec::new();
+        for item in items {
+            let Some(name) = self.string(item, "each entry of `channels` in [approvals]") else {
+                continue;
+            };
+            if let Some((_, phase)) = LATER_CHANNELS.iter().find(|(later, _)| *later == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("the `{name}` approval channel comes in {phase}"),
+                    Some(format!(
+                        "use one of {} until then",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if !crate::approvals::CHANNELS.contains(&name) {
+                self.error(
+                    Some(item.span()),
+                    format!("unknown approval channel `{name}` in [approvals]"),
+                    Some(format!(
+                        "`channels` lists {}",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if channels.iter().any(|seen| seen == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("`{name}` is listed twice in `channels` in [approvals]"),
+                    None,
+                );
+            } else {
+                channels.push(name.to_owned());
+            }
+        }
+        channels
+    }
+
+    /// `[approvals.callback]`: `url`, a loopback literal; `listen`, a
+    /// loopback address and port; `secret`, a `secret:<name>` reference
+    /// (interface.md, "Approval callback"; gate.md, "Channels").
+    fn callback(&mut self, value: &Value<'_>) {
+        let Some(table) = self.table(value, "`callback` in [approvals]") else {
+            return;
+        };
+        self.unknown_keys(table, "in [approvals.callback]", CALLBACK_KEYS);
+        for key in CALLBACK_KEYS {
+            if !table.contains_key(*key) {
+                self.error(
+                    Some(value.span()),
+                    format!("[approvals.callback] has no `{key}`"),
+                    Some(
+                        "[approvals.callback] needs `url`, `listen` and `secret` (interface.md, \
+                         \"Approval callback\")"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        if let Some((url, span)) = self.optional_string(table, "url", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::callback_url(&url)
+        {
+            // Never repeated: a query may carry a token.
+            self.error(
+                Some(span),
+                format!("`url` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((listen, span)) = self.optional_string(table, "listen", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::listen_address(&listen)
+        {
+            self.error(
+                Some(span),
+                format!("`listen` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((secret, span)) = self.optional_string(table, "secret", "[approvals.callback]")
+        {
+            if secret.starts_with("secret:") {
+                self.secret_reference(&secret, span, "`secret` in [approvals.callback]");
+            } else {
+                // The value itself is never repeated: it may be the secret.
+                self.error(
+                    Some(span),
+                    "`secret` in [approvals.callback] must be a `secret:<name>` reference, \
+                     not a value"
+                        .into(),
+                    Some(
+                        "store the value with `callgate secrets set <name>` and write \
+                         `secret = \"secret:<name>\"`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
     /// `headers` in `[telemetry]` (ruling 4 on #223): HTTP-token names,
     /// none the exporter sets itself and none twice, each value a literal
     /// with no line break, or `secret:<name>`.
@@ -2371,6 +2571,32 @@ impl Checker {
                 );
             }
         }
+    }
+
+    /// The warning when the policy can ask and `[approvals] channels`
+    /// names no channel (gate.md, "Channels"): every ask is then
+    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    fn ask_without_channel(&mut self) {
+        if self.channels_listed {
+            return;
+        }
+        let Some(ask) = self.first_ask.take() else {
+            return;
+        };
+        let diagnostic = Diagnostic {
+            file: ask.file,
+            position: Some(ask.position),
+            message: format!(
+                "{} asks for approval, and `channels` in [approvals] names no channel: every \
+                 ask is refused at once with `approval_unavailable`",
+                ask.ctx
+            ),
+            hint: Some(
+                "list a channel in [approvals], for example `channels = [\"mcp\", \"terminal\"]`"
+                    .into(),
+            ),
+        };
+        self.warnings.push((ask.order, diagnostic));
     }
 
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
@@ -2833,6 +3059,14 @@ impl Checker {
                     let what = format!("`verdict` in {ctx}");
                     if let Some(text) = self.string(value, &what) {
                         verdict = parse_verdict(text);
+                        if verdict == Some(Verdict::Ask) && self.first_ask.is_none() {
+                            self.first_ask = Some(FirstAsk {
+                                order: self.order,
+                                file: self.file.clone(),
+                                position: position(self.source.as_bytes(), value.span().start),
+                                ctx: ctx.clone(),
+                            });
+                        }
                         if verdict.is_none() {
                             self.error(
                                 Some(value.span()),
@@ -4042,7 +4276,7 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 16] = [
+        let tables: [(&str, &[&str]); 17] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
             ("`[servers]`", SERVERS_KEYS),
@@ -4056,6 +4290,7 @@ mod tests {
             ("`[taint]`", TAINT_KEYS),
             ("`[limits]`", LIMITS_KEYS),
             ("`[approvals]`", APPROVALS_KEYS),
+            ("`[approvals.callback]`", CALLBACK_KEYS),
             ("`[journal]`", JOURNAL_KEYS),
             ("`[telemetry]`", TELEMETRY_KEYS),
             ("`[secrets]`", SECRETS_KEYS),
@@ -4299,7 +4534,19 @@ mod tests {
             for verdict in ["deny", "ask"] {
                 let text = config(verdict, pattern);
                 let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
-                assert_eq!(summary.warnings.len(), 1, "{verdict} {pattern}");
+                // An ask with no approval channel also warns (APP-005).
+                let flagged = summary
+                    .warnings
+                    .iter()
+                    .filter(|w| w.message.contains("`i` flag"))
+                    .count();
+                assert_eq!(flagged, 1, "{verdict} {pattern}");
+                assert_eq!(
+                    summary.warnings.len(),
+                    1 + usize::from(verdict == "ask"),
+                    "{verdict} {pattern}: {:?}",
+                    summary.warnings
+                );
             }
         }
         for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {

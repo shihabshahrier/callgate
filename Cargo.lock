@@ -628,6 +628,7 @@ name = "callgate"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "callgate",
  "callgate-catalog",
@@ -641,12 +642,14 @@ dependencies = [
  "callgate-testkit",
  "criterion",
  "getrandom 0.4.3",
+ "hmac",
  "jiff",
  "jsonschema",
  "opentelemetry-proto",
  "prost",
  "reqwest",
  "rmcp",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
@@ -3737,6 +3740,7 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "tracing",
+ "url",
  "uuid",
 ]
 

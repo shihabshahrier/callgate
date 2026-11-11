@@ -1,0 +1,13 @@
+error[E0451]: fields `approval_id`, `tool`, `args_hash` and `run_id` of struct `Approval` are private
+  --> tests/compile_fail_app_005/answered_approved_literal.rs:8:9
+   |
+ 7 |     let _answered = callgate_gate::Answered::Approved(callgate_gate::approvals::Approval {
+   |                                                       ---------------------------------- in this type
+ 8 |         approval_id: "apr_1".to_owned(),
+   |         ^^^^^^^^^^^ private field
+ 9 |         tool: "svc.refund".to_owned(),
+   |         ^^^^ private field
+10 |         args_hash: callgate_gate::args_hash(&serde_json::json!({"order": "o-1"})),
+   |         ^^^^^^^^^ private field
+11 |         run_id: "run_1".to_owned(),
+   |         ^^^^^^ private field
