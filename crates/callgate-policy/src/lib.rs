@@ -2695,9 +2695,12 @@ mod tests {
             let needs = needs(condition);
             assert!(!needs.taint && !needs.labels, "{condition}: {needs:?}");
         }
+        // Every field of `run` is known since GAT-004 (`calls`, and the run
+        // taint as `seen`; #208 criterion 8), so an index by anything else
+        // needs nothing either: it reads a known field, or none.
         for condition in [r#"run["cal" + "ls"] < 5"#, r#"run[["calls"][0]] < 5"#] {
             let needs = needs(condition);
-            assert!(needs.taint, "{condition}: {needs:?}");
+            assert!(!needs.taint && !needs.labels, "{condition}: {needs:?}");
         }
         for condition in [r#"tool["sinks"] == []"#, r#"tool["na" + "me"] == "b""#] {
             let needs = needs(condition);
