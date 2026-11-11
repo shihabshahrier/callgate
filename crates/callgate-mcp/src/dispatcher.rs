@@ -24,7 +24,7 @@ use tokio_util::task::TaskTracker;
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Revision, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
-use crate::line::Oversized;
+use crate::line::{Ended, Oversized};
 use crate::listing::{ListingLimits, Over, Tally};
 use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
@@ -216,7 +216,10 @@ impl Dispatcher {
                 list_page(&lease.peer, &lease.oversized, params),
             )
             .await?
-            .map_err(too_large)?;
+            .map_err(|ended| match ended {
+                Ended::TooLarge => too_large(Over::Message),
+                Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+            })?;
             tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
@@ -317,15 +320,18 @@ impl Dispatcher {
         // Dropping the request on a timeout sends `notifications/cancelled`.
         // An answer over the bound on one message fails the call at once
         // (#170).
-        let too_large = || {
-            DispatchError::new(
+        // A POST redirected to a URL `[servers]` does not admit fails the call
+        // the same way, and nothing is sent there (CON-006).
+        let ended = |ended: Ended| match ended {
+            Ended::TooLarge => DispatchError::new(
                 "message_too_large",
                 Some(server_name),
                 format!(
                     "its answer is over the {} MiB bound on one message",
                     crate::MAX_MESSAGE_BYTES / 1_048_576
                 ),
-            )
+            ),
+            Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
         };
         let response = match progress {
             None => request(
@@ -334,7 +340,7 @@ impl Dispatcher {
                 call_once(&lease.peer, &lease.oversized, params),
             )
             .await?
-            .map_err(|_| too_large())?,
+            .map_err(ended)?,
             Some(sink) => {
                 let redactor = self
                     .inner
@@ -352,7 +358,7 @@ impl Dispatcher {
                 );
                 let (response, dropped) = request(server, redactor.as_deref(), followed)
                     .await?
-                    .map_err(|_| too_large())?;
+                    .map_err(ended)?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped
@@ -578,7 +584,7 @@ async fn call_followed(
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
-) -> Result<Result<(CallToolResponse, u64), Over>, ServiceError> {
+) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -602,7 +608,7 @@ async fn call_followed(
             // bound fails the call at once, as in `list_page`.
             biased;
             Some(notification) = route.updates.recv() => forward.pass(notification).await,
-            () = &mut too_large => return Ok(Err(Over::Message)),
+            why = &mut too_large => return Ok(Err(why)),
             answer = &mut answer => break answer,
         }
     };
@@ -625,14 +631,14 @@ fn call_response(answer: ServerResult) -> Result<CallToolResponse, ServiceError>
     }
 }
 
-/// One `tools/call`, as rmcp's `call_tool_once` sends it, or
-/// [`Over::Message`] when its answer was over the bound on one message
-/// (#170).
+/// One `tools/call`, as rmcp's `call_tool_once` sends it, or why the
+/// transport ended it: its answer over the bound on one message (#170), or
+/// its redirect refused (CON-006).
 async fn call_once(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: CallToolRequestParams,
-) -> Result<Result<CallToolResponse, Over>, ServiceError> {
+) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -646,20 +652,21 @@ async fn call_once(
     let id = handle.id.clone();
     let answer = tokio::select! {
         biased;
-        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        why = oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
     Ok(Ok(call_response(answer?)?))
 }
 
-/// One `tools/list` page, or [`Over::Message`] when its answer was over the
-/// bound on one message, which rmcp drops (#162).
+/// One `tools/list` page, or why the transport ended it: its answer over
+/// the bound on one message, which rmcp drops (#162), or its redirect
+/// refused (CON-006).
 async fn list_page(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: Option<PaginatedRequestParams>,
-) -> Result<Result<ListToolsResult, Over>, ServiceError> {
+) -> Result<Result<ListToolsResult, Ended>, ServiceError> {
     let request = ListToolsRequest {
         method: Default::default(),
         params,
@@ -683,7 +690,7 @@ async fn list_page(
         // The server answered over the bound, and the answer was dropped.
         // rmcp may still hold the request: `abandoned`'s cancellation lets
         // it go (the server, which answered, ignores it).
-        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        why = oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;

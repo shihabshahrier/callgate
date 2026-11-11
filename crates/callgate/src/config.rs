@@ -41,6 +41,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "version",
     "include",
     "server",
+    "servers",
     "expose",
     "execute",
     "label",
@@ -281,6 +282,10 @@ const JOURNAL_KEYS: &[&str] = &[
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
 const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint", "headers"];
+/// `[servers]`: the allow and deny lists (CON-006).
+const SERVERS_KEYS: &[&str] = &["allow", "deny"];
+/// The kinds of a `[servers]` entry; each entry has exactly one.
+const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,6 +759,8 @@ pub struct Loaded {
     pub uses_secrets: bool,
     /// `[telemetry]`, when `otlp_endpoint` is set (JRN-006).
     pub telemetry: Option<TelemetrySettings>,
+    /// `[servers]`: which servers may start (CON-006).
+    pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
     /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals] channels`, as written.
@@ -936,6 +943,18 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "telemetry.headers".into(),
         toml_names(loaded.telemetry.as_ref().map_or(&[][..], |t| &t.headers)),
     );
+    // `[servers]` (CON-006): each entry as an inline table.
+    let entries = |list: &[callgate_mcp::ServerEntry]| {
+        let shown: Vec<String> = list
+            .iter()
+            .map(|entry| format!("{{ {} = {} }}", entry.kind(), toml_text(&entry.value())))
+            .collect();
+        format!("[{}]", shown.join(", "))
+    };
+    if let Some(allow) = loaded.server_lists.allow() {
+        map.insert("servers.allow".into(), entries(allow));
+    }
+    map.insert("servers.deny".into(), entries(loaded.server_lists.deny()));
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(
@@ -1231,6 +1250,7 @@ pub fn load_with(
             .parent()
             .unwrap_or(Path::new(""))
             .join(callgate_catalog::lock::LOCK_FILE),
+        server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
     })
 }
@@ -1298,6 +1318,34 @@ pub(crate) fn otlp_endpoint(endpoint: &str) -> Result<(), &'static str> {
 #[cfg(not(feature = "telemetry"))]
 pub(crate) fn otlp_endpoint(_endpoint: &str) -> Result<(), &'static str> {
     Ok(())
+}
+
+/// `[servers]`' lists in `root`, which `check` accepted (CON-006): an
+/// entry it would refuse is left out.
+fn server_lists(root: &DeTable<'_>) -> callgate_mcp::ServerLists {
+    let Some(table) = root.get("servers").and_then(|v| v.get_ref().as_table()) else {
+        return callgate_mcp::ServerLists::default();
+    };
+    let entries = |key: &str| -> Option<Vec<callgate_mcp::ServerEntry>> {
+        let items = table.get(key)?.get_ref().as_array()?;
+        Some(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let entry = item.get_ref().as_table()?;
+                    let (kind, value) = entry.iter().next()?;
+                    let text = value.get_ref().as_str()?;
+                    match kind.get_ref().as_ref() {
+                        "name" => callgate_mcp::ServerEntry::name(text).ok(),
+                        "command" => callgate_mcp::ServerEntry::command(text).ok(),
+                        "url" => callgate_mcp::ServerEntry::url(text).ok(),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    };
+    callgate_mcp::ServerLists::new(entries("allow"), entries("deny").unwrap_or_default())
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -1714,6 +1762,44 @@ impl Checker {
                         either(&names)
                     )),
                 );
+            }
+        }
+        if let Some(value) = root.get("servers")
+            && let Some(table) = self.table(value, "`servers`")
+        {
+            let errors = self.diagnostics.len();
+            // `[servers.<name>]` is a server written in the wrong table.
+            let mut misplaced = false;
+            for (key, value) in table.iter() {
+                let name = key.get_ref();
+                if !SERVERS_KEYS.contains(&name.as_ref()) && value.get_ref().as_table().is_some() {
+                    misplaced = true;
+                    self.error(
+                        Some(key.span()),
+                        format!(
+                            "`[servers.{name}]` is not a server: [servers] holds only `allow` \
+                             and `deny`, and each server is `[server.<name>]`"
+                        ),
+                        Some(format!("did you mean `[server.{name}]`?")),
+                    );
+                }
+            }
+            if !misplaced {
+                self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            }
+            let allow = table
+                .get("allow")
+                .map(|list| self.server_entries(list, "allow"));
+            let deny = table
+                .get("deny")
+                .map(|list| self.server_entries(list, "deny"));
+            // Only lists with no error say which servers they exclude.
+            if self.diagnostics.len() == errors {
+                let lists = std::sync::Arc::new(callgate_mcp::ServerLists::new(
+                    allow.map(|entries| entries.into_iter().flatten().collect()),
+                    deny.into_iter().flatten().flatten().collect(),
+                ));
+                self.excluded_servers(root, &lists);
             }
         }
         if let Some(value) = root.get("telemetry")
@@ -2892,6 +2978,131 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// The entries of `[servers]`' `key` list, each checked: `None` for one
+    /// refused, at its place.
+    fn server_entries(
+        &mut self,
+        list: &Value<'_>,
+        key: &str,
+    ) -> Vec<Option<callgate_mcp::ServerEntry>> {
+        let what = format!("`{key}` in [servers]");
+        let Some(items) = self.array_of(list, &what, "an array of inline tables") else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let Some(entry) = self.table(item, &format!("each entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let kinds: Vec<(&str, &Value<'_>)> = entry
+                .iter()
+                .map(|(name, value)| (name.get_ref().as_ref(), value))
+                .collect();
+            let known: Vec<&(&str, &Value<'_>)> = kinds
+                .iter()
+                .filter(|(name, _)| SERVER_ENTRY_KINDS.contains(name))
+                .collect();
+            if kinds.len() != 1 || known.len() != 1 {
+                self.error(
+                    Some(item.span()),
+                    format!(
+                        "each entry of {what} has exactly one of `name`, `command` and `url`, \
+                         found {}",
+                        if kinds.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            kinds
+                                .iter()
+                                .map(|(name, _)| format!("`{name}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    ),
+                    Some(
+                        "write one entry per kind, such as `{ name = \"github*\" }` or \
+                         `{ command = \"/usr/bin/npx\" }`"
+                            .into(),
+                    ),
+                );
+                entries.push(None);
+                continue;
+            }
+            let (kind, value) = *known[0];
+            let Some(text) = self.string(value, &format!("`{kind}` of an entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let parsed = match kind {
+                "name" => callgate_mcp::ServerEntry::name(text),
+                "command" => callgate_mcp::ServerEntry::command(text),
+                _ => callgate_mcp::ServerEntry::url(text),
+            };
+            match parsed {
+                Ok(entry) => entries.push(Some(entry)),
+                Err(message) => {
+                    self.error(Some(value.span()), format!("{message}, in {what}"), None);
+                    entries.push(None);
+                }
+            }
+        }
+        entries
+    }
+
+    /// Warns, for each configured server `lists` exclude, that it is never
+    /// started (CON-006).
+    fn excluded_servers(
+        &mut self,
+        root: &DeTable<'_>,
+        lists: &std::sync::Arc<callgate_mcp::ServerLists>,
+    ) {
+        let Some(DeValue::Table(servers)) = root.get("server").map(|v| v.get_ref()) else {
+            return;
+        };
+        let path = std::env::var_os("PATH");
+        for (name, entry) in servers.iter() {
+            let Some(table) = entry.get_ref().as_table() else {
+                continue;
+            };
+            let name = name.get_ref().to_string();
+            let text = |table: &DeTable<'_>, key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.get_ref().as_str())
+                    .map(str::to_owned)
+            };
+            let server = if let Some(command) = text(table, "command") {
+                let mut server = callgate_mcp::ServerConfig::stdio(&name, command);
+                if let Some(vars) = table.get("env").and_then(|v| v.get_ref().as_table())
+                    && let Some(value) = text(vars, "PATH")
+                {
+                    server = server.env("PATH", value);
+                }
+                server
+            } else if let Some(url) = text(table, "url") {
+                callgate_mcp::ServerConfig::http(&name, url)
+            } else {
+                continue;
+            };
+            if let callgate_mcp::Admission::Excluded { reason, .. } =
+                lists.admit(server, path.as_deref())
+            {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), entry.span().start)),
+                    message: format!(
+                        "server `{name}` is excluded: {reason}, so callgate never starts it"
+                    ),
+                    hint: Some(
+                        "change [servers] to allow it, or remove the server if it is not wanted"
+                            .into(),
+                    ),
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
+        }
+    }
+
     /// Warns that the condition at `span` reads what callgate does not track
     /// yet, so the gate evaluates it fail-closed (#31).
     fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
@@ -3547,9 +3758,10 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 15] = [
+        let tables: [(&str, &[&str]); 16] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
+            ("`[servers]`", SERVERS_KEYS),
             ("`[expose]`", EXPOSE_KEYS),
             ("`[execute]`", EXECUTE_KEYS),
             ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
@@ -4102,7 +4314,7 @@ mod tests {
     #[test]
     fn dx_001_typo_hints() {
         assert_eq!(closest("arg", SERVER_KEYS), Some("args"));
-        assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
+        assert_eq!(closest("sever", TOP_LEVEL_KEYS), Some("server"));
         assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
         assert_eq!(closest("zzz", SERVER_KEYS), None);
     }
