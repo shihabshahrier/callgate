@@ -914,6 +914,19 @@ mod tests {
             .expect("requested")
     }
 
+    /// What the wait of the call that asked does with request `id`, once it
+    /// is decided: journal it, at `now_ms` (finding 4 of the review of #273:
+    /// an answer is journaled only by the process whose call waits).
+    async fn journal_decided(fixture: &Fixture, id: &str, now_ms: u64) {
+        let row = fixture
+            .engine
+            .row(id)
+            .await
+            .expect("read")
+            .expect("stored");
+        fixture.engine.journal_decided(&row, now_ms).await;
+    }
+
     /// An approved item permits its one call once; the record says who
     /// approved, through which channel, and when.
     #[tokio::test]
@@ -932,6 +945,9 @@ mod tests {
                 Ok(()),
                 "{name}"
             );
+            // The waiting call's process journals the answer (finding 4 of
+            // the review of #273).
+            journal_decided(&fixture, id, NOW_MS + 1_000).await;
             let args = asked().arguments;
             assert_eq!(
                 engine.permit(id, 1, &call(&args), NOW_MS + 2_000).await,
@@ -1169,9 +1185,10 @@ mod tests {
         }
     }
 
-    /// `expire` expires the pending requests past their expiry, each
-    /// journaled, and leaves decided ones alone; an answer after the expiry
-    /// is refused.
+    /// `expire` expires a pending request past its expiry, journaled, and
+    /// leaves decided ones alone; an answer after the expiry is refused.
+    /// The wait of the call that asked expires its own request only
+    /// (finding 4 of the review of #273).
     #[tokio::test]
     async fn app_003_expire_leaves_decided_requests_alone() {
         for (name, fixture) in fixtures().await {
@@ -1188,13 +1205,20 @@ mod tests {
                 .await
                 .expect("denied");
             assert_eq!(
-                engine.expire(NOW_MS + TIMEOUT_MS - 1).await,
-                Ok(Vec::new()),
+                engine.expire(&pending, NOW_MS + TIMEOUT_MS - 1).await,
+                Ok(false),
                 "{name}: nothing is due yet"
             );
+            for decided in [&approved, &denied] {
+                assert_eq!(
+                    engine.expire(decided, NOW_MS + TIMEOUT_MS).await,
+                    Ok(false),
+                    "{name}: a decided request stays decided"
+                );
+            }
             assert_eq!(
-                engine.expire(NOW_MS + TIMEOUT_MS).await,
-                Ok(vec![pending.clone()]),
+                engine.expire(&pending, NOW_MS + TIMEOUT_MS).await,
+                Ok(true),
                 "{name}"
             );
             for (id, state) in [
@@ -1271,6 +1295,7 @@ mod tests {
                 )
                 .await
                 .expect("denied");
+            journal_decided(&fixture, &pending.approval_id, NOW_MS).await;
             let records = fixture.records("run_1").await;
             assert_eq!(
                 records[0].1["items"][0]["why"],
@@ -1355,8 +1380,8 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(
-                    engine.expire(NOW_MS + TIMEOUT_MS).await,
-                    Ok(vec![pending.approval_id.clone()]),
+                    engine.expire(&pending.approval_id, NOW_MS + TIMEOUT_MS).await,
+                    Ok(true),
                     "{name}"
                 );
                 flag.store(false, Ordering::SeqCst);
@@ -1412,6 +1437,7 @@ mod tests {
                 .answer(id, Answer::Approve, "local", "terminal", NOW_MS)
                 .await
                 .expect("approved");
+            journal_decided(&fixture, id, NOW_MS).await;
             let other = json!({"to": "bob", "code": "000000"});
             assert_eq!(
                 fixture
@@ -1521,11 +1547,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                fixture
-                    .engine
-                    .expire(NOW_MS + 2 * TIMEOUT_MS)
-                    .await
-                    .map(|ids| ids.len()),
+                fixture.engine.pending(NOW_MS).await.map(|rows| rows.len()),
                 Ok(1),
                 "{name}: only the first request was stored"
             );
