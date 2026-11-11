@@ -20,6 +20,7 @@
 //!   channel that decided it. Nothing goes downstream either way.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -58,6 +59,8 @@ const MAX_FORM_KEY_CHARS: usize = 64;
 pub(crate) struct Waiting {
     task: JoinHandle<Result<CallToolResult, ErrorData>>,
     input: mpsc::Receiver<InputRequiredResult>,
+    /// Set when the call has ended: no retry can use it any more.
+    done: Arc<AtomicBool>,
 }
 
 /// The calls waiting for their client's answer, by request.
@@ -69,6 +72,19 @@ pub(crate) struct McpChannel {
 impl std::fmt::Debug for McpChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpChannel").finish_non_exhaustive()
+    }
+}
+
+impl McpChannel {
+    /// Drops every waiting call that has ended.
+    fn sweep(&self) {
+        lock(&self.waiting).retain(|_, waiting| !waiting.done.load(Ordering::SeqCst));
+    }
+
+    /// How many calls wait for their client's answer.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock(&self.waiting).len()
     }
 }
 
@@ -103,8 +119,22 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         }
         let (sender, input) = mpsc::channel(1);
-        let task = tokio::spawn(call(from.clone().with_input(sender)));
-        self.drive(mcp, Waiting { task, input }).await
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = done.clone();
+        let approver = self.clone();
+        let call = call(from.clone().with_input(sender));
+        let task = tokio::spawn(async move {
+            let result = call.await;
+            // A call no client retried, answered through another channel or
+            // ended by its timeout, leaves nothing waiting (finding 1 of the
+            // review of #273).
+            ended.store(true, Ordering::SeqCst);
+            if let Some(mcp) = approver.mcp() {
+                mcp.sweep();
+            }
+            result
+        });
+        self.drive(mcp, Waiting { task, input, done }).await
     }
 
     /// The retry of a call that returned `input_required`.
@@ -159,7 +189,12 @@ impl Approver {
                     .and_then(|state| self.verified(state))
                     .map(|state| state.approval_id);
                 if let Some(id) = id {
+                    let done = waiting.done.clone();
                     lock(&mcp.waiting).insert(id, waiting);
+                    // The call may have ended between asking and here.
+                    if done.load(Ordering::SeqCst) {
+                        mcp.sweep();
+                    }
                 }
                 Ok(CallToolResponse::InputRequired(asked))
             }
@@ -543,6 +578,58 @@ mod tests {
     /// shows a `keep.` box only for a constraint whose key is a plain word,
     /// so a constraint it cannot show (`odd key`) is one the person cannot
     /// drop: a grant through the form keeps it, or the form takes no grant.
+    fn approver() -> Arc<Approver> {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{Journal, JournalConfig, MemoryStore};
+
+        let keys =
+            callgate_gate::approvals::KeyRing::parse(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            Arc::new(MemoryStore::new()),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        Arc::new(Approver::new(Arc::new(engine), journal).asking_clients())
+    }
+
+    /// Finding 1 of the review of #273: a call that returned
+    /// `input_required` and that no client retries (answered through another
+    /// channel, or ended by its timeout) leaves nothing waiting once it
+    /// ends.
+    #[tokio::test]
+    async fn app_005_a_call_no_client_retries_leaves_nothing_waiting() {
+        let approver = approver();
+        let asked = approver.input_required(&row()).expect("an input request");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let response = approver
+            .respond(&from, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send(asked).await.expect("asked");
+                let _ = released.await;
+                Ok(CallToolResult::success(Vec::new()))
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(response, CallToolResponse::InputRequired(_)));
+        let mcp = approver.mcp().expect("the MCP channel");
+        assert_eq!(mcp.len(), 1, "the call waits for its retry");
+
+        release.send(()).expect("released");
+        for _ in 0..200 {
+            if mcp.len() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(mcp.len(), 0, "an ended call is still waiting");
+    }
+
     #[test]
     fn app_005_a_flat_grant_keeps_what_the_form_cannot_show() {
         let row = row();
