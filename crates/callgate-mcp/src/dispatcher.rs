@@ -311,15 +311,24 @@ impl Dispatcher {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
+        let mut meta = RequestMetaObject::new();
         // JRN-004: the key goes downstream on every call, so a server that
         // honours it can deduplicate a call callgate sent but never saw
         // complete.
         if let Some(key) = call.key() {
-            let mut meta = RequestMetaObject::new();
             meta.0.0.insert(
                 IDEMPOTENCY_KEY_META.to_owned(),
                 Value::String(key.to_owned()),
             );
+        }
+        // The call span's trace context (JRN-006), when telemetry is on.
+        if let Some(traceparent) = call.trace_context() {
+            meta.0.0.insert(
+                "traceparent".to_owned(),
+                Value::String(traceparent.to_owned()),
+            );
+        }
+        if !meta.0.0.is_empty() {
             params.meta = Some(meta);
         }
         // Dropping the request on a timeout sends `notifications/cancelled`.

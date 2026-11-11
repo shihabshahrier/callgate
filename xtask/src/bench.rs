@@ -14,7 +14,8 @@
 //! - The gate's budget holds for the default `[journal] durability =
 //!   "process"`. `gate_overhead_fsync`, the same with `durability = "fsync"`,
 //!   is reported with no budget, so a disk sync's price stays visible
-//!   (decision on #122).
+//!   (decision on #122). `gate_overhead_telemetry`, the same with telemetry
+//!   on, has the gate's budget (JRN-006, criterion 6).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -25,7 +26,7 @@
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
 //!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
-//!               | "label_resolution",
+//!               | "label_resolution" | "gate_overhead_telemetry",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -119,6 +120,17 @@ pub const BUDGETS: &[Budget] = &[
         limits: Some(Limits {
             p50_ms: 0.05,
             p99_ms: Some(0.05),
+        }),
+    },
+    // JRN-006, criterion 6: the gate's budget holds with telemetry on.
+    Budget {
+        name: "gate_overhead_telemetry",
+        group: "gate_overhead",
+        measured: "calls_call_telemetry",
+        baseline: "mock_alone",
+        limits: Some(Limits {
+            p50_ms: 1.0,
+            p99_ms: Some(5.0),
         }),
     },
 ];
