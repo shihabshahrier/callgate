@@ -373,13 +373,11 @@ pub(crate) async fn open(
         Arc::new(approver)
     });
     let listener = match (&callback, &approver) {
-        (Some(callback), Some(approver)) => Some(
-            callback
-                .clone()
-                .listen(approver.clone())
-                .await
-                .map_err(ServeError)?,
-        ),
+        (Some(callback), Some(approver)) => callback
+            .clone()
+            .listen(approver.clone())
+            .await
+            .map_err(ServeError)?,
         _ => None,
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse

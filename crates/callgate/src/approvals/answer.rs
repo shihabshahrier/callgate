@@ -32,10 +32,6 @@ pub(crate) const CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The longest approval id read, in characters.
 const MAX_ID_CHARS: usize = 64;
 
-/// A grant's expiry when the answer gives none, for `conversation` scope
-/// (interface.md): one hour.
-const CONVERSATION_DEFAULT: Duration = Duration::from_secs(60 * 60);
-
 /// The longest a `run` grant may last: a grant ends with its run anyway,
 /// and no run lasts longer than callgate's longest timeout.
 const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -298,12 +294,6 @@ impl AnswerForm {
     }
 }
 
-/// A conversation grant's expiry when the answer gives none, or the cap if
-/// that is shorter.
-pub fn conversation_expiry(conversation_ttl: Duration) -> Duration {
-    CONVERSATION_DEFAULT.min(conversation_ttl)
-}
-
 /// The constraints a request item offers (APP-004): an equality on each
 /// top-level argument whose value is a string, a number or a boolean, with
 /// the call's value, as the request shows it. A redacted value is offered
@@ -517,11 +507,6 @@ mod tests {
             assert!(check(refused.clone()).is_err(), "{refused}");
         }
         assert!(check(json!({"id": "apr_1", "answer": "deny"})).is_ok());
-        assert_eq!(conversation_expiry(DAY), Duration::from_secs(3600));
-        assert_eq!(
-            conversation_expiry(Duration::from_secs(60)),
-            Duration::from_secs(60)
-        );
     }
 
     /// `row` with one asking item whose `order` argument is `order`.

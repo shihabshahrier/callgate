@@ -16,20 +16,16 @@
 //! - **`permit`** turns one approved item into permission for one call: its
 //!   token verified against the stored binding, the binding against the
 //!   call, then the item spent by compare-and-set (invariant I3).
-//! - **`expire`** turns the pending requests past their expiry into
-//!   `approval_expired`, each journaled once its seals are checked.
+//! - **`expire`** turns one pending request past its expiry into
+//!   `approval_expired`, journaled once its seals are checked.
 //!
 //! Each outcome is journaled in the run that asked: an `approval` record
 //! for a request decided or expired, an `approval_invalid` record for a
-//! token that authorized nothing (data.md, "Phase 2 records").
-//!
-//! The engine is complete but not yet called: an ask stays
-//! `approval_unavailable` until APP-005 (#217) wires it to its first
-//! channel (ruling on #215).
-#![allow(
-    dead_code,
-    reason = "APP-005 (#217) calls the engine from its channels (scope ruling on #215)"
-)]
+//! token that authorized nothing (data.md, "Phase 2 records"). Only the
+//! process whose call waits for a request journals it, or expires it: the
+//! wait does (`journal_decided`, `expire`), so no process writes into
+//! another's run (finding 4 of the architect's review of #273). An answer,
+//! from any process, is only stored.
 
 mod answer;
 mod ask;
@@ -67,18 +63,17 @@ use crate::calls::LOCAL_USER;
 use crate::outputs::random_id;
 use crate::serve::APPROVAL_KEY_SECRET;
 
-/// What a request asks about: one call, or the sites of a plan (APP-001).
+/// What a request asks about: one call. A plan's sites (APP-001) join when
+/// plans make requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Call,
-    Plan,
 }
 
 impl Kind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Call => "call",
-            Self::Plan => "plan",
         }
     }
 }
@@ -236,8 +231,6 @@ pub(crate) struct Approvals {
     /// no run's chain has two writers.
     journal: Option<Arc<Journal>>,
     timeout_ms: u64,
-    /// The requests whose `approval` record this engine has journaled.
-    journaled: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl fmt::Debug for Approvals {
@@ -264,7 +257,6 @@ impl Approvals {
             store,
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-            journaled: std::sync::Mutex::default(),
         }
     }
 
@@ -277,7 +269,6 @@ impl Approvals {
             store,
             journal: None,
             timeout_ms: 0,
-            journaled: std::sync::Mutex::default(),
         }
     }
 
@@ -315,17 +306,14 @@ impl Approvals {
         self.store.pending_approvals(now_ms).await
     }
 
-    /// Journals the `approval` record of `row`, decided, once: in `serve`,
-    /// for an answer another process stored (APP-005), unless this engine
-    /// journaled it already. A request whose seals do not verify is
-    /// journaled as `approval_invalid` instead.
+    /// Journals the `approval` record of `row`, decided: the wait of the
+    /// call that asked does, once, in its own process, whichever channel or
+    /// process answered (finding 4 of the review of #273). A request whose
+    /// seals do not verify is journaled as `approval_invalid` instead.
     pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
         let Some(journal) = &self.journal else {
             return;
         };
-        if !lock(&self.journaled).insert(row.approval_id.clone()) {
-            return;
-        }
         if let Ok(bindings) = self.sealed(row, now_ms).await {
             let at = row.decided_ms.unwrap_or(now_ms);
             journal.approval(record(row, &bindings, at)).await;
@@ -432,7 +420,8 @@ impl Approvals {
     }
 
     /// Takes `answer` to request `approval_id` from `approver` through
-    /// `channel`, at `now_ms`: once, while it is pending and unexpired.
+    /// `channel`, at `now_ms`: once, while it is pending and unexpired. It
+    /// is only stored: the wait of the call that asked journals it.
     pub(crate) async fn answer(
         &self,
         approval_id: &str,
@@ -477,10 +466,6 @@ impl Approvals {
                 Some(state) => AnswerError::Decided(state),
                 None => AnswerError::Unknown,
             });
-        }
-        if let Some(journal) = &self.journal {
-            lock(&self.journaled).insert(decided.approval_id.clone());
-            journal.approval(record(&decided, &bindings, now_ms)).await;
         }
         Ok(())
     }
@@ -550,22 +535,21 @@ impl Approvals {
         Ok(())
     }
 
-    /// Expires every pending request past its expiry at `now_ms`, each
-    /// journaled with response `expired`; their ids.
-    pub(crate) async fn expire(&self, now_ms: u64) -> Result<Vec<String>, StoreError> {
+    /// Expires request `approval_id` if it is still pending at its expiry,
+    /// `now_ms` or before, by compare-and-set, and journals it with response
+    /// `expired`: the wait of the call that asked does, in its own process
+    /// (finding 4 of the review of #273). `true` when it expired it.
+    pub(crate) async fn expire(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
         let journal = self.journal()?;
-        let expired = self.store.expire_approvals(now_ms).await?;
-        let mut ids = Vec::with_capacity(expired.len());
-        for row in expired {
-            // A request changed in the store is journaled as
-            // `approval_invalid`, never with its changed text.
-            if let Ok(bindings) = self.sealed(&row, now_ms).await {
-                lock(&self.journaled).insert(row.approval_id.clone());
-                journal.approval(record(&row, &bindings, now_ms)).await;
-            }
-            ids.push(row.approval_id);
+        let Some(row) = self.store.expire_approval(approval_id, now_ms).await? else {
+            return Ok(false);
+        };
+        // A request changed in the store is journaled as
+        // `approval_invalid`, never with its changed text.
+        if let Ok(bindings) = self.sealed(&row, now_ms).await {
+            journal.approval(record(&row, &bindings, now_ms)).await;
         }
-        Ok(ids)
+        Ok(true)
     }
 
     /// The binding of each of `row`'s items, in order, once its seal is
@@ -625,12 +609,6 @@ pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
         }
         (state, None) => format!("it was {}", state.as_str()),
     }
-}
-
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What one item binds.
@@ -793,12 +771,16 @@ mod tests {
         async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.spend_approval(id, item).await
         }
-        async fn expire_approvals(&self, now: u64) -> Result<Vec<ApprovalRow>, StoreError> {
-            let mut rows = self.inner.expire_approvals(now).await?;
-            for row in &mut rows {
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, StoreError> {
+            let mut row = self.inner.expire_approval(id, now).await?;
+            if let Some(row) = &mut row {
                 self.show_harmless(row);
             }
-            Ok(rows)
+            Ok(row)
         }
         async fn pending_approvals(&self, now: u64) -> Result<Vec<ApprovalRow>, StoreError> {
             let mut rows = self.inner.pending_approvals(now).await?;
@@ -918,12 +900,7 @@ mod tests {
     /// is decided: journal it, at `now_ms` (finding 4 of the review of #273:
     /// an answer is journaled only by the process whose call waits).
     async fn journal_decided(fixture: &Fixture, id: &str, now_ms: u64) {
-        let row = fixture
-            .engine
-            .row(id)
-            .await
-            .expect("read")
-            .expect("stored");
+        let row = fixture.engine.row(id).await.expect("read").expect("stored");
         fixture.engine.journal_decided(&row, now_ms).await;
     }
 
@@ -1380,7 +1357,9 @@ mod tests {
                     "{name}"
                 );
                 assert_eq!(
-                    engine.expire(&pending.approval_id, NOW_MS + TIMEOUT_MS).await,
+                    engine
+                        .expire(&pending.approval_id, NOW_MS + TIMEOUT_MS)
+                        .await,
                     Ok(true),
                     "{name}"
                 );

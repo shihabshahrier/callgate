@@ -209,10 +209,16 @@ pub trait ApprovalStore: Send + Sync {
     /// request is not approved.
     async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
 
-    /// Every request still pending at its expiry, `now_ms` or before, made
-    /// expired and returned as stored now. Decided requests are left as
-    /// they are.
-    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+    /// Request `approval_id`, if it is still pending at its expiry, `now_ms`
+    /// or before, made expired by compare-and-set and returned as stored
+    /// now. A decided request, or one not due yet, is left as it is: `None`.
+    /// Only the process whose call waits for the request expires it, so no
+    /// process writes into another's run (APP-005).
+    async fn expire_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError>;
 
     /// Every request pending and unexpired at `now_ms`, oldest first (by
     /// when it was made, then its id): what `callgate approvals list`
@@ -269,18 +275,21 @@ impl ApprovalStore for MemoryStore {
         Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
     }
 
-    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+    async fn expire_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
         let mut approvals = self.approvals();
-        let mut expired = Vec::new();
-        for row in approvals.rows.values_mut() {
+        Ok(approvals.rows.get_mut(approval_id).and_then(|row| {
             if row.state == ApprovalState::Pending && row.expires_at_ms <= now_ms {
                 row.state = ApprovalState::Expired;
                 row.decided_ms = Some(now_ms);
-                expired.push(row.clone());
+                Some(row.clone())
+            } else {
+                None
             }
-        }
-        expired.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
-        Ok(expired)
+        }))
     }
 
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
@@ -377,37 +386,39 @@ impl ApprovalStore for SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn expire_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
+    async fn expire_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         let due = sqlx::query(
-            "SELECT data FROM approvals WHERE state = 'pending' AND expires_at_ms <= ?1
-             ORDER BY approval_id",
+            "SELECT data FROM approvals
+             WHERE approval_id = ?1 AND state = 'pending' AND expires_at_ms <= ?2",
         )
+        .bind(approval_id)
         .bind(millis(now_ms)?)
-        .fetch_all(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(sql)?;
-        let mut expired = Vec::with_capacity(due.len());
-        for row in due {
-            let mut row = ApprovalRow::from_json(&row.get::<String, _>("data"))?;
-            row.state = ApprovalState::Expired;
-            row.decided_ms = Some(now_ms);
-            let done = sqlx::query(
-                "UPDATE approvals SET state = 'expired', data = ?1
-                 WHERE approval_id = ?2 AND state = 'pending'",
-            )
-            .bind(row.to_json())
-            .bind(&row.approval_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(sql)?;
-            // Decided meanwhile: it stays as it was decided.
-            if done.rows_affected() == 1 {
-                expired.push(row);
-            }
-        }
+        let Some(due) = due else {
+            return Ok(None);
+        };
+        let mut row = ApprovalRow::from_json(&due.get::<String, _>("data"))?;
+        row.state = ApprovalState::Expired;
+        row.decided_ms = Some(now_ms);
+        let done = sqlx::query(
+            "UPDATE approvals SET state = 'expired', data = ?1
+             WHERE approval_id = ?2 AND state = 'pending'",
+        )
+        .bind(row.to_json())
+        .bind(&row.approval_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?;
         transaction.commit().await.map_err(sql)?;
-        Ok(expired)
+        // Decided meanwhile: it stays as it was decided.
+        Ok((done.rows_affected() == 1).then_some(row))
     }
 
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {

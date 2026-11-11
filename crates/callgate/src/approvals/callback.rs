@@ -187,19 +187,35 @@ impl Callback {
     }
 
     /// Starts the answer listener on `listen`: it answers until the
-    /// returned task is aborted.
+    /// returned task is aborted. When another process holds `listen` (a
+    /// second `serve` of the project), this one starts without it and warns
+    /// (ruling (b) of the architect's review of #273): the process holding
+    /// it stores the answers it takes, and this process's waiting calls take
+    /// theirs from the store.
     pub(crate) async fn listen(
         self: Arc<Self>,
         approver: Arc<Approver>,
-    ) -> Result<tokio::task::JoinHandle<()>, String> {
-        let listener = tokio::net::TcpListener::bind(self.listen)
-            .await
-            .map_err(|error| {
-                format!(
+    ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+        let listener = match tokio::net::TcpListener::bind(self.listen).await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::warn!(
+                    listen = %self.listen,
+                    "another process listens for approval answers on {}: this one starts without \
+                     the listener. Answers to its requests go through the process holding {}, \
+                     which stores them for this one",
+                    self.listen,
+                    self.listen
+                );
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(format!(
                     "cannot listen for approval answers on {} ([approvals.callback] listen): {error}",
                     self.listen
-                )
-            })?;
+                ));
+            }
+        };
         let state = Listener {
             callback: self,
             approver,
@@ -211,11 +227,11 @@ impl Callback {
             // seen as too large, not cut.
             .layer(DefaultBodyLimit::max(MAX_ANSWER_BYTES + 1))
             .with_state(Arc::new(state));
-        Ok(tokio::spawn(async move {
+        Ok(Some(tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, app).await {
                 tracing::warn!(error = %error, "the approval answer listener stopped");
             }
-        }))
+        })))
     }
 }
 

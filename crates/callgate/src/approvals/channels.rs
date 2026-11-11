@@ -12,38 +12,6 @@ use std::net::{IpAddr, SocketAddr};
 /// The channels of Phase 2, as `[approvals] channels` names them.
 pub(crate) const CHANNELS: &[&str] = &["terminal", "mcp", "callback"];
 
-/// A channel a person answers through.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Channel {
-    /// `callgate approvals` in a terminal, through the store.
-    Terminal,
-    /// The client itself: `input_required` or elicitation.
-    Mcp,
-    /// The operator's own approval screen, over the local signed callback.
-    Callback,
-}
-
-impl Channel {
-    /// The channel `name` names, if any.
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "terminal" => Some(Self::Terminal),
-            "mcp" => Some(Self::Mcp),
-            "callback" => Some(Self::Callback),
-            _ => None,
-        }
-    }
-
-    /// `terminal`, `mcp` or `callback`, as the journal records it.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Terminal => "terminal",
-            Self::Mcp => "mcp",
-            Self::Callback => "callback",
-        }
-    }
-}
-
 /// Why a value is refused: the message (after the key's name) and a hint.
 type Refusal = (String, Option<String>);
 

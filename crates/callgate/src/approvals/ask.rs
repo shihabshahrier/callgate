@@ -9,8 +9,11 @@
 //!   process; the callback listener and the MCP channel answer in this
 //!   one, and wake the wait at once. Otherwise the wait reads the request
 //!   again every [`POLL`].
-//! - **The journal** gets one `approval` record per request, from this
-//!   process, whoever answered ([`Approvals::journal_decided`]).
+//! - **The journal** gets one `approval` record per request, from the
+//!   process whose call waits, whoever answered and in whichever process
+//!   ([`Approvals::journal_decided`]). The wait expires its own request
+//!   only ([`Approvals::expire`]); an answer from any process is only
+//!   stored (finding 4 of the architect's review of #273).
 //! - **An approval** becomes a permit only through the engine's
 //!   [`Approvals::permit`], which verifies the item's token against the
 //!   call and spends it once (invariant I3). A token that does not verify
@@ -257,15 +260,20 @@ impl Approver {
             let id = approval_id.to_owned();
             match row.state {
                 ApprovalState::Pending if now >= row.expires_at_ms => {
-                    if let Err(error) = self.engine.expire(now).await {
-                        tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
-                        return Answered::Unavailable;
-                    }
-                    // Ended calls whose requests expired wait for no retry.
+                    // Calls no longer kept for a retry go.
                     if let Some(mcp) = &self.mcp {
                         mcp.sweep(now);
                     }
-                    continue;
+                    match self.engine.expire(approval_id, now).await {
+                        // Expired here, and journaled with it.
+                        Ok(true) => return Answered::Expired { approval_id: id },
+                        // Answered meanwhile: read it again.
+                        Ok(false) => continue,
+                        Err(error) => {
+                            tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
+                            return Answered::Unavailable;
+                        }
+                    }
                 }
                 ApprovalState::Pending => {}
                 ApprovalState::Approved => {

@@ -393,7 +393,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 
 **Signature.** Both directions carry `Callgate-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`. The HMAC is computed under `[approvals.callback] secret` (a `secret:<name>` reference, never logged) over `"<direction>.<t>.<raw body>"`, where `<direction>` is `request` or `answer`, so a signed request cannot be replayed as an answer. A missing or bad signature, or a `t` more than 5 minutes from callgate's clock, gets `invalid_answer`.
 
-**Listener.** `listen` is a loopback `<address>:<port>`, separate from the `/mcp` listener, in every transport. It is required when `channels` includes `callback`. It refuses a request whose `Host` is not loopback, and any request with an `Origin` header. An answer is written to the store, so any replica acts on it. Every response but 204 has the body `{"code", "message"}` (#238 item 6):
+**Listener.** `listen` is a loopback `<address>:<port>`, separate from the `/mcp` listener, in every transport. It is required when `channels` includes `callback`. It refuses a request whose `Host` is not loopback, and any request with an `Origin` header. An answer is written to the store, so any replica acts on it. When another process already listens on `listen` (a second `serve` of the project, from a second client), `serve` starts without the listener and logs a warning naming the address: answers to its requests go through the process holding it, which stores them, and the waiting call takes its answer from the store (ruling (b) of the review of #273). Every response but 204 has the body `{"code", "message"}` (#238 item 6):
 
 | Outcome | Status | `code` |
 |---|---|---|
