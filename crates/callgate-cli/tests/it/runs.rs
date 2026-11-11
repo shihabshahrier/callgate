@@ -659,7 +659,8 @@ fn assert_call_fields(call: &Value) {
         } else {
             "result_hash"
         };
-        let mut expected = set(&["status", "size", "duration_ms", "error_code"]);
+        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds").
+        let mut expected = set(&["status", "size", "duration_ms", "error_code", "replayed"]);
         expected.insert(hash.to_owned());
         assert_eq!(result, expected, "{call}");
     }
