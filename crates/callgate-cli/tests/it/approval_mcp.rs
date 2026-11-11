@@ -555,3 +555,133 @@ async fn app_005_a_retry_after_another_channel_answered_gets_the_result() {
     assert_eq!(setup.received("refund"), 1, "made twice");
     stop(child, client).await;
 }
+
+/// A 2025-era client whose person never answers: it notes each
+/// elicitation's request id, and each `notifications/cancelled` it gets.
+#[derive(Clone)]
+struct Abandoned {
+    asked: Arc<Mutex<Vec<String>>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
+}
+
+impl ClientHandler for Abandoned {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(can_elicit(), Implementation::new("abandoned", "0"))
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        self.asked
+            .lock()
+            .expect("lock")
+            .push(format!("{:?}", context.id));
+        // The dialog stays open: nobody answers it.
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        Err(ErrorData::internal_error("nobody answered", None))
+    }
+
+    async fn on_cancelled(
+        &self,
+        params: rmcp::model::CancelledNotificationParam,
+        _context: rmcp::service::NotificationContext<RoleClient>,
+    ) {
+        self.cancelled
+            .lock()
+            .expect("lock")
+            .push(format!("{:?}", params.request_id));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_2025_dialog_is_cancelled_once_another_channel_decides() {
+    // Finding 12 of the architect's review of #273: when another channel
+    // (here the terminal) decides a request a 2025-era client was asked
+    // through elicitation, callgate sends `notifications/cancelled` for the
+    // open elicitation, so the client closes its dialog instead of showing
+    // one whose answer would be dropped.
+    let setup = Setup::new("channels = [\"mcp\", \"terminal\"]\ntimeout = \"60s\"", "");
+    let handler = Abandoned {
+        asked: Arc::new(Mutex::new(Vec::new())),
+        cancelled: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (child, client) = setup
+        .serve_with(handler.clone(), Revision::V2025_11_25)
+        .await;
+    let peer = client.peer().clone();
+    let call = tokio::spawn(async move { peer.call_tool(refund()).await });
+    let id = setup.one_pending().await["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while handler.asked.lock().expect("lock").is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let asked = handler.asked.lock().expect("lock").clone();
+    assert_eq!(asked.len(), 1, "the client was not asked: {asked:?}");
+
+    assert_eq!(setup.callgate(&["approvals", "approve", &id]).code, Some(0));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), call)
+        .await
+        .expect("the call ended")
+        .expect("task")
+        .expect("a result");
+    assert_eq!(texts(&result), "refunded", "{result:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while handler.cancelled.lock().expect("lock").is_empty() && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let cancelled = handler.cancelled.lock().expect("lock").clone();
+    assert_eq!(
+        cancelled,
+        [format!("Some({})", asked[0])],
+        "the open dialog was not cancelled"
+    );
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_2025_dialog_is_cancelled_at_the_timeout() {
+    // Finding 12: the timeout decides too. Nobody answers within `timeout`
+    // (2 s); the call ends `approval_expired`, and the open elicitation is
+    // cancelled at the client.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"2s\"", "");
+    let handler = Abandoned {
+        asked: Arc::new(Mutex::new(Vec::new())),
+        cancelled: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (child, client) = setup
+        .serve_with(handler.clone(), Revision::V2025_11_25)
+        .await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.peer().call_tool(refund()),
+    )
+    .await
+    .expect("the call ended")
+    .expect("a result");
+    assert_eq!(
+        code(&result).as_deref(),
+        Some("approval_expired"),
+        "{result:?}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while handler.cancelled.lock().expect("lock").is_empty() && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let asked = handler.asked.lock().expect("lock").clone();
+    let cancelled = handler.cancelled.lock().expect("lock").clone();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(
+        cancelled,
+        [format!("Some({})", asked[0])],
+        "the open dialog was not cancelled"
+    );
+    assert_eq!(setup.received("refund"), 0);
+    stop(child, client).await;
+}

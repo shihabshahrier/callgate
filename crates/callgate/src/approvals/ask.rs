@@ -216,9 +216,14 @@ impl Approver {
         if let (Some(_), Some(client)) = (&self.mcp, ask.client) {
             match client.ask() {
                 Some(ClientAsk::Elicit(peer)) => {
-                    elicitation = Some(AbortOnDrop(tokio::spawn(
-                        self.clone().elicit(peer.clone(), row.clone()),
-                    )));
+                    // The elicitation runs on its own, and is cancelled at
+                    // the client once the wait ends without its answer.
+                    let decided = Arc::new(Notify::new());
+                    tokio::spawn(
+                        self.clone()
+                            .elicit(peer.clone(), row.clone(), decided.clone()),
+                    );
+                    elicitation = Some(NotifyOnDrop(decided));
                 }
                 Some(ClientAsk::InputRequired) => {
                     // Never waits on the client: a request no retry took is
@@ -314,6 +319,16 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Tells an elicitation, when this drops, that its request is decided: the
+/// wait ended, or the call went away (finding 12 of the review of #273).
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 

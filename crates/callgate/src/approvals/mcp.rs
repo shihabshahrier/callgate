@@ -327,24 +327,56 @@ impl Approver {
     }
 
     /// Asks a 2025-era client about `row`, and takes its answer.
+    /// Asks a 2025-era client about `row`, and takes its answer. When
+    /// `decided` is notified first (another channel answered, or the
+    /// request expired), the client is sent `notifications/cancelled` for
+    /// the elicitation, so it closes its dialog (finding 12 of the
+    /// architect's review of #273).
     pub(crate) async fn elicit(
         self: Arc<Self>,
         peer: rmcp::Peer<rmcp::RoleServer>,
         row: ApprovalRow,
+        decided: Arc<tokio::sync::Notify>,
     ) {
         let Ok(params) = serde_json::from_value(elicitation(&row)) else {
             return;
         };
-        match peer.create_elicitation(params).await {
-            Ok(result) => {
-                let response = serde_json::to_value(&result).unwrap_or(Value::Null);
-                if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
-                    tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
-                }
-            }
+        let request = rmcp::model::ServerRequest::ElicitRequest(rmcp::model::Request::new(params));
+        let mut handle = match peer
+            .send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options())
+            .await
+        {
+            Ok(handle) => handle,
             Err(error) => {
                 tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
+                return;
             }
+        };
+        tokio::select! {
+            biased;
+            () = decided.notified() => {
+                let reason = Some("the approval request was decided".to_owned());
+                if let Err(error) = handle.cancel(reason).await {
+                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client's dialog was not cancelled");
+                }
+            }
+            answered = &mut handle.rx => match answered {
+                Ok(Ok(rmcp::model::ClientResult::ElicitResult(result))) => {
+                    let response = serde_json::to_value(&result).unwrap_or(Value::Null);
+                    if let Err(refused) = self.take(&row.approval_id, Some(&response)).await {
+                        tracing::warn!(approval_id = %row.approval_id, refused = ?refused.structured_content, "a client's answer was refused");
+                    }
+                }
+                Ok(Ok(_)) => {
+                    tracing::warn!(approval_id = %row.approval_id, "a client answered an elicitation with another result");
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(approval_id = %row.approval_id, error = %error, "a client was not asked");
+                }
+                Err(_) => {
+                    tracing::warn!(approval_id = %row.approval_id, "a client went away before it answered");
+                }
+            },
         }
     }
 
