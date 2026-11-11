@@ -3812,6 +3812,12 @@ mod tests {
                     .filter(|w| w.message.contains("`i` flag"))
                     .count();
                 assert_eq!(flagged, 1, "{verdict} {pattern}");
+                assert_eq!(
+                    summary.warnings.len(),
+                    1 + usize::from(verdict == "ask"),
+                    "{verdict} {pattern}: {:?}",
+                    summary.warnings
+                );
             }
         }
         for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
