@@ -254,6 +254,10 @@ impl Approver {
                         tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
                         return Answered::Unavailable;
                     }
+                    // Ended calls whose requests expired wait for no retry.
+                    if let Some(mcp) = &self.mcp {
+                        mcp.sweep(now);
+                    }
                     continue;
                 }
                 ApprovalState::Pending => {}

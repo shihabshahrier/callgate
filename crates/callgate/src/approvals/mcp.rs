@@ -16,8 +16,10 @@
 //!   strictly, at most 64 KiB, with only the form's keys, each of its type.
 //! - **A bad `requestState`** is a tool result with `isError`: one that does
 //!   not verify, or has expired, is `invalid_answer` and the request stays
-//!   pending; one whose request is decided is `approval_decided`, naming the
-//!   channel that decided it. Nothing goes downstream either way.
+//!   pending. One whose request was decided elsewhere gets the call's
+//!   result, until its request expires; once a retry has had the result, or
+//!   when no call waits, it is `approval_decided`, naming the channel that
+//!   decided it. Nothing goes downstream again either way.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,8 +61,11 @@ const MAX_FORM_KEY_CHARS: usize = 64;
 pub(crate) struct Waiting {
     task: JoinHandle<Result<CallToolResult, ErrorData>>,
     input: mpsc::Receiver<InputRequiredResult>,
-    /// Set when the call has ended: no retry can use it any more.
+    /// Set when the call has ended. A retry still gets its result until
+    /// `expires_at_ms`.
     done: Arc<AtomicBool>,
+    /// When the request it asked expires, and its `requestState` with it.
+    expires_at_ms: u64,
 }
 
 /// The calls waiting for their client's answer, by request.
@@ -76,15 +81,29 @@ impl std::fmt::Debug for McpChannel {
 }
 
 impl McpChannel {
-    /// Drops every waiting call that has ended.
-    fn sweep(&self) {
-        lock(&self.waiting).retain(|_, waiting| !waiting.done.load(Ordering::SeqCst));
+    /// Drops every call that has ended and that no retry can use any more:
+    /// its request has expired by `now_ms`, so its `requestState` does not
+    /// verify (finding 1 and R1 of the reviews of #273). A call that has
+    /// ended keeps its result for the client's retry until then.
+    pub(crate) fn sweep(&self, now_ms: u64) {
+        lock(&self.waiting).retain(|_, waiting| {
+            !waiting.done.load(Ordering::SeqCst) || waiting.expires_at_ms > now_ms
+        });
     }
 
-    /// How many calls wait for their client's answer.
+    /// How many calls wait for their client's retry.
     #[cfg(test)]
     fn len(&self) -> usize {
         lock(&self.waiting).len()
+    }
+
+    /// How many of them have ended.
+    #[cfg(test)]
+    fn ended(&self) -> usize {
+        lock(&self.waiting)
+            .values()
+            .filter(|waiting| waiting.done.load(Ordering::SeqCst))
+            .count()
     }
 }
 
@@ -125,16 +144,21 @@ impl Approver {
         let call = call(from.clone().with_input(sender));
         let task = tokio::spawn(async move {
             let result = call.await;
-            // A call no client retried, answered through another channel or
-            // ended by its timeout, leaves nothing waiting (finding 1 of the
-            // review of #273).
+            // A call ended by its timeout leaves nothing waiting; one answered
+            // through another channel waits for its retry until it expires.
             ended.store(true, Ordering::SeqCst);
             if let Some(mcp) = approver.mcp() {
-                mcp.sweep();
+                mcp.sweep(now_ms());
             }
             result
         });
-        self.drive(mcp, Waiting { task, input, done }).await
+        let waiting = Waiting {
+            task,
+            input,
+            done,
+            expires_at_ms: 0,
+        };
+        self.drive(mcp, waiting).await
     }
 
     /// The retry of a call that returned `input_required`.
@@ -183,18 +207,16 @@ impl Approver {
                 }
             },
             Some(asked) = waiting.input.recv() => {
-                let id = asked
+                let state = asked
                     .request_state
                     .as_deref()
-                    .and_then(|state| self.verified(state))
-                    .map(|state| state.approval_id);
-                if let Some(id) = id {
-                    let done = waiting.done.clone();
-                    lock(&mcp.waiting).insert(id, waiting);
-                    // The call may have ended between asking and here.
-                    if done.load(Ordering::SeqCst) {
-                        mcp.sweep();
-                    }
+                    .and_then(|state| self.verified(state));
+                if let Some(state) = state {
+                    waiting.expires_at_ms = state.expires_at_ms;
+                    lock(&mcp.waiting).insert(state.approval_id, waiting);
+                    // Calls past their request's expiry go as one is added,
+                    // so the map holds only calls a retry can still use.
+                    mcp.sweep(now_ms());
                 }
                 Ok(CallToolResponse::InputRequired(asked))
             }
@@ -574,10 +596,6 @@ mod tests {
         }
     }
 
-    /// A grant is never broader than the person could see. The flat form
-    /// shows a `keep.` box only for a constraint whose key is a plain word,
-    /// so a constraint it cannot show (`odd key`) is one the person cannot
-    /// drop: a grant through the form keeps it, or the form takes no grant.
     fn approver() -> Arc<Approver> {
         use base64::engine::general_purpose::STANDARD;
         use callgate_journal::{Journal, JournalConfig, MemoryStore};
@@ -597,14 +615,13 @@ mod tests {
         Arc::new(Approver::new(Arc::new(engine), journal).asking_clients())
     }
 
-    /// Finding 1 of the review of #273: a call that returned
-    /// `input_required` and that no client retries (answered through another
-    /// channel, or ended by its timeout) leaves nothing waiting once it
-    /// ends.
-    #[tokio::test]
-    async fn app_005_a_call_no_client_retries_leaves_nothing_waiting() {
-        let approver = approver();
-        let asked = approver.input_required(&row()).expect("an input request");
+    /// A call that asks about `row` through `input_required`, and ends when
+    /// the returned sender is used.
+    async fn asking(
+        approver: &Arc<Approver>,
+        row: &ApprovalRow,
+    ) -> tokio::sync::oneshot::Sender<()> {
+        let asked = approver.input_required(row).expect("an input request");
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
@@ -617,19 +634,74 @@ mod tests {
             .await
             .expect("a response");
         assert!(matches!(response, CallToolResponse::InputRequired(_)));
-        let mcp = approver.mcp().expect("the MCP channel");
-        assert_eq!(mcp.len(), 1, "the call waits for its retry");
+        release
+    }
 
-        release.send(()).expect("released");
-        for _ in 0..200 {
-            if mcp.len() == 0 {
-                break;
+    async fn until(what: impl Fn() -> bool) {
+        for _ in 0..300 {
+            if what() {
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(mcp.len(), 0, "an ended call is still waiting");
     }
 
+    /// Finding 1 and R1 of the reviews of #273: a call that returned
+    /// `input_required` keeps its result for the client's retry until its
+    /// request expires, even once it has ended; after that, nothing of it
+    /// waits. It goes when a call is added past its expiry, or when it ends
+    /// past its expiry (its timeout).
+    #[tokio::test]
+    async fn app_005_a_call_no_client_retries_leaves_nothing_waiting() {
+        const TTL_MS: u64 = 1_000;
+        let approver = approver();
+        let mcp = approver.mcp().expect("the MCP channel");
+
+        let first = ApprovalRow {
+            expires_at_ms: now_ms() + TTL_MS,
+            ..row()
+        };
+        let release = asking(&approver, &first).await;
+        assert_eq!(mcp.len(), 1, "the call waits for its retry");
+        release.send(()).expect("released");
+        until(|| mcp.ended() == 1).await;
+        assert_eq!(mcp.ended(), 1, "the call did not end");
+        assert_eq!(
+            mcp.len(),
+            1,
+            "an ended call lost its result before its request expired"
+        );
+
+        // Past the first request's expiry, adding a call sweeps it.
+        tokio::time::sleep(std::time::Duration::from_millis(TTL_MS + 100)).await;
+        let second = ApprovalRow {
+            approval_id: "apr_2".into(),
+            expires_at_ms: now_ms() + TTL_MS,
+            ..row()
+        };
+        let release = asking(&approver, &second).await;
+        assert_eq!(
+            mcp.len(),
+            1,
+            "a call past its request's expiry is still waiting"
+        );
+        assert_eq!(mcp.ended(), 0);
+
+        // A call that ends past its request's expiry sweeps itself.
+        tokio::time::sleep(std::time::Duration::from_millis(TTL_MS + 100)).await;
+        release.send(()).expect("released");
+        until(|| mcp.len() == 0).await;
+        assert_eq!(
+            mcp.len(),
+            0,
+            "a call that ended past its expiry is still waiting"
+        );
+    }
+
+    /// A grant is never broader than the person could see. The flat form
+    /// shows a `keep.` box only for a constraint whose key is a plain word,
+    /// so a constraint it cannot show (`odd key`) is one the person cannot
+    /// drop: a grant through the form keeps it, or the form takes no grant.
     #[test]
     fn app_005_a_flat_grant_keeps_what_the_form_cannot_show() {
         let row = row();
