@@ -569,7 +569,7 @@ async fn app_005_approvals_watch_json_refuses_what_the_callback_refuses() {
         json!({"answer": "approve"}),
         json!({"id": "apr_other", "answer": "approve"}),
         json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
-               "constraints": {"order": "o-2"}}),
+               "constraints": {"amount": 5}}),
     ] {
         stdin
             .write_all(format!("{refused}\n").as_bytes())
@@ -1019,8 +1019,11 @@ async fn app_005_the_callback_listener_refuses_what_it_must() {
     )
     .await;
     refusals.push(("no id", s, b));
+    // A key that was not offered: a grant constrains by key, so another
+    // value for an offered key is taken (finding 6 of the architect's review
+    // of #273), but a key the call does not have is refused.
     let constraint = json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
-                            "constraints": {"order": "o-2"}})
+                            "constraints": {"amount": 5}})
     .to_string()
     .into_bytes();
     let (s, b) = post(
@@ -1031,7 +1034,7 @@ async fn app_005_the_callback_listener_refuses_what_it_must() {
         &constraint,
     )
     .await;
-    refusals.push(("a constraint value not offered", s, b));
+    refusals.push(("a constraint key not offered", s, b));
     // An answer is untrusted, so it is parsed strictly: a field the answer
     // form does not have is refused, not ignored (ruling 2 of 2026-11-10 on
     // #217, which ruling 4 gives the callback's parser too).
