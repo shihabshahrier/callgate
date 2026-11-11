@@ -33,16 +33,16 @@ use serde_json::{Map, Value, json};
 use crate::approval_flows::{Setup, stop};
 
 /// Client capabilities that say the client can answer elicitation.
-fn can_elicit() -> ClientCapabilities {
+pub(crate) fn can_elicit() -> ClientCapabilities {
     serde_json::from_value(json!({"elicitation": {"form": {}}})).expect("capabilities")
 }
 
 /// A 2026-07-28 client that can answer `input_required`.
-fn answering_client() -> ClientConfig {
+pub(crate) fn answering_client() -> ClientConfig {
     ClientConfig::new(can_elicit(), Implementation::new("approver", "0"))
 }
 
-fn object(value: Value) -> Map<String, Value> {
+pub(crate) fn object(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
         other => panic!("not an object: {other}"),
@@ -50,7 +50,7 @@ fn object(value: Value) -> Map<String, Value> {
 }
 
 /// `name` with `arguments`, once, as it answers.
-async fn once<H: ClientHandler>(
+pub(crate) async fn once<H: ClientHandler>(
     client: &RunningService<RoleClient, H>,
     params: CallToolRequestParams,
 ) -> CallToolResponse {
@@ -63,7 +63,7 @@ async fn once<H: ClientHandler>(
     .expect("a tools/call answer")
 }
 
-fn input_required(response: CallToolResponse) -> InputRequiredResult {
+pub(crate) fn input_required(response: CallToolResponse) -> InputRequiredResult {
     match response {
         CallToolResponse::InputRequired(result) => result,
         CallToolResponse::Complete(result) => {
@@ -74,7 +74,7 @@ fn input_required(response: CallToolResponse) -> InputRequiredResult {
 }
 
 /// The approval input request's message, and the `requestState`.
-fn the_request(result: &InputRequiredResult) -> (String, String) {
+pub(crate) fn the_request(result: &InputRequiredResult) -> (String, String) {
     let requests = serde_json::to_value(result.input_requests.as_ref().expect("input requests"))
         .expect("json");
     let request = &requests["approval"];
@@ -88,20 +88,24 @@ fn the_request(result: &InputRequiredResult) -> (String, String) {
 }
 
 /// The retry of `params` with `response` to the approval request.
-fn retry(mut params: CallToolRequestParams, state: &str, response: Value) -> CallToolRequestParams {
+pub(crate) fn retry(
+    mut params: CallToolRequestParams,
+    state: &str,
+    response: Value,
+) -> CallToolRequestParams {
     params.input_responses = Some([("approval".to_owned(), response)].into_iter().collect());
     params.request_state = Some(state.to_owned());
     params
 }
 
-fn complete(response: CallToolResponse) -> rmcp::model::CallToolResult {
+pub(crate) fn complete(response: CallToolResponse) -> rmcp::model::CallToolResult {
     match response {
         CallToolResponse::Complete(result) => result,
         other => panic!("not a complete result: {other:?}"),
     }
 }
 
-fn texts(result: &rmcp::model::CallToolResult) -> String {
+pub(crate) fn texts(result: &rmcp::model::CallToolResult) -> String {
     result
         .content
         .iter()
@@ -110,7 +114,7 @@ fn texts(result: &rmcp::model::CallToolResult) -> String {
         .join("\n")
 }
 
-fn code(result: &rmcp::model::CallToolResult) -> Option<String> {
+pub(crate) fn code(result: &rmcp::model::CallToolResult) -> Option<String> {
     result
         .structured_content
         .as_ref()
@@ -118,7 +122,7 @@ fn code(result: &rmcp::model::CallToolResult) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn refund() -> CallToolRequestParams {
+pub(crate) fn refund() -> CallToolRequestParams {
     CallToolRequestParams::new("call_tool").with_arguments(object(
         json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
     ))
@@ -126,7 +130,7 @@ fn refund() -> CallToolRequestParams {
 
 const APPROVE: &str = r#"{"action": "accept", "content": {"answer": "approve"}}"#;
 
-fn approve() -> Value {
+pub(crate) fn approve() -> Value {
     serde_json::from_str(APPROVE).expect("json")
 }
 
@@ -440,7 +444,7 @@ async fn app_005_a_client_that_cannot_answer_is_not_asked() {
 /// A 2025-era client that answers every elicitation with `action` (and,
 /// for `accept`, `{"answer": "approve"}`), and keeps each message.
 #[derive(Clone)]
-struct Elicitor {
+pub(crate) struct Elicitor {
     action: &'static str,
     seen: Arc<Mutex<Vec<String>>>,
 }

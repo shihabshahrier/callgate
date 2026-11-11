@@ -523,4 +523,54 @@ mod tests {
             Duration::from_secs(60)
         );
     }
+
+    /// `row` with one asking item whose `order` argument is `order`.
+    fn asking(order: &str) -> ApprovalRow {
+        let mut row = row();
+        row.expires_at_ms = u64::MAX;
+        row.items[0].detail = json!({"verdict": "ask", "arguments": {"order": order}});
+        row
+    }
+
+    /// Finding 6 of the architect's review of #273: `offer` shows each value
+    /// escaped and cut, as the request's text does. A grant that keeps an
+    /// offered constraint exactly as shown (what the interactive `watch`'s
+    /// grant, or a receiver, sends back) is taken, for a value with a
+    /// newline and for one over 200 characters: a grant constrains by key,
+    /// and the value it keeps is the call's raw value.
+    #[test]
+    fn app_005_a_grant_of_what_offer_shows_is_taken() {
+        for order in ["o-1\nsecond line".to_owned(), "x".repeat(300)] {
+            let row = asking(&order);
+            let body = crate::approvals::body::request_body(&row);
+            let shown = body["items"][0]["offer"].clone();
+            assert!(shown.get("order").is_some(), "not offered: {body}");
+            for constraints in [shown, json!({"order": order})] {
+                let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                                    "scope": "run", "constraints": constraints});
+                let form = AnswerForm::from_value(&answer).expect("parses");
+                let checked = form.check(&row, CONVERSATION_TTL);
+                assert!(checked.is_ok(), "{constraints}: {checked:?}");
+            }
+        }
+    }
+
+    /// Finding 7 of the architect's review of #273: a repeated key is
+    /// refused at any depth, never read as its last value.
+    #[test]
+    fn app_005_a_repeated_key_is_refused_at_any_depth() {
+        for bytes in [
+            &br#"{"id":"apr_1","answer":"deny","answer":"approve"}"#[..],
+            br#"{"id":"apr_1","id":"apr_2","answer":"deny"}"#,
+            br#"{"id":"apr_1","answer":"grant","item":1,"scope":"run","constraints":{"order":"o-1","order":"o-1"}}"#,
+            br#"{"id":"apr_1","answer":"approve","grants":[{"item":1,"item":1,"scope":"run","constraints":{}}]}"#,
+        ] {
+            let parsed = AnswerForm::parse(bytes);
+            assert!(
+                parsed.is_err(),
+                "{}: {parsed:?}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
 }

@@ -51,6 +51,9 @@ const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// `[approvals.callback] secret`'s value; the HMAC key is its bytes.
 const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
+/// `svc`'s credential, `secret:svc-token`, when a test's config gives `svc`
+/// an `env` that refers to it: a loaded secret that redaction replaces.
+pub(crate) const SVC_TOKEN: &str = "svc-token-app-005-c4d1e9b7";
 
 fn scenario() -> Scenario {
     Scenario::from_json(
@@ -111,6 +114,8 @@ impl Setup {
             // Approvals in use in code mode record results (JRN-004, #242).
             ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
             ("CALLGATE_SECRET_APPROVALS_CALLBACK", CALLBACK_SECRET),
+            // `svc`'s credential, for a config that gives it one.
+            ("CALLGATE_SECRET_SVC_TOKEN", SVC_TOKEN),
         ]
     }
 
@@ -208,7 +213,7 @@ impl Setup {
     }
 
     /// `callgate approvals watch <args>`, its stdin and stdout piped.
-    fn watch(&self, args: &[&str]) -> Child {
+    pub(crate) fn watch(&self, args: &[&str]) -> Child {
         let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
         watch
             .args(["approvals", "watch"])
@@ -227,7 +232,7 @@ impl Setup {
         watch.spawn().expect("start approvals watch")
     }
 
-    fn journal_bytes(&self) -> Vec<u8> {
+    pub(crate) fn journal_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         for entry in std::fs::read_dir(self.path()).expect("dir").flatten() {
             if entry
@@ -255,12 +260,12 @@ pub(crate) async fn stop<H: ClientHandler>(
 
 /// `call_tool` of `svc.<tool>` on a task of its own, so the test can answer
 /// the approval while it waits.
-fn call_in_background(client: &Client, tool: &str) -> tokio::task::JoinHandle<Answer> {
+pub(crate) fn call_in_background(client: &Client, tool: &str) -> tokio::task::JoinHandle<Answer> {
     call_in_background_with(client, tool, json!({"order": "o-1"}))
 }
 
 /// [`call_in_background`] with the tool's `arguments`.
-fn call_in_background_with(
+pub(crate) fn call_in_background_with(
     client: &Client,
     tool: &str,
     arguments: Value,
@@ -286,7 +291,7 @@ fn call_in_background_with(
 }
 
 /// A script on a task of its own.
-fn script_in_background(client: &Client, code: &str) -> tokio::task::JoinHandle<Answer> {
+pub(crate) fn script_in_background(client: &Client, code: &str) -> tokio::task::JoinHandle<Answer> {
     let peer = client.peer().clone();
     let Value::Object(arguments) = json!({"code": code}) else {
         unreachable!()
@@ -318,7 +323,7 @@ pub(crate) fn text(answer: &Answer) -> String {
     }
 }
 
-fn id_of(pending: &Value) -> String {
+pub(crate) fn id_of(pending: &Value) -> String {
     pending["id"]
         .as_str()
         .unwrap_or_else(|| panic!("a pending approval has no id: {pending}"))
@@ -637,7 +642,7 @@ async fn app_005_the_interactive_watch_escapes_what_it_shows() {
     stop(child, client).await;
 }
 
-fn contains(bytes: &[u8], needle: &str) -> bool {
+pub(crate) fn contains(bytes: &[u8], needle: &str) -> bool {
     bytes
         .windows(needle.len())
         .any(|window| window == needle.as_bytes())
@@ -646,7 +651,7 @@ fn contains(bytes: &[u8], needle: &str) -> bool {
 // --- the local callback ------------------------------------------------------------------------
 
 /// HMAC-SHA256 of `message` under `key`.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut block = [0u8; 64];
     if key.len() > 64 {
         block[..32].copy_from_slice(&Sha256::digest(key));
@@ -663,11 +668,11 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn now_s() -> u64 {
+pub(crate) fn now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("after 1970")
@@ -675,7 +680,7 @@ fn now_s() -> u64 {
 }
 
 /// `Callgate-Signature` for `body` in `direction` at `t`.
-fn signature(direction: &str, t: u64, body: &[u8]) -> String {
+pub(crate) fn signature(direction: &str, t: u64, body: &[u8]) -> String {
     let mut message = format!("{direction}.{t}.").into_bytes();
     message.extend_from_slice(body);
     format!(
@@ -687,13 +692,13 @@ fn signature(direction: &str, t: u64, body: &[u8]) -> String {
 /// A request the callback receiver got: its headers (lower-cased names)
 /// and body.
 #[derive(Clone, Debug)]
-struct Delivered {
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct Delivered {
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Delivered {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(n, _)| n == name)
@@ -703,12 +708,14 @@ impl Delivered {
 
 /// The approver's screen: an HTTP server on loopback that records each
 /// POST and answers 500 to the first `fail_first`, then 204.
-struct Receiver {
-    url: String,
+pub(crate) struct Receiver {
+    pub(crate) url: String,
     got: Arc<Mutex<Vec<Delivered>>>,
 }
 
-async fn read_http(stream: &mut TcpStream) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
+pub(crate) async fn read_http(
+    stream: &mut TcpStream,
+) -> Option<(String, Vec<(String, String)>, Vec<u8>)> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
@@ -744,7 +751,7 @@ async fn read_http(stream: &mut TcpStream) -> Option<(String, Vec<(String, Strin
     Some((first, headers, body))
 }
 
-async fn receiver(fail_first: usize) -> Receiver {
+pub(crate) async fn receiver(fail_first: usize) -> Receiver {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("http://{}/approvals", listener.local_addr().expect("addr"));
     let got = Arc::new(Mutex::new(Vec::new()));
@@ -779,7 +786,7 @@ async fn receiver(fail_first: usize) -> Receiver {
 
 impl Receiver {
     /// Waits for the `n`th delivery (from 1) and gives it.
-    async fn delivery(&self, n: usize) -> Delivered {
+    pub(crate) async fn delivery(&self, n: usize) -> Delivered {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(found) = self.got.lock().expect("lock").get(n - 1) {
@@ -792,7 +799,7 @@ impl Receiver {
 }
 
 /// A free loopback port, for `listen`.
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind")
         .local_addr()
@@ -802,7 +809,7 @@ fn free_port() -> u16 {
 
 /// A raw HTTP POST to `addr`: its status and body. `host` replaces the
 /// `Host` header, and `extra` adds headers.
-async fn post(
+pub(crate) async fn post(
     addr: &str,
     path: &str,
     host: Option<&str>,
@@ -844,7 +851,7 @@ async fn post(
 }
 
 /// A signed answer POSTed to `/approvals/<id>` on `listen`.
-async fn answer(listen: &str, id: &str, body: &Value) -> (u16, Value) {
+pub(crate) async fn answer(listen: &str, id: &str, body: &Value) -> (u16, Value) {
     let bytes = body.to_string().into_bytes();
     let signed = signature("answer", now_s(), &bytes);
     post(
@@ -857,7 +864,12 @@ async fn answer(listen: &str, id: &str, body: &Value) -> (u16, Value) {
     .await
 }
 
-fn callback_setup(receiver: &Receiver, listen: &str, channels: &str, timeout: &str) -> Setup {
+pub(crate) fn callback_setup(
+    receiver: &Receiver,
+    listen: &str,
+    channels: &str,
+    timeout: &str,
+) -> Setup {
     Setup::new(
         &format!("channels = {channels}\ntimeout = {timeout:?}"),
         &format!(
