@@ -104,12 +104,16 @@ pub(crate) struct Asked {
 }
 
 /// A request made, waiting for an answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pending {
     pub(crate) approval_id: String,
     /// What every channel shows.
     pub(crate) text: String,
     pub(crate) expires_at_ms: u64,
+    /// The request as it was sealed and stored: what the channels that
+    /// push it show, never a row read back from the store (finding 9 of the
+    /// architect's review of #273).
+    pub(crate) row: ApprovalRow,
 }
 
 /// An approver's answer to a whole request.
@@ -401,6 +405,7 @@ impl Approvals {
             approval_id,
             text,
             expires_at_ms,
+            row,
         })
     }
 
@@ -914,6 +919,37 @@ mod tests {
     async fn journal_decided(fixture: &Fixture, id: &str, now_ms: u64) {
         let row = fixture.engine.row(id).await.expect("read").expect("stored");
         fixture.engine.journal_decided(&row, now_ms).await;
+    }
+
+    /// Finding 9 of the architect's review of #273: the channels that push
+    /// a request show the row `request` sealed, never one read back from
+    /// the store, which a writer of the store could change in between.
+    #[tokio::test]
+    async fn app_005_a_request_gives_the_row_it_sealed() {
+        for (name, fixture) in fixtures().await {
+            fixture.store.text.store(true, Ordering::SeqCst);
+            let pending = requested(&fixture).await;
+            assert_eq!(pending.row.text, pending.text, "{name}");
+            assert_eq!(
+                fixture
+                    .engine
+                    .sealed(&pending.row, NOW_MS)
+                    .await
+                    .map(|bindings| bindings.len()),
+                Ok(1),
+                "{name}: the row given is the one sealed"
+            );
+            let read = fixture
+                .engine
+                .row(&pending.approval_id)
+                .await
+                .expect("read")
+                .expect("stored");
+            assert_ne!(
+                read.text, pending.row.text,
+                "{name}: the store reads changed"
+            );
+        }
     }
 
     /// An approved item permits its one call once; the record says who

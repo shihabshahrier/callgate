@@ -197,24 +197,23 @@ impl Approver {
         };
         let approval_id = pending.approval_id;
         let _paused = ask.pause.map(PauseClock::start);
+        // The channels that push the request show the row as it was sealed,
+        // never one read back (finding 9 of the review of #273).
+        let row = pending.row;
         // The callback gets the request until it is answered or expires.
-        let row = self.engine.row(&approval_id).await.ok().flatten();
-        let delivery = match (&self.callback, &row) {
-            (Some(callback), Some(row)) => {
-                Some(AbortOnDrop(tokio::spawn(callback.clone().deliver(
-                    self.clone(),
-                    self.journal.clone(),
-                    ask.run_id.to_owned(),
-                    approval_id.clone(),
-                    request_body(row),
-                ))))
-            }
-            _ => None,
-        };
+        let delivery = self.callback.as_ref().map(|callback| {
+            AbortOnDrop(tokio::spawn(callback.clone().deliver(
+                self.clone(),
+                self.journal.clone(),
+                ask.run_id.to_owned(),
+                approval_id.clone(),
+                request_body(&row),
+            )))
+        });
         // The client, when it can answer (the MCP channel): a 2025-era one
         // is sent an elicitation; a 2026-07-28 one gets `input_required`.
         let mut elicitation = None;
-        if let (Some(_), Some(client), Some(row)) = (&self.mcp, ask.client, &row) {
+        if let (Some(_), Some(client)) = (&self.mcp, ask.client) {
             match client.ask() {
                 Some(ClientAsk::Elicit(peer)) => {
                     elicitation = Some(AbortOnDrop(tokio::spawn(
@@ -224,7 +223,8 @@ impl Approver {
                 Some(ClientAsk::InputRequired) => {
                     // Never waits on the client: a request no retry took is
                     // replaced (finding 1 of the review of #273).
-                    if let (Some(input), Some(asked)) = (client.input(), self.input_required(row)) {
+                    if let (Some(input), Some(asked)) = (client.input(), self.input_required(&row))
+                    {
                         input.send_replace(Some(asked));
                     }
                 }
