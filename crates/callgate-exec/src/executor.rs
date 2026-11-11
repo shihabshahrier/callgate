@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{FailureKind, Language, LimitKind, Limits, Position, Stream};
@@ -72,6 +72,14 @@ pub trait ToolHost: Send + Sync {
     fn stray(&self, seq: u64, violation: Violation) -> impl Future<Output = ()> + Send {
         let _ = (seq, violation);
         std::future::ready(())
+    }
+
+    /// How long the run has spent waiting for a person so far (APP-005:
+    /// an approval's live wait), the wait in progress included. Wall time
+    /// does not count it: the run's deadline moves on by as much. None by
+    /// default.
+    fn paused(&self) -> Duration {
+        Duration::ZERO
     }
 }
 

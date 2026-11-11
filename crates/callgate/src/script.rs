@@ -43,6 +43,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
+use crate::approvals::PauseClock;
 use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
@@ -195,6 +196,8 @@ impl Scripts {
             in_flight: Mutex::new(BTreeMap::new()),
             outputs: &self.outputs,
             scope: &scope,
+            pause: PauseClock::default(),
+            client: from,
         };
         // The whole output, redacted, under a handle (EXE-004).
         // With the run's taint at its end, which a read adds (GAT-004).
@@ -369,6 +372,11 @@ struct Host<'a> {
     in_flight: Mutex<BTreeMap<u64, String>>,
     outputs: &'a Outputs,
     scope: &'a Scope,
+    /// The time the run waits for people, which its wall time does not
+    /// count (APP-005).
+    pause: PauseClock,
+    /// The `execute_code` call the run is, whose client an approval can ask.
+    client: &'a CallContext,
 }
 
 impl Host<'_> {
@@ -448,6 +456,10 @@ impl ToolHost for Host<'_> {
 
     fn output(&self, _stream: Stream, _chunk: &str) {
         // What the script printed comes with its end (`done` or `failed`).
+    }
+
+    fn paused(&self) -> std::time::Duration {
+        self.pause.paused()
     }
     async fn read_output(&self, seq: u64, read: OutputRead) -> ToolOutcome {
         match self
@@ -545,6 +557,8 @@ impl Host<'_> {
             // A script's calls are not the client's: no progress for them
             // (decision on #19).
             progress: None,
+            pause: Some(&self.pause),
+            client: Some(self.client),
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).

@@ -97,6 +97,8 @@ impl Bench {
             tool,
             caller: Caller::Direct,
             progress: None,
+            pause: None,
+            client: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
@@ -155,10 +157,15 @@ async fn call_tool(
         return Err("arguments must be an object".into());
     };
     let request = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
-    surface
+    match surface
         .call_tool(request, &CallContext::new())
         .await
-        .map_err(|error| error.message.to_string())
+        .map_err(|error| error.message.to_string())?
+    {
+        rmcp::model::CallToolResponse::Complete(result) => Ok(result),
+        // A bench's calls are allowed by rule: none waits for a person.
+        _ => Err("the call waits for input".into()),
+    }
 }
 
 /// `Ok` for an answer that is not an error.
@@ -238,6 +245,8 @@ mod tests {
             tool: &ping,
             caller: Caller::Code,
             progress: None,
+            pause: None,
+            client: None,
         };
         match bench.calls.call(dispatch, json!({})).await {
             CallEnd::Rejected(error) => {
