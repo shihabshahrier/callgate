@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
-use callgate_gate::{Call, Decision, Gate, Outcome, RunState};
+use callgate_exec::ToolOutcome;
+use callgate_gate::{Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord,
+    RunRecord, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -65,6 +66,8 @@ pub(crate) struct Calls {
     scripts: bool,
     /// What gives each call its labels (GAT-003).
     labels: ToolLabels,
+    /// Whether scripts' outcomes are recorded, sealed (JRN-004).
+    recording: bool,
 }
 
 impl fmt::Debug for Calls {
@@ -97,6 +100,7 @@ impl Calls {
             modes: Arc::new(CallingModes::default()),
             scripts: true,
             labels: ToolLabels::default(),
+            recording: false,
         }
     }
 
@@ -116,6 +120,31 @@ impl Calls {
     pub(crate) fn labels(mut self, labels: ToolLabels) -> Self {
         self.labels = labels;
         self
+    }
+
+    /// Calls that record each script call's outcome when `recording`
+    /// (JRN-004; [`Loaded::records_results`](crate::config::Loaded::records_results)).
+    /// The journal needs the result key then.
+    pub(crate) fn recording(mut self, recording: bool) -> Self {
+        self.recording = recording;
+        self
+    }
+
+    /// Records `outcome`, what call `seq` of script run `run_id` gave the
+    /// script, when this records results (data.md, "Recorded results"):
+    /// a value or an error, as the script saw it. Direct and passthrough
+    /// calls record none.
+    pub(crate) async fn record_outcome(&self, run_id: &str, seq: u64, outcome: &ToolOutcome) {
+        if !self.recording {
+            return;
+        }
+        let Some(recorded) = crate::recorded::outcome_value(outcome) else {
+            // Not recorded: a resume finds the call with no recorded result
+            // and stops with `unknown_outcome`; it never sends it again.
+            tracing::warn!(outcome = ?outcome, "a script call's outcome cannot be recorded");
+            return;
+        };
+        self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
     /// The calls of a surface that offers scripts, or not (passthrough).
@@ -486,10 +515,15 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
+        // JRN-004: the plain key of the plain arguments, also for a call
+        // whose arguments the journal keeps redacted.
+        let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
         let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
         let call = Call::new(&namespaced, arguments)
+            .sequence(seq)
             .caller(caller)
-            .labels(labels);
+            .labels(labels)
+            .idempotency_key(key);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,

@@ -389,7 +389,8 @@ pub struct LabelView {
 /// How a call ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultView {
-    /// `ok`, `tool_error`, `failed`, `abandoned` or `rejected`.
+    /// `ok`, `tool_error`, `failed`, `abandoned`, `rejected`, or `unknown`
+    /// for a call a resume found sent with no recorded result (JRN-004).
     pub status: String,
     /// Bytes of the result.
     pub size: Option<u64>,
@@ -399,6 +400,9 @@ pub struct ResultView {
     pub duration_ms: Option<u64>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
+    /// How many times a resume served it from the recorded results
+    /// (`replayed` records; JRN-004).
+    pub replayed: u64,
 }
 
 impl Detail {
@@ -480,6 +484,7 @@ impl CallView {
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
                 result.insert("error_code".into(), json!(r.error_code));
+                result.insert("replayed".into(), json!(r.replayed));
                 Value::Object(result)
             }),
         );
@@ -591,6 +596,15 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 };
                 call.result = Some(result_view(data));
             }
+            EntryKind::Replayed => {
+                let result = data["sequence"]
+                    .as_u64()
+                    .and_then(|seq| calls.get_mut(&seq))
+                    .and_then(|call| call.result.as_mut());
+                if let Some(result) = result {
+                    result.replayed += 1;
+                }
+            }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
             EntryKind::RunStarted | EntryKind::RunFinished | EntryKind::ReadOutput => {}
@@ -670,6 +684,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
             error_code: text(&data["code"]),
+            replayed: 0,
         }),
     }
 }
@@ -687,6 +702,7 @@ fn result_view(data: &Value) -> ResultView {
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
         error_code: text(&data["error_code"]),
+        replayed: 0,
     }
 }
 
@@ -790,6 +806,55 @@ mod tests {
             prev_hash: None,
             hash: String::new(),
         }
+    }
+
+    /// JRN-004: `replayed` records count on their call's result, and a call
+    /// a resume found sent with no recorded result shows status `unknown`
+    /// with `unknown_outcome` (cli.md, "Phase 2 adds").
+    #[test]
+    fn jrn_004_a_run_shows_served_calls_and_unknown_outcomes() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1001}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1000}),
+            ),
+            call(1, 1),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "ok", "size": 2,
+                "result_hash": "rh", "duration_ms": 4, "at_ms": 1002}),
+            ),
+            call(3, 2),
+            entry(
+                4,
+                EntryKind::Replayed,
+                json!({"sequence": 1, "idempotency_key": "k", "result_hash": "rh",
+                "at_ms": 2000}),
+            ),
+            entry(
+                5,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "unknown", "error_code": "unknown_outcome",
+                "at_ms": 2001}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls[0]["result"]["replayed"], 1);
+        assert_eq!(calls[1]["result"]["status"], "unknown");
+        assert_eq!(calls[1]["result"]["error_code"], "unknown_outcome");
+        assert_eq!(calls[1]["result"]["replayed"], 0);
+        assert_eq!(calls[1]["result"]["size"], Value::Null);
     }
 
     #[test]

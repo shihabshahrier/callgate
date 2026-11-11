@@ -24,6 +24,13 @@ const CHANNELS: &str = "[approvals]\nchannels = [\"terminal\"]\n";
 /// 32 bytes, base64: a valid one-line ring.
 const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDMtdGVzdC1rZXktMzI=";
 
+/// The result key, which a code-mode config with approvals in use needs
+/// too (JRN-004; ruling 2 on #221's testability review): 32 bytes, base64.
+const RESULT_KEY: (&str, &str) = (
+    "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+    "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+);
+
 fn write_config(dir: &Path, backend: &str, rest: &str) {
     let journal = format!("sqlite:{}", dir.join("journal.db").display());
     let config = format!(
@@ -80,7 +87,10 @@ fn app_003_serve_needs_the_approval_key_when_approvals_are_in_use() {
 
     let run = serve(
         dir.path(),
-        &[("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY)],
+        &[
+            ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
+            RESULT_KEY,
+        ],
     );
     assert_starts(&run);
     assert!(
@@ -104,7 +114,13 @@ fn app_003_serve_needs_the_approval_key_when_approvals_are_in_use() {
             r#""callgate.approval-key" = "<base64>""#,
         ],
     );
-    callgate_testkit::home::write_secrets_file(&file, &[("callgate.approval-key", APPROVAL_KEY)]);
+    callgate_testkit::home::write_secrets_file(
+        &file,
+        &[
+            ("callgate.approval-key", APPROVAL_KEY),
+            ("callgate.result-key", RESULT_KEY.1),
+        ],
+    );
     assert_starts(&serve(dir.path(), &[]));
 }
 
@@ -169,7 +185,7 @@ fn app_003_the_approval_key_ring_is_checked_at_startup() {
     let key = |value: &str| {
         serve(
             dir.path(),
-            &[("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", value)],
+            &[("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", value), RESULT_KEY],
         )
     };
 

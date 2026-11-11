@@ -14,6 +14,7 @@ mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod headers;
+mod idempotency;
 mod init;
 mod isolation;
 mod json_errors;
