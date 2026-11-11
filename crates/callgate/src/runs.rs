@@ -365,6 +365,8 @@ pub struct DecisionView {
     /// The call's labels it decided with, and where each came from
     /// (GAT-003).
     pub labels: Vec<LabelView>,
+    /// The run taint it decided with, sorted (GAT-004).
+    pub run_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
 }
@@ -463,6 +465,7 @@ impl CallView {
                         }
                         label
                     }).collect::<Vec<_>>(),
+                    "run_taint": d.run_taint,
                     "policy_hash": d.policy_hash,
                 })
             }),
@@ -562,6 +565,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
                     labels: label_views(&data["labels"]),
+                    run_taint: strings(&data["run_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                 };
                 // By the call's sequence; an entry without one decides the

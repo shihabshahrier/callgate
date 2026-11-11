@@ -197,7 +197,11 @@ impl Scripts {
             scope: &scope,
         };
         // The whole output, redacted, under a handle (EXE-004).
-        let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
+        // With the run's taint at its end, which a read adds (GAT-004).
+        let keep = |output: String| {
+            let taint = calls.run_taint(&run_id);
+            self.outputs.store(scope.clone(), &run_id, output, &taint)
+        };
         let outcome = pool.run(request, &host).await;
         let mut summary = host
             .summary
@@ -452,6 +456,8 @@ impl ToolHost for Host<'_> {
         {
             Some(page) => {
                 let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
+                // The source run's taint enters this run's (ruling 4 on #208).
+                self.calls.taint(self.run_id, &page.taint);
                 let record = ReadRecord::read(
                     self.run_id,
                     seq,
@@ -459,7 +465,8 @@ impl ToolHost for Host<'_> {
                     &page.run_id,
                     page.offset,
                     bytes,
-                );
+                )
+                .labels_added(page.taint);
                 self.calls.read_output(record).await;
                 ToolOutcome::Result(Value::String(page.text))
             }

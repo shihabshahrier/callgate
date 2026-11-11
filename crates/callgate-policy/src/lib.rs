@@ -142,6 +142,8 @@ pub struct CallFacts {
     /// from"), as for a tool nothing says anything about.
     labels_known: bool,
     run_calls: u64,
+    /// The labels the run has seen (GAT-004), as `run.seen` reads them.
+    run_taint: Vec<String>,
 }
 
 impl CallFacts {
@@ -155,6 +157,7 @@ impl CallFacts {
             sinks: Vec::new(),
             labels_known: false,
             run_calls: 0,
+            run_taint: Vec::new(),
         }
     }
 
@@ -183,6 +186,13 @@ impl CallFacts {
     /// Calls made so far in this run.
     pub fn run_calls(mut self, n: u64) -> Self {
         self.run_calls = n;
+        self
+    }
+
+    /// The run's taint (GAT-004): the source labels of the results the run
+    /// has read so far, which `run.seen` tests in every form.
+    pub fn run_taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.run_taint = labels.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -259,13 +269,15 @@ struct Compiled {
     source: Rule,
 }
 
-/// What a condition reads beyond the call itself. Taint is not tracked yet
-/// (Phase 2): until it is, a condition that reads it evaluates fail-closed,
-/// like a condition that fails at run time (false for an allow rule, true
-/// for an ask or deny rule).
+/// What a condition reads beyond the call itself. Conversation taint is not
+/// tracked yet (GAT-005): until it is, a condition that reads it evaluates
+/// fail-closed, like a condition that fails at run time (false for an allow
+/// rule, true for an ask or deny rule). Run taint is tracked (GAT-004), so
+/// `run.seen` evaluates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// Run or conversation taint: `run.seen()`, `conv.seen()` (GAT-004, GAT-005).
+    /// Conversation taint: `conv`, `conv.seen()` (GAT-005), or `seen()` on
+    /// anything but `run`.
     pub taint: bool,
     /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). A label's own
     /// condition cannot read them.
@@ -488,16 +500,17 @@ impl Compiled {
 
     /// Whether the condition holds, for a call with `labels` (its sources,
     /// then its sinks). A condition that cannot be evaluated (or whose
-    /// context could not be built), or that reads taint, not tracked yet,
-    /// never loosens the verdict. One whose value its label tests decide
+    /// context could not be built), or that reads conversation taint, not
+    /// tracked yet, never loosens the verdict. One whose value its label tests decide
     /// ([`Shortcut`]) is not run.
     fn holds(&self, context: Option<&Context<'_, '_>>, labels: (&[String], &[String])) -> bool {
         let Some(program) = &self.when else {
             return true;
         };
         let fail_closed = self.verdict != Verdict::Allow;
-        // Taint, not tracked yet, and arguments too deep to represent fail
-        // every condition closed, before any label test is read.
+        // Conversation taint, not tracked yet, and arguments too deep to
+        // represent fail every condition closed, before any label test is
+        // read.
         let Some(context) = context.filter(|_| !self.needs.taint) else {
             return fail_closed;
         };
@@ -606,8 +619,9 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 
 // --- conditions ------------------------------------------------------------------
 
-/// The variables a condition may use (gate.md, "Expression context"; `run.seen`
-/// and `conv.seen` arrive with taint in Phase 2).
+/// The variables a condition may use (gate.md, "Expression context";
+/// `run.seen` is the run's taint since GAT-004, and `conv.seen` arrives with
+/// GAT-005).
 const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 
 /// Functions a condition may call, besides operators. Nothing here reads a
@@ -615,8 +629,8 @@ const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
     "matches",
-    // `run.seen()` and `conv.seen()`: they compile, and evaluate fail-closed
-    // until taint tracking exists ([`Needs::taint`]).
+    // `run.seen()` tests the run's taint (GAT-004). `conv.seen()` compiles,
+    // and evaluates fail-closed until GAT-005 ([`Needs::taint`]).
     "seen",
     "size",
     "contains",
@@ -683,24 +697,28 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
     all
 }
 
-/// What the condition reads that may not be known yet: taint (any `seen()`
-/// call, `conv`, or `run` used other than as `run.calls`) and labels
+/// What the condition reads that may not be known yet: conversation taint
+/// (`conv`, or a `seen()` call on anything but `run`) and labels
 /// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
 /// and `tool.server`). An index by a string literal is its field
-/// (`run["calls"]` is `run.calls`); an index by anything else counts as
-/// another use. `callgate check` warns from this same analysis, so it warns
+/// (`tool["name"]` is `tool.name`); an index by anything else counts as
+/// another use. `run` is known in every form: its calls and its taint
+/// (GAT-004). `callgate check` warns from this same analysis, so it warns
 /// for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
     use cel::common::ast::{Expr, LiteralValue, operators};
     let mut needs = Needs::default();
     let (mut tool_uses, mut name_uses) = (0, 0);
-    let (mut run_uses, mut calls_uses) = (0, 0);
     for node in nodes(root) {
         // The variable and the field a select, or an index by a string
         // literal, reads.
         let (operand, field) = match &node.expr {
             Expr::Call(call) if call.func_name == "seen" => {
-                needs.taint = true;
+                let on_run = matches!(
+                    call.target.as_deref().map(|target| &target.expr),
+                    Some(Expr::Ident(name)) if name == "run"
+                );
+                needs.taint |= !on_run;
                 continue;
             }
             Expr::Ident(name) if name == "conv" => {
@@ -709,10 +727,6 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
             }
             Expr::Ident(name) if name == "tool" => {
                 tool_uses += 1;
-                continue;
-            }
-            Expr::Ident(name) if name == "run" => {
-                run_uses += 1;
                 continue;
             }
             Expr::Select(select) => (&select.operand.expr, select.field.as_str()),
@@ -733,14 +747,8 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
         if operand == "tool" && matches!(field, "name" | "server") {
             name_uses += 1;
         }
-        if operand == "run" && field == "calls" {
-            calls_uses += 1;
-        }
     }
     needs.labels = tool_uses > name_uses;
-    // `run.calls` is tracked; any other use of `run` (`run.seen` as a field,
-    // `"pii" in run.seen`, `has(run.seen)`) reads the run's taint (#163).
-    needs.taint |= run_uses > calls_uses;
     needs
 }
 
@@ -1156,6 +1164,9 @@ fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'sta
         "calls",
         cel::Value::Int(i64::try_from(call.run_calls).unwrap_or(i64::MAX)),
     );
+    // The run's taint, a list of labels: `"pii" in run.seen`,
+    // `run.seen.size()`, and `run.seen("pii")` through [`Base`]'s `seen`.
+    run.insert("seen", list(&call.run_taint));
 
     let mut context = base.0.new_inner_scope();
     context.add_variable_from_value("args", args);
@@ -1187,6 +1198,29 @@ impl Base {
                     .ok_or_else(|| {
                         ExecutionError::function_error("matches", "the pattern was not compiled")
                     })
+            },
+        );
+        // `run.seen("label")`: whether the run's taint has the label
+        // (GAT-004). On anything but `run` it fails, and the condition with
+        // it fails closed.
+        let _ = context.add_function(
+            "seen",
+            |This(target): This<cel::Value>, label: Arc<String>| -> Result<bool, ExecutionError> {
+                let cel::Value::Map(run) = target else {
+                    return Err(ExecutionError::function_error(
+                        "seen",
+                        "only `run.seen()` is known",
+                    ));
+                };
+                match run.map.get(&cel::objects::Key::from("seen")) {
+                    Some(cel::Value::List(labels)) => Ok(labels
+                        .iter()
+                        .any(|seen| matches!(seen, cel::Value::String(seen) if **seen == *label))),
+                    _ => Err(ExecutionError::function_error(
+                        "seen",
+                        "only `run.seen()` is known",
+                    )),
+                }
             },
         );
         Base(context)

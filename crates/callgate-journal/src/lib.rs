@@ -609,12 +609,14 @@ pub struct OutputRead {
     found: Option<Found>,
 }
 
-/// What a read found: the output's run, and the byte range returned.
+/// What a read found: the output's run, the byte range returned, and the
+/// taint the source run had at its end, which the read added (GAT-004).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     source_run_id: String,
     offset: u64,
     bytes: u64,
+    labels_added: Vec<String>,
 }
 
 impl OutputRead {
@@ -646,9 +648,23 @@ impl OutputRead {
                 source_run_id: source_run_id.into(),
                 offset,
                 bytes,
+                labels_added: Vec::new(),
             }),
             ..Self::unknown(run_id, sequence, handle)
         }
+    }
+
+    /// The read added `labels` to the reading run's taint: the source run's
+    /// taint at its end (GAT-004, #208 item 4), stored sorted. A read of an
+    /// unknown handle adds nothing.
+    pub fn labels_added(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        if let Some(found) = &mut self.found {
+            let mut labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+            labels.sort();
+            labels.dedup();
+            found.labels_added = labels;
+        }
+        self
     }
 }
 
@@ -1698,6 +1714,7 @@ impl Writer {
                             fields.insert("source_run_id".into(), json!(found.source_run_id));
                             fields.insert("offset".into(), json!(found.offset));
                             fields.insert("bytes".into(), json!(found.bytes));
+                            fields.insert("labels_added".into(), json!(found.labels_added));
                         }
                         None => {
                             fields.insert("status".into(), json!("unknown_handle"));
@@ -1991,6 +2008,7 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "rules": decision.rules,
         "reason": decision.reason,
         "labels": labels_data(&decision.labels),
+        "run_taint": decision.run_taint,
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });

@@ -71,6 +71,9 @@ pub(crate) struct Page {
     pub(crate) offset: u64,
     /// The run that printed the output.
     pub(crate) run_id: String,
+    /// That run's taint at its end (GAT-004), which reading the output adds
+    /// to the reading run's.
+    pub(crate) taint: Vec<String>,
 }
 
 /// The outputs of every scope.
@@ -115,6 +118,8 @@ struct Kept {
 struct Output {
     text: Arc<str>,
     run_id: String,
+    /// The run's taint at its end (ruling 4 on #208).
+    taint: Vec<String>,
     /// When it was stored or last read.
     at: Instant,
     /// The tick of that use.
@@ -228,10 +233,17 @@ impl Outputs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Keeps `text`, which run `run_id` printed, for `scope`, and returns its
-    /// handle. `None` when it cannot be kept: it is larger than a session or
-    /// the whole store holds, or no random handle could be made.
-    pub(crate) fn store(&self, scope: Scope, run_id: &str, text: String) -> Option<String> {
+    /// Keeps `text`, which run `run_id` printed, for `scope`, with that run's
+    /// `taint` at its end (GAT-004), and returns its handle. `None` when it
+    /// cannot be kept: it is larger than a session or the whole store holds,
+    /// or no random handle could be made.
+    pub(crate) fn store(
+        &self,
+        scope: Scope,
+        run_id: &str,
+        text: String,
+        taint: &[String],
+    ) -> Option<String> {
         let bytes = text.len();
         if bytes > MAX_SESSION_BYTES.min(self.budget) {
             return None;
@@ -259,6 +271,7 @@ impl Outputs {
             Output {
                 text: text.into(),
                 run_id: run_id.to_owned(),
+                taint: taint.to_vec(),
                 at: now,
                 tick,
             },
@@ -317,6 +330,7 @@ impl Outputs {
             text: text[start..end].to_owned(),
             offset: u64::try_from(start).unwrap_or(u64::MAX),
             run_id: output.run_id.clone(),
+            taint: output.taint.clone(),
         })
     }
 }
