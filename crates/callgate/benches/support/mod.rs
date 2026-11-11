@@ -77,8 +77,24 @@ pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, traced:
     );
     let path = dir.path().join("callgate.toml");
     std::fs::write(&path, &config).expect("write the config");
-    let loaded = callgate::config::load(&path, config.as_bytes())
-        .unwrap_or_else(|problems| panic!("the bench config: {problems:?}"));
+    let load = || {
+        callgate::config::load(&path, config.as_bytes())
+            .unwrap_or_else(|problems| panic!("the bench config: {problems:?}"))
+    };
+    // `svc`'s tools, pinned as `callgate init` pins them (CON-004): with no
+    // lock, every tool is new, and quarantined until accepted.
+    let first = runtime.block_on(callgate::tools::first_lock(load()));
+    assert!(
+        first.failed.is_empty(),
+        "svc did not list: {:?}",
+        first.failed
+    );
+    std::fs::write(
+        dir.path().join(callgate::lock::LOCK_FILE),
+        first.lock.text(),
+    )
+    .expect("write the lock");
+    let loaded = load();
     let bench = runtime
         .block_on(Bench::open(loaded, worker()))
         .expect("callgate's calls");
