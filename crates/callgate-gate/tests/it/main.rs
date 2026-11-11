@@ -16,5 +16,6 @@ mod check;
 mod clippy_probe;
 mod clock_free;
 mod compile_fail;
+mod run_taint;
 mod source_paths;
 mod support;

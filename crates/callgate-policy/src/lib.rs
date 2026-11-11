@@ -1986,6 +1986,72 @@ mod tests {
         );
     }
 
+    /// GAT-004 criterion 8 (#208): `run.seen(label)` evaluates over the run
+    /// taint the call is decided with, as any other condition does: an allow
+    /// rule on it matches only when the label was seen, and an ask or deny
+    /// rule applies only then. The Phase 1 fail-closed rule is gone, so a
+    /// rule on run taint needs nothing `check` warns about.
+    #[test]
+    fn gat_004_run_seen_evaluates_over_the_run_taint() {
+        let clean = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
+        let tainted = clean.clone().run_taint(["untrusted", "finance"]);
+        let seen = r#"run.seen("untrusted")"#;
+        assert_eq!(verdict_of(Verdict::Allow, seen, &tainted), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, seen, &clean), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &tainted), Verdict::Ask);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &clean), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Deny, seen, &clean), Verdict::Deny);
+        let unseen = r#"!run.seen("untrusted")"#;
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &clean), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &tainted), Verdict::Deny);
+        // A declared custom source is a label like any other.
+        let finance = r#"run.seen("finance") && "public" in tool.sinks"#;
+        assert_eq!(verdict_of(Verdict::Ask, finance, &tainted), Verdict::Ask);
+        // A label the run has not seen.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"run.seen("private")"#, &tainted),
+            Verdict::Deny
+        );
+        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(seen)]).expect("valid");
+        assert!(
+            !policy.needs("t").expect("the rule").taint,
+            "run taint is tracked, so nothing is fail-closed"
+        );
+    }
+
+    /// GAT-004 criterion 8, the tester's proposal on #208: every form that
+    /// reads `run.seen` reads the run taint, as a list of labels: the field
+    /// (`"pii" in run.seen`, `run.seen.size()`), the index by a literal
+    /// (`run["seen"]`) and the function. None is fail-closed any more.
+    #[test]
+    fn gat_004_every_form_of_run_seen_reads_the_run_taint() {
+        let clean = CallFacts::new("a.b", serde_json::json!({}));
+        let tainted = clean.clone().run_taint(["pii"]);
+        for when in [
+            r#"run.seen("pii")"#,
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "size(run.seen) == 1",
+            r#""pii" in run["seen"]"#,
+            r#"size(run["seen"]) > 0"#,
+            r#"run.calls >= 0 && "pii" in run.seen"#,
+        ] {
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &tainted),
+                Verdict::Allow,
+                "{when}, tainted"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &clean),
+                Verdict::Deny,
+                "{when}, clean"
+            );
+            let policy = Policy::new(vec![Rule::new("r", Verdict::Deny).when(when)])
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(!policy.needs("r").expect("the rule").taint, "{when}");
+        }
+    }
+
     /// GAT-003 criterion 7: a condition on labels evaluates normally. A call
     /// given no labels has the pessimistic default, all six built-in labels
     /// (R2.1 on #207), where Phase 1 evaluated it fail-closed.
