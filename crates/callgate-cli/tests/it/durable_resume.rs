@@ -1,0 +1,885 @@
+//! APP-006 (#218): durable suspend and resume. A run waiting for approval
+//! is in the store before its request goes out; after `[approvals]
+//! short_wait` it gives its worker back, and survives a restart; once
+//! approved, the client resumes it (`resume_run`, a `requestState` retry,
+//! or the same direct call) and it replays from the start in a fresh
+//! worker, served from its recorded results, with the pending call sent
+//! once, with its approval.
+//!
+//! The rulings on #218 the tests follow:
+//! - **OQ1:** replay only; criterion 11 (snapshots) is a later issue's.
+//! - **OQ2:** a divergence is `internal_error`, `details.cause:
+//!   "replay_diverged"` with the sequence, journaled, and nothing is sent.
+//! - **OQ3:** `callgate.resume-key` for resume tokens; the suspended state
+//!   is sealed under `callgate.result-key`.
+//! - **4:** the run is stored before any request goes out; `short_wait`
+//!   only decides when the worker is released. Kill within and after it.
+//! - **5:** the replay starts when the client asks; an answer within the
+//!   short wait continues the live run.
+//! - **6:** recorded calls are served without a decision; the pending call
+//!   is checked against the current catalog and pins, and decided again
+//!   under the current policy: its approval applies only if the verdict is
+//!   still `ask`, and a new `deny` wins.
+//! - **7:** `[execute] pool_size`, 1 to 256.
+//! - **8:** `take_suspended` claims a run once; every later `resume_run`
+//!   gets the result, or the wait status while the replay runs.
+//! - **Forward notes (review of #242):** a resume checks the run belongs
+//!   to the caller (`unknown_run` otherwise, saying nothing of whether it
+//!   exists), records no served outcome again, and runs `verify_chain`
+//!   first.
+//! - **APP-005's criterion 5, moved here:** the out-of-band waiting result,
+//!   `resume_run` (which approves nothing), and its golden description.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+use crate::support::{Run, callgate_with_env, journal_entries};
+
+const LIMIT: Duration = Duration::from_secs(60);
+const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
+const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA2LXRlc3RzLTMyLWJ5dGU=";
+
+/// The script every test runs unless it says otherwise: a read, a refund
+/// a person must approve, another read, and values from the run's seed
+/// and clock.
+const SCRIPT: &str = "import random\nimport time\n\
+                      print(svc.ping())\n\
+                      print(svc.refund(order='o-1'))\n\
+                      print(svc.fetch())\n\
+                      print(random.random(), time.time())\n";
+
+fn scenario() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [tool("ping"), tool("refund"), tool("fetch")],
+            "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                          "fetch": {"json": {"n": 7}}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    svc: StdioMock,
+}
+
+impl Setup {
+    /// `svc` in code mode: `ping` and `fetch` allowed, `refund` asked
+    /// about (or every tool, with `ask_all`), the terminal channel, and
+    /// `[approvals] short_wait = <short_wait>`; `more` after it.
+    fn new(short_wait: &str, ask_all: bool, more: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&scenario());
+        let setup = Setup { dir, svc };
+        setup.write_config(short_wait, ask_all, more, "ask");
+        setup
+    }
+
+    fn write_config(&self, short_wait: &str, ask_all: bool, more: &str, refund_verdict: &str) {
+        let asked = if ask_all { "svc.*" } else { "svc.refund" };
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n\
+             [approvals]\nchannels = [\"terminal\"]\ntimeout = \"1h\"\nshort_wait = {short_wait:?}\n\n\
+             {more}\n\n\
+             [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
+             [[rule]]\nid = \"reads\"\ntools = [\"svc.ping\", \"svc.fetch\"]\nverdict = \"allow\"\n\n\
+             [[rule]]\nid = \"refunds\"\ntools = [{asked:?}]\nverdict = {refund_verdict:?}\n\
+             reason = \"Refunds need a person.\"\n",
+            self.svc.program().display().to_string(),
+            self.svc.args(),
+            journal = format!("sqlite:{}", self.path().join("journal.db").display()),
+        );
+        callgate_testkit::home::write_config(&self.path().join("callgate.toml"), &config);
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn env() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
+            ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", JOURNAL_MAC),
+            ("CALLGATE_SECRET_CALLGATE_RESUME_KEY", RESUME_KEY),
+        ]
+    }
+
+    /// `serve --stdio` with the keys and `extra` in its environment.
+    async fn serve(&self, extra: &[(&str, &str)]) -> (Child, Client) {
+        let dir = self.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        for (key, value) in Setup::env().into_iter().chain(extra.iter().copied()) {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    fn callgate(&self, args: &[&str]) -> Run {
+        callgate_with_env(self.path(), self.path(), &Setup::env(), args)
+    }
+
+    /// The pending approvals, as `approvals list --json` gives them.
+    fn pending(&self) -> Vec<Value> {
+        let run = self.callgate(&["approvals", "list", "--json"]);
+        assert_eq!(run.code, Some(0), "approvals list: {}", run.stderr);
+        serde_json::from_str::<Value>(&run.stdout)
+            .expect("JSON")
+            .as_array()
+            .cloned()
+            .expect("an array")
+    }
+
+    /// Waits for exactly one pending approval: its id and run id.
+    async fn one_pending(&self) -> (String, String) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let [one] = self.pending().as_slice() {
+                return (
+                    one["id"].as_str().expect("id").to_owned(),
+                    one["run_id"].as_str().expect("run_id").to_owned(),
+                );
+            }
+            assert!(Instant::now() < deadline, "no single pending approval");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn approve(&self, id: &str) {
+        let run = self.callgate(&["approvals", "approve", id]);
+        assert_eq!(run.code, Some(0), "approve: {}", run.stderr);
+    }
+
+    /// The `tools/call` requests `svc` received for `tool`.
+    fn received(&self, tool: &str) -> usize {
+        self.svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .count()
+    }
+
+    /// The tools `svc` was called with, in order.
+    fn calls(&self) -> Vec<String> {
+        self.svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .filter_map(|r| r.tool)
+            .collect()
+    }
+}
+
+/// Ends `serve` as SIGKILL does: no shutdown at all.
+async fn kill(mut child: Child, client: Client) {
+    child.start_kill().expect("kill");
+    let _ = child.wait().await;
+    drop(client);
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+fn text(answer: &Value) -> String {
+    answer["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The structured `status` of an answer: `"waiting"` for a suspended run.
+fn status(answer: &Value) -> Option<String> {
+    answer["structuredContent"]["status"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn output(answer: &Value) -> String {
+    answer["structuredContent"]["output"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn resume(client: &Client, run_id: &str) -> Value {
+    call(client, "resume_run", json!({"run_id": run_id})).await
+}
+
+/// The output of [`SCRIPT`] run without interruption: approved while it
+/// waits live, within a long short wait.
+async fn uninterrupted(code: &str, ask_all: bool) -> (String, Vec<String>) {
+    let setup = Setup::new("5m", ask_all, "");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let code = code.to_owned();
+    let run = tokio::spawn(async move {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments))
+            .await
+    });
+    let mut answered = 0;
+    while !run.is_finished() {
+        if let [one] = setup.pending().as_slice() {
+            setup.approve(one["id"].as_str().expect("id"));
+            answered += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(answered < 10, "too many asks");
+    }
+    let answer =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    (output(&answer), setup.calls())
+}
+
+// --- criteria 1 and 4, ruling 4: kill, restart, approve, resume ------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
+    // Killed within the short wait (the run waits live) and after it (the
+    // run is suspended): either way the run is in the store, survives the
+    // kill, and completes, after its approval, with the uninterrupted
+    // output; `ping` is served from the record and `refund` sent once.
+    let (expected, expected_calls) = uninterrupted(SCRIPT, false).await;
+    for short_wait in ["5m", "0s"] {
+        let setup = Setup::new(short_wait, false, "");
+        let (child, client) = setup.serve(&[]).await;
+        let peer = client.peer().clone();
+        let started = tokio::spawn(async move {
+            let Value::Object(arguments) = json!({"code": SCRIPT}) else {
+                unreachable!()
+            };
+            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments))
+                .await
+        });
+        let (approval, run_id) = setup.one_pending().await;
+        if short_wait == "0s" {
+            let waiting = serde_json::to_value(started.await.expect("task").expect("execute_code"))
+                .expect("json");
+            assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+        }
+        kill(child, client).await;
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{short_wait}: sent before its approval"
+        );
+
+        let (child, client) = setup.serve(&[]).await;
+        setup.approve(&approval);
+        let resumed = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_ne!(resumed["isError"], json!(true), "{short_wait}: {resumed}");
+        assert_eq!(output(&resumed), expected, "{short_wait}: the output");
+        assert_eq!(
+            setup.calls(),
+            expected_calls,
+            "{short_wait}: the downstream log"
+        );
+        assert_eq!(
+            setup.received("refund"),
+            1,
+            "{short_wait}: refund sent twice"
+        );
+        let replayed = journal_entries(setup.path())
+            .await
+            .into_iter()
+            .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::Replayed)
+            .count();
+        assert!(
+            replayed >= 1,
+            "{short_wait}: no `replayed` record for the served ping"
+        );
+    }
+}
+
+// --- criterion 2, ruling 8: another replica, and one replay --------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_second_serve_resumes_the_run_and_a_second_resume_replays_nothing() {
+    let (expected, _) = uninterrupted(SCRIPT, false).await;
+    let setup = Setup::new("0s", false, "");
+    let (child_a, client_a) = setup.serve(&[]).await;
+    let waiting = call(&client_a, "execute_code", json!({"code": SCRIPT})).await;
+    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    setup.approve(&approval);
+
+    let (child_b, client_b) = setup.serve(&[]).await;
+    let from_b = resume(&client_b, &run_id).await;
+    assert_eq!(output(&from_b), expected, "{from_b}");
+    let from_a = resume(&client_a, &run_id).await;
+    assert_eq!(output(&from_a), expected, "the second resume: {from_a}");
+    stop(child_b, client_b).await;
+    stop(child_a, client_a).await;
+    assert_eq!(setup.received("refund"), 1);
+    assert_eq!(setup.received("ping"), 1, "a second replay sent ping again");
+}
+
+// --- criterion 3, ruling 7: the worker goes back to the pool ------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_long_wait_gives_the_worker_back_and_a_short_one_keeps_it() {
+    // One worker. Past the short wait (0 s), run A is suspended and run B
+    // runs on the worker A gave back. Within it (5 min), A keeps the worker
+    // and B waits until A's answer.
+    let suspended = Setup::new("0s", false, "[execute]\npool_size = 1\n");
+    let (child, client) = suspended.serve(&[]).await;
+    let a = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    assert_eq!(status(&a).as_deref(), Some("waiting"), "{a}");
+    let b = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.ping())\n"}),
+    )
+    .await;
+    assert_eq!(
+        output(&b).trim(),
+        "pong",
+        "B did not run on the freed worker: {b}"
+    );
+    stop(child, client).await;
+
+    let live = Setup::new("5m", false, "[execute]\npool_size = 1\n");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let a = tokio::spawn(async move {
+        let Value::Object(arguments) = json!({"code": SCRIPT}) else {
+            unreachable!()
+        };
+        peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments))
+            .await
+    });
+    let (approval, _) = live.one_pending().await;
+    let peer = client.peer().clone();
+    let b = tokio::spawn(async move {
+        let Value::Object(arguments) = json!({"code": "print(svc.ping())\n"}) else {
+            unreachable!()
+        };
+        peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments))
+            .await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!b.is_finished(), "B ran while A held the only worker");
+    live.approve(&approval);
+    let _ = a.await.expect("task").expect("A");
+    let b = serde_json::to_value(b.await.expect("task").expect("B")).expect("json");
+    assert_eq!(output(&b).trim(), "pong", "{b}");
+    stop(child, client).await;
+}
+
+#[test]
+fn app_006_check_takes_pool_size_and_short_wait_in_their_bounds() {
+    let check = |section: &str| {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            dir.path().join("callgate.toml"),
+            format!("version = 1\n\n{section}\n"),
+        )
+        .expect("write");
+        crate::support::callgate(dir.path(), &["check"])
+    };
+    for good in [
+        "[execute]\npool_size = 1",
+        "[execute]\npool_size = 256",
+        "[approvals]\nshort_wait = \"0s\"",
+        "[approvals]\nshort_wait = \"5m\"",
+    ] {
+        let result = check(good);
+        assert_eq!(result.code, Some(0), "{good}: {}", result.stderr);
+        assert!(
+            !result.stderr.contains("no effect"),
+            "{good}: {}",
+            result.stderr
+        );
+    }
+    for bad in [
+        "[execute]\npool_size = 0",
+        "[execute]\npool_size = 257",
+        "[approvals]\nshort_wait = \"6m\"",
+        "[approvals]\nshort_wait = \"100ms\"",
+    ] {
+        let result = check(bad);
+        assert_eq!(result.code, Some(1), "{bad}: {}", result.stderr);
+    }
+}
+
+// --- criterion 5: replay equivalence, suspended at each call -----------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_suspended_at_every_call_ends_as_an_uninterrupted_one() {
+    // Every call asks, so the run is suspended at each of its three calls
+    // and resumed each time: same output, same downstream log.
+    let (expected, expected_calls) = uninterrupted(SCRIPT, true).await;
+    let setup = Setup::new("0s", true, "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut answer = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let run_id = answer["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    let mut suspensions = 0;
+    while status(&answer).as_deref() == Some("waiting") {
+        suspensions += 1;
+        assert!(
+            suspensions <= 3,
+            "suspended more than once a call: {answer}"
+        );
+        let (approval, _) = setup.one_pending().await;
+        setup.approve(&approval);
+        answer = resume(&client, &run_id).await;
+    }
+    stop(child, client).await;
+    assert_eq!(suspensions, 3);
+    assert_eq!(output(&answer), expected, "{answer}");
+    assert_eq!(setup.calls(), expected_calls);
+}
+
+// --- criterion 6, OQ2: a replay that diverges ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_replay_that_diverges_fails_and_sends_nothing() {
+    // The resuming serve's worker (the scripted fake worker) sends another
+    // tool at the recorded sequence 1.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    let before = setup.calls();
+
+    let fake = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "svc.fetch", "arguments": {},
+                 "position": {"line": 1, "column": 1}}),
+        ],
+    );
+    let worker = fake.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["code"], "internal_error",
+        "{resumed}"
+    );
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "replay_diverged",
+        "{resumed}"
+    );
+    assert!(text(&resumed).contains('1'), "the sequence: {resumed}");
+    assert_eq!(setup.calls(), before, "a diverged replay sent a call");
+}
+
+// --- criterion 7 and forward note 1: tokens and ownership ---------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_takes_only_a_suspended_run_of_its_caller() {
+    // A made-up id and a run that is not suspended (a finished one) get
+    // `unknown_run`, with the same message, so a refusal says nothing of
+    // whether a run exists.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let done = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.ping())\n"}),
+    )
+    .await;
+    let finished = done["structuredContent"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    let mut messages = Vec::new();
+    for run_id in [
+        "run_00000000000000000000000000",
+        finished.as_str(),
+        "not a run id",
+    ] {
+        let refused = resume(&client, run_id).await;
+        assert_eq!(refused["isError"], json!(true), "{run_id}: {refused}");
+        assert_eq!(
+            refused["structuredContent"]["code"], "unknown_run",
+            "{refused}"
+        );
+        messages.push(text(&refused).replace(run_id, "<run>"));
+    }
+    stop(child, client).await;
+    assert!(
+        messages.windows(2).all(|pair| pair[0] == pair[1]),
+        "the refusals differ: {messages:#?}"
+    );
+}
+
+// --- criterion 8: waiting does not count against wall time ------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_suspended_run_has_no_wall_time_of_its_own() {
+    let setup = Setup::new("0s", false, "[execute.limits]\nwall_ms = 1000\n");
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert!(output(&resumed).contains("refunded"), "{resumed}");
+}
+
+// --- criterion 9: the journal and `runs list` ------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_journal_shows_the_suspension_and_runs_list_shows_waiting() {
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    let runs: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let this = runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["id"] == json!(run_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("{run_id} not listed: {runs}"));
+    assert_eq!(this["status"], "waiting", "{this}");
+
+    setup.approve(&approval);
+    let _ = resume(&client, &run_id).await;
+    stop(child, client).await;
+    let states = run_states(setup.path(), &run_id).await;
+    let at = |state: &str| {
+        states
+            .iter()
+            .position(|s| s == state)
+            .unwrap_or_else(|| panic!("no {state}: {states:?}"))
+    };
+    assert!(at("awaiting_call_approval") < at("suspended"), "{states:?}");
+    assert!(
+        states[at("suspended") + 1..].iter().any(|s| s == "running"),
+        "no resume after the suspension: {states:?}"
+    );
+}
+
+// --- criterion 10: a store that fails while suspending -------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_store_failure_while_suspending_fails_closed() {
+    // #206 ruling 2: `CALLGATE_TEST_STORE=fail:put_suspended`. The run
+    // fails with `journal_error`, and no approvable request exists.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_STORE", "fail:put_suspended")])
+        .await;
+    let answer = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    stop(child, client).await;
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "journal_error",
+        "{answer}"
+    );
+    assert!(
+        setup.pending().is_empty(),
+        "a request without its stored run"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+// --- ruling 6: the pending call at resume -------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_policy_that_now_denies_wins_at_resume() {
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    setup.write_config("0s", false, "", "deny");
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(setup.received("refund"), 0, "an approval outlived a deny");
+    assert!(
+        resumed.to_string().contains("denied"),
+        "the refund was not denied: {resumed}"
+    );
+    let decisions: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == callgate_journal::EntryKind::Decision
+                && e.data["tool"] == "svc.refund"
+        })
+        .map(|e| e.data)
+        .collect();
+    let last = decisions.last().expect("a decision on the refund");
+    assert_eq!(last["verdict"], "deny", "{last}");
+    assert_ne!(
+        last["policy_hash"], decisions[0]["policy_hash"],
+        "the new decision names the old policy"
+    );
+}
+
+// --- forward notes 2 and 3: no re-recording, and the chain first ---------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_records_no_served_outcome_again() {
+    // Three recorded outcomes before the ask; the resume serves them and
+    // adds rows only for what it sends.
+    let code = "print(svc.ping())\nprint(svc.fetch())\nprint(svc.ping())\n\
+                print(svc.refund(order='o-1'))\n";
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": code})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    let rows_before = result_rows(setup.path(), &run_id).await;
+    assert_eq!(rows_before, 3, "the outcomes before the ask");
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        result_rows(setup.path(), &run_id).await,
+        4,
+        "a served outcome recorded again"
+    );
+}
+
+/// The `state` of each `run_state` record of `run_id`, in order (read
+/// with SQL: the record kind is APP-006's).
+async fn run_states(dir: &Path, run_id: &str) -> Vec<String> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT data FROM journal_entries WHERE run_id = ?1 AND kind = 'run_state' ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("run_state rows");
+    pool.close().await;
+    rows.into_iter()
+        .filter_map(|(data,)| {
+            serde_json::from_str::<Value>(&data)
+                .ok()
+                .and_then(|d| d["state"].as_str().map(str::to_owned))
+        })
+        .collect()
+}
+
+/// The `results` rows of `run_id`.
+async fn result_rows(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM results WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    pool.close().await;
+    rows
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_broken_chain_refuses_the_resume() {
+    // A suspended run's journal is changed in the store (its triggers
+    // dropped first, as anyone who can write the file can). The resume
+    // checks the chain first: `journal_error`, and nothing is sent.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    sqlx::query(
+        "UPDATE journal_entries SET data = replace(data, 'svc.ping', 'svc.fetch') \
+         WHERE run_id = ?1 AND kind = 'call'",
+    )
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal");
+    pool.close().await;
+    let before = setup.calls();
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["code"], "journal_error",
+        "{resumed}"
+    );
+    assert_eq!(
+        setup.calls(),
+        before,
+        "a resume over a broken chain sent a call"
+    );
+}
+
+// --- APP-005's criterion 5: out of band, and `resume_run` -----------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_waiting_run_says_how_to_approve_and_resume_run_approves_nothing() {
+    // A client that cannot be asked gets the waiting result: the run, the
+    // approval to give and how, and `resume_run`. `resume_run` before the
+    // answer gives the wait status and sends nothing; after it, the result.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (approval, run_id) = setup.one_pending().await;
+    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    assert_ne!(waiting["isError"], json!(true), "{waiting}");
+    let said = text(&waiting);
+    for part in [
+        run_id.as_str(),
+        approval.as_str(),
+        "callgate approvals approve",
+        "resume_run",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    insta::assert_snapshot!(
+        "app_006_golden_waiting_result",
+        said.replace(&run_id, "<run>")
+            .replace(&approval, "<approval>")
+    );
+
+    let early = resume(&client, &run_id).await;
+    assert_eq!(status(&early).as_deref(), Some("waiting"), "{early}");
+    assert_eq!(setup.received("refund"), 0, "resume_run approved the call");
+    assert_eq!(setup.pending().len(), 1);
+
+    setup.approve(&approval);
+    let done = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert!(output(&done).contains("refunded"), "{done}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_resume_run_is_listed_with_its_golden_description() {
+    // With approvals in use, code mode lists `resume_run` beside the four
+    // meta-tools (EXP-002's Phase 2 part), its input closed.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+        .await
+        .expect("in time")
+        .expect("tools/list");
+    stop(child, client).await;
+    let tool = tools
+        .iter()
+        .find(|t| t.name == "resume_run")
+        .unwrap_or_else(|| panic!("no resume_run: {tools:#?}"));
+    let schema = Value::Object(tool.input_schema.as_ref().clone());
+    assert_eq!(schema["properties"]["run_id"]["type"], "string", "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    insta::assert_snapshot!(
+        "app_006_golden_resume_run_description",
+        tool.description.as_deref().unwrap_or_default()
+    );
+}
