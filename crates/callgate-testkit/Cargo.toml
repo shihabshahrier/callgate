@@ -31,6 +31,9 @@ sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util.workspace = true
+# The OTLP collector (`otlp`), JRN-006.
+opentelemetry-proto.workspace = true
+prost.workspace = true
 # Reading the `[server.*]` entries of a config a test writes (`home`).
 toml.workspace = true
 

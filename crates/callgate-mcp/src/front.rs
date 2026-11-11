@@ -54,6 +54,8 @@ pub struct CallContext {
     client_cut: bool,
     session: Option<Session>,
     progress: Option<Arc<dyn ProgressSink>>,
+    /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
+    trace: Option<callgate_proto::trace::SpanContext>,
 }
 
 impl fmt::Debug for CallContext {
@@ -184,6 +186,20 @@ impl CallContext {
     /// passthrough forwards a server's progress (decision on #19).
     pub fn progress(&self) -> Option<&dyn ProgressSink> {
         self.progress.as_deref()
+    }
+
+    /// A call whose client sent `traceparent` in its `_meta` (JRN-006): kept
+    /// only when it is a valid W3C version-00 value
+    /// ([`parse_traceparent`](callgate_proto::trace::parse_traceparent)).
+    pub fn with_traceparent(mut self, traceparent: &str) -> Self {
+        self.trace = callgate_proto::trace::parse_traceparent(traceparent);
+        self
+    }
+
+    /// The client's span, the parent of the run's span, when it sent a
+    /// valid one.
+    pub fn trace(&self) -> Option<callgate_proto::trace::SpanContext> {
+        self.trace
     }
 }
 
@@ -471,6 +487,10 @@ impl ServerHandler for FrontEnd {
         }
         if let Some(token) = context.meta.get_progress_token() {
             from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
+        }
+        // `tracestate` is not read (ruling OQ2 on #223).
+        if let Some(traceparent) = context.meta.0.get("traceparent").and_then(|v| v.as_str()) {
+            from = from.with_traceparent(traceparent);
         }
         self.surface.call_tool(request, &from).await.map(Into::into)
     }

@@ -2,7 +2,9 @@
 //! (`svc`, whose `ping` answers `pong` at once, over Streamable HTTP on
 //! loopback), callgate's calls opened on it as `serve` opens them, with the
 //! journal in a temporary directory, and the per-call samples that
-//! `cargo xtask bench-check` reads for p99.
+//! `cargo xtask bench-check` reads for p99. With telemetry on, spans go to
+//! a collector in this process that answers every export (JRN-006,
+//! criterion 6).
 
 // Each bench uses part of this module.
 #![allow(dead_code)]
@@ -11,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use callgate::bench::Bench;
+use callgate_testkit::otlp::Collector;
 use callgate_testkit::{HttpServer, MockServer, MockTool, Response};
 use serde_json::json;
 
@@ -18,10 +21,13 @@ use serde_json::json;
 /// reports no percentiles).
 pub const SAMPLES: usize = 2000;
 
-/// The bench's world. Fields drop in order: callgate, then its server.
+/// The bench's world. Fields drop in order: callgate, then its server and
+/// its collector.
 pub struct Fixture {
     pub bench: Bench,
     pub url: String,
+    /// The collector spans go to, with telemetry on.
+    pub collector: Option<Collector>,
     _http: HttpServer,
     _dir: tempfile::TempDir,
 }
@@ -37,11 +43,18 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// `svc` and callgate in front of it, on `runtime`, the journal as durable
 /// as `durability` (`process` or `fsync`).
 pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
-    fixture_with(runtime, durability, "")
+    fixture_with(runtime, durability, "", false)
 }
 
-/// [`fixture`], with `extra` appended to the config (a `[[budget]]`, say).
-pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, extra: &str) -> Fixture {
+/// [`fixture`], with `extra` appended to the config (a `[[budget]]`, say),
+/// and exporting spans to a collector of its own when `traced`
+/// (`[telemetry] otlp_endpoint`).
+pub fn fixture_with(
+    runtime: &tokio::runtime::Runtime,
+    durability: &str,
+    extra: &str,
+    traced: bool,
+) -> Fixture {
     let mock = MockServer::builder("svc")
         .tool(
             MockTool::new("ping")
@@ -52,12 +65,19 @@ pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, extra: 
     let http = runtime
         .block_on(mock.serve_http())
         .expect("svc on loopback");
+    let collector = traced.then(|| runtime.block_on(Collector::discarding()));
+    let telemetry = collector.as_ref().map_or(String::new(), |collector| {
+        format!(
+            "\n[telemetry]\notlp_endpoint = {:?}\n",
+            collector.endpoint()
+        )
+    });
     let dir = tempfile::tempdir().expect("a directory");
     let journal = dir.path().join("journal.db");
     let config = format!(
         "version = 1\n\n[journal]\nstore = {store:?}\ndurability = {durability:?}\n\n\
          [server.svc]\nurl = {url:?}\n\n\
-         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{extra}",
+         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{extra}{telemetry}",
         store = format!("sqlite:{}", journal.display()),
         url = http.url(),
     );
@@ -71,6 +91,7 @@ pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, extra: 
     Fixture {
         bench,
         url: http.url().to_owned(),
+        collector,
         _http: http,
         _dir: dir,
     }
