@@ -50,6 +50,8 @@ use crate::calls::LOCAL_USER;
 use crate::outputs::random_id;
 use crate::serve::APPROVAL_KEY_SECRET;
 
+mod key_ring;
+
 /// What a request asks about: one call, or the sites of a plan (APP-001).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -732,7 +734,7 @@ mod tests {
             });
             let records = Arc::new(MemoryStore::new());
             let journal = Arc::new(Journal::new(records.clone(), config.clone()));
-            let keys = Arc::new(KeyRing::parse(&STANDARD.encode([7u8; 32])).expect("a ring"));
+            let keys = Arc::new(parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring"));
             let engine = Arc::new(Approvals::new(
                 keys,
                 store.clone(),
@@ -1370,7 +1372,7 @@ mod tests {
             // 2026-11-06T16:30:01Z: a second after `NOW_MS`.
             let ring = format!("{} 2026-11-06T16:30:01Z", STANDARD.encode([7u8; 32]));
             let engine = Approvals::new(
-                Arc::new(KeyRing::parse(&ring).expect("a ring")),
+                Arc::new(parse_key_ring(&ring).expect("a ring")),
                 fixture.store.clone(),
                 fixture.journal.clone(),
                 TIMEOUT,
