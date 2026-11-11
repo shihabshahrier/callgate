@@ -435,3 +435,99 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use callgate_journal::ApprovalItem;
+
+    use super::*;
+    use crate::approvals::answer::Grant;
+
+    fn row() -> ApprovalRow {
+        ApprovalRow {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            kind: "call".into(),
+            text: "Approval needed".into(),
+            created_ms: 0,
+            expires_at_ms: u64::MAX,
+            items: vec![ApprovalItem {
+                item: 1,
+                tool: "svc.refund".into(),
+                args: String::new(),
+                seal: String::new(),
+                detail: json!({"verdict": "ask", "arguments": {
+                    "order": "o-1", "n": 2, "odd key": "x", "token": "[REDACTED:t]"}}),
+            }],
+            state: ApprovalState::Pending,
+            tokens: Default::default(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        }
+    }
+
+    fn content(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().expect("an object")
+    }
+
+    /// Ruling 2 on #217: the form is flat, primitive properties only, with
+    /// `answer` required, and a `keep.` boolean for each offered constraint
+    /// whose key is a plain word.
+    #[test]
+    fn app_005_the_flat_form_offers_plain_constraints() {
+        let schema = requested_schema(&row());
+        assert_eq!(schema["required"], json!(["answer"]));
+        let properties = schema["properties"].as_object().expect("properties");
+        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["answer", "expires", "keep.n", "keep.order", "scope"]
+        );
+        for property in properties.values() {
+            assert!(
+                ["string", "boolean"].contains(&property["type"].as_str().unwrap_or_default()),
+                "{property}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_005_the_flat_answer_maps_onto_the_answer_form() {
+        let row = row();
+        let approve = form(&row, &content(json!({"answer": "approve"}))).expect("approve");
+        assert_eq!(approve.verdict, Verdict::Approve(Vec::new()));
+        let deny = form(&row, &content(json!({"answer": "deny"}))).expect("deny");
+        assert_eq!(deny.verdict, Verdict::Deny);
+        let grant = form(
+            &row,
+            &content(
+                json!({"answer": "grant", "scope": "conversation", "expires": "1h",
+                            "keep.n": false}),
+            ),
+        )
+        .expect("grant");
+        let Verdict::Approve(grants) = &grant.verdict else {
+            panic!("{grant:?}")
+        };
+        let Grant {
+            item, constraints, ..
+        } = &grants[0];
+        assert_eq!(*item, 1);
+        assert_eq!(Value::Object(constraints.clone()), json!({"order": "o-1"}));
+        grant.check(&row, CONVERSATION_TTL).expect("offered");
+        for refused in [
+            json!({}),
+            json!({"answer": "maybe"}),
+            json!({"answer": "approve", "note": "x"}),
+            json!({"answer": "approve", "scope": "run"}),
+            json!({"answer": "grant", "keep.order": "no"}),
+            json!({"answer": "grant", "keep.token": true}),
+            json!({"answer": 1}),
+        ] {
+            assert!(form(&row, &content(refused.clone())).is_err(), "{refused}");
+        }
+    }
+}
