@@ -649,7 +649,14 @@ fn assert_call_fields(call: &Value) {
     assert_eq!(found, expected, "exactly the call's fields: {call}");
     assert_eq!(
         keys(&call["decision"]),
-        set(&["verdict", "code", "rules", "labels", "policy_hash"]),
+        set(&[
+            "verdict",
+            "code",
+            "rules",
+            "labels",
+            "run_taint",
+            "policy_hash"
+        ]),
         "{call}"
     );
     if !call["result"].is_null() {
