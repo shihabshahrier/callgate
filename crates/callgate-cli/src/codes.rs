@@ -134,11 +134,18 @@ mod tests {
 
     use super::*;
 
-    /// Decision on #108: a CLI code never collides with a model-facing one.
+    /// Decision on #108: a CLI code never collides with a model-facing one,
+    /// but for the approval answer codes (APP-005, proposed on #217): what
+    /// happened to an answer has one name in every channel, the CLI's and
+    /// the MCP channel's tool results alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
+        const ANSWER_CODES: [&str; 2] = ["invalid_answer", "approval_decided"];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
-        let shared: Vec<&&str> = ALL.iter().filter(|code| model.contains(**code)).collect();
+        let shared: Vec<&&str> = ALL
+            .iter()
+            .filter(|code| model.contains(**code) && !ANSWER_CODES.contains(code))
+            .collect();
         assert!(shared.is_empty(), "model-facing codes: {shared:?}");
     }
 
