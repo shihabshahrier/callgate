@@ -244,7 +244,12 @@ fn assert_quarantined(result: &CallToolResult) {
 /// `serve` offers it again, without a restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn con_004_a_rug_pull_is_quarantined_until_accepted() {
-    let project = Project::new("passthrough", Scenario::builtin("rug-pull"), None);
+    // A 2025-era session, so the server's `list_changed` reaches callgate:
+    // passthrough's `tools/list` is answered from the catalog cache (CON-005,
+    // ruling 2 on #225), and the notification is what lists the server again.
+    let mut rug_pull = Scenario::builtin("rug-pull");
+    rug_pull.revision = Some("2025-11-25".to_owned());
+    let project = Project::new("passthrough", rug_pull, None);
     let (_serve, client) = project.serve().await;
     assert!(
         names(&client)
