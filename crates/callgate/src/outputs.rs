@@ -423,8 +423,12 @@ mod tests {
     #[test]
     fn exe_004_handles_are_128_random_bits() {
         let outputs = Outputs::default();
-        let a = outputs.store(stdio(), "run_1", "a".into()).expect("stored");
-        let b = outputs.store(stdio(), "run_1", "a".into()).expect("stored");
+        let a = outputs
+            .store(stdio(), "run_1", "a".into(), &[])
+            .expect("stored");
+        let b = outputs
+            .store(stdio(), "run_1", "a".into(), &[])
+            .expect("stored");
         assert_ne!(a, b);
         for handle in [&a, &b] {
             let id = handle.strip_prefix("out_").expect("prefix");
@@ -438,7 +442,7 @@ mod tests {
         let outputs = Outputs::default();
         let text = format!("x{}", "é".repeat(10));
         let handle = outputs
-            .store(stdio(), "run_1", text.clone())
+            .store(stdio(), "run_1", text.clone(), &[])
             .expect("stored");
         let read = outputs.read(&stdio(), &handle, 2, 4).expect("read");
         assert_eq!((read.text.as_str(), read.offset), ("éé", 1));
@@ -471,7 +475,7 @@ mod tests {
     fn exe_004_a_page_is_at_most_one_mib() {
         let outputs = Outputs::default();
         let handle = outputs
-            .store(stdio(), "run_1", "y".repeat(MAX_READ_BYTES + 10))
+            .store(stdio(), "run_1", "y".repeat(MAX_READ_BYTES + 10), &[])
             .expect("stored");
         let text = page(&outputs, &handle, 0, u64::MAX).expect("read");
         assert_eq!(text.len(), MAX_READ_BYTES);
@@ -480,7 +484,9 @@ mod tests {
     #[test]
     fn exe_004_outputs_are_scoped() {
         let outputs = Outputs::default();
-        let handle = outputs.store(stdio(), "run_1", "a".into()).expect("stored");
+        let handle = outputs
+            .store(stdio(), "run_1", "a".into(), &[])
+            .expect("stored");
         for other in [Scope::Principal, Scope::Session(Session::Http("s1".into()))] {
             assert_eq!(outputs.read(&other, &handle, 0, 1), None, "{other:?}");
         }
@@ -497,12 +503,20 @@ mod tests {
         let mut handles = Vec::new();
         for n in 0..4 {
             seconds.store(n, Ordering::Relaxed);
-            handles.push(outputs.store(stdio(), "run_1", mib(16)).expect("stored"));
+            handles.push(
+                outputs
+                    .store(stdio(), "run_1", mib(16), &[])
+                    .expect("stored"),
+            );
         }
         seconds.store(10, Ordering::Relaxed);
         assert!(page(&outputs, &handles[0], 0, 1).is_some());
         seconds.store(11, Ordering::Relaxed);
-        handles.push(outputs.store(stdio(), "run_1", mib(1)).expect("stored"));
+        handles.push(
+            outputs
+                .store(stdio(), "run_1", mib(1), &[])
+                .expect("stored"),
+        );
         assert_eq!(
             page(&outputs, &handles[1], 0, 1),
             None,
@@ -514,20 +528,24 @@ mod tests {
         // Another session's outputs are its own budget.
         let other = http("s1");
         let theirs = outputs
-            .store(other.clone(), "run_2", mib(16))
+            .store(other.clone(), "run_2", mib(16), &[])
             .expect("stored");
         assert!(outputs.read(&other, &theirs, 0, 1).is_some());
         assert!(page(&outputs, &handles[2], 0, 1).is_some());
         // More than a session holds is not kept.
-        assert_eq!(outputs.store(stdio(), "run_1", mib(64) + "z"), None);
+        assert_eq!(outputs.store(stdio(), "run_1", mib(64) + "z", &[]), None);
         assert_consistent(&outputs);
     }
 
     #[test]
     fn exe_004_an_output_lives_30_minutes_after_its_last_read() {
         let (seconds, outputs) = clock();
-        let read = outputs.store(stdio(), "run_1", "a".into()).expect("stored");
-        let idle = outputs.store(stdio(), "run_1", "b".into()).expect("stored");
+        let read = outputs
+            .store(stdio(), "run_1", "a".into(), &[])
+            .expect("stored");
+        let idle = outputs
+            .store(stdio(), "run_1", "b".into(), &[])
+            .expect("stored");
         seconds.store(29 * 60, Ordering::Relaxed);
         assert!(page(&outputs, &read, 0, 1).is_some());
         seconds.store(30 * 60 + 1, Ordering::Relaxed);
@@ -538,10 +556,12 @@ mod tests {
         // Storing drops every scope's expired outputs.
         let other = Scope::Session(Session::Http("s1".into()));
         outputs
-            .store(other.clone(), "run_2", "c".into())
+            .store(other.clone(), "run_2", "c".into(), &[])
             .expect("stored");
         seconds.store(92 * 60, Ordering::Relaxed);
-        outputs.store(stdio(), "run_3", "d".into()).expect("stored");
+        outputs
+            .store(stdio(), "run_3", "d".into(), &[])
+            .expect("stored");
         assert!(!outputs.store_lock().scopes.contains_key(&other));
         assert_consistent(&outputs);
     }
@@ -549,16 +569,24 @@ mod tests {
     #[test]
     fn exe_004_all_sessions_keep_the_budget_least_recently_used_out_first() {
         let (seconds, outputs) = clock_with(4 * MIB);
-        let a = outputs.store(http("a"), "run_1", mib(1)).expect("stored");
+        let a = outputs
+            .store(http("a"), "run_1", mib(1), &[])
+            .expect("stored");
         seconds.store(1, Ordering::Relaxed);
-        let b = outputs.store(http("b"), "run_2", mib(1)).expect("stored");
+        let b = outputs
+            .store(http("b"), "run_2", mib(1), &[])
+            .expect("stored");
         seconds.store(2, Ordering::Relaxed);
-        let c = outputs.store(http("c"), "run_3", mib(1)).expect("stored");
+        let c = outputs
+            .store(http("c"), "run_3", mib(1), &[])
+            .expect("stored");
         // A read makes `a` the most recently used.
         seconds.store(3, Ordering::Relaxed);
         assert!(outputs.read(&http("a"), &a, 0, 1).is_some());
         seconds.store(4, Ordering::Relaxed);
-        let d = outputs.store(stdio(), "run_4", mib(2)).expect("stored");
+        let d = outputs
+            .store(stdio(), "run_4", mib(2), &[])
+            .expect("stored");
         // 5 MiB would not fit: `b`, of another session, went to make room.
         assert_eq!(outputs.read(&http("b"), &b, 0, 1), None, "b stayed");
         assert!(!outputs.store_lock().scopes.contains_key(&http("b")));
@@ -568,10 +596,12 @@ mod tests {
         assert_eq!(outputs.store_lock().bytes, 4 * MIB);
         assert_consistent(&outputs);
         // More than the whole store holds is not kept, and evicts nothing.
-        assert_eq!(outputs.store(stdio(), "run_5", mib(4) + "z"), None);
+        assert_eq!(outputs.store(stdio(), "run_5", mib(4) + "z", &[]), None);
         assert_eq!(outputs.store_lock().bytes, 4 * MIB);
         // Exactly the budget is kept, in place of everything else.
-        let all = outputs.store(http("e"), "run_6", mib(4)).expect("stored");
+        let all = outputs
+            .store(http("e"), "run_6", mib(4), &[])
+            .expect("stored");
         assert_eq!(outputs.store_lock().scopes.len(), 1);
         assert!(outputs.read(&http("e"), &all, 0, 1).is_some());
         assert_consistent(&outputs);
@@ -582,14 +612,22 @@ mod tests {
         // A session past 64 MiB loses its own oldest output, even when
         // another session's is older.
         let (seconds, outputs) = clock_with(256 * MIB);
-        let other = outputs.store(http("s1"), "run_1", mib(1)).expect("stored");
+        let other = outputs
+            .store(http("s1"), "run_1", mib(1), &[])
+            .expect("stored");
         let mut own = Vec::new();
         for n in 1..=4 {
             seconds.store(n, Ordering::Relaxed);
-            own.push(outputs.store(stdio(), "run_2", mib(16)).expect("stored"));
+            own.push(
+                outputs
+                    .store(stdio(), "run_2", mib(16), &[])
+                    .expect("stored"),
+            );
         }
         seconds.store(5, Ordering::Relaxed);
-        let last = outputs.store(stdio(), "run_3", mib(1)).expect("stored");
+        let last = outputs
+            .store(stdio(), "run_3", mib(1), &[])
+            .expect("stored");
         assert_eq!(page(&outputs, &own[0], 0, 1), None, "its own oldest stayed");
         assert!(outputs.read(&http("s1"), &other, 0, 1).is_some());
         assert!(page(&outputs, &last, 0, 1).is_some());
@@ -599,8 +637,8 @@ mod tests {
     #[test]
     fn exe_004_a_budget_under_64_mib_bounds_each_output() {
         let outputs = Outputs::new(MIB);
-        assert_eq!(outputs.store(stdio(), "run_1", mib(1) + "z"), None);
-        assert!(outputs.store(stdio(), "run_1", mib(1)).is_some());
+        assert_eq!(outputs.store(stdio(), "run_1", mib(1) + "z", &[]), None);
+        assert!(outputs.store(stdio(), "run_1", mib(1), &[]).is_some());
         assert_consistent(&outputs);
     }
 
@@ -613,7 +651,7 @@ mod tests {
             let scope = http(&format!("s{}", n % 5));
             let size = MIB / 2 + usize::try_from(n).expect("small") * 1000;
             let handle = outputs
-                .store(scope.clone(), "run_1", "q".repeat(size))
+                .store(scope.clone(), "run_1", "q".repeat(size), &[])
                 .expect("stored");
             if n % 3 == 0 {
                 // Reading an older one moves it to the back.
