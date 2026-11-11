@@ -38,6 +38,18 @@ pub fn from_env() -> Arc<dyn Clock> {
     Arc::new(SystemClock)
 }
 
+/// Now on `clock`, in milliseconds since the Unix epoch; 0 when it cannot be
+/// read or is before 1970.
+pub fn now_ms(clock: &dyn Clock) -> u64 {
+    clock
+        .now()
+        .ok()
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn unix_ms(at: SystemTime) -> i64 {
     match at.duration_since(SystemTime::UNIX_EPOCH) {
