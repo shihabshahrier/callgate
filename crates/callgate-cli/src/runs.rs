@@ -524,6 +524,13 @@ fn show_text(detail: &Detail) -> String {
                 if let Some(ms) = result.duration_ms {
                     let _ = write!(line, ", {}", took(ms));
                 }
+                match result.replayed {
+                    0 => {}
+                    1 => line.push_str(", served once from the record"),
+                    n => {
+                        let _ = write!(line, ", served {n} times from the record");
+                    }
+                }
                 let _ = writeln!(out, "     result     {line}");
             }
             None => {

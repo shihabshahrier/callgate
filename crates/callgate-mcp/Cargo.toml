@@ -74,6 +74,8 @@ proptest.workspace = true
 rmcp = { workspace = true, features = ["client", "server"] }
 rstest.workspace = true
 serde_json.workspace = true
+# Scratch programs for the `[servers]` command tests (CON-006).
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 trybuild.workspace = true
 

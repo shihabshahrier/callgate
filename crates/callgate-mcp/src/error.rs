@@ -33,6 +33,19 @@ impl DispatchError {
         }
     }
 
+    /// `server` redirected to `url`, which its `[servers]` lists do not admit
+    /// (CON-006).
+    pub(crate) fn not_allowed(server: &str, url: &str) -> Self {
+        Self::new(
+            "not_allowed",
+            Some(server),
+            format!(
+                "it redirected to {url}, which [servers] in the config does not allow, so \
+                 nothing was sent there"
+            ),
+        )
+    }
+
     /// `server`'s tool listing went over `over` (#162).
     pub(crate) fn too_large(
         server: &str,
@@ -73,7 +86,9 @@ impl DispatchError {
     ///   (#162), which [`limit`](Self::limit) names; its tools are not
     ///   offered;
     /// - `message_too_large`: the server's answer to a call was over the
-    ///   16 MiB bound on one message (#170), and was dropped.
+    ///   16 MiB bound on one message (#170), and was dropped;
+    /// - `not_allowed`: the server redirected to a URL that `[servers]` does
+    ///   not admit (CON-006), and nothing was sent there.
     pub fn code(&self) -> &'static str {
         self.code
     }

@@ -61,9 +61,9 @@ pub struct FirstLock {
     pub held: Vec<String>,
 }
 
-/// Lists every server of `loaded` once, each within
-/// [`FIRST_LOCK_TIMEOUT`], and pins each tool as listed: the lock `init`
-/// writes, so the tools reviewed at setup are the ones offered. A server
+/// Lists every server of `loaded` that `[servers]` admits (CON-006) once,
+/// each within [`FIRST_LOCK_TIMEOUT`], and pins each tool as listed: the
+/// lock `init` writes, so the tools reviewed at setup are the ones offered. A server
 /// that fails is left out, and its tools stay quarantined until accepted.
 /// Call it inside a tokio runtime.
 pub async fn first_lock(loaded: Loaded) -> FirstLock {
@@ -73,8 +73,10 @@ pub async fn first_lock(loaded: Loaded) -> FirstLock {
     } else {
         None
     };
-    let servers: Vec<callgate_mcp::ServerConfig> = loaded
-        .servers
+    // CON-006: a server `[servers]` excludes is never started, so it is
+    // listed and pinned by no one; `check` warns about it.
+    let (admitted, _) = serve::admit(&loaded.server_lists, loaded.servers);
+    let servers: Vec<callgate_mcp::ServerConfig> = admitted
         .into_iter()
         .map(|server| server.timeout(FIRST_LOCK_TIMEOUT))
         .collect();
@@ -120,6 +122,10 @@ pub struct Tools {
     dispatcher: Arc<Dispatcher>,
     secrets: Arc<LoadedSecrets>,
     labels: ToolLabels,
+    /// Every configured server, in config order, excluded ones included.
+    order: Vec<String>,
+    /// The servers `[servers]` excludes, with why (CON-006): never started.
+    excluded: std::collections::BTreeMap<String, String>,
     /// Each tool's calling mode (EXP-004).
     modes: std::sync::Arc<crate::calling::CallingModes>,
 }
@@ -268,6 +274,9 @@ pub struct Shown {
     pub output_schema: Option<Value>,
 }
 
+/// The listing error code of a server that `[servers]` excludes (CON-006).
+pub const NOT_ALLOWED: &str = "not_allowed";
+
 /// Why [`Tools::show`] found no tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShowError {
@@ -280,6 +289,8 @@ pub enum ShowError {
     /// bound on one message (#162), so its tools are not offered
     /// (redacted).
     TooLarge(String),
+    /// `[servers]` excludes the tool's server (CON-006): it is not started.
+    NotAllowed(String),
     /// The tool is quarantined (CON-004): the message says what changed,
     /// never the values.
     Quarantined(String),
@@ -291,7 +302,8 @@ impl fmt::Display for ShowError {
             Self::NoSuchTool(message)
             | Self::Unavailable(message)
             | Self::TooLarge(message)
-            | Self::Quarantined(message) => f.write_str(message),
+            | Self::NotAllowed(message) => f.write_str(message),
+            Self::Quarantined(message) => f.write_str(message),
         }
     }
 }
@@ -315,8 +327,16 @@ impl Tools {
                 })
             })
         });
-        let names: Vec<String> = loaded
+        let order: Vec<String> = loaded
             .servers
+            .iter()
+            .map(|server| server.name().to_owned())
+            .collect();
+        // The lock's bound counts every configured server (CON-004).
+        let lock_bound = loaded.lock_bound();
+        // CON-006: an excluded server is never started.
+        let (servers, excluded) = serve::admit(&loaded.server_lists, loaded.servers);
+        let names: Vec<String> = servers
             .iter()
             .map(|server| server.name().to_owned())
             .collect();
@@ -335,14 +355,10 @@ impl Tools {
             None => PendingTools::memory(),
         };
         let pins = Arc::new(
-            Pins::load(
-                loaded.lock_path.clone(),
-                loaded.lock_bound(),
-                Arc::new(pending),
-            )
-            .map_err(OpenError)?,
+            Pins::load(loaded.lock_path.clone(), lock_bound, Arc::new(pending))
+                .map_err(OpenError)?,
         );
-        let dispatcher = serve::dispatcher(loaded.servers, store, &secrets, loaded.listing)
+        let dispatcher = serve::dispatcher(servers, store, &secrets, loaded.listing)
             .map_err(|error| OpenError(error.to_string()))?;
         let modes = std::sync::Arc::new(loaded.calling_modes);
         let listings = Listings::new(dispatcher.clone(), names, secrets.clone(), pins);
@@ -352,6 +368,8 @@ impl Tools {
             dispatcher,
             secrets,
             labels: ToolLabels::new(loaded.labels, loaded.trusted_servers),
+            order,
+            excluded: excluded.into_iter().collect(),
             modes,
         })
     }
@@ -361,9 +379,31 @@ impl Tools {
     pub async fn list(&self) -> (Vec<ServerListing>, Vec<Listed>) {
         let mut servers = Vec::new();
         let mut tools = Vec::new();
-        let listed = self.listings.list_all().await;
+        let mut listed: std::collections::BTreeMap<String, _> =
+            self.listings.list_all().await.into_iter().collect();
         // Every server started has read its secrets by now.
         self.secrets.test_panic_after_loading();
+        // In config order; an excluded server (CON-006) is reported with why,
+        // under the code `not_allowed`.
+        let listed: Vec<(String, Result<Vec<Tool>, callgate_mcp::DispatchError>)> = self
+            .order
+            .iter()
+            .filter_map(|server| {
+                if let Some(why) = self.excluded.get(server) {
+                    servers.push(ServerListing {
+                        name: server.clone(),
+                        tools: Err(ListingError {
+                            code: NOT_ALLOWED,
+                            message: format!(
+                                "server `{server}` is excluded: {why}, so it is not started"
+                            ),
+                        }),
+                    });
+                    return None;
+                }
+                listed.remove(server).map(|tools| (server.clone(), tools))
+            })
+            .collect();
         for (server, listed) in listed {
             match listed {
                 Ok(listed) => {
@@ -416,6 +456,14 @@ impl Tools {
         let route = name.split_once('.').filter(|(server, tool)| {
             !tool.is_empty() && self.listings.servers().iter().any(|s| s == server)
         });
+        if let Some((server, why)) = name
+            .split_once('.')
+            .and_then(|(server, _)| self.excluded.get(server).map(|why| (server, why)))
+        {
+            return Err(ShowError::NotAllowed(format!(
+                "server `{server}` is excluded: {why}, so it is not started"
+            )));
+        }
         let Some((server, tool)) = route else {
             return Err(ShowError::NoSuchTool(format!(
                 "there is no tool `{name}`: tool names have the form `server.tool`, with a \

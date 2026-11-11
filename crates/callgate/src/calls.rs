@@ -10,16 +10,18 @@
 //! decide on, and the attempt is journaled as a run with a rejected call
 //! (#74).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
-use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState};
+use callgate_exec::ToolOutcome;
+use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord,
+    RunRecord, idempotency_key,
 };
 use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
 use callgate_policy::Caller;
@@ -55,6 +57,9 @@ pub(crate) struct Calls {
     /// The tools' input schemas, compiled, that every call is checked
     /// against before the gate (#113).
     schemas: InputSchemas,
+    /// The configured servers `[servers]` excludes, with why (CON-006):
+    /// never started, and a call to one is refused with `not_allowed`.
+    excluded: BTreeMap<String, String>,
     /// Each tool's calling mode (EXP-004).
     modes: Arc<CallingModes>,
     /// Whether the surface offers scripts (`execute_code`): not in
@@ -64,6 +69,8 @@ pub(crate) struct Calls {
     labels: ToolLabels,
     /// Who an ask goes to when approvals are in use (APP-005).
     approver: Option<Arc<Approver>>,
+    /// Whether scripts' outcomes are recorded, sealed (JRN-004).
+    recording: bool,
 }
 
 impl fmt::Debug for Calls {
@@ -92,11 +99,24 @@ impl Calls {
             run_ids,
             secrets,
             schemas: InputSchemas::new(),
+            excluded: BTreeMap::new(),
             modes: Arc::new(CallingModes::default()),
             scripts: true,
             labels: ToolLabels::default(),
             approver: None,
+            recording: false,
         }
+    }
+
+    /// The calls, with `excluded` (server, why) refused (CON-006).
+    pub(crate) fn excluding(mut self, excluded: Vec<(String, String)>) -> Self {
+        self.excluded = excluded.into_iter().collect();
+        self
+    }
+
+    /// Why `[servers]` excludes `server`, if it does.
+    pub(crate) fn excluded(&self, server: &str) -> Option<&str> {
+        self.excluded.get(server).map(String::as_str)
     }
 
     /// Calls whose labels come from `labels`; without, every tool has the
@@ -116,6 +136,31 @@ impl Calls {
     /// Who asks go to, when approvals are in use.
     pub(crate) fn approver(&self) -> Option<&Arc<Approver>> {
         self.approver.as_ref()
+    }
+
+    /// Calls that record each script call's outcome when `recording`
+    /// (JRN-004; [`Loaded::records_results`](crate::config::Loaded::records_results)).
+    /// The journal needs the result key then.
+    pub(crate) fn recording(mut self, recording: bool) -> Self {
+        self.recording = recording;
+        self
+    }
+
+    /// Records `outcome`, what call `seq` of script run `run_id` gave the
+    /// script, when this records results (data.md, "Recorded results"):
+    /// a value or an error, as the script saw it. Direct and passthrough
+    /// calls record none.
+    pub(crate) async fn record_outcome(&self, run_id: &str, seq: u64, outcome: &ToolOutcome) {
+        if !self.recording {
+            return;
+        }
+        let Some(recorded) = crate::recorded::outcome_value(outcome) else {
+            // Not recorded: a resume finds the call with no recorded result
+            // and stops with `unknown_outcome`; it never sends it again.
+            tracing::warn!(outcome = ?outcome, "a script call's outcome cannot be recorded");
+            return;
+        };
+        self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
     /// The calls of a surface that offers scripts, or not (passthrough).
@@ -490,10 +535,15 @@ impl Calls {
         self.journal
             .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
             .await;
+        // JRN-004: the plain key of the plain arguments, also for a call
+        // whose arguments the journal keeps redacted.
+        let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
         let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
         let call = Call::new(&namespaced, arguments)
+            .sequence(seq)
             .caller(caller)
-            .labels(labels);
+            .labels(labels)
+            .idempotency_key(key);
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
@@ -871,6 +921,14 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
 /// server's protocol error, which the server wrote for its client, is passed
 /// on; the rest goes to the log.
 pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
+    if error.code() == "not_allowed" {
+        // The URL is the server's, so it is not quoted to the model.
+        return not_allowed(
+            name,
+            error.server().unwrap_or("?"),
+            "it redirected to a URL that the lists do not allow",
+        );
+    }
     if error.code() == "listing_too_large" {
         return listing_too_large(
             name,
@@ -882,6 +940,22 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// A call to a tool of `server`, which `[servers]` in the config excludes
+/// (CON-006): to the model, the server is unavailable, with the cause
+/// `not_allowed` (ruling OQ3 on #226). Nothing was sent.
+pub(crate) fn not_allowed(name: &str, server: &str, why: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        format!(
+            "{} was not made: server `{server}` is not allowed.",
+            the_call(name)
+        ),
+        format!("The config's [servers] lists exclude it: {why}. callgate never starts it."),
+        "Use another tool; only an operator can change [servers] in the config.",
+    )
+    .details(json!({"server": server, "cause": "not_allowed"}))
 }
 
 /// A call whose answer was over the bound on one message (#170): an answer

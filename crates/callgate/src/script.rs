@@ -440,6 +440,9 @@ impl ToolHost for Host<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq, tool.to_owned());
         let outcome = self.answer(seq, tool, arguments).await;
+        // Recorded before the call leaves `in_flight`: a call dropped while
+        // its outcome is queued was never answered, so it is abandoned.
+        self.calls.record_outcome(self.run_id, seq, &outcome).await;
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

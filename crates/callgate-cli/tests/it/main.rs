@@ -20,6 +20,7 @@ mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
 mod headers;
+mod idempotency;
 mod init;
 mod isolation;
 mod json_errors;
@@ -43,6 +44,7 @@ mod secrets;
 mod serve;
 mod serve_logs;
 mod serve_secrets;
+mod server_lists;
 mod server_processes;
 mod smoke;
 mod support;

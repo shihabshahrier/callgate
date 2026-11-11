@@ -560,9 +560,66 @@ async fn app_003_doctor_checks_the_approval_key_when_approvals_are_in_use() {
 
     let mut with_key = base.to_vec();
     with_key.push(("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY));
+    // Approvals in use record results in code mode, so the result key is
+    // needed too (JRN-004; ruling 2 on #221's testability review).
+    with_key.push((
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+    ));
     let (code, secrets) = secrets_check_with(&setup, &with_key);
     assert_eq!(secrets["status"], "ok", "{secrets}");
     assert!(!secrets.to_string().contains(APPROVAL_KEY), "{secrets}");
+    assert_eq!(code, Some(0));
+}
+
+/// JRN-004 (#221, ruling 3; finding 3 of the review of #242): with `[journal]
+/// record_results` in code mode, `doctor` checks `callgate.result-key` by
+/// the rule `serve` uses: missing from a backend that cannot store it fails
+/// the `secrets` check, by name, with how to create it. Without recording,
+/// no key is asked for, and the key is never printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_doctor_checks_the_result_key() {
+    const RESULT_KEY: &str = "cmVzdWx0LWtleS1qcm4tMDA0LWRvY3Rvci0zMmJ5dGU=";
+    let setup = Setup::new().await;
+    setup.wired();
+    let base = [
+        ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+        ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+    ];
+    let rules = "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n";
+
+    // Nothing recorded: no result key is asked for.
+    setup.config(&format!("{}\n{}", setup.svc(), setup.web()), rules);
+    let (code, secrets) = secrets_check_with(&setup, &base);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert_eq!(code, Some(0));
+
+    // Recording (the line lands in `[journal]`): the key is needed.
+    setup.config(
+        &format!("record_results = true\n\n{}\n{}", setup.svc(), setup.web()),
+        rules,
+    );
+    let (code, secrets) = secrets_check_with(&setup, &base);
+    assert_eq!(secrets["status"], "fail", "{secrets}");
+    assert!(
+        says(&secrets, "message", "callgate.result-key"),
+        "{secrets}"
+    );
+    assert!(
+        says(
+            &secrets,
+            "fix",
+            "export CALLGATE_SECRET_CALLGATE_RESULT_KEY="
+        ),
+        "{secrets}"
+    );
+    assert_eq!(code, Some(1));
+
+    let mut with_key = base.to_vec();
+    with_key.push(("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY));
+    let (code, secrets) = secrets_check_with(&setup, &with_key);
+    assert_eq!(secrets["status"], "ok", "{secrets}");
+    assert!(!secrets.to_string().contains(RESULT_KEY), "{secrets}");
     assert_eq!(code, Some(0));
 }
 

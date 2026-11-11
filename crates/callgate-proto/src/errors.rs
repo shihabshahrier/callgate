@@ -56,6 +56,10 @@ pub enum ErrorCode {
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
+    /// A resumed run's call was sent before callgate stopped, and its
+    /// result was never recorded: it is never sent again, and the run stops
+    /// (JRN-004).
+    UnknownOutcome,
     /// A call's arguments do not match its tool's input schema (or a
     /// meta-tool's).
     InvalidArguments,
@@ -113,6 +117,7 @@ impl ErrorCode {
         ErrorCode::ApprovalDecided,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
+        ErrorCode::UnknownOutcome,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
@@ -143,6 +148,7 @@ impl ErrorCode {
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
+            ErrorCode::UnknownOutcome => "unknown_outcome",
             ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
@@ -161,6 +167,19 @@ impl ErrorCode {
             ErrorCode::CredentialsUnavailable => "credentials_unavailable",
             ErrorCode::InternalError => "internal_error",
         }
+    }
+}
+
+impl std::str::FromStr for ErrorCode {
+    type Err = String;
+
+    /// The code `text` names, as [`as_str`](Self::as_str) writes it.
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|code| code.as_str() == text)
+            .ok_or_else(|| format!("unknown error code `{text}`"))
     }
 }
 

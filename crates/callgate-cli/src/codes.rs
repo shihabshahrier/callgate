@@ -49,6 +49,8 @@ pub(crate) const LISTING_TOO_LARGE: &str = "listing_too_large";
 /// `tools show`: no server the config names lists the tool; `tools diff`,
 /// `tools accept`: no pending or pinned tool has the name.
 pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
+/// `tools show`: `[servers]` excludes the tool's server (CON-006).
+pub(crate) const NOT_ALLOWED: &str = "not_allowed";
 /// `tools show`: the tool is quarantined (CON-004).
 pub(crate) const QUARANTINED: &str = "quarantined";
 /// `tools`: `callgate.lock` does not parse (CON-004).
@@ -102,6 +104,7 @@ pub(crate) const ALL: &[&str] = &[
     LISTING_FAILED,
     LISTING_TOO_LARGE,
     NO_SUCH_TOOL,
+    NOT_ALLOWED,
     QUARANTINED,
     LOCK_INVALID,
     NOT_QUARANTINED,

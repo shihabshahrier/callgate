@@ -53,6 +53,7 @@ mod listing;
 mod outputs;
 mod passthrough;
 mod pins;
+mod recorded;
 mod redaction;
 mod script;
 mod tool_labels;

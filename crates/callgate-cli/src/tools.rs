@@ -407,6 +407,10 @@ fn servers_json(servers: &[ServerListing]) -> Vec<Value> {
         .iter()
         .map(|server| match &server.tools {
             Ok(count) => json!({"name": server.name, "status": "ok", "tools": count}),
+            // CON-006: excluded by `[servers]`, not a failure.
+            Err(error) if error.code == tools::NOT_ALLOWED => {
+                json!({"name": server.name, "status": "excluded", "reason": error.message})
+            }
             Err(error) => json!({"name": server.name, "status": "fail", "error": error.message}),
         })
         .collect()
@@ -424,16 +428,29 @@ fn finish(
     output: Output,
     printed: &mut Printed,
 ) -> Result<(), Failure> {
+    for server in servers {
+        if let Err(error) = &server.tools
+            && error.code == tools::NOT_ALLOWED
+        {
+            let _ = writeln!(
+                printed.stderr,
+                "{what}: {}: {}; its tools are left out (not_allowed)",
+                output.label("note"),
+                escape::line(&error.message)
+            );
+        }
+    }
     let failed: Vec<(&str, &str)> = servers
         .iter()
         .filter_map(|server| match &server.tools {
             Ok(_) => None,
+            Err(error) if error.code == tools::NOT_ALLOWED => None,
             Err(error) => Some((server.name.as_str(), error.message.as_str())),
         })
         .collect();
     let too_large = servers.iter().all(|server| match &server.tools {
         Ok(_) => true,
-        Err(error) => error.code == code::LISTING_TOO_LARGE,
+        Err(error) => error.code == code::LISTING_TOO_LARGE || error.code == tools::NOT_ALLOWED,
     });
     if failed.is_empty() {
         if let Some(document) = document {
@@ -593,6 +610,7 @@ async fn show(
         ShowError::NoSuchTool(message) => Failure::new(code::NO_SUCH_TOOL, message),
         ShowError::Unavailable(message) => Failure::new(code::LISTING_FAILED, message),
         ShowError::TooLarge(message) => Failure::new(code::LISTING_TOO_LARGE, message),
+        ShowError::NotAllowed(message) => Failure::new(code::NOT_ALLOWED, message),
         ShowError::Quarantined(message) => Failure::new(code::QUARANTINED, message),
     })?;
     if output.json {
