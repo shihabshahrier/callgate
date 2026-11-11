@@ -48,6 +48,9 @@ getrandom.workspace = true
 jiff.workspace = true
 # The MCP types a passthrough surface lists and answers with; no features.
 rmcp.workspace = true
+# An answer's JSON is read once more, for a repeated key at any depth
+# (APP-005): a visitor of its own.
+serde.workspace = true
 serde_json.workspace = true
 # Listing every downstream server at once, one listing of a server at a
 # time (CON-004).

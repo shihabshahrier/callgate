@@ -46,7 +46,7 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("why".into(), why_text(&detail["why"]));
             fields.insert(
                 "offer".into(),
-                shown_arguments(&Value::Object(offer(arguments))),
+                shown_arguments(&Value::Object(offer(detail))),
             );
             Value::Object(fields)
         })

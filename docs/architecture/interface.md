@@ -363,7 +363,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 
 - Each key and value in `arguments` is redacted, escaped and cut at 200 characters, as the text's are (APP-003); an object or array value is its compact JSON, escaped and cut. An item binds its arguments by `args_hash`, or by `args_mac` when anything in them is redacted (R7.2 on #241), so no plain hash of a redacted value is shown.
 - `why` names the call that first added each label of the taint (#215 item 5).
-- `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values (APP-004).
+- `offer` holds the grant constraints callgate offers: equalities on top-level arguments, with the call's values as shown (APP-004). An argument the host's redaction touched is never offered, whatever its shown value looks like.
 - `text` is the request as APP-003 renders it, the same text every channel shows.
 - A plan request (APP-001) has `"kind": "plan"` and an item per site, not only the asking ones. Each item adds `"site": {"line", "column"}`, `context` (`once`, `in loop` or `conditional`) and its `verdict`, and a dynamic argument shows as `"dynamic(<expression text>)"`, with no `args_hash`. The request adds `sites_total`, `sites_shown` (at most 100) and `unresolved`, the count of tool references the extractor could not follow (#213). A call's request has `"kind": "call"` and an item's `seq`. These item fields match the journal's `approval` record (data.md, "Phase 2 records").
 
@@ -376,7 +376,9 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 ```
 
 - A grant names the request item it answers, because a plan request has several. It may keep any subset of the offered constraints, none included ("any arguments").
-- A constraint or value callgate did not offer is refused with `invalid_answer`, and so is an `expires` past the cap: the run's end for `run`, and for `conversation` `1h` by default and at most `[taint] conversation_ttl`. The request then stays pending.
+- A grant constrains by key: the value it keeps for a key is always the call's own, taken by callgate. A value the answer gives for an offered key, the call's, the shown one or any other, is not read (finding 6 of the review of #273).
+- A key callgate did not offer is refused with `invalid_answer`, and so is an `expires` past the cap: the run's end for `run`, and for `conversation` `1h` by default and at most `[taint] conversation_ttl`. The request then stays pending.
+- An answer is read strictly: a key repeated at any depth, such as `{"answer": "deny", "answer": "approve"}`, refuses it with `invalid_answer` (finding 7).
 - The terminal (`approvals watch --json`) takes this same form, one answer per line, parsed by the same code, and the MCP channel maps its flat form onto it (below). Every channel's answer is parsed strictly, at most 64 KiB, with only the keys its form has, each of its type, and held to its request the same way.
 
 **The MCP channel** (rulings 2 and 3 on #217). A client that declared elicitation is asked in the protocol; one that did not is not, and another channel decides.
@@ -398,7 +400,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 | Outcome | Status | `code` |
 |---|---|---|
 | Answer accepted | 204 | (no body) |
-| A bad or missing signature, a `t` more than 5 minutes off, an `id` that differs from the path's, or a constraint or value not offered | 400 | `invalid_answer` |
+| A bad or missing signature, a `t` more than 5 minutes off, an `id` that differs from the path's, a repeated key, or a constraint not offered | 400 | `invalid_answer` |
 | A `Host` that is not loopback, or an `Origin` header | 403 | `forbidden` |
 | No pending approval with that id | 404 | `unknown_approval` |
 | The approval is already decided | 409 | `approval_decided` |

@@ -501,7 +501,7 @@ fn form_offer(row: &ApprovalRow) -> Vec<(String, Value)> {
     let Some(item) = row.items.first() else {
         return Vec::new();
     };
-    offer(&item.detail["arguments"])
+    offer(&item.detail)
         .into_iter()
         .filter(|(key, _)| {
             !key.is_empty()
@@ -523,7 +523,7 @@ fn form(row: &ApprovalRow, content: &Map<String, Value>) -> Result<AnswerForm, S
     let mut constraints = row
         .items
         .first()
-        .map(|item| offer(&item.detail["arguments"]))
+        .map(|item| offer(&item.detail))
         .unwrap_or_default();
     for (key, value) in content {
         match key.as_str() {
@@ -635,7 +635,7 @@ mod tests {
                 tool: "svc.refund".into(),
                 args: String::new(),
                 seal: String::new(),
-                detail: json!({"verdict": "ask", "arguments": {
+                detail: json!({"verdict": "ask", "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "odd key": "x", "token": "[REDACTED:t]"}}),
             }],
             state: ApprovalState::Pending,

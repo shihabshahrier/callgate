@@ -3,18 +3,24 @@
 //! `approvals watch --json`'s input lines, and the MCP channel's form, once
 //! mapped onto it. Answers come from outside callgate, so they are parsed
 //! strictly ([`AnswerForm::parse`]): at most [`MAX_ANSWER_BYTES`], JSON
-//! objects with only the keys the form has, each of its type. Then the
-//! answer is held to the request it answers ([`AnswerForm::check`]): a
-//! grant names an item that asked, at most once, keeps only constraints the
-//! request offered with the call's own values, and expires within its
-//! scope's cap. Anything else refuses the whole answer with
-//! `invalid_answer`, and the request stays pending.
+//! objects with no key repeated at any depth and only the keys the form
+//! has, each of its type. Then the answer is held to the request it answers
+//! ([`AnswerForm::check`]): a grant names an item that asked, at most once,
+//! constrains only keys the request offered, and expires within its scope's
+//! cap. Anything else refuses the whole answer with `invalid_answer`, and
+//! the request stays pending.
+//!
+//! A grant constrains by key (finding 6 of the architect's review of
+//! #273): the value it keeps for a key is always the call's own, taken by
+//! callgate (APP-004 applies it). A value the answer echoes, the call's or
+//! the shown one, cut and escaped, or any other, is not read.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::time::Duration;
 
 use callgate_journal::ApprovalRow;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 /// The longest answer read, in bytes (interface.md: 64 KiB).
@@ -52,7 +58,9 @@ pub struct Grant {
     pub item: u32,
     /// How long it lasts.
     pub scope: Scope,
-    /// Equalities on top-level arguments, a subset of what was offered.
+    /// Equalities on top-level arguments, by key, a subset of what was
+    /// offered. The values are the answer's, which callgate does not read:
+    /// a grant keeps the call's own value for each key.
     pub constraints: Map<String, Value>,
     /// How long it lasts, if the answer says.
     pub expires: Option<Duration>,
@@ -117,7 +125,8 @@ impl callgate_proto::UntrustedParser for AnswerForm {}
 
 impl AnswerForm {
     /// `bytes`, parsed strictly as an answer: one JSON object, at most
-    /// [`MAX_ANSWER_BYTES`], with `id` and `answer` and only the keys that
+    /// [`MAX_ANSWER_BYTES`], with no key repeated at any depth (finding 7 of
+    /// the review of #273), with `id` and `answer` and only the keys that
     /// answer takes.
     pub fn parse(bytes: &[u8]) -> Result<Self, AnswerRefused> {
         if bytes.len() > MAX_ANSWER_BYTES {
@@ -126,8 +135,16 @@ impl AnswerForm {
                 MAX_ANSWER_BYTES / 1024
             )));
         }
-        let value: Value = serde_json::from_slice(bytes)
-            .map_err(|_| AnswerRefused::new("the answer is not a JSON object"))?;
+        let not_json = || AnswerRefused::new("the answer is not a JSON object");
+        // A repeated key would otherwise read as its last value.
+        serde_json::from_slice::<NoRepeatedKey>(bytes).map_err(|error| {
+            if error.is_data() {
+                AnswerRefused::new("the answer repeats a key")
+            } else {
+                not_json()
+            }
+        })?;
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| not_json())?;
         Self::from_value(&value)
     }
 
@@ -266,18 +283,18 @@ impl AnswerForm {
                     grant.item
                 )));
             }
-            let offered = offer(&item.detail["arguments"]);
-            for (key, value) in &grant.constraints {
-                match offered.get(key) {
-                    Some(offered) if offered == value => {}
-                    // The key and value are the approver's: not quoted.
-                    _ => {
-                        return Err(AnswerRefused::new(format!(
-                            "a constraint of item {}'s grant was not offered",
-                            grant.item
-                        )));
-                    }
-                }
+            let offered = offer(&item.detail);
+            // By key: the value is the call's own (finding 6).
+            if grant
+                .constraints
+                .keys()
+                .any(|key| !offered.contains_key(key))
+            {
+                // The key is the approver's: not quoted.
+                return Err(AnswerRefused::new(format!(
+                    "a constraint of item {}'s grant was not offered",
+                    grant.item
+                )));
             }
             let cap = match grant.scope {
                 Scope::Run => RUN_CAP,
@@ -294,25 +311,86 @@ impl AnswerForm {
     }
 }
 
-/// The constraints a request item offers (APP-004): an equality on each
-/// top-level argument whose value is a string, a number or a boolean, with
-/// the call's value, as the request shows it. A redacted value is offered
-/// to no one: nobody can see it.
-pub fn offer(arguments: &Value) -> Map<String, Value> {
-    let Some(arguments) = arguments.as_object() else {
+/// The constraints a request item offers (APP-004), from the item's
+/// `detail`: an equality on each top-level argument whose value is a
+/// string, a number or a boolean, with the call's value. An argument the
+/// host's redaction touched (`detail.redacted`) is offered to no one,
+/// whatever its shown value looks like: nobody can see it (finding 6 of
+/// the review of #273).
+pub fn offer(detail: &Value) -> Map<String, Value> {
+    let Some(arguments) = detail["arguments"].as_object() else {
         return Map::new();
     };
+    let redacted: BTreeSet<&str> = detail["redacted"]
+        .as_array()
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     arguments
         .iter()
-        .filter(|(_, value)| match value {
-            Value::String(text) => {
-                !(text.starts_with("[redacted") || text.starts_with("[REDACTED"))
-            }
-            Value::Number(_) | Value::Bool(_) => true,
-            _ => false,
+        .filter(|(key, value)| {
+            !redacted.contains(key.as_str())
+                && matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+/// A JSON value read only to find a key repeated in an object, at any
+/// depth: deserializing it fails there (finding 7 of the review of #273).
+struct NoRepeatedKey;
+
+impl<'de> Deserialize<'de> for NoRepeatedKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NoRepeatedKey)
+    }
+}
+
+impl<'de> Visitor<'de> for NoRepeatedKey {
+    type Value = NoRepeatedKey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<NoRepeatedKey>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("a repeated key"));
+            }
+            map.next_value::<NoRepeatedKey>()?;
+        }
+        Ok(self)
+    }
 }
 
 /// `object` holds only `keys`.
@@ -394,7 +472,7 @@ mod tests {
                 tool: "svc.refund".into(),
                 args: String::new(),
                 seal: String::new(),
-                detail: json!({"verdict": "ask", "arguments": {
+                detail: json!({"verdict": "ask", "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
             }],
             state: ApprovalState::Pending,
@@ -494,7 +572,6 @@ mod tests {
         );
         for refused in [
             json!({"id": "apr_1", "answer": "grant", "item": 2, "scope": "run"}),
-            json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"order": "o-2"}}),
             json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"token": "[REDACTED:tok]"}}),
             json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"nested": {"a": 1}}}),
             json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"other": 1}}),
@@ -507,6 +584,11 @@ mod tests {
             assert!(check(refused.clone()).is_err(), "{refused}");
         }
         assert!(check(json!({"id": "apr_1", "answer": "deny"})).is_ok());
+        // By key (finding 6): another value for an offered key is not read.
+        assert!(
+            check(json!({"id": "apr_1", "answer": "grant", "item": 1, "scope": "run", "constraints": {"order": "o-2"}}))
+                .is_ok()
+        );
     }
 
     /// `row` with one asking item whose `order` argument is `order`.

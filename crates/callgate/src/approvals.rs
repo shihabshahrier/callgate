@@ -637,8 +637,20 @@ fn stored_binding(row: &ApprovalRow, item: &ApprovalItem) -> Result<Binding, Inv
 /// What the journal's `approval` record holds about an item, kept with
 /// the request: its arguments as the request shows them, redacted.
 fn detail(asked: &Asked, arguments: &Value) -> Value {
+    // The top-level arguments the host's redaction touched: never offered
+    // as a grant's constraint, whatever their shown value looks like
+    // (finding 6 of the review of #273).
+    let redacted: Vec<&String> = match (asked.arguments.as_object(), arguments.as_object()) {
+        (Some(raw), Some(shown)) => raw
+            .iter()
+            .filter(|(key, value)| shown.get(*key) != Some(value))
+            .map(|(key, _)| key)
+            .collect(),
+        _ => Vec::new(),
+    };
     json!({
         "arguments": arguments,
+        "redacted": redacted,
         "labels": asked.labels,
         "verdict": asked.verdict,
         "rules": asked.rules,
