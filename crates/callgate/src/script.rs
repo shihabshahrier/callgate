@@ -37,6 +37,7 @@ use callgate_exec::{
     ToolOutcome, Violation, WorkerPool,
 };
 use callgate_gate::Answered;
+use callgate_gate::approvals::Taint;
 use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -190,9 +191,12 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
         let (stubs, names) = calls.script_tools().await;
-        let request = self
-            .limits
-            .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
+        let request = self.limits.apply(
+            RunRequest::new(&run_id, Language::Python, code)
+                .tools(stubs, names)
+                // The worker's clock is serve's (#266).
+                .clock_ms(calls.now_ms()),
+        );
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -207,7 +211,11 @@ impl Scripts {
             settling: tokio::sync::Notify::new(),
         };
         // The whole output, redacted, under a handle (EXE-004).
-        let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
+        // With the run's taint at its end, which a read adds (GAT-004).
+        let keep = |output: String| {
+            let taint = calls.run_why(&run_id);
+            self.outputs.store(scope.clone(), &run_id, output, &taint)
+        };
         let outcome = pool.run(request, &host).await;
         let mut summary = host
             .summary
@@ -591,6 +599,19 @@ impl ToolHost for Host<'_> {
         {
             Some(page) => {
                 let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
+                // The source run's taint enters this run's (ruling 4 on #208),
+                // each label naming the source run and its call, in the order
+                // the source run read them. The record lists them sorted, as
+                // a result's `labels_added` is.
+                let mut labels: Vec<String> = page.taint.iter().map(|t| t.label.clone()).collect();
+                labels.sort();
+                self.calls.taint(
+                    self.run_id,
+                    page.taint.into_iter().map(|taint| Taint {
+                        run_id: Some(taint.run_id.unwrap_or_else(|| page.run_id.clone())),
+                        ..taint
+                    }),
+                );
                 let record = ReadRecord::read(
                     self.run_id,
                     seq,
@@ -598,7 +619,8 @@ impl ToolHost for Host<'_> {
                     &page.run_id,
                     page.offset,
                     bytes,
-                );
+                )
+                .labels_added(labels);
                 self.calls.read_output(record).await;
                 self.settle(seq);
                 ToolOutcome::Result(Value::String(page.text))
@@ -1294,7 +1316,7 @@ mod tests {
             gate,
             journal.clone(),
             Vec::new(),
-            crate::calls::RunIds::new().expect("run ids"),
+            crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
             Arc::new(crate::redaction::LoadedSecrets::default()),
             // No servers, so nothing to pin: a lock that does not exist.
             Arc::new(
