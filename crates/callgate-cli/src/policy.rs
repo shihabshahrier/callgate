@@ -413,16 +413,25 @@ fn explain(path: &Path, flag: Option<&Path>, output: Output) -> ExitCode {
     if decided.labels.is_empty() {
         row("labels", "-");
     } else {
-        row("labels", "");
-        for label in &decided.labels {
+        outln!("labels:");
+        let names: Vec<String> = decided
+            .labels
+            .iter()
+            .map(|label| escape::line(&label.label))
+            .collect();
+        let width = names
+            .iter()
+            .map(|name| name.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (label, name) in decided.labels.iter().zip(&names) {
             let entry = label
                 .entry
                 .as_deref()
                 .map(|entry| format!(" ({})", escape::line(entry)))
                 .unwrap_or_default();
             outln!(
-                "  {}  {}  from {}{entry}",
-                escape::line(&label.label),
+                "  {name:<width$}  {:<6}  from {}{entry}",
                 label.kind.as_str(),
                 label.from
             );
