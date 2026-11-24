@@ -801,10 +801,12 @@ version = "0.0.1"
 dependencies = [
  "callgate-proto",
  "cel",
+ "insta",
  "proptest",
  "regex",
  "regex-syntax",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

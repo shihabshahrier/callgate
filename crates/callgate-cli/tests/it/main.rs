@@ -33,6 +33,7 @@ mod model_errors;
 mod output;
 mod passthrough;
 mod pinning;
+mod presets;
 mod progress;
 mod protocol_version;
 #[cfg(target_os = "linux")]

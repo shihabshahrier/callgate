@@ -10,6 +10,11 @@
 //! `labels` times what the host does before the gate decides, a call's
 //! labels resolved (`Resolved::uses`) from 100 operator entries and 10
 //! `when` entries for its tool. Budget (proposed on #240): p99 under 50 µs.
+//!
+//! `check_presets` times the same call against the same 200 rules with all
+//! four built-in presets loaded too (GAT-006 criterion 9). Its `write` sink
+//! makes `read-only/sinks` deny it, and every rule still runs, since a
+//! decision lists every matching rule. Budget: p99 under 100 µs.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +49,11 @@ impl DecisionLog for Discard {
 /// label tests decide 40 of those. None of the deny or ask rules holds for
 /// the call, so it is allowed.
 fn policy() -> Policy {
+    Policy::new(policy_rules()).expect("the bench policy loads")
+}
+
+/// [`policy`]'s 200 rules.
+fn policy_rules() -> Vec<Rule> {
     let rules = (0..200).map(|i| {
         let (verdict, when) = match i % 10 {
             0 => (
@@ -87,7 +97,27 @@ fn policy() -> Policy {
         };
         Rule::new(format!("r{i:03}"), verdict).when(when)
     });
-    Policy::new(rules.collect()).expect("the bench policy loads")
+    rules.collect()
+}
+
+/// The 200 rules of [`policy`] with the four presets' rules (GAT-006), as
+/// `callgate_policy::presets::rules` gives them.
+fn policy_with_presets() -> Policy {
+    let mut rules = policy_rules();
+    for name in ["read-only", "ask-on-write", "no-trifecta", "strict"] {
+        for source in callgate_policy::presets::rules(name).expect("a built-in preset") {
+            let mut rule = Rule::new(source.id.to_string(), source.verdict)
+                .tools(source.tools.iter().map(ToString::to_string));
+            if let Some(when) = &source.when {
+                rule = rule.when(when.to_string());
+            }
+            if let Some(reason) = &source.reason {
+                rule = rule.reason(reason.to_string());
+            }
+            rules.push(rule);
+        }
+    }
+    Policy::new(rules).expect("the bench policy with presets loads")
 }
 
 fn labels() -> Vec<LabelUse> {
@@ -122,6 +152,7 @@ fn gate_check(c: &mut Criterion) {
         .build()
         .expect("a runtime");
     let gate = Gate::new(policy(), Arc::new(Discard));
+    let gate_presets = Gate::new(policy_with_presets(), Arc::new(Discard));
     let call = Call::new(
         "server7.get_issue",
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
@@ -135,6 +166,16 @@ fn gate_check(c: &mut Criterion) {
         assert!(
             matches!(outcome, Outcome::Allowed(_)),
             "the call is allowed"
+        );
+        took
+    };
+    let check_presets_once = || async {
+        let begun = Instant::now();
+        let outcome = gate_presets.check(&call, &run).await;
+        let took = begun.elapsed();
+        assert!(
+            matches!(outcome, Outcome::Denied(_)),
+            "the call's `write` sink makes `read-only/sinks` deny it"
         );
         took
     };
@@ -174,6 +215,15 @@ fn gate_check(c: &mut Criterion) {
             total
         });
     });
+    group.bench_function("check_presets", |b| {
+        b.to_async(&runtime).iter_custom(|iters| async move {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                total += check_presets_once().await;
+            }
+            total
+        });
+    });
     group.bench_function("labels", |b| {
         b.iter_custom(|iters| (0..iters).map(|_| labels_once()).sum());
     });
@@ -187,6 +237,13 @@ fn gate_check(c: &mut Criterion) {
             }
         });
         support::write_samples(&dir, "gate_check.check", &checks);
+        let mut with_presets = Vec::with_capacity(SAMPLES);
+        runtime.block_on(async {
+            for _ in 0..SAMPLES {
+                with_presets.push(check_presets_once().await);
+            }
+        });
+        support::write_samples(&dir, "gate_check.check_presets", &with_presets);
         let resolved: Vec<Duration> = (0..SAMPLES).map(|_| labels_once()).collect();
         support::write_samples(&dir, "gate_check.labels", &resolved);
     }
