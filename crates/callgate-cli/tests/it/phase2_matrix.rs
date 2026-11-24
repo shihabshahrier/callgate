@@ -16,11 +16,14 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use callgate_testkit::stdio::{Scenario, StdioMock};
-use callgate_testkit::{Client, Revision, connect_http};
-use rmcp::RoleClient;
-use rmcp::model::CallToolRequestParams;
+use callgate_testkit::{Client, Revision, connect_http_with};
+use rmcp::model::{
+    CallToolRequestParams, ClientConfig, ElicitRequestParams, ElicitResult, Implementation,
+};
+use rmcp::service::{RequestContext, RunningService};
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use rmcp::{ClientHandler, ErrorData, RoleClient};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
@@ -165,6 +168,16 @@ impl Matrix {
 
     /// `serve` on `transport`, and a client of `revision`.
     async fn serve(&self, transport: Transport, revision: Revision) -> (Child, Client) {
+        self.serve_as(transport, revision, ()).await
+    }
+
+    /// [`Matrix::serve`], for a client with `handler`.
+    async fn serve_as<H: ClientHandler>(
+        &self,
+        transport: Transport,
+        revision: Revision,
+        handler: H,
+    ) -> (Child, RunningService<RoleClient, H>) {
         match transport {
             Transport::Stdio => {
                 let mut child = self
@@ -180,7 +193,7 @@ impl Matrix {
                 ));
                 let client = tokio::time::timeout(
                     LIMIT,
-                    rmcp::serve_client_with_lifecycle((), pipe, revision.lifecycle()),
+                    rmcp::serve_client_with_lifecycle(handler, pipe, revision.lifecycle()),
                 )
                 .await
                 .expect("handshake in time")
@@ -206,10 +219,11 @@ impl Matrix {
                     .strip_prefix("listening ")
                     .expect("listening")
                     .to_owned();
-                let client = tokio::time::timeout(LIMIT, connect_http(&url, revision))
-                    .await
-                    .expect("connect in time")
-                    .expect("connect over HTTP");
+                let client =
+                    tokio::time::timeout(LIMIT, connect_http_with(&url, revision, handler))
+                        .await
+                        .expect("connect in time")
+                        .expect("connect over HTTP");
                 (child, client)
             }
         }
@@ -229,7 +243,7 @@ impl Matrix {
     }
 }
 
-async fn stop(mut child: Child, client: Client) {
+async fn stop<H: ClientHandler>(mut child: Child, client: RunningService<RoleClient, H>) {
     drop(client);
     if tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
@@ -578,4 +592,159 @@ async fn jrn_004_matrix_a_scripts_call_is_recorded(
         .expect("count");
     pool.close().await;
     assert_eq!(rows, 1, "the script's call was not recorded");
+}
+
+// --- APP-005: the MCP channel -----------------------------------------------------------------
+
+/// A 2025-era client that approves every elicitation and keeps each
+/// message.
+#[derive(Clone, Default)]
+struct Approver {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ClientHandler for Approver {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            crate::approval_mcp::can_elicit(),
+            Implementation::new("matrix-approver", "0"),
+        )
+    }
+
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        let request = serde_json::to_value(&request).expect("json");
+        self.seen
+            .lock()
+            .expect("lock")
+            .push(request["message"].as_str().unwrap_or_default().to_owned());
+        Ok(
+            serde_json::from_value(json!({"action": "accept", "content": {"answer": "approve"}}))
+                .expect("an elicit result"),
+        )
+    }
+}
+
+/// The refund, as `mode` makes a direct call.
+fn refund(mode: Mode) -> CallToolRequestParams {
+    match mode {
+        Mode::Code => CallToolRequestParams::new("call_tool").with_arguments(
+            crate::approval_mcp::object(json!({"tool": "svc.refund", "arguments": {}})),
+        ),
+        Mode::Passthrough => CallToolRequestParams::new("svc__refund")
+            .with_arguments(crate::approval_mcp::object(json!({}))),
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_matrix_a_client_that_can_answer_is_asked_in_the_protocol(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // `channels = ["mcp"]`: a 2026-07-28 client gets `input_required` and
+    // retries with its answer and the `requestState`; a 2025-era client is
+    // sent an elicitation during the call. Either way the request's text
+    // names the real call, the person approves, and the refund is made
+    // once.
+    use crate::approval_mcp::{
+        answering_client, approve, complete, input_required, once, retry, texts, the_request,
+    };
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[approvals]\nchannels = [\"mcp\"]\ntimeout = \"60s\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let (message, result) = if revision == Revision::V2026_07_28 {
+        let (child, client) = matrix
+            .serve_as(transport, revision, answering_client())
+            .await;
+        let asked = input_required(once(&client, refund(mode)).await);
+        let (message, state) = the_request(&asked);
+        let result = complete(once(&client, retry(refund(mode), &state, approve())).await);
+        stop(child, client).await;
+        (message, result)
+    } else {
+        let approver = Approver::default();
+        let seen = approver.seen.clone();
+        let (child, client) = matrix.serve_as(transport, revision, approver).await;
+        let result = complete(once(&client, refund(mode)).await);
+        stop(child, client).await;
+        let messages = seen.lock().expect("lock").clone();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        (messages[0].clone(), result)
+    };
+    assert!(
+        message.contains("svc.refund"),
+        "not the real call: {message}"
+    );
+    assert_eq!(texts(&result), "refunded", "{result:?}");
+    assert_eq!(matrix.received("refund"), 1);
+}
+
+// --- JRN-006: OpenTelemetry -------------------------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_006_matrix_a_call_exports_its_run_and_call_spans(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // One allowed direct call exports a `callgate.run` span (mode
+    // `passthrough`, or `direct` for `call_tool`) with one `callgate.call`
+    // child naming the tool and its verdict.
+    let collector = callgate_testkit::otlp::Collector::start().await;
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        &format!(
+            "[telemetry]\notlp_endpoint = {:?}\n\n\
+             [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+            collector.endpoint()
+        ),
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let read = direct(&client, mode, "svc.read").await;
+    stop(child, client).await;
+    assert_eq!(read.code(), None, "{}", read.text());
+    let spans = collector
+        .wait_for(LIMIT, |spans| {
+            spans.iter().any(|s| s.name == "callgate.run")
+                && spans.iter().any(|s| s.name == "callgate.call")
+        })
+        .await;
+    let run = spans
+        .iter()
+        .find(|s| s.name == "callgate.run")
+        .expect("a run span");
+    let call = spans
+        .iter()
+        .find(|s| s.name == "callgate.call")
+        .expect("a call span");
+    let run_mode = match mode {
+        Mode::Code => "direct",
+        Mode::Passthrough => "passthrough",
+    };
+    assert_eq!(
+        run.attributes["callgate.run.mode"],
+        json!(run_mode),
+        "{run:#?}"
+    );
+    assert_eq!(call.trace_id, run.trace_id, "{call:#?}");
+    assert_eq!(
+        call.attributes["gen_ai.tool.name"],
+        json!("svc.read"),
+        "{call:#?}"
+    );
+    assert_eq!(
+        call.attributes["callgate.decision.verdict"],
+        json!("allow"),
+        "{call:#?}"
+    );
 }
