@@ -10,6 +10,8 @@ mod limits;
 
 // These run scripts too.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod approvals;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod common;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod injection;
@@ -17,5 +19,7 @@ mod injection;
 mod leaks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod protocol;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod rug_pull;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sandbox;
