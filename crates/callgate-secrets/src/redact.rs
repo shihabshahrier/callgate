@@ -572,7 +572,7 @@ mod tests {
         for input in ["42", "42.0", "4.2e1", "0.042e3"] {
             assert_eq!(shown(&short, input), "\"[REDACTED:pin]\"", "{input}");
         }
-        for input in ["420", "142", "4.21e1", "0.42", "4200"] {
+        for input in ["420", "142", "4.21e+1", "0.42", "4200"] {
             assert_eq!(shown(&short, input), input, "{input}: only the value 42");
         }
     }
