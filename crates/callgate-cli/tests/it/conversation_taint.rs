@@ -905,8 +905,9 @@ async fn gat_005_the_header_names_the_conversation_and_meta_wins_over_it() {
 async fn gat_005_a_stateless_request_gets_a_minted_id_it_can_send_back() {
     // A 2026-07-28 HTTP client has no session. A request with no id gets a
     // minted one in its result's `_meta`; a request that sends it back
-    // joins that conversation, and one that does not is a conversation of
-    // its own.
+    // joins that conversation. One that does not joins its principal's
+    // conversation, as every request with no id does (F2 of the review of
+    // #281), so it is decided with the read's taint too.
     let setup = Setup::new("passthrough", "");
     let (mut child, url) = setup.serve_http(&[]).await;
     let client = callgate_testkit::connect_http(&url, Revision::V2026_07_28)
@@ -930,10 +931,13 @@ async fn gat_005_a_stateless_request_gets_a_minted_id_it_can_send_back() {
     let _ = child.wait().await;
 
     assert!(is_minted(&minted), "{minted}");
-    assert_ne!(fresh["isError"], json!(true), "{fresh}");
+    assert_eq!(code_of(&fresh), "approval_unavailable", "{fresh}");
     assert_eq!(code_of(&back), "approval_unavailable", "{back}");
     let entries = journal_entries(setup.path()).await;
-    assert_allowed(&decision_in(&entries, "svc.send", &json!({"to": "fresh"})));
+    assert_asked(
+        &decision_in(&entries, "svc.send", &json!({"to": "fresh"})),
+        json!(["untrusted"]),
+    );
     assert_asked(
         &decision_in(&entries, "svc.send", &json!({"to": "sent-back"})),
         json!(["untrusted"]),
