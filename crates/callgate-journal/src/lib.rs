@@ -1032,6 +1032,9 @@ enum Body {
     Recorded(SealedResult),
     Replayed(Box<Replayed>),
     RunState(RunStateKind),
+    /// A call the run's chain already holds, admitted to one more decision:
+    /// not an entry (a resumed run's call that asked; APP-006).
+    Readmit(CallRecord),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1125,6 +1128,16 @@ impl Journal {
     pub async fn result(&self, result: ResultRecord) {
         let run_id = result.run_id.clone();
         self.enqueue(run_id, Body::Result(Box::new(result))).await;
+    }
+
+    /// Admits one decision about `call`, whose call record the run's chain
+    /// already holds, and writes nothing: a resumed run's call that asked
+    /// before the run was suspended is decided again as the same call, with
+    /// no second call record (APP-006, A6 of the review of #280). The
+    /// caller checks first that `call` is the recorded one.
+    pub async fn readmit(&self, call: CallRecord) {
+        let run_id = call.run_id.clone();
+        self.enqueue(run_id, Body::Readmit(call)).await;
     }
 
     /// Records that a run ended. Does not wait for the store; waits only
@@ -1262,6 +1275,27 @@ impl Journal {
         let run_id = replayed.run_id.clone();
         self.enqueue(run_id, Body::Replayed(Box::new(replayed)))
             .await;
+    }
+
+    /// Whether `entry`, a `read_output` entry of run `run_id`, records read
+    /// `sequence` of `handle` from `offset` (APP-006, A5 of the review of
+    /// #280): the same handle as the journal shows it, and, for a read that
+    /// found its output, the same offset. What decides whether a recorded
+    /// read may answer a resumed run's read.
+    pub fn records_read(
+        &self,
+        entry: &Entry,
+        run_id: &str,
+        sequence: u64,
+        handle: &str,
+        offset: u64,
+    ) -> bool {
+        let data = &entry.data;
+        entry.kind == EntryKind::ReadOutput
+            && entry.run_id == run_id
+            && data["sequence"].as_u64() == Some(sequence)
+            && data["handle"].as_str() == Some(&shown(&self.config, handle, MAX_HANDLE_CHARS))
+            && (data["status"] != "ok" || data["offset"].as_u64() == Some(offset))
     }
 
     /// Whether `entry`, a `call` entry of run `run_id`, records call
@@ -1557,6 +1591,13 @@ impl Writer {
                 group_of(&mut groups, &run_id).results.push(row);
                 continue;
             }
+            // An admission, not an entry.
+            if let Body::Readmit(call) = body {
+                let hash = args_hash(&call.arguments);
+                let args = self.call_args(&call);
+                self.admit_decision(&call, &hash, args);
+                continue;
+            }
             if !self.chains.contains_key(&run_id) {
                 let stored = self.within_timeout(self.store.entries(&run_id)).await;
                 match stored {
@@ -1837,7 +1878,7 @@ impl Writer {
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.
-            Body::Recorded { .. } => return None,
+            Body::Recorded { .. } | Body::Readmit(_) => return None,
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
                 self.asked.remove(run_id);
@@ -2104,6 +2145,21 @@ impl Writer {
         }
         data.insert("at_ms".into(), json!(at_ms));
         Value::Object(data)
+    }
+
+    /// How a decision about `call` binds its arguments: by their MAC when
+    /// redaction changed them, else by their hash, as its call record does.
+    fn call_args(&self, call: &CallRecord) -> CallArgs {
+        let (_, redacted) = self.redact_arguments(&call.arguments);
+        if redacted {
+            CallArgs::Redacted(
+                self.config
+                    .mac_key
+                    .map(|key| mac(&key, canonical_json(&call.arguments).as_bytes())),
+            )
+        } else {
+            CallArgs::Plain
+        }
     }
 
     /// Lets one decision about `call`, at its sequence, follow it.

@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use callgate_gate::approvals::{KeyRing, Taint};
-use callgate_gate::{Answered, Decision};
+use callgate_gate::{Answered, Decision, Refused};
 use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind};
 use callgate_mcp::{CallContext, ClientAsk};
 use callgate_proto::errors::ModelError;
@@ -443,6 +443,40 @@ impl Approver {
             };
         }
         Waited::Answered(self.act(&row, call).await)
+    }
+
+    /// The person's refusal of a resumed call, from the request it asked
+    /// before its run was suspended: denied, or expired (an unexpired one
+    /// past its expiry is expired now). It is final for the call, whatever
+    /// the policy says now (A3 of the review of #280), and journaled here,
+    /// once, as [`act`](Self::act) journals a decided request. `None` while
+    /// the request is pending and unexpired, or approved, or cannot be
+    /// read: the gate's own verdict then decides, and an ask answers from
+    /// the request as before.
+    pub(crate) async fn refused_before(&self, approval_id: &str) -> Option<Refused> {
+        let now = self.engine.now_ms();
+        let mut row = self.engine.row(approval_id).await.ok()??;
+        if row.state == ApprovalState::Pending && now >= row.expires_at_ms {
+            if self.engine.expire(approval_id, now).await.ok()? {
+                // Expired now, and journaled by the expiry.
+                return Some(Refused::Expired {
+                    approval_id: approval_id.to_owned(),
+                });
+            }
+            // Answered meanwhile: read as it was decided.
+            row = self.engine.row(approval_id).await.ok()??;
+        }
+        let refused = match row.state {
+            ApprovalState::Denied => Refused::Denied {
+                approval_id: approval_id.to_owned(),
+            },
+            ApprovalState::Expired => Refused::Expired {
+                approval_id: approval_id.to_owned(),
+            },
+            ApprovalState::Pending | ApprovalState::Approved => return None,
+        };
+        self.engine.journal_decided(&row, now).await;
+        Some(refused)
     }
 
     /// What a decided request means for `call`: journaled once, here, and

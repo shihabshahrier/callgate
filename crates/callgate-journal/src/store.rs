@@ -519,7 +519,21 @@ pub struct RunEntries {
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
     ($where:literal) => {
-        concat!("WITH runs AS (
+        concat!("WITH scoped AS (
+    SELECT * FROM journal_entries ", $where, "
+), finals AS (
+    -- Each call's last decision: an ask answered, or decided again when its
+    -- run resumed, counts once, as it ended (A6 of the review of #280).
+    SELECT run_id, json_extract(data, '$.verdict') AS verdict,
+           ROW_NUMBER() OVER (
+               PARTITION BY run_id, json_extract(data, '$.sequence') ORDER BY idx DESC
+           ) AS latest
+    FROM scoped WHERE kind = 'decision'
+), denied AS (
+    SELECT run_id, COUNT(*) AS denials FROM finals
+    WHERE latest = 1 AND verdict = 'deny'
+    GROUP BY run_id
+), runs AS (
     SELECT run_id,
            MAX(CASE WHEN kind = 'run_started' THEN json_extract(data, '$.at_ms') END) AS started_ms,
            MAX(CASE WHEN kind = 'run_started' THEN json_extract(data, '$.wall_ms') END) AS wall_ms,
@@ -529,17 +543,20 @@ macro_rules! runs_query {
            MAX(kind = 'run_finished') AS finished,
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.state') END) AS state,
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.at_ms') END) AS ended_ms,
-           SUM(kind = 'call') AS calls,
-           SUM(kind = 'decision' AND json_extract(data, '$.verdict') IS NOT 'allow') AS denials,
+           -- Distinct calls: a resumed call that asked has one record.
+           COUNT(DISTINCT CASE WHEN kind = 'call' THEN json_extract(data, '$.sequence') END)
+               AS calls,
            MAX(CASE WHEN kind = 'run_state' THEN idx END) AS state_idx
-    FROM journal_entries ", $where, "
+    FROM scoped
     GROUP BY run_id
 ), stated AS (
     SELECT runs.*,
+           COALESCE(denied.denials, 0) AS denials,
            json_extract(last.data, '$.state') AS run_state,
            json_extract(last.data, '$.at_ms') AS state_ms
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
+        LEFT JOIN denied ON denied.run_id = runs.run_id
 ), listed AS (
     SELECT *, CASE
         WHEN finished THEN CASE state WHEN 'done' THEN 'ok' WHEN 'denied' THEN 'denied' ELSE 'error' END

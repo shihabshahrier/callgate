@@ -23,6 +23,10 @@
 //!   unknown, and it is never sent again. The run stops with
 //!   `unknown_outcome`, naming the call, and a `result` record with status
 //!   `unknown` marks it for `callgate runs show`.
+//! - **Not recorded, not sent, and journaled** (the call that asked before
+//!   the run was suspended): it is decided again only as that same call;
+//!   another call there stops the run with `replay_diverged`, and nothing
+//!   is sent (A1 of the review of #280).
 //! - **Neither.** The call is made as any call is.
 //!
 //! `resume_run` (APP-006) serves a resumed run's calls through it.
@@ -70,8 +74,13 @@ fn outcome_of(value: &Value) -> Option<ToolOutcome> {
 pub(crate) struct Recorded {
     run_id: String,
     calls: BTreeMap<u64, Entry>,
+    /// Per sequence, its `read_output` entry (A5 of the review of #280).
+    reads: BTreeMap<u64, Entry>,
     sent: BTreeSet<u64>,
 }
+
+/// The function a script reads its kept outputs with.
+const READ_OUTPUT: &str = "callgate.read_output";
 
 /// How [`Recorded::serve`] answers a call.
 #[derive(Debug)]
@@ -114,6 +123,7 @@ impl Recorded {
             }
         };
         let mut calls = BTreeMap::new();
+        let mut reads = BTreeMap::new();
         let mut sent = BTreeSet::new();
         for entry in entries {
             let Some(seq) = entry.data["sequence"].as_u64() else {
@@ -122,6 +132,9 @@ impl Recorded {
             match entry.kind {
                 EntryKind::Call => {
                     calls.entry(seq).or_insert(entry);
+                }
+                EntryKind::ReadOutput => {
+                    reads.entry(seq).or_insert(entry);
                 }
                 EntryKind::Decision if entry.data["verdict"] == "allow" => {
                     sent.insert(seq);
@@ -132,8 +145,50 @@ impl Recorded {
         Ok(Self {
             run_id: run_id.to_owned(),
             calls,
+            reads,
             sent,
         })
+    }
+
+    /// The answer to read `seq` of the run, of `read`, from what the run
+    /// recorded (A5 of the review of #280): a replay never reads the output
+    /// store, which another `serve`, a restart or the 30-minute idle would
+    /// answer differently. A read the run made is served as it was the
+    /// first time; one whose outcome was not recorded, or that is not the
+    /// same read, stops the run, and a sequence that was a call is a
+    /// divergence. `Send` for a read the run had not made yet.
+    pub(crate) async fn serve_read(
+        &self,
+        journal: &Journal,
+        seq: u64,
+        read: &callgate_exec::OutputRead,
+    ) -> Served {
+        let run_id = &self.run_id;
+        let Some(entry) = self.reads.get(&seq) else {
+            if self.calls.contains_key(&seq) {
+                return Served::Stop(diverged(run_id, seq, READ_OUTPUT));
+            }
+            return Served::Send;
+        };
+        if !journal.records_read(entry, run_id, seq, &read.handle, read.offset) {
+            return Served::Stop(diverged(run_id, seq, READ_OUTPUT));
+        }
+        let recorded = match journal.recorded_outcome(run_id, seq).await {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => return Served::Stop(unreadable(run_id, seq)),
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, seq, error = %error, "a recorded read does not open");
+                return Served::Stop(unreadable(run_id, seq));
+            }
+        };
+        let Some(answer) = outcome_of(&recorded) else {
+            return Served::Stop(unreadable(run_id, seq));
+        };
+        let arguments = json!({"handle": read.handle, "offset": read.offset, "limit": read.limit});
+        journal
+            .replayed(Replayed::new(run_id, seq, READ_OUTPUT, arguments, recorded))
+            .await;
+        Served::Answer(answer)
     }
 
     /// The answer to call `seq` of the run, to `tool` (`server.tool`) with
@@ -159,6 +214,19 @@ impl Recorded {
                     .result(ResultRecord::unknown_outcome(run_id, seq))
                     .await;
                 return Served::Stop(unknown_outcome(run_id, seq, tool));
+            }
+            // A call the journal holds with no outcome (the call that asked)
+            // is decided again only as that same call: a script that now
+            // calls something else there has diverged, and nothing is sent
+            // (A1 of the review of #280).
+            if let Some(entry) = self.calls.get(&seq)
+                && !journal.records_call(entry, run_id, seq, tool, arguments)
+            {
+                return Served::Stop(diverged(run_id, seq, tool));
+            }
+            // The run read an output there; now it calls a tool.
+            if self.reads.contains_key(&seq) {
+                return Served::Stop(diverged(run_id, seq, tool));
             }
             return Served::Send;
         };
@@ -709,5 +777,124 @@ mod tests {
         ] {
             assert_eq!(outcome_of(&broken), None, "{broken}");
         }
+    }
+
+    /// A1 of the review of #280: the call that asked before the run was
+    /// suspended has a call record and no outcome. A replay decides it
+    /// again only as that same call; another tool, or other arguments,
+    /// there is a divergence, and nothing is sent.
+    #[tokio::test]
+    async fn app_006_the_call_that_asked_is_decided_again_only_as_itself() {
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(
+            &journal,
+            &gate,
+            1,
+            TOOL,
+            &args,
+            Some(&ToolOutcome::Result(json!("ok"))),
+        )
+        .await;
+        // Seq 2 asked: its call record, and no decision past the ask.
+        journal
+            .call(CallRecord::new(
+                RUN,
+                2,
+                "repo.refund",
+                json!({"order": "o-1"}),
+            ))
+            .await;
+        let recorded = recorded(&journal).await;
+        assert!(matches!(
+            recorded
+                .serve(&journal, 2, "repo.refund", &json!({"order": "o-1"}))
+                .await,
+            Served::Send
+        ));
+        for (tool, other) in [
+            ("repo.refund", json!({"order": "o-2"})),
+            ("repo.fetch", json!({"order": "o-1"})),
+        ] {
+            let error = stopped(
+                recorded.serve(&journal, 2, tool, &other).await,
+                ErrorCode::InternalError,
+            );
+            assert_eq!(
+                error.details_value().expect("details")["cause"],
+                "replay_diverged"
+            );
+        }
+        // Past what the run journaled, a call is made as any call is.
+        assert!(matches!(
+            recorded.serve(&journal, 3, "repo.fetch", &json!({})).await,
+            Served::Send
+        ));
+    }
+
+    /// A5 of the review of #280: a replayed read is served from what the
+    /// run recorded, never from the output store. Another handle or offset
+    /// at that sequence, a read where the run called a tool, a call where it
+    /// read, and a read whose outcome was not recorded all stop the run.
+    #[tokio::test]
+    async fn app_006_a_replayed_read_is_served_from_its_record() {
+        use callgate_exec::OutputRead as Read;
+        use callgate_journal::OutputRead;
+
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(
+            &journal,
+            &gate,
+            1,
+            TOOL,
+            &args,
+            Some(&ToolOutcome::Result(json!("ok"))),
+        )
+        .await;
+        journal
+            .read_output(OutputRead::read(RUN, 2, "out_1", "run_source", 0, 5))
+            .await;
+        journal
+            .record_outcome(RUN, 2, json!({"result": "hello"}))
+            .await;
+        journal
+            .read_output(OutputRead::read(RUN, 3, "out_1", "run_source", 5, 5))
+            .await;
+        let recorded = recorded(&journal).await;
+        let read = |handle: &str, offset: u64| Read::new(handle, offset, 5);
+
+        let Served::Answer(answer) = recorded.serve_read(&journal, 2, &read("out_1", 0)).await
+        else {
+            panic!("not served");
+        };
+        assert_eq!(answer, ToolOutcome::Result(json!("hello")));
+        let replayed = entries_of(&journal, EntryKind::Replayed).await;
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0]["sequence"], 2);
+
+        for (seq, handle, offset, code) in [
+            (2, "out_2", 0, ErrorCode::InternalError),
+            (2, "out_1", 1, ErrorCode::InternalError),
+            (1, "out_1", 0, ErrorCode::InternalError),
+            (3, "out_1", 5, ErrorCode::JournalError),
+        ] {
+            stopped(
+                recorded
+                    .serve_read(&journal, seq, &read(handle, offset))
+                    .await,
+                code,
+            );
+        }
+        // A tool call where the run read an output.
+        stopped(
+            recorded.serve(&journal, 2, "repo.fetch", &json!({})).await,
+            ErrorCode::InternalError,
+        );
+        // A read past what the run journaled reads the store.
+        assert!(matches!(
+            recorded.serve_read(&journal, 4, &read("out_1", 0)).await,
+            Served::Send
+        ));
     }
 }

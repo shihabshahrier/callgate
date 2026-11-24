@@ -873,6 +873,30 @@ impl ToolHost for Host<'_> {
         self.pause.paused()
     }
     async fn read_output(&self, seq: u64, read: OutputRead) -> ToolOutcome {
+        // A resumed run's read is served from what it recorded: a replay
+        // never reads the output store (A5 of the review of #280).
+        if let Some(replay) = &self.replay {
+            match replay
+                .recorded
+                .serve_read(self.calls.journal(), seq, &read)
+                .await
+            {
+                Served::Answer(outcome) => return outcome,
+                Served::Stop(error) => return self.stop_with(Stop::Failed(error)),
+                Served::Send => {}
+            }
+        }
+        let outcome = self.read_live(seq, &read).await;
+        // Recorded as a call's outcome is, under its sequence, so a replay
+        // serves it.
+        self.calls.record_outcome(self.run_id, seq, &outcome).await;
+        outcome
+    }
+}
+
+impl Host<'_> {
+    /// Read `seq` of `read` from the output store, journaled.
+    async fn read_live(&self, seq: u64, read: &OutputRead) -> ToolOutcome {
         match self
             .outputs
             .read(self.scope, &read.handle, read.offset, read.limit)

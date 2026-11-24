@@ -590,10 +590,16 @@ impl Calls {
             return CallEnd::Rejected(error);
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
-        // The call record goes first: it admits the gate's decision.
-        self.journal
-            .call(CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller))
-            .await;
+        // The call record goes first: it admits the gate's decision. A
+        // resumed run's call that asked has its record from before the run
+        // was suspended, checked to be this call (A1 of the review of #280):
+        // it admits this decision too, and no second record is written (A6).
+        let record = CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller);
+        if resume.is_some() {
+            self.journal.readmit(record).await;
+        } else {
+            self.journal.call(record).await;
+        }
         // JRN-004: the plain key of the plain arguments, also for a call
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
@@ -605,6 +611,14 @@ impl Calls {
             .idempotency_key(key);
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
+        }
+        // A person's refusal of the call before its run was suspended is
+        // final: the policy now can make it stricter, never looser (A3 of
+        // the review of #280).
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
+            && let Some(refused) = approver.refused_before(approval_id).await
+        {
+            call = call.refused_before(refused);
         }
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
         let permit = match self.gate.check(&call, &state).await {
