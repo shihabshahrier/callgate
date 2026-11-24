@@ -4,7 +4,7 @@
 //! already redacted, with every argument escaped and cut as the text's
 //! are (`callgate_gate::approvals::shown_arguments`).
 
-use callgate_gate::approvals::{BoundArgs, shown_arguments};
+use callgate_gate::approvals::{BoundArgs, Taint, shown_arguments};
 use callgate_journal::ApprovalRow;
 use serde_json::{Map, Value, json};
 
@@ -43,7 +43,7 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
-            fields.insert("why".into(), why_text(&detail["why"]));
+            fields.insert("why".into(), why_text(&detail["why"], &row.run_id));
             fields.insert(
                 "offer".into(),
                 shown_arguments(&Value::Object(offer(detail))),
@@ -63,22 +63,24 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
 
 /// `why` as one line: the call that first added each label, as the text
 /// says it.
-fn why_text(why: &Value) -> Value {
-    let parts: Vec<String> = why
+fn why_text(why: &Value, run_id: &str) -> Value {
+    let taints: Vec<Taint> = why
         .as_array()
         .map(|why| {
             why.iter()
                 .filter_map(|taint| {
-                    let label = taint["label"].as_str()?;
-                    let tool = taint["tool"].as_str()?;
-                    Some(format!("{label} content ({tool})"))
+                    Some(Taint {
+                        label: taint["label"].as_str()?.to_owned(),
+                        tool: taint["tool"].as_str()?.to_owned(),
+                        run_id: taint["run_id"].as_str().map(str::to_owned),
+                    })
                 })
                 .collect()
         })
         .unwrap_or_default();
-    if parts.is_empty() {
+    if taints.is_empty() {
         Value::Null
     } else {
-        Value::String(format!("this run read {}", parts.join(" and ")))
+        Value::String(callgate_gate::approvals::why_text(&taints, run_id))
     }
 }
