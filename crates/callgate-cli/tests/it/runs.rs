@@ -669,6 +669,7 @@ fn assert_call_fields(call: &Value) {
             "rules",
             "labels",
             "run_taint",
+            "conversation_taint",
             "policy_hash"
         ]),
         "{call}"
