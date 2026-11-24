@@ -168,15 +168,27 @@ def test_ben_002_bench_images_build_builds_only_what_is_missing(
 ) -> None:
     from callgate_bench.suites import SUITES
 
-    ref = SUITES["mcpmark"].image("filesystem")
+    # Every MCPMark part with a definition: filesystem, and postgres since
+    # its tasks were added (#259).
+    suite = SUITES["mcpmark"]
+    refs = [suite.image(part) for part in suite.parts]
     docker, log = fake_docker(tmp_path / "missing", [])
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
     result = run_cli("images", "build", "mcpmark")
     assert result.code == 0, result.err
     builds = [c for c in calls(log) if c[:1] == ["build"]]
-    assert builds == [["build", "-t", ref, str(CONTAINERS / "mcpmark" / "filesystem")]]
+    assert builds == [
+        ["build", "-t", ref, str(CONTAINERS / "mcpmark" / part)]
+        for ref, part in zip(refs, suite.parts, strict=True)
+    ]
+    assert [
+        "build",
+        "-t",
+        suite.image("filesystem"),
+        str(CONTAINERS / "mcpmark" / "filesystem"),
+    ] in builds
 
-    docker, log = fake_docker(tmp_path / "present", [ref])
+    docker, log = fake_docker(tmp_path / "present", refs)
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
     result = run_cli("images", "build", "mcpmark")
     assert result.code == 0, result.err
