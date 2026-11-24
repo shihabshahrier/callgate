@@ -1,14 +1,13 @@
 //! fuzzes: callgate_gate::ProtectedPaths
 //!
 //! GAT-002 (#297, invariant I4): every string in a call's arguments, which
-//! the model wrote, is read as a path and checked against callgate's own
-//! files. Any text must be judged without a panic, the same way twice, and
-//! the same with a `./` in front when it is relative. Read as JSON
-//! arguments, the string `named_in` reports is one `names` refuses, and a
-//! protected path is found wherever it sits.
+//! the model wrote, is read as a path, through the `/proc` and `/dev`
+//! links the kernel resolves, and checked against callgate's own files.
+//! Any text must be judged without a panic, the same way twice, and the
+//! same with a `./` in front when it is relative. Read as JSON arguments,
+//! the string `named_in` reports is one `names` refuses, and a protected
+//! path is found wherever it sits.
 #![no_main]
-
-use std::path::PathBuf;
 
 use callgate_gate::ProtectedPaths;
 use callgate_gate::protected::MAX_PATH_BYTES;
@@ -17,16 +16,18 @@ use libfuzzer_sys::fuzz_target;
 fn paths() -> ProtectedPaths {
     ProtectedPaths::new(
         [
-            PathBuf::from("/p/callgate.toml"),
-            PathBuf::from("/p/callgate.lock"),
-            PathBuf::from("/p/journal.db"),
-            PathBuf::from("/p/journal.db-wal"),
-            PathBuf::from("/p/secrets/secrets.toml"),
-        ],
-        [PathBuf::from("/p/secrets"), PathBuf::from("/data/callgate")],
-        PathBuf::from("/p"),
-        Some(PathBuf::from("/home/u")),
+            "/p/callgate.toml",
+            "/p/callgate.lock",
+            "/p/journal.db",
+            "/p/journal.db-wal",
+            "/p/secrets/secrets.toml",
+        ]
+        .map(str::to_owned),
+        ["/p/secrets", "/data/callgate"].map(str::to_owned),
+        "/p".to_owned(),
+        Some("/home/u".to_owned()),
     )
+    .working_in(["/real/p".to_owned()])
 }
 
 fuzz_target!(|data: &[u8]| {

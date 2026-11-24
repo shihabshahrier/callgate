@@ -105,6 +105,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 | `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
 | `traceparent` | `callgate_proto::SpanContext` | What parses is exactly 55 characters of version `00`, with neither id all zeros, and writes back to text that parses to the same context (JRN-006) |
+| `protected_paths` | `callgate_gate::ProtectedPaths` | Any text is judged without a panic, the same way twice, and the same with `./` in front when relative; through JSON arguments, what `named_in` reports is a string `names` refuses, and a protected path is found at any depth (GAT-002, #297) |
 
 ## Box nightly
 

@@ -25,10 +25,9 @@
 //! [`ProtectedPaths`](callgate_gate::ProtectedPaths) reads the calls' strings.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use callgate_gate::ProtectedPaths;
-use callgate_gate::protected::lexical;
 
 use crate::config::{self, Loaded};
 
@@ -193,15 +192,39 @@ impl Protected {
     }
 
     /// What the gate checks calls against: every path in both forms, with
-    /// relative strings read against `cwd` and `~` as `home`.
+    /// relative strings read against `cwd` and `~` as `home`. `cwd`, as
+    /// given and canonical, is the working directory a `/proc/<x>/cwd`
+    /// names: `serve`'s own, which its stdio servers inherit.
     pub fn gate_paths(&self, cwd: &Path, home: Option<PathBuf>) -> ProtectedPaths {
         ProtectedPaths::new(
-            both_forms(&self.files),
-            both_forms(&self.dirs),
-            cwd.to_path_buf(),
-            home,
+            both_forms(&self.files).iter().map(|path| text(path)),
+            both_forms(&self.dirs).iter().map(|path| text(path)),
+            text(cwd),
+            home.as_deref().map(text),
         )
+        .working_in([text(&canonical(cwd))])
     }
+}
+
+/// `path` as the gate reads paths: `/`-separated text.
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// `path` with `.` dropped, `..` taking off the component before it (never
+/// past the root), and repeated separators folded, without the file system.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Each of `paths`, then its canonical form where that differs.
