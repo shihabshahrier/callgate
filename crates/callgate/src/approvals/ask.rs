@@ -88,6 +88,9 @@ pub(crate) struct Ask<'a> {
     pub(crate) arguments: &'a Value,
     /// The gate's decision to ask.
     pub(crate) decision: &'a Decision,
+    /// For each label of the run's taint, the call that first added it
+    /// (GAT-004; ruling 5 on #215).
+    pub(crate) why: Vec<Taint>,
     /// The run's clock, paused while it waits; `None` for a call that is a
     /// run of its own, which has no wall time.
     pub(crate) pause: Option<&'a PauseClock>,
@@ -179,14 +182,12 @@ impl Approver {
             rules: ask.decision.rules.clone(),
             rule: ask.decision.rule.clone(),
             reason: ask.decision.reason.clone(),
-            // Which call added each label of the run's taint comes with
-            // GAT-004's taint tracking; until then a request names none.
-            why: Vec::<Taint>::new(),
+            why: ask.why,
             sequence: Some(ask.seq),
         };
         let pending = match self
             .engine
-            .request(ask.run_id, Kind::Call, vec![asked], now_ms())
+            .request(ask.run_id, Kind::Call, vec![asked], self.engine.now_ms())
             .await
         {
             Ok(pending) => pending,
@@ -253,7 +254,7 @@ impl Approver {
     /// Waits for request `approval_id`'s answer, or its expiry.
     async fn wait(&self, approval_id: &str, call: &Called<'_>, woken: &Notify) -> Answered {
         loop {
-            let now = now_ms();
+            let now = self.engine.now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => return Answered::Unavailable,
@@ -330,15 +331,6 @@ impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
         self.0.notify_one();
     }
-}
-
-/// Milliseconds since 1970, from the host's clock.
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

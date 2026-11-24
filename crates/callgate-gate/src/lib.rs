@@ -8,8 +8,10 @@
 //! (threat-model invariant I1); the dispatcher will take one per call.
 
 pub mod approvals;
+mod budgets;
 mod canonical;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -22,6 +24,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use budgets::{BudgetLedger, BudgetUse, Charge, LOCAL_USER, LedgerError};
 pub use canonical::canonical_json;
 
 /// A SHA-256 digest, shown as 64 lowercase hex characters.
@@ -247,20 +250,33 @@ impl Call {
 pub struct RunState {
     run_id: String,
     calls: u64,
+    /// The run's taint, sorted and without repeats.
+    taint: Vec<String>,
 }
 
 impl RunState {
-    /// A run with no calls yet.
+    /// A run with no calls yet, and no taint.
     pub fn new(run_id: impl Into<String>) -> Self {
         Self {
             run_id: run_id.into(),
             calls: 0,
+            taint: Vec::new(),
         }
     }
 
     /// Calls already made in this run (`run.calls` in conditions).
     pub fn calls(mut self, calls: u64) -> Self {
         self.calls = calls;
+        self
+    }
+
+    /// The run's taint (GAT-004): the source labels of the results the run
+    /// has read, which the host keeps in the run's state (`run.seen` in
+    /// conditions). The gate decides with it and records it, sorted, in the
+    /// decision; it never reads taint from anywhere else.
+    pub fn taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
+        self.taint = labels.into_iter().collect();
         self
     }
 
@@ -286,7 +302,7 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable` or `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded` or `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -296,6 +312,9 @@ pub struct Decision {
     /// by label, then by where it came from (GAT-003; data.md, "Phase 2
     /// records").
     pub labels: Vec<LabelUse>,
+    /// The run taint it decided with, sorted (GAT-004; data.md, "Phase 2
+    /// records").
+    pub run_taint: Vec<String>,
     /// The call's sequence in its run, as the host gave it
     /// ([`Call::sequence`]): the call record the journal writes this
     /// decision at.
@@ -307,6 +326,9 @@ pub struct Decision {
     pub args_hash: ArgsHash,
     /// The hash of the policy that decided.
     pub policy_hash: PolicyHash,
+    /// Every budget that applied to the call, sorted by id, with the count
+    /// it had before the call (GAT-007); empty when none did.
+    pub budgets: Vec<BudgetUse>,
     /// What allowed an allow that was not a rule's own: `approval` for an
     /// answered ask (APP-005; data.md, "Phase 2 records").
     pub allowed_by: Option<String>,
@@ -478,6 +500,7 @@ pub struct Gate {
     policy: Policy,
     policy_hash: PolicyHash,
     log: Arc<dyn DecisionLog>,
+    ledger: Option<Arc<dyn BudgetLedger>>,
     next_id: AtomicU64,
     /// Whether an ask waits for an answer (APP-005), or is refused at once.
     approvals: bool,
@@ -499,6 +522,7 @@ impl Gate {
             policy,
             policy_hash,
             log,
+            ledger: None,
             next_id: AtomicU64::new(1),
             approvals: false,
         }
@@ -573,6 +597,15 @@ impl Gate {
             answers,
             ..asked
         };
+        // An approved call is an allowed call, and an allowed call takes from
+        // its budgets (ruling 6 on #211). No approval lifts a budget, so one
+        // spent while the call waited refuses it, `budget_exceeded`.
+        if decision.verdict == Verdict::Allow {
+            self.budgets(&mut decision).await;
+            if decision.verdict != Verdict::Allow {
+                decision.allowed_by = None;
+            }
+        }
         if self.log.record(&decision).await.is_err() {
             // I1: no record, no permit.
             decision.verdict = Verdict::Deny;
@@ -592,6 +625,14 @@ impl Gate {
         }
     }
 
+    /// The gate, counting budgets in `ledger` (GAT-007). A policy with
+    /// budgets and no ledger refuses every call they apply to: they cannot
+    /// be counted, and an uncounted budget must not let calls through.
+    pub fn with_ledger(mut self, ledger: Arc<dyn BudgetLedger>) -> Gate {
+        self.ledger = Some(ledger);
+        self
+    }
+
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome {
@@ -601,7 +642,8 @@ impl Gate {
             .caller(call.caller)
             .sources(sources)
             .sinks(sinks)
-            .run_calls(run.calls);
+            .run_calls(run.calls)
+            .run_taint(run.taint.iter().cloned());
         let evaluation = self.policy.evaluate(&facts);
         let code = match (evaluation.verdict, evaluation.code) {
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
@@ -623,14 +665,22 @@ impl Gate {
             rules: evaluation.matched,
             reason: evaluation.reason,
             labels: used,
+            run_taint: run.taint.clone(),
             sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
             policy_hash: self.policy_hash,
+            budgets: Vec::new(),
             allowed_by: None,
             approval_id: None,
             answers: None,
         };
+        // Step 5: an allowed call, or an ask before anyone is asked (ruling
+        // 7 on #211), is checked against its budgets; only an allowed call
+        // takes from them (ruling 6). A deny takes nothing and names none.
+        if matches!(decision.verdict, Verdict::Allow | Verdict::Ask) {
+            self.budgets(&mut decision).await;
+        }
 
         if self.log.record(&decision).await.is_err() {
             // I1: no record, no permit.
@@ -653,12 +703,177 @@ impl Gate {
     }
 }
 
+impl Gate {
+    /// Step 5 on `decision`: records every budget that applies, and turns
+    /// the decision into a `budget_exceeded` deny when one is spent, or a
+    /// `decision_log_unavailable` deny when the counters cannot be read.
+    async fn budgets(&self, decision: &mut Decision) {
+        let applicable = self.policy.budgets_for(&decision.tool);
+        if applicable.is_empty() {
+            return;
+        }
+        let charges: Vec<Charge> = applicable
+            .iter()
+            .map(|budget| Charge::of(budget, &decision.run_id, &decision.tool))
+            .collect();
+        let take = decision.verdict == Verdict::Allow;
+        let used = match &self.ledger {
+            Some(ledger) => ledger.charge(&charges, take).await,
+            None => Err(LedgerError::new("no budget store")),
+        }
+        .and_then(|used| {
+            // One use per charge, in order, or the answer cannot be trusted
+            // (#260, finding 3): a short answer must never let a call through.
+            let matches = used.len() == charges.len()
+                && used
+                    .iter()
+                    .zip(&charges)
+                    .all(|(used, charge)| used.id == charge.id);
+            if matches {
+                Ok(used)
+            } else {
+                Err(LedgerError::new(
+                    "the ledger's answer does not match the budgets",
+                ))
+            }
+        });
+        match used {
+            Ok(used) => {
+                let spent = used
+                    .iter()
+                    .zip(&applicable)
+                    .find(|(used, _)| used.spent())
+                    .map(|(used, budget)| budgets::refusal_reason(used, budget));
+                decision.budgets = used;
+                if let Some(reason) = spent {
+                    decision.verdict = Verdict::Deny;
+                    decision.code = Some("budget_exceeded".to_owned());
+                    decision.reason = Some(reason);
+                    decision.rule = None;
+                }
+            }
+            Err(_) => {
+                // Uncounted, a budget must not let a call through. The deny
+                // says why, not what the matching rule said; the ledger logs
+                // its own error (#260).
+                decision.verdict = Verdict::Deny;
+                decision.code = Some("decision_log_unavailable".to_owned());
+                decision.reason = Some("the budget counters could not be read".to_owned());
+                decision.rule = None;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use callgate_policy::Rule;
+
+    /// GAT-007 (#260, the tester's Low finding): when the budget counters
+    /// cannot be read, the deny says so. It keeps neither the matching
+    /// rule's id nor its reason, which would read like an allow.
+    #[tokio::test]
+    async fn gat_007_a_ledger_failure_names_the_counters_not_the_rule() {
+        struct Failing;
+
+        #[async_trait]
+        impl BudgetLedger for Failing {
+            async fn charge(&self, _: &[Charge], _: bool) -> Result<Vec<BudgetUse>, LedgerError> {
+                Err(LedgerError::new("the store is gone"))
+            }
+        }
+
+        let budget = callgate_policy::budgets::Budget::new(
+            "calls",
+            callgate_policy::budgets::BudgetScope::Run,
+            ["svc.*"],
+            callgate_policy::budgets::BudgetLimit::MaxCalls(5),
+        )
+        .expect("a valid budget");
+        let policy = Policy::new(vec![
+            Rule::new("ok", Verdict::Allow)
+                .tools(["svc.echo"])
+                .reason("echo is harmless"),
+        ])
+        .expect("policy")
+        .with_budgets(vec![budget])
+        .expect("unique budget ids");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Failing));
+
+        let outcome = gate
+            .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+            .await;
+
+        assert!(matches!(outcome, Outcome::Denied(_)));
+        let records = log.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].code.as_deref(), Some("decision_log_unavailable"));
+        assert_eq!(
+            records[0].reason.as_deref(),
+            Some("the budget counters could not be read")
+        );
+        assert_eq!(records[0].rule, None);
+    }
+
+    /// GAT-007 (#260, finding 3): a ledger whose answer does not match the
+    /// charges, one use per budget with the same ids in order, cannot be
+    /// trusted. It refuses the call, as a ledger error does.
+    #[tokio::test]
+    async fn gat_007_a_ledger_answer_that_does_not_match_refuses_the_call() {
+        struct Answers(Vec<BudgetUse>);
+
+        #[async_trait]
+        impl BudgetLedger for Answers {
+            async fn charge(&self, _: &[Charge], _: bool) -> Result<Vec<BudgetUse>, LedgerError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let use_of = |id: &str| BudgetUse {
+            id: id.to_owned(),
+            limit: 1,
+            count: 0,
+            resets_at_ms: None,
+            resets_at: None,
+        };
+        for (case, answer) in [
+            ("short", vec![]),
+            ("another id", vec![use_of("other")]),
+            ("long", vec![use_of("calls"), use_of("calls")]),
+        ] {
+            let budget = callgate_policy::budgets::Budget::new(
+                "calls",
+                callgate_policy::budgets::BudgetScope::Run,
+                ["svc.*"],
+                callgate_policy::budgets::BudgetLimit::MaxCalls(1),
+            )
+            .expect("a valid budget");
+            let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow).tools(["svc.echo"])])
+                .expect("policy")
+                .with_budgets(vec![budget])
+                .expect("unique budget ids");
+            let log = Arc::new(MemoryDecisionLog::new());
+            let gate = Gate::new(policy, log.clone()).with_ledger(Arc::new(Answers(answer)));
+
+            let outcome = gate
+                .check(&Call::new("svc.echo", json!({})), &RunState::new("run_1"))
+                .await;
+
+            assert!(
+                matches!(outcome, Outcome::Denied(_)),
+                "{case}: the call went through"
+            );
+            assert_eq!(
+                log.records()[0].code.as_deref(),
+                Some("decision_log_unavailable"),
+                "{case}"
+            );
+        }
+    }
 
     /// APP-005: with approvals in use an ask waits ([`Outcome::NeedsApproval`],
     /// its record an ask with no code), and the answer is a second decision:
@@ -727,14 +942,87 @@ mod tests {
         }
     }
 
+    /// GAT-007 with APP-005: an approved ask is an allowed call, and takes
+    /// from its budgets (ruling 6 on #211). No approval lifts a budget: of two
+    /// asks that waited at once under a budget of one call, the first
+    /// approved is allowed and takes the call, and the second, approved after
+    /// it, is refused `budget_exceeded`, with no permit and no `allowed_by`.
+    #[tokio::test]
+    async fn gat_007_an_approved_ask_takes_from_its_budgets() {
+        struct OneCall(Mutex<u64>);
+
+        #[async_trait]
+        impl BudgetLedger for OneCall {
+            async fn charge(
+                &self,
+                charges: &[Charge],
+                take: bool,
+            ) -> Result<Vec<BudgetUse>, LedgerError> {
+                let mut count = self.0.lock().expect("lock");
+                let uses: Vec<BudgetUse> = charges
+                    .iter()
+                    .map(|charge| BudgetUse {
+                        id: charge.id.clone(),
+                        limit: charge.limit,
+                        count: *count,
+                        resets_at_ms: None,
+                        resets_at: None,
+                    })
+                    .collect();
+                if take && uses.iter().all(|used| !used.spent()) {
+                    *count += 1;
+                }
+                Ok(uses)
+            }
+        }
+
+        let budget = callgate_policy::budgets::Budget::new(
+            "calls",
+            callgate_policy::budgets::BudgetScope::Run,
+            ["svc.*"],
+            callgate_policy::budgets::BudgetLimit::MaxCalls(1),
+        )
+        .expect("a valid budget");
+        let policy = Policy::new(vec![Rule::new("ask", Verdict::Ask)])
+            .expect("policy")
+            .with_budgets(vec![budget])
+            .expect("unique budget ids");
+        let log = Arc::new(MemoryDecisionLog::new());
+        let gate = Gate::new(policy, log.clone())
+            .approvals(true)
+            .with_ledger(Arc::new(OneCall(Mutex::new(0))));
+        let call = Call::new("svc.refund", json!({"order": "o-1"}));
+        let run = RunState::new("run_1");
+        let Outcome::NeedsApproval(first) = gate.check(&call, &run).await else {
+            panic!("the first ask waits")
+        };
+        let Outcome::NeedsApproval(second) = gate.check(&call, &run).await else {
+            panic!("the second ask waits: an ask takes nothing")
+        };
+        let allowed = gate
+            .answer(first, Answered::Approved(approval(&call)))
+            .await;
+        assert!(matches!(allowed, Outcome::Allowed(_)), "{allowed:?}");
+        let refused = gate
+            .answer(second, Answered::Approved(approval(&call)))
+            .await;
+        let Outcome::Denied(refused) = refused else {
+            panic!("a spent budget let an approved call through: {refused:?}")
+        };
+        assert_eq!(refused.code.as_deref(), Some("budget_exceeded"));
+        assert_eq!(refused.allowed_by, None);
+        assert_eq!(log.records()[3].code.as_deref(), Some("budget_exceeded"));
+    }
+
     /// A real proof that `call`, in run `run_1`, was approved in `apr_1`:
     /// its token signed, verified and spent (finding 11 of the review of
     /// #273).
     fn approval(call: &Call) -> approvals::Approval {
-        use base64::Engine as _;
-        let ring =
-            approvals::KeyRing::parse(&base64::engine::general_purpose::STANDARD.encode([7u8; 32]))
-                .expect("a ring");
+        let ring = approvals::KeyRing::new(vec![approvals::KeyLine {
+            secret: [7u8; 32],
+            expires_at_ms: None,
+        }])
+        .expect("a ring");
         let binding = approvals::Binding {
             approval_id: "apr_1".into(),
             item: 1,
