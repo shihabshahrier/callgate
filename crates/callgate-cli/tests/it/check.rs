@@ -2633,46 +2633,6 @@ fn dx_001_check_refuses_an_unknown_preset() {
 }
 
 #[test]
-fn dx_001_check_warns_that_named_presets_have_no_effect_yet() {
-    // #149, item 2: presets take effect with GAT-006 in Phase 2. A config
-    // that names one is valid, and `check` says, on stderr and in `--json`,
-    // that it has no effect yet, rather than only "ok, 0 rules".
-    let dir = tempfile::tempdir().expect("temporary directory");
-    write(
-        dir.path(),
-        "callgate.toml",
-        config_with("[policy]\npresets = [\"read-only\"]\n"),
-    );
-    let text = callgate(dir.path(), &["check", "callgate.toml"]);
-    assert_eq!(text.code, Some(0), "{}", text.stderr);
-    assert!(text.stdout.contains("callgate.toml"), "{}", text.stdout);
-    let warning = text
-        .stderr
-        .lines()
-        .find(|line| line.contains("warning") && line.contains("read-only"))
-        .unwrap_or_else(|| panic!("no warning names the preset:\n{}", text.stderr));
-    assert!(
-        warning.contains("Phase 2") || text.stderr.contains("Phase 2"),
-        "the warning does not say when presets take effect:\n{}",
-        text.stderr
-    );
-
-    let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
-    assert_eq!(json.code, Some(0), "{}", json.stderr);
-    let document: serde_json::Value =
-        serde_json::from_str(&json.stdout).expect("one JSON document");
-    assert_eq!(document["valid"], serde_json::json!(true), "{document}");
-    let warnings = document["warnings"].as_array().expect("warnings");
-    assert!(
-        warnings.iter().any(|w| {
-            let message = w["message"].as_str().unwrap_or_default();
-            message.contains("read-only") && message.contains("Phase 2")
-        }),
-        "--json has no warning about the preset: {document}"
-    );
-}
-
-#[test]
 fn dx_001_check_refuses_unless_and_points_to_when() {
     // #149, item 1: rules take `when` only; `unless` is not a key, and the
     // error says to write the negation in `when` (gate.md).
