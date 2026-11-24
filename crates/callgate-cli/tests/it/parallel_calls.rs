@@ -492,6 +492,113 @@ async fn exe_006_return_exceptions_puts_the_denial_among_the_results() {
     assert!(setup.received("blocked").is_empty());
 }
 
+// --- ruling 2 on #229: which calls are futures ---------------------------------------------
+//
+// A call that is a direct argument of `asyncio.gather(...)`, or the operand
+// of `await`, gets a future; futures are collected until Monty yields
+// `ResolveFutures` and go out as one `calls` batch. Every other call gets a
+// value, so a call made first and gathered later is refused by Monty's
+// `gather` with `TypeError` (the documented limit). A misclassified call can
+// only raise inside the script: every call still goes through the gate.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_nested_gather_sends_its_calls_as_one_batch() {
+    // The inner gather's two calls and the outer one are all futures made
+    // before the outer `await`, so the three go out together.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         r = await asyncio.gather(asyncio.gather(svc.wait(), svc.wait()), svc.wait())\n\
+         print(r)\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    let printed = output(&answer);
+    let seen = in_flight(&printed);
+    assert_eq!(seen.len(), 3, "{printed}");
+    assert_eq!(seen.iter().max(), Some(&3), "not one batch: {printed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_await_in_a_comprehension_makes_each_call_in_order() {
+    // Each `await` operand is its own call, awaited before the next starts.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "r = [await svc.ping(n=i) for i in range(3)]\nprint(len(r))\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(output(&answer), "3\n");
+    let pinged: Vec<u64> = setup
+        .received("ping")
+        .iter()
+        .filter_map(|a| a["n"].as_u64())
+        .collect();
+    assert_eq!(pinged, [0, 1, 2], "{pinged:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_gather_through_an_alias_sends_its_calls_as_one_batch() {
+    // `g = asyncio.gather`, then `g(...)`: the calls are still the gather's
+    // arguments, so they are futures and overlap.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\n\
+         g = asyncio.gather\n\
+         r = await g(svc.wait(), svc.wait())\n\
+         print(r)\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    let printed = output(&answer);
+    let seen = in_flight(&printed);
+    assert_eq!(seen.len(), 2, "{printed}");
+    assert_eq!(seen.iter().max(), Some(&2), "not one batch: {printed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_call_made_before_the_gather_is_the_documented_limit() {
+    // `t = svc.ping(n=1)` is a plain call: it is decided, sent and answered
+    // with a value, which Monty's `gather` refuses with `TypeError`. The
+    // call that went out has its decision (I1); nothing else is sent.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
+    let answer = run(
+        &client,
+        "import asyncio\nt = svc.ping(n=1)\nr = await asyncio.gather(t)\nprint(r)\n",
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["code"], "script_error",
+        "{answer}"
+    );
+    assert!(answer.to_string().contains("TypeError"), "{answer}");
+    let pinged: Vec<u64> = setup
+        .received("ping")
+        .iter()
+        .filter_map(|a| a["n"].as_u64())
+        .collect();
+    assert_eq!(pinged, [1], "{pinged:?}");
+    let decisions = entries(setup.path(), &run_id(&answer))
+        .await
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Decision && e.data["tool"] == "svc.ping")
+        .count();
+    assert_eq!(decisions, 1, "the plain call's decision");
+}
+
 // --- criterion 5, ruling 3: calls_per_run ----------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
