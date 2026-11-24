@@ -30,7 +30,7 @@ Release mechanics, signing and supply-chain rules: [release.md](engineering/rele
 - Talk to outside teams; recruit 2–3 for the private alpha.
 - Join the MCP Progressive Disclosure working group; share the approach and the conformance check list early, so our conventions can feed the spec instead of competing with it.
 
-### Private alpha (two weeks, after Phase 5's features and before the public launch; D7)
+### Private alpha (start of Phase 3, two weeks)
 
 - Any outside teams. BikroyBuddy joins at the integration gate (roadmap D6).
 - Weekly releases; every bug becomes a test first.
