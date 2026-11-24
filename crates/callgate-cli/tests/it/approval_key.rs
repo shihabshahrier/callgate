@@ -1,7 +1,8 @@
 //! APP-003 criterion 10 (#215): the approval binding key,
-//! `callgate.approval-key`, is needed exactly when approvals are in use:
-//! the policy can produce `ask` and `[approvals] channels` is not empty
-//! (ruling 2 on #215). A config without approvals keeps starting with the
+//! `callgate.approval-key`, is needed when approvals are in use: the
+//! policy can produce `ask` and `[approvals] channels` is not empty
+//! (ruling 2 on #215). In code mode, a channel alone needs it too, so runs
+//! stored while a policy asked stay resumable (Q4 on #280). A config without approvals keeps starting with the
 //! secrets it has today (#206 ruling 4). When the key is needed and
 //! missing, startup follows the journal MAC key's rules: a backend that
 //! cannot store it fails with an error naming the secret and how to create
@@ -125,8 +126,11 @@ fn app_003_serve_needs_the_approval_key_when_approvals_are_in_use() {
 }
 
 /// No approvals in use, no key needed: a policy that can ask but has no
-/// channel (Phase 1's behaviour, `approval_unavailable`), and channels with
-/// a policy that never asks.
+/// channel (Phase 1's behaviour, `approval_unavailable`), and, in
+/// passthrough, channels with a policy that never asks. In code mode, a
+/// channel alone keeps the runs stored while a policy asked resumable, so
+/// it needs the keys (the architect's answer to Q4 on #280, which amends
+/// ruling 2 on #215 for this case).
 #[test]
 fn app_003_no_approval_key_is_needed_without_approvals_in_use() {
     let dir = tempfile::tempdir().expect("dir");
@@ -136,9 +140,23 @@ fn app_003_no_approval_key_is_needed_without_approvals_in_use() {
     write_config(
         dir.path(),
         "backend = \"env\"",
-        &format!("{CHANNELS}\n{NEVER_ASKS}"),
+        &format!("[expose]\nmode = \"passthrough\"\n\n{CHANNELS}\n{NEVER_ASKS}"),
     );
     assert_starts(&serve(dir.path(), &[]));
+
+    write_config(
+        dir.path(),
+        "backend = \"env\"",
+        &format!("{CHANNELS}\n{NEVER_ASKS}"),
+    );
+    assert_fails_naming(&serve(dir.path(), &[]), &["callgate.approval-key"]);
+    assert_starts(&serve(
+        dir.path(),
+        &[
+            ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
+            RESULT_KEY,
+        ],
+    ));
 }
 
 /// A key value that is not a ring stops `serve`: the error names the secret
