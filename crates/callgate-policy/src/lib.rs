@@ -2675,6 +2675,13 @@ mod tests {
             r#"args.missing.x && !("finance" in run["seen"])"#,
             r#"args.n || run.seen("untrusted")"#,
             r#"size(run.seen) > 1 && args.n > 1"#,
+            // The conversation's taint (GAT-005 criterion 13), in each form,
+            // beside the run's.
+            r#"conv.seen("untrusted") && "egress" in tool.sinks"#,
+            r#"!conv.seen("private") && run.seen("untrusted") && args.flag"#,
+            r#""pii" in conv.seen || args.flag"#,
+            r#"args.missing.x && !("finance" in conv["seen"])"#,
+            r#"size(conv.seen) > 1 && args.n > 1"#,
         ];
         let taints: [&[&str]; 3] = [&[], &["untrusted", "finance"], &["private", "pii"]];
         let labels: [(&[&str], &[&str]); 4] = [
@@ -2715,25 +2722,34 @@ mod tests {
                 };
                 (verdict, Policy::new(rules).expect("valid"))
             });
-            let cases = labels
-                .iter()
-                .flat_map(|labels| taints.iter().map(move |taint| (labels, taint)));
-            for ((sources, sinks), taint) in cases {
+            let mut cases = Vec::new();
+            for labels in &labels {
+                for taint in &taints {
+                    for conv in &taints {
+                        cases.push((labels, taint, conv));
+                    }
+                }
+            }
+            for ((sources, sinks), taint, conv) in cases {
                 let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
                 let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
                 let taint: Vec<String> = taint.iter().map(|l| (*l).to_owned()).collect();
+                let conv: Vec<String> = conv.iter().map(|l| (*l).to_owned()).collect();
                 for args in &args {
                     let call = CallFacts::new("svc.t", args.clone())
                         .sources(sources.clone())
                         .sinks(sinks.clone())
-                        .run_taint(taint.clone());
+                        .run_taint(taint.clone())
+                        .conversation_taint(conv.clone());
                     let context = call_context(&call, &base).expect("a context");
                     let whole = condition.execute(&context);
-                    let case = format!("{when} with {sources:?} {sinks:?} {taint:?} {args}");
+                    let case =
+                        format!("{when} with {sources:?} {sinks:?} {taint:?} {conv:?} {args}");
                     let known = Known {
                         sources: &sources,
                         sinks: &sinks,
                         run_taint: &taint,
+                        conversation_taint: &conv,
                     };
                     match shortcut.decide(known) {
                         Decision::Value(value) => {
@@ -3008,22 +3024,28 @@ mod tests {
         }
     }
 
-    /// #163: a deny rule on `conv.seen` read as a field applies (fail-closed),
-    /// as the gate always did; an allow rule on it does not. Since GAT-004,
-    /// `run.seen` read as a field evaluates over the run taint (#208
-    /// criterion 8), so this holds for conversation taint until GAT-005.
+    /// #163: a deny rule on `conv.seen` read as a field applied fail-closed
+    /// while conversation taint was not tracked. Since GAT-005 (#209
+    /// criterion 13) the field read evaluates over the conversation taint,
+    /// as `run.seen` does over the run taint since GAT-004: each rule
+    /// applies exactly when the label is, or is not, in it.
     #[test]
-    fn gat_002_a_field_read_of_conv_seen_is_fail_closed() {
-        let call = CallFacts::new("a.b", serde_json::json!({}));
-        assert_eq!(
-            verdict_of(Verdict::Deny, r#""pii" in conv.seen"#, &call),
-            Verdict::Deny
-        );
+    fn gat_002_a_field_read_of_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("a.b", serde_json::json!({}));
+        let tainted = clean.clone().conversation_taint(["pii"]);
+        let deny = Policy::new(vec![
+            Rule::new("all", Verdict::Allow),
+            Rule::new("r", Verdict::Deny).when(r#""pii" in conv.seen"#),
+        ])
+        .expect("valid");
+        assert_eq!(deny.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(deny.evaluate(&tainted).verdict, Verdict::Deny);
         let allow = Policy::new(vec![
             Rule::new("r", Verdict::Allow).when(r#"!("pii" in conv.seen)"#),
         ])
         .expect("valid");
-        assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
+        assert_eq!(allow.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(allow.evaluate(&tainted).verdict, Verdict::Deny);
     }
 
     /// #165 review: an index by a string literal reads what the field form
