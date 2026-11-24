@@ -63,6 +63,18 @@ class SuiteTask:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+class Held:
+    """What an attempt holds while it runs and is graded (``Suite.hold``): a
+    database on the round's server, for MCPMark's postgres tasks."""
+
+    def end_conversation(self) -> None:
+        """The model is done: nothing reaches what is held any more."""
+
+    def close(self) -> list[str]:
+        """Releases what is held, whatever happened; returns what failed."""
+        return []
+
+
 class Suite:
     """A vendored suite. Subclasses set ``name`` and implement
     ``load_tasks``, ``servers`` and ``grade``."""
@@ -114,6 +126,15 @@ class Suite:
 
     def prepare(self, task_id: str, attempt_dir: Path) -> None:
         """Writes the task's initial state into ``attempt_dir``; nothing by default."""
+
+    def hold(self, task_id: str, attempt_dir: Path, config: Any) -> Held | None:
+        """After ``prepare``, before the servers start: what the attempt holds
+        until it is graded, made for the round ``config``; ``None`` by
+        default. The runner calls the result's ``end_conversation`` when
+        the conversation ends and its ``close`` after grading, whatever
+        happened. Raises ``GradeError`` when it cannot, having released what
+        it made."""
+        return None
 
     def finish(self, task_id: str, attempt_dir: Path) -> None:
         """After the attempt, before it is listed and graded: writes what

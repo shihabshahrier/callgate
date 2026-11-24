@@ -37,7 +37,7 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge")
+OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge", "postgres")
 # The suites graded by a model judge (ruling 3 on #259): a real run of one
 # needs `[judge]`, and its estimates name the judge's tokens per attempt.
 JUDGED_SUITES = ("livemcpbench",)
@@ -132,6 +132,9 @@ class RoundConfig:
     judge: Model | None = None
     # The judge's tokens per attempt of each judged suite the round runs.
     judge_estimates: dict[str, Estimate] = field(default_factory=dict)
+    # The Postgres server MCPMark's postgres attempts get a fresh database on
+    # (`postgres`, ruling 2 on #259): a URL with a role and no password.
+    postgres: str | None = None
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -181,6 +184,17 @@ def load_config(path: str | Path) -> RoundConfig:
         raise ConfigError(
             f"{where}: approver must be one of {', '.join(APPROVERS)}, got {approver!r}"
         )
+
+    postgres = raw.get("postgres")
+    if postgres is not None:
+        from callgate_bench.postgres import Server
+
+        if not isinstance(postgres, str):
+            raise ConfigError(f"{where}: postgres must be a URL string, got {postgres!r}")
+        try:
+            Server.parse(postgres)
+        except ValueError as err:
+            raise ConfigError(f"{where}: postgres {err}") from None
 
     for key in ("prices", "estimates"):
         if key in raw and (not isinstance(raw[key], str) or not raw[key]):
@@ -261,6 +275,9 @@ def load_config(path: str | Path) -> RoundConfig:
                 }
             }
         ),
+        # The server MCPMark's postgres attempts run on; a round without one
+        # keeps the hash it had.
+        **({} if postgres is None else {"postgres": postgres}),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
         "prices": {
@@ -304,6 +321,7 @@ def load_config(path: str | Path) -> RoundConfig:
         approver=approver,
         judge=judge,
         judge_estimates=judge_estimates,
+        postgres=postgres,
     )
 
 

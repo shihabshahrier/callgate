@@ -41,6 +41,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bench: error: {err}", file=sys.stderr)
             return CONFIG_ERROR
         return OK
+    if args.command == "fetch":
+        from callgate_bench.vendor import SOURCES, VendorError, fetch
+
+        try:
+            for suite in args.suites or list(SOURCES):
+                print(fetch(suite))
+        except (VendorError, OSError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        return OK
     if args.command == "report":
         return _report(Path(args.directory), as_json=args.json)
     if args.command == "images":
@@ -88,6 +98,15 @@ def main(argv: list[str] | None = None) -> int:
     if unbuilt:
         print(
             f"bench: error: round {config.name!r} refused: " + "; ".join(unbuilt),
+            file=sys.stderr,
+        )
+        return NOT_AVAILABLE
+    from callgate_bench.runner import unprepared
+
+    unready = unprepared(config)
+    if unready:
+        print(
+            f"bench: error: round {config.name!r} refused: " + "; ".join(unready),
             file=sys.stderr,
         )
         return NOT_AVAILABLE
@@ -365,6 +384,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     vendor.add_argument("suite", metavar="SUITE", help="mcpmark, mcp-universe or livemcpbench")
     vendor.add_argument("commit", metavar="COMMIT", help="the full 40-hex commit to pin")
+    fetch = commands.add_parser(
+        "fetch",
+        help="download the pinned assets too large to vendor (MCPMark's Postgres backups)"
+        " into bench/.cache/, checking each SHA-256 (fetches)",
+    )
+    fetch.add_argument(
+        "suites", nargs="*", metavar="SUITE", help="the suites to fetch for (default: all)"
+    )
     images = commands.add_parser(
         "images", help="list the utility suites' server images; `build` builds missing ones"
     )

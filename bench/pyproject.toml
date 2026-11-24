@@ -11,6 +11,10 @@ dependencies = [
     # directly, so it is pinned here too.
     "httpx2==2.16.0",
     "yfinance==0.2.61",
+    # MCPMark's postgres graders (vendored verify.py) connect with psycopg2,
+    # and the harness creates, restores and drops each attempt's database
+    # with it (#259).
+    "psycopg2-binary==2.9.13",
 ]
 
 [project.scripts]

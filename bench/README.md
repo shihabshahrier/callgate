@@ -12,6 +12,7 @@ uv run bench run --results results/<name> round.toml # a real run (below)
 uv run bench report results/<name>                   # routing shares, task success and burden
 uv run bench report --json results/<name>            # task success and burden per cell, as JSON
 uv run bench images [build [SUITE ...]]              # the utility suites' server images; build the missing ones
+uv run bench fetch [SUITE ...]                       # the pinned assets too large to vendor (MCPMark's Postgres backups)
 uv run bench escape report results/<date>-<round>    # grade an escape round (BEN-004)
 uv run bench regrade --dry-run --results results/<name> round.toml   # what judging again would cost
 uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
@@ -76,6 +77,10 @@ id = "exact-model-id"
 provider = "anthropic"
 id = "exact-model-id"
 
+# needed for a real run of MCPMark's postgres tasks: a role with CREATEDB,
+# no SUPERUSER, no CREATEROLE, and no password
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
 [run]                             # optional; these are the defaults
 max_turns = 20                    # model responses an attempt may get
 request_timeout_s = 120           # one request, start to end
@@ -131,12 +136,12 @@ A re-pin is its own pull request. Vendored code runs only in the harness, never 
 
 | Suite | Pin | Run in Phase 2 | Graded by |
 |---|---|---|---|
-| `mcpmark` | `cd45b7f` | `filesystem`, 33 tasks in 8 categories, from the vendored initial-state zips | each task's `verify.py`, run in-process on the attempt's final state |
+| `mcpmark` | `cd45b7f` | `filesystem`, 33 tasks in 8 categories, from the vendored initial-state zips; `postgres`, 26 tasks on 5 databases, each attempt on a fresh database restored from the pinned backup | each task's `verify.py`, run in-process on the attempt's final state (`filesystem`) or its database (`postgres`) |
 | `mcp-universe` | `0df6c42` | `financial_analysis`, 40 tasks | the vendored `yfinance` evaluators, replaying the attempt's recorded Yahoo responses (`grader-http.jsonl`); a recording that is missing or does not hold a request is a `harness_error`, never a pass |
 | `livemcpbench` | `36a51a1` | 86 of the 95 tasks: those whose tools are all on the 69 verified LiveMCPTool servers, which need no account, and whose fixture files are vendored | the vendored judge prompt; the runner records the judge's request and answer in `judge.json`, and grading reads only that. `bench regrade` is the only way to judge again |
 
 Not run, with the reason:
-- **MCPMark** `notion`, `github`, `supabase`, `insforge`: need accounts. `playwright_webarena`: needs WebArena's images. `filesystem`'s `file_property` (31 MB) and `threestudio` (18 MB) categories: their state is over the vendoring limit (pending #259). `postgres`: next, with a fresh database per attempt on the round's Postgres URL.
+- **MCPMark** `notion`, `github`, `supabase`, `insforge`: need accounts. `playwright_webarena`: needs WebArena's images. `filesystem`'s `file_property` (31 MB) and `threestudio` (18 MB) categories: their state is over the vendoring limit (pending #259). `postgres`'s `security` (2 tasks) and `vectors` (1 task) categories: their backups are missing at MCPMark's storage. `postgres`'s `lego/basic_security_setup` and `lego/database_security_policies`: they create roles, and the bench's role has no `CREATEROLE` on the shared server.
 - **MCP-Universe** `web_search` (too thin without keys, ruling 2 on #259), `location_navigation` (Google Maps key), `repository_management` (GitHub account), `browser_automation`, `3d_design` and `multi_server` (accounts, Blender or a browser).
 - **LiveMCPBench**: 5 tasks whose tools are not on the verified servers, and 4 that need the `pdf` and `music` fixtures (17 MB, over the limit).
 
@@ -151,7 +156,13 @@ Not run, with the reason:
 
 **The egress proxy** (ruled on #259). A server that needs the internet (MCP-Universe's `yfinance`, LiveMCPBench's servers) runs on a `docker network create --internal` network of its attempt's own, with no route out, and gets `HTTP_PROXY` and `HTTPS_PROXY` for `http://proxy:3128`. The proxy is squid (`containers/egress/proxy/`, `ubuntu/squid` pinned by digest), started with every capability dropped and your own user, on the default bridge and on that network as `proxy`. Its configuration, written to the attempt's `egress/squid.conf`, refuses by the address it resolves loopback, RFC 1918, RFC 6598, link-local, multicast and reserved ranges, every docker network's subnet and the box's own addresses (`ip -j addr`); it allows `CONNECT` only to port 443 and plain HTTP only to port 80. Every request is logged in the attempt's `egress/access.log`, which the record's `attempt_files` lists. A server that ignores the proxy has no network at all. The proxy and the network are removed after the attempt; a proxy that does not start listening in 30 s is a `harness_error`.
 
-Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), or an image that `docker image inspect` does not find or that has no definition yet (LiveMCPBench's servers, for now).
+**MCPMark's postgres tasks** (ruling 2 on #259). The round config's `postgres` names the server: a role with `CREATEDB` and neither `SUPERUSER` nor `CREATEROLE`, with no password, since the bench connects without one. The five databases' backups (39 MB) are pinned by SHA-256 in `suites/mcpmark/PIN.toml` and kept out of git: `bench fetch mcpmark` downloads them into `bench/.cache/`, refusing one whose hash differs, and an attempt whose backup differs from its pin is a `harness_error`. Each attempt:
+- resets the role's own settings, creates a fresh database `cgb_<random>` and restores the task's backup into it with the host's `pg_restore` (17 or later) `--no-owner --no-privileges --exit-on-error`, and names it in the attempt's `postgres.json`;
+- serves it to `postgres-mcp` (`containers/mcpmark/postgres/`, `--access-mode=unrestricted`, as MCPMark runs it) through a Unix socket in the attempt's `pg/`, mounted at `/pg`, so the container stays at `--network none`. The server connects as user and database `mcpmark`; the harness's forwarder admits only that, and connects it to the attempt's database as the round's role;
+- closes the forwarder when the conversation ends: the socket is removed and a later connection is refused;
+- grades the database with the task's `verify.py` (`POSTGRES_*`), then drops it, whatever happened, with any other database the role came to own during the attempt, and resets the role's settings again. What cannot be released is a `harness_error`.
+
+Before any model call a round is refused, exit `4`, when it has `C3` on a utility suite (it waits for GAT-006's `no-trifecta` preset and APP-005's approval channel), or an image that `docker image inspect` does not find or that has no definition yet. A round with MCPMark's postgres tasks is also refused when it has no `postgres`, when a backup is not fetched, when `pg_restore` is missing or older than 17, or when the server cannot be reached, asks for a password, or gives the role other rights than `CREATEDB`.
 
 **Images.** Each server image is defined in `containers/<suite>/<part>/`: a Dockerfile whose base is pinned by digest, and a lockfile that pins every package. Its reference is `callgate-bench/<suite>-<part>:<digest>`, where the digest covers every file of the definition, so a changed definition is a new image and never a stale one.
 
@@ -163,11 +174,10 @@ uv run bench images build [SUITE] # build the missing ones (fetches the base and
 | Image | Server | Pinned |
 |---|---|---|
 | `mcpmark-filesystem` | `@modelcontextprotocol/server-filesystem@2025.12.18`, the version MCPMark `cd45b7f` runs (`src/agents/base_agent.py`) | `node:22-bookworm-slim` by digest; `package-lock.json` (135 packages by integrity hash). `npm audit` reports 3 moderate findings in `glob` and `minimatch`; the server runs with no network in a locked-down container, so the pin stays MCPMark's |
-
 | `mcp-universe-servers` | MCP-Universe's `yfinance` (`mcpuniverse.mcp.servers.yahoo_finance`, behind the egress proxy) and `calculator` (`mcp_server_calculator`, no network), as its `server_list.json` runs them at `0df6c42` | `python:3.12-slim-bookworm` by digest; `requirements.txt` by hash, with MCP-Universe's own pins and the bench's pandas, yfinance and curl-cffi; the eight upstream files the server imports, unchanged (`PIN.toml`, `NOTICE`) |
+| `mcpmark-postgres` | `postgres-mcp==0.3.0`, the version MCPMark `cd45b7f` runs | `python:3.12-slim-bookworm` by digest; `requirements.txt` by hash, as the index offered on 2026-06-13, the day after that commit. postgres-mcp pins `pglast==7.2.0`, which is no longer on PyPI (its author removed every 7.x before 7.20), so `overrides.txt` pins 7.23, the same PostgreSQL 17 grammar |
+| `livemcpbench-servers` | LiveMCPBench's 69 verified servers, each at the release it ran with before its commit's date | `containers/livemcpbench/servers/README.md` says how each is pinned |
 | `egress-proxy` | squid 6.13, the egress proxy above | `ubuntu/squid` by digest |
-
-LiveMCPBench's server image comes next.
 
 ## The dogfood routing suite
 

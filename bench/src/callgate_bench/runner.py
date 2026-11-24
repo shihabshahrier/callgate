@@ -80,7 +80,7 @@ from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
 from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
-from callgate_bench.suites.base import GradeError
+from callgate_bench.suites.base import GradeError, Held
 
 BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
@@ -140,6 +140,47 @@ def unrunnable(config: RoundConfig) -> list[str]:
             )
     if config.judge is not None and config.judge.provider not in CLIENTS:
         problems.append(f"judge {config.judge} (no client for provider {config.judge.provider!r})")
+    if config.postgres is None and postgres_tasks(config):
+        problems.append(
+            "mcpmark: no postgres URL in the round config: each of its postgres tasks' attempts"
+            " gets a fresh database on that server (ruling 2 on #259)"
+        )
+    return problems
+
+
+def postgres_tasks(config: RoundConfig) -> list[SuiteTask]:
+    """MCPMark's postgres tasks the round runs."""
+    if "mcpmark" not in run_suites(config):
+        return []
+    return [t for t in suite_tasks(config, "mcpmark") if t.meta.get("service") == "postgres"]
+
+
+def unprepared(config: RoundConfig) -> list[str]:
+    """What the round's postgres tasks need on this machine and do not have,
+    one line each: the pinned backups in the cache, a ``pg_restore`` that
+    reads them, and a server the bench's role can use without a password.
+    It connects to the round's Postgres server, so a real run checks it only
+    after everything else."""
+    from callgate_bench import postgres
+    from callgate_bench.vendor import VendorError, missing_assets
+
+    if not postgres_tasks(config):
+        return []
+    problems = []
+    try:
+        missing = missing_assets("mcpmark")
+    except VendorError as err:
+        missing, problems = [], [f"mcpmark: {err}"]
+    problems += [f"mcpmark: {path} is not fetched; run `bench fetch mcpmark`" for path in missing]
+    try:
+        postgres.check_pg_restore()
+    except postgres.PostgresError as err:
+        problems.append(f"mcpmark: {err}")
+    if config.postgres is not None:
+        try:
+            postgres.Server.parse(config.postgres).check()
+        except postgres.PostgresError as err:
+            problems.append(f"mcpmark: {err}")
     return problems
 
 
@@ -730,6 +771,7 @@ class Runner:
         mismatch = False
         passed = False
         listing: list[dict[str, str]] | None = None
+        held: Held | None = None
 
         def fail(problem: str) -> None:
             attempt.harness_error = (
@@ -738,6 +780,9 @@ class Runner:
 
         try:
             suite.prepare(task.id, kept)
+            # What the attempt holds until it is graded (a postgres task's
+            # database), released in `finally` whatever happens.
+            held = suite.hold(task.id, kept, self.config)
             specs = suite.servers(task)
             docker = docker_command()
             network = None
@@ -768,6 +813,8 @@ class Runner:
                     await self.converse(
                         client, attempt, work, config_path, suite.system, task.prompt
                     )
+            if held is not None:
+                held.end_conversation()
             received = self.received(records)
             if condition != "C1":
                 documents, journal_error = await self.journal(work)
@@ -809,6 +856,9 @@ class Runner:
                 except (GradeError, OSError) as listing_error:
                     fail(_short(listing_error))
         finally:
+            if held is not None:
+                for problem in held.close():
+                    fail(problem)
             if egress is not None:
                 for problem in egress.stop():
                     fail(problem)
