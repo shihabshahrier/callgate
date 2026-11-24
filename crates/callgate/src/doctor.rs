@@ -1136,6 +1136,64 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
         ));
         fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
     }
+    // #297 criterion 5: a stdio server whose command, arguments or working
+    // directory (callgate's own, which it inherits) lie inside a protected
+    // directory would have every call naming its own files refused, and can
+    // reach callgate's files besides.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected = crate::protected::Protected::of(loaded, &cwd, home.as_deref());
+    let protected_dirs = protected.dirs_both();
+    let works_inside = crate::protected::inside(&cwd, &protected_dirs);
+    let inside: Vec<&str> = loaded
+        .servers
+        .iter()
+        .filter(|server| {
+            let Some(command) = server.command() else {
+                return false;
+            };
+            works_inside
+                || std::iter::once(command.to_path_buf())
+                    .chain(
+                        server
+                            .configured()
+                            .args
+                            .iter()
+                            .map(std::path::PathBuf::from),
+                    )
+                    .filter(|path| path.is_absolute() || path.components().count() > 1)
+                    .any(|path| crate::protected::inside(&cwd.join(path), &protected_dirs))
+        })
+        .map(|server| server.name())
+        .collect();
+    for name in &inside {
+        warnings.push(format!(
+            "server `{name}` runs from inside a protected directory (callgate's journal, \
+             secrets or state directory): every call that names a path there is refused"
+        ));
+    }
+    if !inside.is_empty() {
+        fixes.push("move the server's program out of callgate's own directories".to_owned());
+    }
+    // Ruling (B) on #297: a journal or secrets file kept in a shared
+    // directory (the project's, the home, an ancestor) has only its own
+    // files protected, not a directory of its own.
+    for shared in protected
+        .shared
+        .iter()
+        .filter(|shared| shared.what != "state")
+    {
+        warnings.push(format!(
+            "the {} is kept in `{}`, a directory shared with the project: callgate protects \
+             only its own files there, not the directory",
+            shared.what,
+            shown(&shared.dir, &cwd)
+        ));
+        fixes.push(format!(
+            "give the {} a directory of its own, such as the default in the user data directory",
+            shared.what
+        ));
+    }
     if warnings.is_empty() {
         return Check::new(
             "policy",

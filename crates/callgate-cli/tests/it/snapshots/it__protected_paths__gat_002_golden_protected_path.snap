@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/protected_paths.rs
+expression: "text.replace(&root, \"<project>\")"
+---
+protected_path: `fs.write_file` names a path callgate protects. Its arguments name a path callgate keeps for itself: its config, policy, lock, journal, keys or state. No call may name one, whatever the policy says. Do not retry this call with that path; ask the user if the task needs callgate's own files.

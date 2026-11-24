@@ -311,6 +311,9 @@ pub struct Summary {
     /// condition reads taint, which evaluates fail-closed until taint
     /// arrives.
     pub warnings: Vec<Diagnostic>,
+    /// The files the main file includes, as their paths were resolved, in
+    /// include order: the policy files a call may not name (#297).
+    pub included: Vec<PathBuf>,
 }
 
 /// A 1-based line and column (in characters) in the config file.
@@ -395,6 +398,12 @@ fn discover_with(
         looked.push(user);
     }
     Err(looked)
+}
+
+/// callgate's own directory in the user's config directory (`callgate/`),
+/// where `init` puts the config and the `file` backend keeps its secrets.
+pub fn own_config_dir() -> Option<PathBuf> {
+    user_config_dir(&|name| std::env::var_os(name)).map(|dir| dir.join("callgate"))
 }
 
 /// The user's config directory, as the platform defines it.
@@ -483,6 +492,12 @@ pub fn presets(bytes: &[u8]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The home directory, from this process's environment: `HOME`, or
+/// `USERPROFILE` on Windows.
+pub fn home() -> Option<PathBuf> {
+    home_dir(&|name| std::env::var_os(name))
 }
 
 /// The home directory: `HOME`, or `USERPROFILE` on Windows.
@@ -658,6 +673,7 @@ fn analyze(
         (
             Summary {
                 warnings,
+                included: included.iter().map(|(_, path, _)| path.clone()).collect(),
                 ..summary
             },
             policy,
@@ -786,6 +802,10 @@ pub struct Loaded {
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
+    /// The files the main file includes, in include order (#297).
+    pub included: Vec<PathBuf>,
+    /// The main config file, as it was given.
+    pub path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
@@ -1356,6 +1376,8 @@ pub fn load_with(
             .join(callgate_catalog::lock::LOCK_FILE),
         server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
+        included: summary.included,
+        path: main.to_path_buf(),
     })
 }
 
@@ -1767,6 +1789,7 @@ impl Checker {
             servers: 0,
             rules: 0,
             warnings: Vec::new(),
+            included: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
             summary.servers = self.servers(servers);
