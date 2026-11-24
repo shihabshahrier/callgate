@@ -243,8 +243,22 @@ impl Matrix {
     }
 }
 
+/// Ends `serve` cleanly: a stdio `serve` exits when its client goes; an
+/// HTTP one does not, so it gets SIGTERM (a clean shutdown) after 1 s, and
+/// SIGKILL only if that does not end it within 10 s.
 async fn stop<H: ClientHandler>(mut child: Child, client: RunningService<RoleClient, H>) {
     drop(client);
+    if tokio::time::timeout(Duration::from_secs(1), child.wait())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
     if tokio::time::timeout(Duration::from_secs(10), child.wait())
         .await
         .is_err()
@@ -747,4 +761,52 @@ async fn jrn_006_matrix_a_call_exports_its_run_and_call_spans(
         json!("allow"),
         "{call:#?}"
     );
+}
+
+// --- GAT-004: run taint -----------------------------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_004_matrix_a_tainted_run_cannot_send(
+    // Code mode only: run taint lives in a script's run. A direct call is a
+    // one-call run decided with no run taint (GAT-004 criterion 11), and
+    // taint across calls in passthrough is GAT-005's conversation taint.
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // `svc.read` is untrusted and `svc.send` egress; a rule denies egress
+    // from a run that has read untrusted content. A script that reads then
+    // sends is refused at the send; a script that only sends goes out.
+    let matrix = Matrix::new(
+        Mode::Code,
+        &[],
+        "[[label]]\ntools = [\"svc.read\"]\nadd = [\"untrusted\"]\n\n\
+         [[label]]\ntools = [\"svc.send\"]\nadd = [\"egress\"]\n\n\
+         [[rule]]\nid = \"no-send-after-untrusted\"\n\
+         when = 'run.seen(\"untrusted\") && \"egress\" in tool.sinks'\nverdict = \"deny\"\n\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let tainted = match raw_call(
+        &client,
+        "execute_code",
+        json!({"code": "svc.read()\ntry:\n    svc.send()\n    print('sent')\n\
+                         except Exception as error:\n    print('refused', error)\n"}),
+    )
+    .await
+    {
+        Answer::Result(value) => value["structuredContent"]["output"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        Answer::Rpc(message) => panic!("execute_code: {message}"),
+    };
+    let clean = script(&client, "svc.send").await;
+    stop(child, client).await;
+    assert!(
+        tainted.starts_with("refused"),
+        "a tainted run sent: {tainted}"
+    );
+    assert_eq!(clean, "ok\n", "a clean run could not send");
+    assert_eq!(matrix.received("send"), 1);
 }
