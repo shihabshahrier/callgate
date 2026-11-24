@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use callgate::config;
-use callgate::policy_test::{self, Decided, Decider, Fixture, FixtureCall, FixtureError, Fixtures};
+use callgate::policy_test::{
+    self, Approved, Decided, Decider, Fixture, FixtureCall, FixtureError, Fixtures,
+};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
@@ -447,16 +449,30 @@ fn explain(path: &Path, flag: Option<&Path>, output: Output) -> ExitCode {
         let budgets: Vec<String> = decided
             .budgets
             .iter()
-            .map(|used| {
-                format!(
+            .map(|used| match (used.spent, used.rate) {
+                // Ruling on #212: a fixture has no clock, so no reset time.
+                (true, true) => format!(
+                    "{} (spent; its reset time is not shown in fixtures)",
+                    escape::line(&used.id)
+                ),
+                (true, false) => format!("{} (spent)", escape::line(&used.id)),
+                (false, _) => format!(
                     "{} ({} of {})",
                     escape::line(&used.id),
                     used.count,
                     used.limit
-                )
+                ),
             })
             .collect();
         row("budgets", &budgets.join(", "));
+    }
+    match decided.approved {
+        Some(Approved::Used) => row("approved", "used: the ask is allowed"),
+        Some(Approved::NotUsed(verdict)) => row(
+            "approved",
+            &format!("not used (verdict was {})", verdict.as_str()),
+        ),
+        None => {}
     }
     row("policy", &escape::line(&policy));
     row("policy hash", &decided.policy_hash);

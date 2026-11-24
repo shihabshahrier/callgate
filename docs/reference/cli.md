@@ -421,11 +421,13 @@ rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching 
 | `run_taint` | no | The source labels the run has read so far (`run.seen`) |
 | `run_calls` | no | The calls the run has made so far (`run.calls`), 0 by default |
 | `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says |
+| `over_budget` | no | The budgets that are spent, by `[[budget]]` id (GAT-007). One that applies to the call refuses an allow or an ask with `budget_exceeded`, before anyone is asked; its reason leaves out a rate's reset time, since a fixture has no clock. Every other budget has counted no call. An id that names no `[[budget]]` is refused |
+| `approved` | no | `true`: a person's approval of this exact call is at hand (APP-005). An `ask` becomes an `allow` (`allowed_by: "approval"`), decided by the gate's own answer to an approval of the call. Any other verdict is left as it is, and `explain` says the approval was not used |
 
 - **Labels.** With `labels`, the call has exactly those. Without them, the tool's labels are resolved as the gate resolves them (gate.md, "Where labels come from"): the policy's most specific operator entry, else `annotations` when `trust_annotations` is `true`, else the pessimistic default; then each `[[label]]` entry with `when` whose condition holds for the arguments, or cannot be evaluated. Nothing is listed from a server. `labels` together with `annotations` or `trust_annotations` is refused.
 - **Taint** lists source labels only: `untrusted`, `private`, or a source `[label_kinds]` declares. A sink there is refused.
 - **`[fixture.expect]`**: `verdict` (`allow`, `ask` or `deny`), and, when given, `code`, the decision's code (`denied_by_rule`, `no_matching_rule`, `approval_unavailable`, `budget_exceeded`, …); `rule`, the deciding rule; and `rules`, every matching rule, in any order. A fixture passes when the verdict and each one given are the decision's. An ask keeps its verdict while it is enforced as a deny: with no approval channel, its code is `approval_unavailable`; with approvals in use (`[approvals] channels`), it has no code, since it would wait for a person.
-- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. Budgets count 0 calls in every fixture, so they never refuse one. `grants` (APP-004), `over_budget` (GAT-007) and `approved` join the format with their rulings on #212, and are refused until then.
+- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. A budget not in `over_budget` has counted no call. `grants` joins the format with APP-004, and is refused until then.
 - **Strict.** An unknown key, a repeated key, a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
 
 ### `callgate policy test <FIXTURES> [--config <FILE>] [--json]`
@@ -454,19 +456,20 @@ Shows why the gate decides one call as it does: the verdict and its code, the de
  "verdict": "ask", "code": "approval_unavailable", "rule": "no-public-after-untrusted",
  "reason": "This run read untrusted content and is about to publish.", "rules": ["no-public-after-untrusted", "publish"],
  "labels": [{"label": "public", "kind": "sink", "from": "fixture", "entry": null}, {"label": "write", "kind": "sink", "from": "fixture", "entry": null}],
- "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "policy_hash": "<64 hex>"}
+ "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "policy_hash": "<64 hex>"}
 ```
 
 - `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
 - `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
-- `budgets` lists each budget that applied, with its `limit` and `count` (always 0, as above).
+- `budgets` lists each budget that applied, with its `limit`, its `count` (its limit when `over_budget` names it, else 0) and whether it is `spent`. Text output says a spent rate's reset time is not shown in fixtures.
+- `allowed_by` is `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask.
 
 ### Failures
 
 | Code | Exit | Meaning |
 |---|---|---|
 | `fixtures_failed` | 1 | `test`: a fixture's decision is not the one it expects |
-| `fixture_invalid` | 1 | The fixture or call file does not parse, is over its bound, or names a label the policy does not have; the message gives the file, line and column |
+| `fixture_invalid` | 1 | The fixture or call file does not parse, is over its bound, or names a label or budget the policy does not have; the message gives the file, line and column |
 | `config_invalid` | 1 | The config, or the policy file a fixture file names, is not valid |
 | `io_error` | 1 | No config is found, or the config, the fixture file or the call file cannot be read |
 

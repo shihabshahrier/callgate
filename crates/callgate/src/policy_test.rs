@@ -19,7 +19,7 @@
 //! conversation's taint. It cannot state a clock or a random value, because
 //! the gate has neither.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -27,9 +27,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use callgate_gate::approvals::{
+    Approval, Binding, BoundArgs, Called, KeyLine, KeyRing, approve, sign,
+};
 use callgate_gate::{
-    BudgetLedger, BudgetUse, Call, Charge, Decision, DecisionLog, Gate, LedgerError, LogError,
-    Outcome, RunState,
+    Answered, BudgetLedger, BudgetUse, Call, Charge, Decision, DecisionLog, Gate, LOCAL_USER,
+    LedgerError, LogError, Outcome, RunState, args_hash,
 };
 use callgate_policy::labels::{self, Hints, Kind, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Verdict};
@@ -67,6 +70,8 @@ const CALL_KEYS: &[&str] = &[
     "run_taint",
     "run_calls",
     "conversation_taint",
+    "over_budget",
+    "approved",
 ];
 
 /// `[fixture.expect]`'s keys.
@@ -111,12 +116,12 @@ impl fmt::Display for FixtureError {
 
 impl std::error::Error for FixtureError {}
 
-/// A label a fixture names, with where it names it (in a fixture file;
-/// a call file gives no place).
+/// A name a fixture gives, a label or a budget id, with where it is
+/// written (in a fixture file; a call file gives no place).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placed {
-    /// The label.
-    pub label: String,
+    /// The label or the budget id.
+    pub name: String,
     /// Where it is written.
     pub position: Option<Position>,
 }
@@ -148,6 +153,13 @@ pub struct FixtureCall {
     /// `conversation_taint`: the source labels of data the conversation has
     /// returned to the model.
     pub conversation_taint: Vec<Placed>,
+    /// `over_budget`: the budgets that are spent, by id (GAT-007; ruling on
+    /// #212). Every other budget has counted no call.
+    pub over_budget: Vec<Placed>,
+    /// `approved`: whether a person's approval of this exact call is at
+    /// hand (APP-005; ruling on #212). It turns an ask into an allow, as
+    /// `Gate::answer` does, and changes no other verdict.
+    pub approved: bool,
 }
 
 /// TRU-003: a call file is the user's, but it may be built from a model's
@@ -367,8 +379,8 @@ impl Reader<'_> {
         Ok(self
             .strings(value, what)?
             .into_iter()
-            .map(|(label, span)| Placed {
-                label,
+            .map(|(name, span)| Placed {
+                name,
                 position: Some(self.position(span)),
             })
             .collect())
@@ -418,6 +430,8 @@ impl Reader<'_> {
                 "conversation_taint" => {
                     draft.conversation_taint = Some(self.labels(value, &what)?);
                 }
+                "over_budget" => draft.over_budget = Some(self.labels(value, &what)?),
+                "approved" => draft.approved = Some(self.boolean(value, &what)?),
                 other => {
                     let mut known = CALL_KEYS.to_vec();
                     known.push("expect");
@@ -677,6 +691,10 @@ impl<'de> Visitor<'de> for CallVisitor {
                 "conversation_taint" => {
                     draft.conversation_taint = Some(checked(json_labels(map.next_value()?, &key))?);
                 }
+                "over_budget" => {
+                    draft.over_budget = Some(checked(json_labels(map.next_value()?, &key))?);
+                }
+                "approved" => draft.approved = Some(map.next_value()?),
                 "expect" => {
                     return Err(de::Error::custom(
                         "unknown key `expect`: a call file holds the call only, and `policy test` \
@@ -743,8 +761,8 @@ fn json_labels(labels: Vec<String>, key: &str) -> Result<Vec<Placed>, String> {
     }
     Ok(labels
         .into_iter()
-        .map(|label| Placed {
-            label,
+        .map(|name| Placed {
+            name,
             position: None,
         })
         .collect())
@@ -765,6 +783,8 @@ struct Draft {
     run_taint: Option<Vec<Placed>>,
     run_calls: Option<u64>,
     conversation_taint: Option<Vec<Placed>>,
+    over_budget: Option<Vec<Placed>>,
+    approved: Option<bool>,
 }
 
 impl Draft {
@@ -794,6 +814,8 @@ impl Draft {
             run_taint: self.run_taint.unwrap_or_default(),
             run_calls: self.run_calls.unwrap_or(0),
             conversation_taint: self.conversation_taint.unwrap_or_default(),
+            over_budget: self.over_budget.unwrap_or_default(),
+            approved: self.approved.unwrap_or(false),
         })
     }
 }
@@ -860,7 +882,16 @@ fn unknown_key(key: &str, known: &[&str]) -> String {
 /// Decides fixtures' calls under one config's policy, with the gate itself.
 pub struct Decider {
     gate: Gate,
+    /// The same policy with approvals in use: an `approved` fixture's ask
+    /// waits here for its answer, which `Gate::answer` decides.
+    asking: Gate,
     log: Arc<Records>,
+    /// The budgets the deciding fixture states as spent.
+    ledger: Arc<Spent>,
+    /// One fixture at a time, since the ledger holds the deciding one's.
+    turn: tokio::sync::Mutex<()>,
+    /// Every `[[budget]]` id, and whether it is a rate.
+    budgets: BTreeMap<String, bool>,
     labels: Labels,
     /// Every source label: the built-in ones and those `[label_kinds]`
     /// declares.
@@ -895,13 +926,32 @@ impl Decider {
             .map(|label| (*label).to_owned())
             .collect();
         sinks.extend(loaded.labels.declared(Kind::Sink));
+        let budgets = loaded
+            .policy
+            .budgets()
+            .iter()
+            .map(|budget| {
+                (
+                    budget.id().to_owned(),
+                    budget.limit().window_seconds().is_some(),
+                )
+            })
+            .collect();
         let log = Arc::new(Records::default());
+        let ledger = Arc::new(Spent::default());
+        let asking = Gate::new(loaded.policy.clone(), log.clone())
+            .with_ledger(ledger.clone())
+            .approvals(true);
         let gate = Gate::new(loaded.policy, log.clone())
-            .with_ledger(Arc::new(Unspent))
+            .with_ledger(ledger.clone())
             .approvals(approvals);
         Decider {
             gate,
+            asking,
             log,
+            ledger,
+            turn: tokio::sync::Mutex::new(()),
+            budgets,
             labels: loaded.labels,
             sources,
             sinks,
@@ -928,10 +978,10 @@ impl Decider {
                 let mut uses = Vec::with_capacity(given.len());
                 for placed in given {
                     let kind = self
-                        .kind(&placed.label)
-                        .ok_or_else(|| refused(placed, undeclared(&placed.label, "`labels`")))?;
+                        .kind(&placed.name)
+                        .ok_or_else(|| refused(placed, undeclared(&placed.name, "`labels`")))?;
                     uses.push(LabelUse {
-                        label: placed.label.clone(),
+                        label: placed.name.clone(),
                         kind,
                         // Final, as an operator entry's are.
                         from: Origin::Operator,
@@ -951,39 +1001,84 @@ impl Decider {
             (&call.conversation_taint, "`conversation_taint`"),
         ] {
             for placed in taint {
-                if self.sources.contains(&placed.label) {
+                if self.sources.contains(&placed.name) {
                     continue;
                 }
-                let message = if self.sinks.contains(&placed.label) {
+                let message = if self.sinks.contains(&placed.name) {
                     format!(
                         "{key} names `{}`, a sink: taint holds source labels only, the data a \
                          run has read",
-                        placed.label
+                        placed.name
                     )
                 } else {
-                    undeclared(&placed.label, key)
+                    undeclared(&placed.name, key)
                 };
                 return Err(refused(placed, message));
+            }
+        }
+        for placed in &call.over_budget {
+            if !self.budgets.contains_key(&placed.name) {
+                return Err(refused(
+                    placed,
+                    format!(
+                        "`over_budget` names `{}`, which is no `[[budget]]` id of the policy",
+                        placed.name
+                    ),
+                ));
             }
         }
         let request = Call::new(&call.tool, arguments)
             .caller(call.caller)
             .labels(uses);
         let run = RunState::new(FIXTURE_RUN).calls(call.run_calls);
-        let id = match self.gate.check(&request, &run).await {
-            Outcome::Allowed(permit) => permit.decision_id().to_string(),
-            Outcome::Denied(decision) => decision.id.to_string(),
-            Outcome::NeedsApproval(ticket) => ticket.decision().id.to_string(),
+        let _turn = self.turn.lock().await;
+        self.ledger
+            .set(call.over_budget.iter().map(|placed| placed.name.clone()));
+        // An approved fixture's ask waits for an answer, and the answer is
+        // the approval it states (ruling on #212).
+        let gate = if call.approved {
+            &self.asking
+        } else {
+            &self.gate
         };
-        let decision = self.log.take(&id).ok_or_else(|| FixtureError {
+        let (id, approved) = match gate.check(&request, &run).await {
+            Outcome::Allowed(permit) => (permit.decision_id().to_string(), Verdict::Allow),
+            Outcome::Denied(decision) => (decision.id.to_string(), decision.verdict),
+            Outcome::NeedsApproval(ticket) if call.approved => {
+                let approval = approval_of(&request).map_err(|message| FixtureError {
+                    file: file.to_owned(),
+                    position: None,
+                    message,
+                })?;
+                let id = match gate.answer(ticket, Answered::Approved(approval)).await {
+                    Outcome::Allowed(permit) => permit.decision_id().to_string(),
+                    Outcome::Denied(decision) => decision.id.to_string(),
+                    Outcome::NeedsApproval(ticket) => ticket.decision().id.to_string(),
+                };
+                (id, Verdict::Ask)
+            }
+            Outcome::NeedsApproval(ticket) => (ticket.decision().id.to_string(), Verdict::Ask),
+        };
+        let decision = self.log.take(&id);
+        self.log.clear();
+        let decision = decision.ok_or_else(|| FixtureError {
             file: file.to_owned(),
             position: None,
             message: "the gate wrote no decision record".to_owned(),
         })?;
+        let approved = call.approved.then(|| {
+            if approved == Verdict::Ask {
+                Approved::Used
+            } else {
+                Approved::NotUsed(approved)
+            }
+        });
         Ok(Decided::of(
             decision,
             call,
             self.gate.policy_hash().to_string(),
+            approved,
+            &self.budgets,
         ))
     }
 
@@ -1019,6 +1114,14 @@ impl Records {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(id)
     }
+
+    /// Drops every record: an approved ask leaves the ask's own.
+    fn clear(&self) {
+        self.records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
 }
 
 #[async_trait]
@@ -1032,24 +1135,80 @@ impl DecisionLog for Records {
     }
 }
 
-/// A fixture states no budget as spent: every budget has counted 0 calls.
-#[derive(Debug)]
-struct Unspent;
+/// The budgets a fixture states as spent (`over_budget`): each has counted
+/// its limit, and every other one none. A fixture has no clock, so no
+/// window has a reset time (ruling on #212).
+#[derive(Debug, Default)]
+struct Spent {
+    ids: Mutex<BTreeSet<String>>,
+}
+
+impl Spent {
+    fn set(&self, ids: impl IntoIterator<Item = String>) {
+        *self
+            .ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ids.into_iter().collect();
+    }
+}
 
 #[async_trait]
-impl BudgetLedger for Unspent {
+impl BudgetLedger for Spent {
     async fn charge(&self, charges: &[Charge], _take: bool) -> Result<Vec<BudgetUse>, LedgerError> {
+        let spent = self
+            .ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(charges
             .iter()
             .map(|charge| BudgetUse {
                 id: charge.id.clone(),
                 limit: charge.limit,
-                count: 0,
+                count: if spent.contains(&charge.id) {
+                    charge.limit
+                } else {
+                    0
+                },
                 resets_at_ms: None,
                 resets_at: None,
             })
             .collect())
     }
+}
+
+/// A person's approval of exactly `call`, as `approvals::approve` proves
+/// one (invariant I3): a binding of its tool, arguments, run and user,
+/// signed under a key of this process only, verified and spent. No other
+/// call can use it, and nothing outside this process can.
+fn approval_of(call: &Call) -> Result<Approval, String> {
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret)
+        .map_err(|error| format!("no randomness for an approval's key: {error}"))?;
+    let ring = KeyRing::new(vec![KeyLine {
+        secret,
+        expires_at_ms: None,
+    }])
+    .map_err(|error| error.message)?;
+    let binding = Binding {
+        approval_id: "apr_fixture".to_owned(),
+        item: 1,
+        tool: call.tool().to_owned(),
+        args: BoundArgs::Hash(args_hash(call.args())),
+        run_id: FIXTURE_RUN.to_owned(),
+        user: LOCAL_USER.to_owned(),
+        // No clock: valid before the end of time, checked at time 0.
+        expires_at_ms: u64::MAX,
+    };
+    let token = sign(&ring, &binding);
+    let called = Called {
+        tool: call.tool(),
+        arguments: call.args(),
+        args_mac: None,
+        run_id: FIXTURE_RUN,
+        user: LOCAL_USER,
+    };
+    approve(&ring, &token, &binding, called, 0, &mut HashSet::new())
+        .map_err(|error| format!("the fixture's approval did not verify: {error:?}"))
 }
 
 /// One of a decided call's labels: the label, its kind, where it came from
@@ -1065,6 +1224,31 @@ pub struct ShownLabel {
     pub from: &'static str,
     /// The operator entry's pattern, or the `when` entry's condition.
     pub entry: Option<String>,
+}
+
+/// One budget that applied to a decided call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownBudget {
+    /// The budget's id.
+    pub id: String,
+    /// The calls it allows, in all or per window.
+    pub limit: u64,
+    /// The calls it had counted: its limit when the fixture states it
+    /// spent (`over_budget`), else 0.
+    pub count: u64,
+    /// Whether it refused the call.
+    pub spent: bool,
+    /// Whether it is a rate, whose reset time a fixture cannot give.
+    pub rate: bool,
+}
+
+/// What a fixture's `approved = true` did (ruling on #212).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approved {
+    /// The verdict was an ask, and the approval allowed it.
+    Used,
+    /// The verdict was this, not an ask, so the approval changed nothing.
+    NotUsed(Verdict),
 }
 
 /// What the gate decided for one call, with what it decided from.
@@ -1095,16 +1279,26 @@ pub struct Decided {
     /// The conversation taint the fixture gave, sorted.
     pub conversation_taint: Vec<String>,
     /// Every budget that applied to the call, sorted by id.
-    pub budgets: Vec<BudgetUse>,
+    pub budgets: Vec<ShownBudget>,
+    /// What allowed an allow that was not a rule's own: `approval`.
+    pub allowed_by: Option<String>,
+    /// What the fixture's `approved` did, when it gave one.
+    pub approved: Option<Approved>,
     /// The policy's hash, 64 hex characters.
     pub policy_hash: String,
 }
 
 impl Decided {
-    fn of(decision: Decision, call: &FixtureCall, policy_hash: String) -> Decided {
+    fn of(
+        decision: Decision,
+        call: &FixtureCall,
+        policy_hash: String,
+        approved: Option<Approved>,
+        rates: &BTreeMap<String, bool>,
+    ) -> Decided {
         let given = call.labels.is_some();
         let sorted_labels = |placed: &[Placed]| {
-            let set: BTreeSet<String> = placed.iter().map(|p| p.label.clone()).collect();
+            let set: BTreeSet<String> = placed.iter().map(|p| p.name.clone()).collect();
             set.into_iter().collect::<Vec<_>>()
         };
         Decided {
@@ -1128,7 +1322,19 @@ impl Decided {
             run_taint: sorted_labels(&call.run_taint),
             run_calls: call.run_calls,
             conversation_taint: sorted_labels(&call.conversation_taint),
-            budgets: decision.budgets,
+            budgets: decision
+                .budgets
+                .into_iter()
+                .map(|used| ShownBudget {
+                    spent: used.spent(),
+                    rate: rates.get(&used.id).copied().unwrap_or(false),
+                    id: used.id,
+                    limit: used.limit,
+                    count: used.count,
+                })
+                .collect(),
+            allowed_by: decision.allowed_by,
+            approved,
             policy_hash,
         }
     }
@@ -1156,7 +1362,13 @@ impl Decided {
                 "id": used.id,
                 "limit": used.limit,
                 "count": used.count,
+                "spent": used.spent,
             })).collect::<Vec<_>>(),
+            "allowed_by": self.allowed_by,
+            "approved": self.approved.map(|approved| match approved {
+                Approved::Used => json!({"used": true}),
+                Approved::NotUsed(verdict) => json!({"used": false, "verdict": verdict.as_str()}),
+            }),
             "policy_hash": self.policy_hash,
         })
     }
@@ -1347,5 +1559,162 @@ mod tests {
             assert_eq!(error.position.map(|p| p.line), Some(line), "{error}");
             assert!(error.to_string().starts_with("c.json:"), "{error}");
         }
+    }
+
+    /// The policy of the decisions below: reads allowed, sends asked about,
+    /// with a run budget and a rate.
+    fn decider() -> Decider {
+        let config = r#"version = 1
+
+[[rule]]
+id      = "reads"
+tools   = ["svc.get"]
+verdict = "allow"
+
+[[rule]]
+id      = "sends"
+tools   = ["svc.send"]
+verdict = "ask"
+reason  = "A person decides sends."
+
+[[budget]]
+id        = "runs"
+scope     = "run"
+tools     = ["svc.*"]
+max_calls = 5
+
+[[budget]]
+id    = "rate"
+scope = "user"
+tools = ["svc.send"]
+per   = "20/h"
+"#;
+        let loaded = config::load(Path::new("callgate.toml"), config.as_bytes())
+            .unwrap_or_else(|problems| panic!("{problems:?}"));
+        Decider::new(loaded)
+    }
+
+    fn call(json: &str) -> FixtureCall {
+        FixtureCall::parse("c.json", json.as_bytes()).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Ruling on #212: `over_budget` names spent budgets, by id.
+    #[tokio::test]
+    async fn gat_008_over_budget_spends_the_budgets_it_names() {
+        let decider = decider();
+        let read = r#"{"tool": "svc.get", "arguments": {}, "labels": []"#;
+        let fresh = decider
+            .decide(&call(&format!("{read}}}")), "c.json")
+            .await
+            .expect("decided");
+        assert_eq!(
+            (fresh.verdict, fresh.code.as_deref()),
+            (Verdict::Allow, None)
+        );
+        assert!(
+            fresh
+                .budgets
+                .iter()
+                .all(|used| used.count == 0 && !used.spent)
+        );
+
+        let spent = decider
+            .decide(
+                &call(&format!(r#"{read}, "over_budget": ["runs"]}}"#)),
+                "c.json",
+            )
+            .await
+            .expect("decided");
+        assert_eq!(spent.verdict, Verdict::Deny);
+        assert_eq!(spent.code.as_deref(), Some("budget_exceeded"));
+        assert_eq!(spent.rule, None);
+        assert!(
+            spent
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("`runs`"))
+        );
+
+        // A rate's reason has no reset time: a fixture has no clock.
+        let send = r#"{"tool": "svc.send", "arguments": {}, "labels": ["egress"], "over_budget": ["rate"]}"#;
+        let rate = decider
+            .decide(&call(send), "c.json")
+            .await
+            .expect("decided");
+        assert_eq!(rate.code.as_deref(), Some("budget_exceeded"));
+        assert_eq!(
+            rate.reason.as_deref(),
+            Some("Budget `rate` allows 20/h and is spent.")
+        );
+        assert!(
+            rate.budgets
+                .iter()
+                .any(|used| used.id == "rate" && used.spent && used.rate)
+        );
+
+        // A budget of another tool changes nothing; an unknown id is refused.
+        let other = decider
+            .decide(
+                &call(&format!(r#"{read}, "over_budget": ["rate"]}}"#)),
+                "c.json",
+            )
+            .await
+            .expect("decided");
+        assert_eq!(other.verdict, Verdict::Allow);
+        let unknown = decider
+            .decide(
+                &call(&format!(r#"{read}, "over_budget": ["nope"]}}"#)),
+                "c.json",
+            )
+            .await
+            .expect_err("an unknown budget");
+        assert!(unknown.message.contains("`nope`"), "{unknown}");
+    }
+
+    /// Ruling on #212: `approved` turns an ask into an allow through
+    /// `Gate::answer`, with a real approval, and changes nothing else.
+    #[tokio::test]
+    async fn gat_008_approved_allows_an_ask_and_only_an_ask() {
+        let decider = decider();
+        let send = r#"{"tool": "svc.send", "arguments": {"to": "a"}, "labels": ["egress"]"#;
+        let asked = decider
+            .decide(&call(&format!("{send}}}")), "c.json")
+            .await
+            .expect("decided");
+        assert_eq!(asked.verdict, Verdict::Ask);
+        assert_eq!(asked.code.as_deref(), Some("approval_unavailable"));
+        assert_eq!(asked.approved, None);
+
+        let approved = decider
+            .decide(&call(&format!(r#"{send}, "approved": true}}"#)), "c.json")
+            .await
+            .expect("decided");
+        assert_eq!(approved.verdict, Verdict::Allow);
+        assert_eq!(approved.code, None);
+        assert_eq!(approved.allowed_by.as_deref(), Some("approval"));
+        assert_eq!(approved.approved, Some(Approved::Used));
+        assert_eq!(approved.rules, ["sends"]);
+
+        let read = r#"{"tool": "svc.get", "arguments": {}, "labels": [], "approved": true}"#;
+        let allowed = decider
+            .decide(&call(read), "c.json")
+            .await
+            .expect("decided");
+        assert_eq!(allowed.approved, Some(Approved::NotUsed(Verdict::Allow)));
+        assert_eq!(allowed.allowed_by, None);
+
+        // A spent budget refuses the call before anyone is asked: the
+        // approval is not used.
+        let both = decider
+            .decide(
+                &call(&format!(
+                    r#"{send}, "approved": true, "over_budget": ["rate"]}}"#
+                )),
+                "c.json",
+            )
+            .await
+            .expect("decided");
+        assert_eq!(both.code.as_deref(), Some("budget_exceeded"));
+        assert_eq!(both.approved, Some(Approved::NotUsed(Verdict::Deny)));
     }
 }

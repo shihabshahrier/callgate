@@ -9,6 +9,8 @@ labels    = ["write", "public"]
 run_taint = ["untrusted"]
 run_calls = 2
 conversation_taint = ["private"]
+over_budget        = ["writes"]
+approved           = true
 [fixture.expect]
 verdict = "ask"
 code    = "approval_unavailable"
