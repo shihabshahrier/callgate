@@ -195,12 +195,13 @@ per = "20/h"
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
 | `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |
 | `tool_schema_kb` | integer | `64` | 1 to 1024 | KiB of one tool's `inputSchema` and `outputSchema` together, as compact JSON. |
+| `result_kb` | integer | `64` | 1 to 16,384 | KiB of one direct or passthrough result the client gets (DAT-002). A `call_tool` answer past it is cut at a character boundary, with EXE-004's notice line and `_meta["io.callgate/truncated"]`, and the whole kept behind a handle for `callgate.read_output`. A passthrough result is cut block by block and nothing is kept; in `hybrid`, the whole result is kept, as JSON (interface.md, "Result size"). A script's results are not cut. |
+| `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it (DAT-002). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
 
 A server over a listing limit is left out: its tools are not offered, and a call to one is `server_unavailable` without being sent.
 
 **Planned**, each refused by `check` until its feature lands with its row:
 - `listing_ttl_max`, a duration from `1m` to `7d`, default `"24h"`: the longest a server's listing is cached (CON-005, Phase 2; #225).
-- `result_kb` and `run_results_mb` (DAT-002, Phase 2; #231). `result_kb` is the most of one direct or passthrough result the client gets; where `execute_code` is offered, the rest is kept behind a handle. `run_results_mb` is the most all of a script's results may add up to; past it, the run ends with `limit_exceeded`.
 
 ## `[approvals]`
 
