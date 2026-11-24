@@ -93,8 +93,12 @@ struct Kept {
 /// When a listing was taken and until when it may be served (CON-005).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Taken {
-    /// The server's listing epoch when the listing began.
+    /// The server's listing epoch when the listing began: the listing is
+    /// fresh only while the epoch is still this.
     epoch: u64,
+    /// The server's listing epoch when the listing ended: a call on one of
+    /// its tools is sent only at it (C2 of the review of #275).
+    epoch_after: u64,
     /// When it was taken, in milliseconds since 1970 by `serve`'s clock: a
     /// clock stepped back before it makes it stale (C6 of the review of
     /// #275).
@@ -470,6 +474,7 @@ impl Listings {
         let tools = usable(server, listed.tools);
         let taken = Taken {
             epoch: listed.epoch,
+            epoch_after: listed.epoch_after,
             taken_at_ms: started,
             expires_at_ms,
             generation: 0,
@@ -874,7 +879,7 @@ fn found_in(kept: &Kept, tool: &str) -> Option<Lookup> {
     let found = kept.tools.iter().find(|t| t.name == tool)?;
     Some(match kept.quarantined.get(tool) {
         Some(pinning) => Lookup::Quarantined(pinning.summary().unwrap_or_default()),
-        None => Lookup::Offered(found.clone(), kept.taken.epoch),
+        None => Lookup::Offered(found.clone(), kept.taken.epoch_after),
     })
 }
 

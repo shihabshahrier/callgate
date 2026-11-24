@@ -270,6 +270,7 @@ impl Dispatcher {
                         tools: listed_tools(revision(&lease.peer), tools),
                         ttl,
                         epoch,
+                        epoch_after: server.epoch(),
                         cache_scope_invalid,
                     });
                 }
@@ -768,6 +769,11 @@ pub struct Listed {
     /// The server's listing epoch ([`Dispatcher::list_epoch`]) as the
     /// listing began, once connected.
     pub epoch: u64,
+    /// The server's listing epoch as the listing ended: a call on a tool of
+    /// this listing is sent only at it (C2 of the review of #275). It is
+    /// later than [`epoch`](Self::epoch) when a `list_changed` came during
+    /// the listing, which makes the listing out of date for later requests.
+    pub epoch_after: u64,
     /// Whether a page's `cacheScope` was neither `public` nor `private`:
     /// it counts as absent, which is private, and the caller warns of it
     /// (C4 of the review of #275).
