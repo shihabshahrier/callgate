@@ -2165,6 +2165,37 @@ mod tests {
     /// fail-closed and `check` warns, whatever the call holds. The arguments
     /// are the model's: `args.seen("x")` must never read a list the model
     /// put there.
+    /// Tester's re-check of #274 (`baf0616`): the label shortcut takes only
+    /// `run.seen` and `run["seen"]` as tests of the run's taint. Any other
+    /// field of `run` in an `in` test (`run.calls` is a number, `run.nope`
+    /// is missing) fails at run time, so its condition stays fail-closed:
+    /// an allow rule never matches and an ask rule always applies, whatever
+    /// the taint holds.
+    #[test]
+    fn gat_004_only_run_seen_is_a_taint_test() {
+        let clean = CallFacts::new("a.b", serde_json::json!({}));
+        let tainted = clean.clone().run_taint(["pii"]);
+        for when in [
+            r#""pii" in run["calls"]"#,
+            r#""pii" in run.calls"#,
+            r#""pii" in run["nope"]"#,
+            r#""pii" in run.nope"#,
+        ] {
+            for call in [&clean, &tainted] {
+                assert_eq!(
+                    verdict_of(Verdict::Allow, when, call),
+                    Verdict::Deny,
+                    "{when}: an allow rule never matches"
+                );
+                assert_eq!(
+                    verdict_of(Verdict::Ask, when, call),
+                    Verdict::Ask,
+                    "{when}: an ask rule always applies"
+                );
+            }
+        }
+    }
+
     #[test]
     fn gat_004_seen_on_anything_but_run_stays_fail_closed() {
         let call = CallFacts::new("a.b", serde_json::json!({"seen": ["pii"]})).run_taint(["pii"]);
