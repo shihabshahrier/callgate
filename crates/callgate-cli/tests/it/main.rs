@@ -15,6 +15,7 @@ mod check;
 mod closed_output;
 mod config_defaults;
 mod conventions;
+mod decision_ids;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
