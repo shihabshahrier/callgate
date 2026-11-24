@@ -40,13 +40,17 @@ use std::time::{Duration, Instant};
 
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
-use rmcp::RoleClient;
 use rmcp::model::CallToolRequestParams;
+use rmcp::service::RunningService;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use rmcp::{ClientHandler, RoleClient};
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
+use crate::approval_mcp::{
+    answering_client, approve, code, complete, input_required, object, once, retry, the_request,
+};
 use crate::support::{Run, callgate_with_env, journal_entries};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -81,9 +85,14 @@ fn scenario() -> Scenario {
     .expect("a valid scenario")
 }
 
+/// The approval channels of most tests.
+const TERMINAL: Option<&str> = Some("[\"terminal\"]");
+
 struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
+    /// `[approvals] channels`, as TOML; `None` writes no `channels` key.
+    channels: Option<&'static str>,
 }
 
 impl Setup {
@@ -91,19 +100,43 @@ impl Setup {
     /// about (or every tool, with `ask_all`), the terminal channel, and
     /// `[approvals] short_wait = <short_wait>`; `more` after it.
     fn new(short_wait: &str, ask_all: bool, more: &str) -> Setup {
+        Setup::with_channels(TERMINAL, short_wait, ask_all, more)
+    }
+
+    /// As [`Setup::new`], with `channels` as `[approvals] channels`.
+    fn with_channels(
+        channels: Option<&'static str>,
+        short_wait: &str,
+        ask_all: bool,
+        more: &str,
+    ) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(&scenario());
-        let setup = Setup { dir, svc };
+        let setup = Setup { dir, svc, channels };
         setup.write_config(short_wait, ask_all, more, "ask");
         setup
     }
 
     fn write_config(&self, short_wait: &str, ask_all: bool, more: &str, refund_verdict: &str) {
+        self.write_config_with(self.channels, short_wait, ask_all, more, refund_verdict);
+    }
+
+    fn write_config_with(
+        &self,
+        channels: Option<&str>,
+        short_wait: &str,
+        ask_all: bool,
+        more: &str,
+        refund_verdict: &str,
+    ) {
         let asked = if ask_all { "svc.*" } else { "svc.refund" };
+        let channels = channels
+            .map(|channels| format!("channels = {channels}\n"))
+            .unwrap_or_default();
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
-             [approvals]\nchannels = [\"terminal\"]\ntimeout = \"1h\"\nshort_wait = {short_wait:?}\n\n\
+             [approvals]\n{channels}timeout = \"1h\"\nshort_wait = {short_wait:?}\n\n\
              {more}\n\n\
              [server.svc]\ncommand = {:?}\nargs = {:?}\n\n\
              [[rule]]\nid = \"reads\"\ntools = [\"svc.ping\", \"svc.fetch\"]\nverdict = \"allow\"\n\n\
@@ -131,6 +164,15 @@ impl Setup {
 
     /// `serve --stdio` with the keys and `extra` in its environment.
     async fn serve(&self, extra: &[(&str, &str)]) -> (Child, Client) {
+        self.serve_as((), extra).await
+    }
+
+    /// [`Setup::serve`], for a 2026-07-28 client with `handler`.
+    async fn serve_as<H: ClientHandler>(
+        &self,
+        handler: H,
+        extra: &[(&str, &str)],
+    ) -> (Child, RunningService<RoleClient, H>) {
         let dir = self.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -156,7 +198,11 @@ impl Setup {
             ));
         let client = tokio::time::timeout(
             LIMIT,
-            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+            rmcp::serve_client_with_lifecycle(
+                handler,
+                transport,
+                Revision::V2026_07_28.lifecycle(),
+            ),
         )
         .await
         .expect("handshake in time")
@@ -220,13 +266,13 @@ impl Setup {
 }
 
 /// Ends `serve` as SIGKILL does: no shutdown at all.
-async fn kill(mut child: Child, client: Client) {
+async fn kill<H: ClientHandler>(mut child: Child, client: RunningService<RoleClient, H>) {
     child.start_kill().expect("kill");
     let _ = child.wait().await;
     drop(client);
 }
 
-async fn stop(mut child: Child, client: Client) {
+async fn stop<H: ClientHandler>(mut child: Child, client: RunningService<RoleClient, H>) {
     drop(client);
     if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
         let _ = child.start_kill();
@@ -983,4 +1029,204 @@ async fn app_006_a_tool_quarantined_while_the_run_waited_is_refused_at_resume() 
         resumed.to_string().contains("tool_quarantined"),
         "the refund was not refused as quarantined: {resumed}"
     );
+}
+
+// --- Q3 on #280 (ruling 5, criterion 7): the `requestState` retry -------------------------------
+
+/// The approval channel a 2026-07-28 client answers in the protocol.
+const MCP: Option<&str> = Some("[\"mcp\"]");
+
+/// [`SCRIPT`] without `time.time()`: two runs started at different times
+/// print different times (Q1 on #280), and these tests compare a resumed
+/// run's output with another run's.
+const SEEDED: &str = "import random\n\
+                      print(svc.ping())\n\
+                      print(svc.refund(order='o-1'))\n\
+                      print(svc.fetch())\n\
+                      print(random.random())\n";
+
+fn execute(code: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": code})))
+}
+
+/// `state` with one character in its middle changed to another base64
+/// character, so the change is in the bytes it carries, not in padding.
+fn tampered(state: &str) -> String {
+    let mut chars: Vec<char> = state.chars().collect();
+    let middle = chars.len() / 2;
+    chars[middle] = if chars[middle] == 'A' { 'B' } else { 'A' };
+    chars.into_iter().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
+    // A 2026-07-28 client that can answer is asked through `input_required`
+    // (APP-005), and the run is stored before the request goes out (ruling
+    // 4). callgate is killed within the short wait (the run waits live) and
+    // after it (the run is suspended). A new `serve`, on a new connection,
+    // takes the client's retry: the same call, its answer and the same
+    // `requestState`. The answer decides the request and the retry resumes
+    // the stored run (ruling 5, Q3 on #280): the uninterrupted output, its
+    // run id, `ping` served from its record and `refund` sent once.
+    let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
+    for short_wait in ["5m", "0s"] {
+        let setup = Setup::with_channels(MCP, short_wait, false, "");
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let asked = input_required(once(&client, execute(SEEDED)).await);
+        let (_, state) = the_request(&asked);
+        let (_, run_id) = setup.one_pending().await;
+        kill(child, client).await;
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{short_wait}: sent before its approval"
+        );
+
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+        stop(child, client).await;
+        let resumed = serde_json::to_value(resumed).expect("json");
+        assert_ne!(resumed["isError"], json!(true), "{short_wait}: {resumed}");
+        assert_eq!(output(&resumed), expected, "{short_wait}: the output");
+        assert_eq!(
+            resumed["structuredContent"]["run_id"],
+            json!(run_id),
+            "{short_wait}: not the stored run"
+        );
+        assert_eq!(
+            setup.calls(),
+            expected_calls,
+            "{short_wait}: the downstream log"
+        );
+        assert!(
+            setup.pending().is_empty(),
+            "{short_wait}: the retry's answer did not decide the request"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
+    // Criterion 7 (I7) for the `requestState` that resumes a suspended run,
+    // signed under `callgate.resume-key` and single use (Q3 on #280):
+    // - one character changed is refused with `invalid_answer`, as in
+    //   APP-005. It sends nothing, starts no replay, and leaves the request
+    //   pending and the run stored, so the real state still resumes it;
+    // - once it has, the same state again starts no second replay: it is
+    //   `approval_decided`, as a reused state is in APP-005 (interface.md,
+    //   "The MCP channel").
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let asked = input_required(once(&client, execute(SEEDED)).await);
+    let (_, state) = the_request(&asked);
+    let _ = setup.one_pending().await;
+    stop(child, client).await;
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let refused = complete(
+        once(
+            &client,
+            retry(execute(SEEDED), &tampered(&state), approve()),
+        )
+        .await,
+    );
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0, "a tampered state sent refund");
+    assert_eq!(
+        setup.received("ping"),
+        1,
+        "a tampered state replayed the run"
+    );
+    assert_eq!(
+        setup.pending().len(),
+        1,
+        "a tampered state decided the request"
+    );
+
+    let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    let resumed = serde_json::to_value(resumed).expect("json");
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert!(output(&resumed).contains("refunded"), "{resumed}");
+
+    let again = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    stop(child, client).await;
+    assert_eq!(
+        code(&again).as_deref(),
+        Some("approval_decided"),
+        "{again:?}"
+    );
+    assert_eq!(
+        setup.received("refund"),
+        1,
+        "a reused state sent refund again"
+    );
+    assert_eq!(setup.received("ping"), 1, "a reused state replayed the run");
+}
+
+// --- Q4 on #280: a run stranded without a channel ---------------------------------------------
+
+/// `doctor`'s warning about suspended runs that no channel can resume, if
+/// it gives one.
+fn stranded_warning(setup: &Setup) -> Option<Value> {
+    let run = setup.callgate(&["doctor", "--json", "--timeout", "10s"]);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("doctor --json: {e}: {}\n{}", run.stdout, run.stderr));
+    document["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| {
+            check["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("suspended run"))
+        })
+        .cloned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_doctor_warns_of_suspended_runs_no_channel_can_resume() {
+    // Q4 on #280. A run is suspended, then the config loses its approval
+    // channel, so nothing can resume the run. `runs list` still shows it
+    // `waiting`, and `doctor` warns: "N suspended runs, and no approval
+    // channel configured", with the fix (configure a channel to resume
+    // them, or `callgate runs`: `abandon` if it exists, else `list`).
+    // With the channel kept, `doctor` gives no such warning.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    let (_, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    let kept = stranded_warning(&setup);
+    assert!(
+        kept.is_none(),
+        "a warning while a channel can resume the run: {kept:?}"
+    );
+
+    setup.write_config_with(None, "0s", false, "", "ask");
+    let listed = setup.callgate(&["runs", "list", "--json"]);
+    let runs: Value = serde_json::from_str(&listed.stdout).expect("runs list --json");
+    let this = runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["id"] == json!(run_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("{run_id} not listed: {runs}"));
+    assert_eq!(this["status"], "waiting", "{this}");
+
+    let warning = stranded_warning(&setup).expect("no warning of the stranded run");
+    assert_eq!(warning["status"], "warn", "{warning}");
+    let message = warning["message"].as_str().unwrap_or_default();
+    assert!(message.contains("1 suspended run"), "the count: {warning}");
+    assert!(
+        message.contains("no approval channel"),
+        "the cause: {warning}"
+    );
+    let fix = warning["fix"].as_str().unwrap_or_default();
+    assert!(fix.contains("channel"), "the fix: {warning}");
+    assert!(fix.contains("callgate runs"), "the fix: {warning}");
 }
