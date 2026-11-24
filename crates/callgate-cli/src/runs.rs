@@ -524,6 +524,12 @@ fn show_text(detail: &Detail) -> String {
                 if let Some(ms) = result.duration_ms {
                     let _ = write!(line, ", {}", took(ms));
                 }
+                // DAT-002: the client got only part of it.
+                if let Some(truncated) = &result.truncated {
+                    let returned = truncated["returned_bytes"].as_u64().unwrap_or(0);
+                    let total = truncated["total_bytes"].as_u64().unwrap_or(0);
+                    let _ = write!(line, ", cut to {returned} of {total} bytes for the client");
+                }
                 match result.replayed {
                     0 => {}
                     1 => line.push_str(", served once from the record"),
