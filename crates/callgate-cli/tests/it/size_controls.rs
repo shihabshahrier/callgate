@@ -914,3 +914,447 @@ fn dat_002_errors_md_names_the_results_limit() {
         "limit_exceeded does not list `run_results_mb` among the limits it names"
     );
 }
+
+// --- The architect's review of #271 (2026-11-24): B1, B2, three surviving mutations, D1 --------
+
+/// A project whose `svc` lists `tools` and answers with `responses`, under
+/// `expose` (the body of `[expose]`) and `limits`, with `token` as the
+/// value of `secret:svc-token`.
+struct Custom {
+    dir: tempfile::TempDir,
+    _svc: StdioMock,
+    token: String,
+}
+
+impl Custom {
+    fn new(expose: &str, limits: &str, tools: Vec<Value>, responses: Value, token: &str) -> Custom {
+        let mut scenario = Scenario::from_json(
+            &json!({"name": "svc", "tools": tools, "responses": responses}).to_string(),
+        )
+        .expect("a valid scenario");
+        scenario.record_env = vec!["ECHO_SECRET".into()];
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&scenario);
+        let args: Vec<String> = svc.args().iter().map(|a| format!("{a:?}")).collect();
+        let config = format!(
+            "version = 1\n\n[expose]\n{expose}\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n[limits]\n{limits}\n\n\
+             [server.svc]\ncommand = {command:?}\nargs    = [{args}]\n\
+             env     = {{ ECHO_SECRET = \"secret:svc-token\" }}\n\n\
+             [[rule]]\nid      = \"svc\"\ntools   = [\"svc.*\"]\nverdict = \"allow\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = args.join(", "),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Custom {
+            dir,
+            _svc: svc,
+            token: token.to_owned(),
+        }
+    }
+
+    fn command(&self, transport: &[&str]) -> Command {
+        let dir = self.dir.path();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .arg("serve")
+            .args(transport)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_SECRET_SVC_TOKEN", &self.token)
+            .env(
+                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        command
+    }
+
+    async fn serve(&self) -> Session {
+        let mut child = self
+            .command(&["--stdio"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        Session {
+            child: Some(child),
+            client,
+        }
+    }
+
+    async fn serve_http(&self) -> (Child, String) {
+        let mut child = self
+            .command(&["--http", "127.0.0.1:0"])
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start callgate serve --http");
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let line = tokio::time::timeout(LIMIT, lines.next_line())
+            .await
+            .expect("the listening line in time")
+            .expect("read stdout")
+            .expect("a listening line");
+        let url = line
+            .strip_prefix("listening ")
+            .unwrap_or_else(|| panic!("not a listening line: {line:?}"))
+            .to_owned();
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        (child, url)
+    }
+}
+
+fn plain_tool(name: &str) -> Value {
+    json!({"name": name, "description": format!("The {name} tool."),
+           "inputSchema": {"type": "object", "properties": {}}})
+}
+
+/// A tool that declares an `outputSchema` (D1).
+fn typed_tool(name: &str) -> Value {
+    json!({"name": name, "description": format!("The {name} tool."),
+           "inputSchema": {"type": "object", "properties": {}},
+           "outputSchema": {"type": "object", "properties": {"kind": {"type": "string"}},
+                            "required": ["kind"]}})
+}
+
+/// The `truncated` object a cut result carries in its `_meta`.
+fn cut_of(result: &Value) -> &Value {
+    &result["_meta"][META_KEY]
+}
+
+/// Every shown text block, the final notice left out.
+fn shown_texts(result: &Value) -> Vec<String> {
+    let mut texts: Vec<String> = blocks(result).into_iter().flatten().collect();
+    texts.pop();
+    texts
+}
+
+/// Whether a text block is a notice in place of a block that did not fit.
+fn is_replacement(text: &str) -> bool {
+    text.starts_with('[') && text.contains(" block of ") && text.ends_with("limit]")
+}
+
+/// A script that prints the whole output `handle` keeps, from offset 0.
+fn print_kept(handle: &str) -> String {
+    format!("print(callgate.read_output({handle:?}, offset=0, limit=1048576))\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_call_tool_shows_and_keeps_no_digit_of_a_numeric_secret_across_the_cut() {
+    // B1. A numeric secret in a JSON answer, where the cut at 1 KiB falls
+    // inside it: `{"a":"` (6) + 1004 x + `","b":` (6) is 1016 bytes, so a
+    // cut before redaction shows 8 of its 16 digits. Neither what the model
+    // sees nor what is kept may hold any run of its digits.
+    let secret = "4111111111111111";
+    let custom = Custom::new(
+        "mode = \"code\"",
+        "result_kb = 1",
+        vec![plain_tool("num"), plain_tool("small")],
+        json!({
+            "num": {"text": format!("{{\"a\": \"{}\", \"b\": {secret}}}", "x".repeat(1004))},
+            "small": {"text": format!("{{\"b\": {secret}}}")}
+        }),
+        secret,
+    );
+    let session = custom.serve().await;
+    let small = session.call_tool("small").await;
+    let cut = session.call_tool("num").await;
+    let (body, notice) = body_and_notice(&cut);
+    let notice = notice.unwrap_or_else(|| panic!("the answer was not cut: {cut}"));
+    let (handle, _) = read_output_call(&notice);
+    let kept = session.printed(&print_kept(&handle)).await;
+    session.stop().await;
+
+    let run = &secret[..4];
+    assert!(
+        !small.to_string().contains(run),
+        "within the limit: {small}"
+    );
+    assert!(
+        !body.contains(run),
+        "the model was shown part of the secret: {body}"
+    );
+    assert!(!kept.contains(run), "the kept copy holds the secret");
+    assert!(kept.contains("[REDACTED:svc-token]"), "{kept}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_hybrid_keeps_a_cut_multi_block_result_as_redacted_json() {
+    // B2. A hybrid direct result over the limit: the first block shown is a
+    // prefix of the redacted original, and `read_output(handle, 0)` gives
+    // the whole result, redacted, as JSON of `total_bytes` bytes.
+    let result = json!({"content": [
+        {"type": "text", "text": format!("{}{TOKEN}A-END", "a".repeat(1500))},
+        {"type": "image", "data": "A".repeat(1500), "mimeType": "image/png"},
+        {"type": "text", "text": format!("{}B-END", "b".repeat(1500))}
+    ]});
+    hybrid_keeps_redacted_json(result, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_hybrid_keeps_a_cut_structured_result_as_redacted_json() {
+    // B2, with `structuredContent` (no `outputSchema`, so today's shape:
+    // the shown answer drops it) holding the secret too.
+    let result = json!({
+        "content": [
+            {"type": "text", "text": format!("{}{TOKEN}A-END", "a".repeat(1500))},
+            {"type": "text", "text": format!("{}B-END", "b".repeat(1500))}
+        ],
+        "structuredContent": {"kind": "mixed", "secret": TOKEN, "parts": 2}
+    });
+    hybrid_keeps_redacted_json(result, true).await;
+}
+
+async fn hybrid_keeps_redacted_json(result: Value, structured: bool) {
+    let custom = Custom::new(
+        "mode = \"hybrid\"\ndirect = [\"svc.mixed\"]",
+        "result_kb = 1",
+        vec![plain_tool("mixed")],
+        json!({"mixed": {"result": result}}),
+        TOKEN,
+    );
+    let session = custom.serve().await;
+    let answer = session.call("svc__mixed", json!({})).await;
+    assert!(!answer.failed(), "{}", answer.text());
+    let cut = result_json(&answer);
+    let handle = cut_of(&cut)["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("hybrid keeps the result: {cut}"))
+        .to_owned();
+    let total = cut_of(&cut)["total_bytes"].as_u64().expect("total_bytes");
+    let notice = blocks(&cut).into_iter().flatten().last().expect("a notice");
+    let kept = session.printed(&print_kept(&handle)).await;
+    session.stop().await;
+
+    let redacted_first = format!("{}[REDACTED:svc-token]A-END", "a".repeat(1500));
+    let shown = shown_texts(&cut);
+    assert!(
+        redacted_first.starts_with(&shown[0]),
+        "the first block is not a prefix of the redacted original: {:?}",
+        &shown[0][shown[0].len().saturating_sub(40)..]
+    );
+    assert!(!cut.to_string().contains("tok-CAN"), "{cut}");
+    assert!(
+        notice.contains(&format!("callgate.read_output(\"{handle}\", offset=0)")),
+        "{notice}"
+    );
+    let kept = kept.trim_end();
+    assert_eq!(kept.len() as u64, total, "total_bytes counts the kept JSON");
+    assert!(!kept.contains(TOKEN), "the kept JSON holds the secret");
+    let kept: Value = serde_json::from_str(kept).expect("the kept result is JSON");
+    assert_eq!(kept["content"][0]["text"], redacted_first);
+    if structured {
+        assert_eq!(kept["structuredContent"]["secret"], "[REDACTED:svc-token]");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_a_hybrid_handle_belongs_to_its_session() {
+    // B2: a kept hybrid result is read in its own session and is
+    // `unknown_handle` in another of the same principal (D2: session scope,
+    // as EXE-004's outputs).
+    let custom = Custom::new(
+        "mode = \"hybrid\"\ndirect = [\"svc.big\"]",
+        "result_kb = 1",
+        vec![plain_tool("big")],
+        json!({"big": {"text": "q".repeat(5000)}}),
+        TOKEN,
+    );
+    let (child, url) = custom.serve_http().await;
+    let first = http_session(&url).await;
+    let second = http_session(&url).await;
+    let cut = result_json(&first.call("svc__big", json!({})).await);
+    let handle = cut_of(&cut)["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("hybrid keeps the result: {cut}"))
+        .to_owned();
+    let read = format!("print(len(callgate.read_output({handle:?}, offset=0, limit=10)))\n");
+    let mine = first.execute(&read).await;
+    let theirs = second.execute(&read).await;
+    first.stop().await;
+    second.stop().await;
+    stop_http(child).await;
+    assert!(!mine.failed(), "{}", mine.text());
+    assert!(
+        theirs.failed() && theirs.text().contains("unknown_handle"),
+        "{}",
+        theirs.text()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_the_result_record_and_runs_show_hold_the_cut() {
+    // Criterion 4, a surviving mutation: the journal's result record of the
+    // cut call holds `truncated` with its handle, and `runs show --json`
+    // shows it, without any script reading the handle.
+    let setup = Setup::new("code", "");
+    let session = setup.serve().await;
+    let cut = session.call_tool("big").await;
+    let (_, notice) = body_and_notice(&cut);
+    let (handle, _) = read_output_call(&notice.expect("cut"));
+    session.stop().await;
+
+    let entries = crate::support::journal_entries(setup.dir.path()).await;
+    let records: Vec<&callgate_journal::Entry> = entries
+        .iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Result)
+        .filter(|e| e.data["truncated"]["handle"] == handle.as_str())
+        .collect();
+    assert_eq!(records.len(), 1, "the result record names the handle");
+    let truncated = &records[0].data["truncated"];
+    assert_eq!(truncated["returned_bytes"], RESULT_BYTES, "{truncated}");
+    assert!(
+        truncated["total_bytes"]
+            .as_u64()
+            .is_some_and(|t| t > RESULT_BYTES as u64)
+    );
+    let shown = callgate(
+        setup.dir.path(),
+        &["runs", "show", &records[0].run_id, "--json"],
+    );
+    let shown: Value = serde_json::from_str(&shown.stdout).expect("runs show --json");
+    assert_eq!(
+        shown["calls"][0]["result"]["truncated"]["handle"],
+        handle.as_str(),
+        "{shown}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_a_passthrough_cut_at_a_secret_shows_no_part_of_it() {
+    // A surviving mutation: with no redaction before the cut, a cut through
+    // the secret shows its start. Each tool puts the secret where the 1 KiB
+    // cut falls inside it.
+    let mut responses = serde_json::Map::new();
+    let mut tools = Vec::new();
+    for at in [985_usize, 990, 995, 998] {
+        let name = format!("t{at}");
+        tools.push(plain_tool(&name));
+        responses.insert(
+            name,
+            json!({"text": format!("{}{TOKEN}{}", "a".repeat(at), "z".repeat(500))}),
+        );
+    }
+    let custom = Custom::new(
+        "mode = \"passthrough\"",
+        "result_kb = 1",
+        tools,
+        Value::Object(responses.clone()),
+        TOKEN,
+    );
+    let session = custom.serve().await;
+    let mut wrong = Vec::new();
+    for name in responses.keys() {
+        let cut = result_json(&session.call(&format!("svc__{name}"), json!({})).await);
+        if cut.to_string().contains("tok-CAN") {
+            wrong.push(format!("{name}: {:?}", shown_texts(&cut)));
+        }
+    }
+    session.stop().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_passthrough_returned_bytes_is_the_json_of_the_blocks_shown() {
+    // A surviving mutation: `returned_bytes` is the JSON size of the blocks
+    // shown, framing included, replacement notices left out (interface.md,
+    // "Result size (DAT-002)").
+    let setup = Setup::new("passthrough", "");
+    let session = setup.serve().await;
+    let cut = result_json(&session.call("svc__mixed", json!({})).await);
+    session.stop().await;
+    let content = cut["content"].as_array().expect("content");
+    let shown: usize = content[..content.len() - 1]
+        .iter()
+        .filter(|block| !block["text"].as_str().is_some_and(is_replacement))
+        .map(|block| block.to_string().len())
+        .sum();
+    assert_eq!(cut_of(&cut)["returned_bytes"], shown, "{}", cut_of(&cut));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_structured_content_an_output_schema_requires_is_kept_whole() {
+    // D1: a tool with an `outputSchema` must get conforming
+    // `structuredContent`, so it is budgeted first and kept whole; the
+    // content blocks are cut with the room left. The answer is no error.
+    let custom = Custom::new(
+        "mode = \"passthrough\"",
+        "result_kb = 1",
+        vec![typed_tool("typed")],
+        json!({"typed": {"result": {
+            "content": [{"type": "text", "text": format!("{}T-END", "t".repeat(3000))}],
+            "structuredContent": {"kind": "report"}
+        }}}),
+        TOKEN,
+    );
+    let session = custom.serve().await;
+    let cut = result_json(&session.call("svc__typed", json!({})).await);
+    session.stop().await;
+    assert_ne!(cut["isError"], json!(true), "{cut}");
+    assert_eq!(cut["structuredContent"], json!({"kind": "report"}), "{cut}");
+    let shown = shown_texts(&cut);
+    let original = format!("{}T-END", "t".repeat(3000));
+    assert!(
+        !shown.is_empty() && original.starts_with(&shown[0]) && shown[0].len() < original.len(),
+        "{shown:?}"
+    );
+    let kept_room = 1024 - json!({"kind": "report"}).to_string().len();
+    let returned = cut_of(&cut)["returned_bytes"]
+        .as_u64()
+        .expect("returned_bytes");
+    assert!(returned as usize <= kept_room, "{returned} > {kept_room}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dat_002_structured_content_over_the_limit_makes_the_cut_an_error() {
+    // D1: when the `structuredContent` an `outputSchema` requires is itself
+    // over the limit, the answer is `isError`, with the notice and the
+    // handle; the whole result stays readable from offset 0.
+    let kind = "k".repeat(2000);
+    let custom = Custom::new(
+        "mode = \"hybrid\"\ndirect = [\"svc.typed\"]",
+        "result_kb = 1",
+        vec![typed_tool("typed")],
+        json!({"typed": {"result": {
+            "content": [{"type": "text", "text": "short"}],
+            "structuredContent": {"kind": kind}
+        }}}),
+        TOKEN,
+    );
+    let session = custom.serve().await;
+    let cut = result_json(&session.call("svc__typed", json!({})).await);
+    let handle = cut_of(&cut)["handle"].as_str().map(str::to_owned);
+    let kept = match &handle {
+        Some(handle) => Some(session.printed(&print_kept(handle)).await),
+        None => None,
+    };
+    session.stop().await;
+    assert_eq!(cut["isError"], json!(true), "{cut}");
+    let notice = blocks(&cut)
+        .into_iter()
+        .flatten()
+        .last()
+        .unwrap_or_default();
+    assert!(notice.contains("callgate.read_output("), "{notice}");
+    let kept = kept.unwrap_or_else(|| panic!("no handle: {cut}"));
+    let kept: Value = serde_json::from_str(kept.trim_end()).expect("the kept result is JSON");
+    assert_eq!(kept["structuredContent"]["kind"], kind);
+}
