@@ -44,7 +44,7 @@ fn svc() -> Scenario {
         json!({"name": name, "description": format!("The {name} tool."),
                "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}})
     };
-    let tools: Vec<Value> = ["ping", "fails", "blocked", "huge", "leaky"]
+    let tools: Vec<Value> = ["ping", "fails", "blocked", "huge", "leaky", "whoami"]
         .map(tool)
         .to_vec();
     Scenario::from_json(
@@ -53,7 +53,8 @@ fn svc() -> Scenario {
             "ping": {"text": "pong"},
             "fails": {"tool_error": "Repository acme/site not found."},
             "huge": {"huge": 5_000_000},
-            "leaky": {"tool_error": format!("auth failed for {TOKEN}\u{1b}[2J")}
+            "leaky": {"tool_error": format!("auth failed for {TOKEN}\u{1b}[2J")},
+            "whoami": {"env": "ECHO_SECRET"}
         }})
         .to_string(),
     )
@@ -92,7 +93,7 @@ impl Setup {
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[limits]\n{limits}\n\n{svc}\n{slow}\n\
-             [[rule]]\nid = \"reads\"\ntools = [\"svc.ping\", \"svc.fails\", \"svc.huge\", \"svc.leaky\", \"slow.wait\"]\nverdict = \"allow\"\n\n\
+             [[rule]]\nid = \"reads\"\ntools = [\"svc.ping\", \"svc.fails\", \"svc.huge\", \"svc.leaky\", \"svc.whoami\", \"slow.wait\"]\nverdict = \"allow\"\n\n\
              [[rule]]\nid = \"blocked\"\ntools = [\"svc.blocked\"]\nverdict = \"deny\"\nreason = \"Never.\"\n",
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             svc = server("svc", &svc, "env = { ECHO_SECRET = \"secret:svc-token\" }"),
@@ -519,4 +520,35 @@ async fn jrn_003_each_listed_call_is_in_runs_show() {
         .collect();
     assert_eq!(listed.len(), 4, "{answer}");
     assert_eq!(listed, journaled, "{shown}");
+}
+
+/// The tester's review of #292: a call's `size` is of the result as the
+/// script saw it, after redaction (the testability review of #220, item 2,
+/// which ruling 2 accepted), so it says nothing of a secret in the result.
+/// `svc.whoami` answers with `svc`'s credential; with a credential of 22
+/// characters and one of 64, the report gives the same size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_003_a_calls_size_does_not_tell_a_secrets_length() {
+    const LONG: &str = "tok-CANARY-report-long-0123456789abcdef0123456789abcdef01234567";
+    let setup = Setup::new("");
+    let mut sizes = Vec::new();
+    for token in [TOKEN, LONG] {
+        let (child, client) = setup.serve(&[("CALLGATE_SECRET_SVC_TOKEN", token)]).await;
+        let answer = run(&client, "svc.whoami()\nraise ValueError('stop')\n").await;
+        stop(child, client).await;
+        let listed = calls(&answer);
+        assert_eq!(listed.len(), 1, "{answer}");
+        assert_eq!(listed[0]["status"], "ok", "{answer}");
+        let all = answer.to_string();
+        assert!(
+            !all.contains(token),
+            "the credential reached the model: {all}"
+        );
+        sizes.push(listed[0]["size"].clone());
+    }
+    assert!(sizes[0].is_u64(), "{sizes:?}");
+    assert_eq!(
+        sizes[0], sizes[1],
+        "the size differs with the credential's length: {sizes:?}"
+    );
 }
