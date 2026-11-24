@@ -12,8 +12,8 @@
 //!   since its first message, the probe, fixed its connection's era.
 //!
 //! So before rmcp starts, [`Probe::warm`] sends the very `server/discover`
-//! rmcp will send, and waits for any answer, for at most the patience it is
-//! given (half the server's `timeout`). A 2026-07-28 server answers it, and
+//! rmcp will send, and waits until the server sends anything, for at most
+//! the patience it is given (half the server's `timeout`). A 2026-07-28 server answers it, and
 //! then answers rmcp's own probe at once; a 2025-era server rejects it, and
 //! rejects rmcp's at once too, so rmcp falls back as it always has. A server
 //! that ignores the probe still falls back after the patience and rmcp's
@@ -85,9 +85,10 @@ impl<T> Probe<T> {
 impl<T: Transport<RoleClient>> Probe<T> {
     /// Sends the `server/discover` rmcp's probe sends (2026-07-28, with
     /// `config`'s client info and capabilities), and waits up to `patience`
-    /// for any answer to it, holding what else arrives for rmcp. Past
-    /// `patience`, the probe is given up. A send that fails is left for
-    /// rmcp's own send to report.
+    /// for the server to send anything: then it has started. A message that
+    /// is not the probe's answer is held for rmcp, and the probe, like one
+    /// unanswered past `patience`, is given up, so its answer is dropped if
+    /// it comes. A send that fails is left for rmcp's own send to report.
     pub(crate) async fn warm(&mut self, config: &ClientConfig, patience: Duration) {
         let meta = RequestMetaObject::with_client_context(
             ProtocolVersion::V_2026_07_28,
@@ -102,25 +103,30 @@ impl<T: Transport<RoleClient>> Probe<T> {
         if self.inner.send(request).await.is_err() {
             return;
         }
-        let answered = tokio::time::timeout(patience, async {
-            while let Some(message) = self.inner.receive().await {
+        let first = tokio::time::timeout(patience, self.inner.receive()).await;
+        let answered = match first {
+            Ok(Some(message)) => {
                 let answers = match &message {
                     JsonRpcMessage::Response(response) => response.id == id,
                     JsonRpcMessage::Error(error) => error.id.as_ref() == Some(&id),
                     _ => false,
                 };
-                if answers {
-                    return;
+                if !answers {
+                    self.held.push_back(message);
                 }
-                self.held.push_back(message);
+                answers
             }
-        })
-        .await;
-        if answered.is_err() {
-            tracing::debug!(
-                patience_ms = patience.as_millis(),
-                "a server did not answer `server/discover` in time; rmcp probes it next"
-            );
+            // Closed: rmcp's own start reports it.
+            Ok(None) => false,
+            Err(_) => {
+                tracing::debug!(
+                    patience_ms = patience.as_millis(),
+                    "a server sent nothing in time; rmcp probes it next"
+                );
+                false
+            }
+        };
+        if !answered {
             self.given_up.push(id);
         }
     }
