@@ -110,7 +110,7 @@ pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
-The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008).
+The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008). The executor reads no clock: `RunRequest::new` starts `clock_ms` at 0, and the host sets it from the same `Clock` that dates the run's id and its journal (#266).
 
 ## Worker pool
 
