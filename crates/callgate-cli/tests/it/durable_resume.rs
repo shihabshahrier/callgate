@@ -29,6 +29,10 @@
 //!   first.
 //! - **APP-005's criterion 5, moved here:** the out-of-band waiting result,
 //!   `resume_run` (which approves nothing), and its golden description.
+//! - **Q2 on #280 (the ruling on #214):** the waiting result is a callgate
+//!   error, `approval_pending`, with `details.approval_id`, `run_id` and
+//!   `expires_at`, and `next` naming `resume_run`; `resume_run` before the
+//!   answer gives it again, for the same approval.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -257,11 +261,20 @@ fn text(answer: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The structured `status` of an answer: `"waiting"` for a suspended run.
-fn status(answer: &Value) -> Option<String> {
-    answer["structuredContent"]["status"]
-        .as_str()
-        .map(str::to_owned)
+/// The `details` of an `approval_pending` answer, `None` for any other.
+/// A suspended run answers as a callgate error in the standard shape on
+/// every path (the ruling on #214, confirmed for APP-006 by Q2 on #280):
+/// `isError: true`, `code: "approval_pending"`, and `details` with
+/// `approval_id`, `run_id` and `expires_at`.
+fn pending_details(answer: &Value) -> Option<&Value> {
+    let pending = answer["isError"] == json!(true)
+        && answer["structuredContent"]["code"] == "approval_pending";
+    pending.then(|| &answer["structuredContent"]["details"])
+}
+
+/// Whether `answer` says its run waits for an approval.
+fn awaits_approval(answer: &Value) -> bool {
+    pending_details(answer).is_some()
 }
 
 fn output(answer: &Value) -> String {
@@ -329,7 +342,7 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
         if short_wait == "0s" {
             let waiting = serde_json::to_value(started.await.expect("task").expect("execute_code"))
                 .expect("json");
-            assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+            assert!(awaits_approval(&waiting), "{waiting}");
         }
         kill(child, client).await;
         assert_eq!(
@@ -374,7 +387,7 @@ async fn app_006_a_second_serve_resumes_the_run_and_a_second_resume_replays_noth
     let setup = Setup::new("0s", false, "");
     let (child_a, client_a) = setup.serve(&[]).await;
     let waiting = call(&client_a, "execute_code", json!({"code": SCRIPT})).await;
-    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     setup.approve(&approval);
 
@@ -399,7 +412,7 @@ async fn app_006_a_long_wait_gives_the_worker_back_and_a_short_one_keeps_it() {
     let suspended = Setup::new("0s", false, "[execute]\npool_size = 1\n");
     let (child, client) = suspended.serve(&[]).await;
     let a = call(&client, "execute_code", json!({"code": SCRIPT})).await;
-    assert_eq!(status(&a).as_deref(), Some("waiting"), "{a}");
+    assert!(awaits_approval(&a), "{a}");
     let b = call(
         &client,
         "execute_code",
@@ -487,12 +500,13 @@ async fn app_006_a_run_suspended_at_every_call_ends_as_an_uninterrupted_one() {
     let setup = Setup::new("0s", true, "");
     let (child, client) = setup.serve(&[]).await;
     let mut answer = call(&client, "execute_code", json!({"code": SCRIPT})).await;
-    let run_id = answer["structuredContent"]["run_id"]
-        .as_str()
-        .expect("run_id")
+    let run_id = pending_details(&answer)
+        .and_then(|details| details["run_id"].as_str())
+        .unwrap_or_else(|| panic!("not approval_pending with a run_id: {answer}"))
         .to_owned();
     let mut suspensions = 0;
-    while status(&answer).as_deref() == Some("waiting") {
+    while let Some(details) = pending_details(&answer) {
+        assert_eq!(details["run_id"], json!(run_id), "another run: {answer}");
         suspensions += 1;
         assert!(
             suspensions <= 3,
@@ -517,7 +531,7 @@ async fn app_006_a_replay_that_diverges_fails_and_sends_nothing() {
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
     let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
-    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     stop(child, client).await;
     setup.approve(&approval);
@@ -595,7 +609,7 @@ async fn app_006_a_suspended_run_has_no_wall_time_of_its_own() {
     let (child, client) = setup.serve(&[]).await;
     let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
     let (approval, run_id) = setup.one_pending().await;
-    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
+    assert!(awaits_approval(&waiting), "{waiting}");
     tokio::time::sleep(Duration::from_millis(2500)).await;
     setup.approve(&approval);
     let resumed = resume(&client, &run_id).await;
@@ -825,15 +839,30 @@ async fn app_006_a_broken_chain_refuses_the_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_waiting_run_says_how_to_approve_and_resume_run_approves_nothing() {
-    // A client that cannot be asked gets the waiting result: the run, the
-    // approval to give and how, and `resume_run`. `resume_run` before the
-    // answer gives the wait status and sends nothing; after it, the result.
+    // A client that cannot be asked gets `approval_pending` (Q2 on #280,
+    // the ruling on #214): the run, the approval to give and how, and
+    // `resume_run`, in `details` and `next` as well as in the text, so a
+    // client never parses the text. `resume_run` before the answer gives
+    // the same error, for the same approval, and sends nothing; after it,
+    // the result.
     let setup = Setup::new("0s", false, "");
     let (child, client) = setup.serve(&[]).await;
     let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
     let (approval, run_id) = setup.one_pending().await;
-    assert_eq!(status(&waiting).as_deref(), Some("waiting"), "{waiting}");
-    assert_ne!(waiting["isError"], json!(true), "{waiting}");
+    let details = pending_details(&waiting)
+        .unwrap_or_else(|| panic!("not approval_pending: {waiting}"))
+        .clone();
+    assert_eq!(details["approval_id"], json!(approval), "{waiting}");
+    assert_eq!(details["run_id"], json!(run_id), "{waiting}");
+    let listed = setup.pending();
+    assert_eq!(
+        details["expires_at"], listed[0]["expires_at"],
+        "`expires_at` is not the request's: {waiting}"
+    );
+    let next = waiting["structuredContent"]["next"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(next.contains("resume_run"), "`next`: {waiting}");
     let said = text(&waiting);
     for part in [
         run_id.as_str(),
@@ -850,7 +879,12 @@ async fn app_006_a_waiting_run_says_how_to_approve_and_resume_run_approves_nothi
     );
 
     let early = resume(&client, &run_id).await;
-    assert_eq!(status(&early).as_deref(), Some("waiting"), "{early}");
+    let again = pending_details(&early).unwrap_or_else(|| panic!("not approval_pending: {early}"));
+    assert_eq!(
+        again["approval_id"],
+        json!(approval),
+        "resume_run before the answer named another request: {early}"
+    );
     assert_eq!(setup.received("refund"), 0, "resume_run approved the call");
     assert_eq!(setup.pending().len(), 1);
 
