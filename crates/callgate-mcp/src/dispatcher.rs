@@ -736,8 +736,8 @@ pub enum TtlHint {
     /// No `ttlMs`.
     Absent,
     /// `ttlMs`, in milliseconds; 0 says not to keep it. A negative one is
-    /// 0, as SEP-2549 says a client should read it, and one past `i64` is
-    /// kept as it is, for the caller to cut to its cap.
+    /// 0, as SEP-2549 says a client should read it, and one past `u64` is
+    /// `u64::MAX`; the caller cuts it to its cap.
     Ms(u64),
     /// A `ttlMs` that is no integer (`1.5`, `60000.0`, `"60s"`): it counts
     /// as absent, and the caller warns of it.
@@ -829,7 +829,15 @@ fn untyped_page(value: &serde_json::Value) -> Option<Page> {
         Some(Value::Number(n)) => match (n.as_i64(), n.as_u64()) {
             (Some(ms), _) => TtlHint::Ms(u64::try_from(ms).unwrap_or(0)),
             (None, Some(ms)) => TtlHint::Ms(ms),
-            (None, None) => TtlHint::Invalid,
+            // An integer too large for either keeps its text (the workspace
+            // builds serde_json with `arbitrary_precision`): one past `u64`
+            // is kept as `u64::MAX`, for the caller to cut to its cap, and
+            // one below `i64` is 0 (C4). `1e30` is no integer.
+            (None, None) => match whole_number_sign(&n.to_string()) {
+                Some(Sign::Negative) => TtlHint::Ms(0),
+                Some(Sign::Positive) => TtlHint::Ms(u64::MAX),
+                None => TtlHint::Invalid,
+            },
         },
         Some(_) => TtlHint::Invalid,
     };
@@ -844,6 +852,23 @@ fn untyped_page(value: &serde_json::Value) -> Option<Page> {
         ttl,
         cache_scope_invalid,
     })
+}
+
+/// The sign of a JSON number written as a whole number (`-?[0-9]+`); `None`
+/// for one with a fraction or an exponent.
+fn whole_number_sign(text: &str) -> Option<Sign> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (Sign::Negative, digits),
+        None => (Sign::Positive, text),
+    };
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(sign)
+}
+
+/// Whether a whole number is below zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    Negative,
+    Positive,
 }
 
 /// One `tools/list` page, with its `ttlMs`, or why the transport ended it:
@@ -1532,9 +1557,10 @@ mod tests {
     /// C4 of the review of #275: a page's hints as callgate reads them,
     /// through rmcp's typing and callgate's own fallback (`page_of`), each
     /// on its own. An integer `ttlMs` is kept beside a `cacheScope` rmcp
-    /// refuses, a negative one is 0, one past `i64` is kept for the caller
-    /// to cut, and only one that is no integer is invalid; a bad
-    /// `cacheScope` counts as absent and is flagged.
+    /// refuses, a negative one is 0, one past `u64` is `u64::MAX` for the
+    /// caller to cut, and only one that is no integer is invalid; a bad
+    /// `cacheScope` counts as absent and is flagged. Each page is read from
+    /// a JSON-RPC response's text, as the transports read one.
     #[test]
     fn con_005_a_pages_hints_are_read_each_on_their_own() {
         fn read(extra: serde_json::Value) -> (TtlHint, bool) {
@@ -1543,7 +1569,13 @@ mod tests {
             page.as_object_mut()
                 .expect("object")
                 .extend(extra.as_object().expect("object").clone());
-            let result: ServerResult = serde_json::from_value(page).expect("a result");
+            let text = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": page}).to_string();
+            let message: rmcp::model::ServerJsonRpcMessage =
+                serde_json::from_str(&text).expect("a response");
+            let rmcp::model::JsonRpcMessage::Response(response) = message else {
+                panic!("not a response: {text}");
+            };
+            let result = response.result;
             let page = page_of(result).expect("a listing");
             assert_eq!(page.page.tools.len(), 1);
             (page.ttl, page.cache_scope_invalid)
@@ -1572,6 +1604,20 @@ mod tests {
             (
                 serde_json::json!({"ttlMs": u64::MAX}),
                 (TtlHint::Ms(u64::MAX), false),
+            ),
+            // Integers past `u64` and below `i64` (#275, (c) of the
+            // tester's re-check), as JSON text: `json!` cannot write them.
+            (
+                serde_json::from_str(r#"{"ttlMs": 18446744073709551616}"#).expect("json"),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            (
+                serde_json::from_str(r#"{"ttlMs": 100000000000000000000000000000}"#).expect("json"),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            (
+                serde_json::from_str(r#"{"ttlMs": -9223372036854775809}"#).expect("json"),
+                (TtlHint::Ms(0), false),
             ),
             (
                 serde_json::json!({"ttlMs": 0, "cacheScope": "shared"}),
