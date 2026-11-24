@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
 use callgate_exec::ToolOutcome;
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Approver, Ask, PauseClock};
 use crate::calling::{CallingMode, CallingModes};
+use crate::clock::Clock;
 use crate::listing::{Listings, Lookup};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
@@ -247,6 +248,12 @@ impl Calls {
 
     /// Starts the run of one call; `mode` is `direct` or `passthrough`, and
     /// `wall` the longest it may take (its server's timeout), when known.
+    /// Now on `serve`'s clock, in milliseconds since 1970: what a run's
+    /// worker is given as its clock (#266).
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.run_ids.now_ms()
+    }
+
     pub(crate) async fn start(
         &self,
         mode: &str,
@@ -1224,32 +1231,43 @@ fn sentence(text: &str) -> String {
 /// Run ids: `run_` and a ULID, 48 bits of milliseconds and 80 bits that
 /// start random per process and count up, in Crockford base32. Ids differ
 /// within a process, and across processes but for a 1 in 2^80 chance.
+/// The milliseconds are the host's clock's (#266).
 #[derive(Debug)]
 pub(crate) struct RunIds {
     start: u128,
     counter: AtomicU64,
+    clock: Arc<dyn Clock>,
 }
 
 impl RunIds {
-    /// Ids from a random start, from the operating system.
-    pub(crate) fn new() -> Result<Self, getrandom::Error> {
+    /// Ids from a random start, from the operating system, dated by
+    /// `clock`.
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Result<Self, getrandom::Error> {
         let mut seed = [0u8; 16];
         getrandom::fill(&mut seed)?;
-        Ok(Self::from_seed(u128::from_be_bytes(seed)))
+        Ok(Self::from_seed(u128::from_be_bytes(seed), clock))
     }
 
-    fn from_seed(seed: u128) -> Self {
+    fn from_seed(seed: u128, clock: Arc<dyn Clock>) -> Self {
         Self {
             start: seed & LOW_80,
             counter: AtomicU64::new(0),
+            clock,
         }
     }
 
+    /// Now on the host's clock, in milliseconds since 1970 (#266).
+    pub(crate) fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
+    }
+
     pub(crate) fn next(&self) -> String {
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+        let millis = self
+            .clock
+            .now()
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_millis())
             & ((1 << 48) - 1);
         let count = u128::from(self.counter.fetch_add(1, Ordering::Relaxed));
         let value = (millis << 80) | (self.start.wrapping_add(count) & LOW_80);
@@ -1473,7 +1491,7 @@ mod tests {
 
     #[test]
     fn exp_003_run_ids_are_ulids_and_differ() {
-        let ids = RunIds::from_seed(LOW_80);
+        let ids = RunIds::from_seed(LOW_80, Arc::new(crate::clock::SystemClock));
         let first = ids.next();
         let second = ids.next();
         assert_ne!(first, second);

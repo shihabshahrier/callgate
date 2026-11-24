@@ -185,9 +185,12 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
         let (stubs, names) = calls.script_tools().await;
-        let request = self
-            .limits
-            .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
+        let request = self.limits.apply(
+            RunRequest::new(&run_id, Language::Python, code)
+                .tools(stubs, names)
+                // The worker's clock is serve's (#266).
+                .clock_ms(calls.now_ms()),
+        );
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -1074,7 +1077,7 @@ mod tests {
             gate,
             journal.clone(),
             Vec::new(),
-            crate::calls::RunIds::new().expect("run ids"),
+            crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
             Arc::new(crate::redaction::LoadedSecrets::default()),
             // No servers, so nothing to pin: a lock that does not exist.
             Arc::new(

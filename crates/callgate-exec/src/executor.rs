@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{FailureKind, Language, LimitKind, Limits, Position, Stream};
@@ -176,13 +176,9 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 
 impl RunRequest {
     /// A run of `code`, with no tools, the default limits, seed 0 and the
-    /// clock at now.
+    /// clock at 0 (1970). The executor reads no clock: the host sets
+    /// [`RunRequest::clock_ms`] from its own (#266).
     pub fn new(run_id: impl Into<String>, language: Language, code: impl Into<String>) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
         Self {
             run_id: run_id.into(),
             language,
@@ -191,7 +187,7 @@ impl RunRequest {
             names: BTreeMap::new(),
             limits: DEFAULT_LIMITS,
             seed: 0,
-            clock_ms: now,
+            clock_ms: 0,
             max_calls: DEFAULT_MAX_CALLS,
             cpu_ms: DEFAULT_CPU_MS,
         }
