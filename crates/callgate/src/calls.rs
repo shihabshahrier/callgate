@@ -79,8 +79,9 @@ pub(crate) struct Calls {
     /// labels of the results it has received, kept in memory until the run
     /// ends. The gate decides each call with its run's taint, and never
     /// reads taint from the journal.
-    /// Each label maps to the call that first added it.
-    taints: Mutex<HashMap<String, BTreeMap<String, Taint>>>,
+    /// Each label once, with the call that first added it, in the order
+    /// the run read them.
+    taints: Mutex<HashMap<String, Vec<Taint>>>,
 }
 
 impl fmt::Debug for Calls {
@@ -500,34 +501,33 @@ impl Calls {
 
     /// Run `run_id`'s taint so far, sorted (GAT-004).
     pub(crate) fn run_taint(&self, run_id: &str) -> Vec<String> {
-        lock(&self.taints)
+        let mut labels: Vec<String> = lock(&self.taints)
             .get(run_id)
-            .map(|taint| taint.keys().cloned().collect())
-            .unwrap_or_default()
+            .map(|taint| taint.iter().map(|t| t.label.clone()).collect())
+            .unwrap_or_default();
+        labels.sort();
+        labels
     }
 
     /// Each label of run `run_id`'s taint with the call that first added
-    /// it, sorted by label: what an approval request names as its `why`
-    /// (ruling 5 on #215), and what a kept output carries to a run that
-    /// reads it.
+    /// it, in the order the run read them: what an approval request names
+    /// as its `why` (ruling 5 on #215; gate.md, "Approvals"), and what a
+    /// kept output carries to a run that reads it.
     pub(crate) fn run_why(&self, run_id: &str) -> Vec<Taint> {
-        lock(&self.taints)
-            .get(run_id)
-            .map(|taint| taint.values().cloned().collect())
-            .unwrap_or_default()
+        lock(&self.taints).get(run_id).cloned().unwrap_or_default()
     }
 
-    /// Adds `added` to run `run_id`'s taint: a result's source labels, or
-    /// a read output's run's taint. A label keeps the call that first added
-    /// it, and taint never shrinks within a run.
+    /// Adds `added` to run `run_id`'s taint, in order: a result's source
+    /// labels, or a read output's run's taint, which comes in when the read
+    /// happens. A label keeps the call that first added it and its place,
+    /// and taint never shrinks within a run.
     pub(crate) fn taint(&self, run_id: &str, added: impl IntoIterator<Item = Taint>) {
         let mut taints = lock(&self.taints);
         for taint in added {
-            taints
-                .entry(run_id.to_owned())
-                .or_default()
-                .entry(taint.label.clone())
-                .or_insert(taint);
+            let run = taints.entry(run_id.to_owned()).or_default();
+            if !run.iter().any(|had| had.label == taint.label) {
+                run.push(taint);
+            }
         }
     }
 

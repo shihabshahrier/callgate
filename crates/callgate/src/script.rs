@@ -470,8 +470,11 @@ impl ToolHost for Host<'_> {
             Some(page) => {
                 let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
                 // The source run's taint enters this run's (ruling 4 on #208),
-                // each label naming the source run and its call.
-                let labels: Vec<String> = page.taint.iter().map(|t| t.label.clone()).collect();
+                // each label naming the source run and its call, in the order
+                // the source run read them. The record lists them sorted, as
+                // a result's `labels_added` is.
+                let mut labels: Vec<String> = page.taint.iter().map(|t| t.label.clone()).collect();
+                labels.sort();
                 self.calls.taint(
                     self.run_id,
                     page.taint.into_iter().map(|taint| Taint {
