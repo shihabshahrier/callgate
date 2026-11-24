@@ -367,7 +367,13 @@ def test_ben_002_mcpmark_in_c2_goes_through_callgate_and_reconciles(tmp_path: Pa
     assert record["success"]["passed"] is True
     assert record["routing"]["route"] == "call_tool"
     assert len(serves(callgate_log)) == 1
-    assert len([a for a in docker_starts(docker_log) if a[:1] == ["run"]]) == 1
+    # The suite's tools are pinned first (CON-004), as an operator pins them:
+    # `callgate tools list` starts the server once, in a container of its
+    # own, then the attempt starts it fresh. Both are removed and offline.
+    starts = [a for a in docker_starts(docker_log) if a[:1] == ["run"]]
+    assert len(starts) == 2, starts
+    for start in starts:
+        assert "--rm" in start and "none" == start[start.index("--network") + 1], start
     journal = [
         json.loads(line) for line in (out / record["journal"]["path"]).read_text().splitlines()
     ]
