@@ -45,6 +45,26 @@ The policy asked for a person's approval, and the request expired before anyone 
 approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
 ```
 
+### approval_denied
+
+The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
+
+```text
+approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
+```
+
+### budget_exceeded
+
+A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
+
+```text
+budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h and is spent; its window resets at 2026-11-10T13:00:00.000Z. Do not retry this call before the window resets; tell the user if the task cannot wait.
+```
+
+```text
+budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -73,6 +93,34 @@ A resumed run's call was sent before callgate stopped, and its result was never 
 
 ```text
 unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
+```
+
+## Approval answers
+
+The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what happened to an answer to an approval request has one name in every channel. The MCP channel returns these as tool results, the local callback's listener in its `{"code", "message"}` body, and `callgate approvals` as its CLI codes.
+
+### invalid_answer
+
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+
+```text
+invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
+```
+
+### approval_decided
+
+An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+```text
+approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.
+```
+
+### unknown_approval
+
+An answer named an approval request there is none of: through the MCP channel, a `requestState` that verifies for a request no longer in the store; through the callback or the terminal, an id callgate never gave out (APP-005). Nothing was decided.
+
+```text
+unknown_approval: There is no approval request with that id, so this answer was not taken. The request may be from another callgate store. Answer the request through the channel that showed it.
 ```
 
 ## Tools
@@ -255,9 +303,7 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 
 | Code | When | Feature |
 |---|---|---|
-| `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
-| `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |

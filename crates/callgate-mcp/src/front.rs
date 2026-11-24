@@ -46,6 +46,46 @@ pub enum Session {
     Http(String),
 }
 
+/// How a call's client can be asked for input while the call waits for
+/// it (APP-005: an approval through the MCP channel).
+#[derive(Clone)]
+pub enum ClientAsk {
+    /// A 2025-era client that declared `elicitation`: callgate sends it
+    /// `elicitation/create` while the call waits.
+    Elicit(rmcp::Peer<RoleServer>),
+    /// A 2026-07-28 client that declared `elicitation`: the call returns
+    /// `input_required`, and the client retries it with its answer and the
+    /// same `requestState`.
+    InputRequired,
+}
+
+impl fmt::Debug for ClientAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Elicit(_) => "Elicit",
+            Self::InputRequired => "InputRequired",
+        })
+    }
+}
+
+/// A call retried after an `input_required` result (2026-07-28): the
+/// `requestState` it echoes, and its `inputResponses`. Both are the
+/// client's, untrusted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Retry {
+    /// The `requestState`, as the client sent it.
+    pub state: String,
+    /// The `inputResponses`, by input request key.
+    pub responses: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Where a waiting call hands its input request, which the call then
+/// answers with `input_required` while it waits on. It holds the latest
+/// request only, so handing one never waits on the client (finding 1 of the
+/// architect's review of #273): a newer request replaces one no retry has
+/// taken.
+pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
+
 /// What the front end knows about who sent a call.
 #[derive(Clone, Default)]
 pub struct CallContext {
@@ -54,6 +94,11 @@ pub struct CallContext {
     client_cut: bool,
     session: Option<Session>,
     progress: Option<Arc<dyn ProgressSink>>,
+    ask: Option<ClientAsk>,
+    retry: Option<Retry>,
+    input: Option<InputSender>,
+    /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
+    trace: Option<callgate_proto::trace::SpanContext>,
 }
 
 impl fmt::Debug for CallContext {
@@ -63,6 +108,8 @@ impl fmt::Debug for CallContext {
             .field("client_cut", &self.client_cut)
             .field("session", &self.session)
             .field("progress", &self.progress.is_some())
+            .field("ask", &self.ask)
+            .field("retry", &self.retry.is_some())
             .finish()
     }
 }
@@ -185,6 +232,53 @@ impl CallContext {
     pub fn progress(&self) -> Option<&dyn ProgressSink> {
         self.progress.as_deref()
     }
+
+    /// A call whose client can be asked for input as `ask` says.
+    pub fn with_ask(mut self, ask: ClientAsk) -> Self {
+        self.ask = Some(ask);
+        self
+    }
+
+    /// How the client can be asked for input, if it can.
+    pub fn ask(&self) -> Option<&ClientAsk> {
+        self.ask.as_ref()
+    }
+
+    /// A call that retries one that returned `input_required`.
+    pub fn with_retry(mut self, retry: Retry) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+
+    /// The retry's `requestState` and `inputResponses`, for a retried call.
+    pub fn retry(&self) -> Option<&Retry> {
+        self.retry.as_ref()
+    }
+
+    /// A call whose input requests go to `input` (a 2026-07-28 client's).
+    pub fn with_input(mut self, input: InputSender) -> Self {
+        self.input = Some(input);
+        self
+    }
+
+    /// Where the call hands an input request, when it can make one.
+    pub fn input(&self) -> Option<&InputSender> {
+        self.input.as_ref()
+    }
+
+    /// A call whose client sent `traceparent` in its `_meta` (JRN-006): kept
+    /// only when it is a valid W3C version-00 value
+    /// ([`parse_traceparent`](callgate_proto::trace::parse_traceparent)).
+    pub fn with_traceparent(mut self, traceparent: &str) -> Self {
+        self.trace = callgate_proto::trace::parse_traceparent(traceparent);
+        self
+    }
+
+    /// The client's span, the parent of the run's span, when it sent a
+    /// valid one.
+    pub fn trace(&self) -> Option<callgate_proto::trace::SpanContext> {
+        self.trace
+    }
 }
 
 /// The session of a request that came in with `extensions`: the stdio
@@ -216,11 +310,13 @@ pub trait Surface: Send + Sync + fmt::Debug + 'static {
     /// The answer to one `tools/call` from `from`. A refusal the model
     /// should read (a denial, an unknown tool) is a result with `isError:
     /// true` ([`error_result`]), not an `Err`, which is a protocol error.
+    /// A call waiting for its client's input answers `input_required`
+    /// (APP-005).
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData>;
+    ) -> Result<CallToolResponse, ErrorData>;
 
     /// The definition of `name` when the surface knows it without asking
     /// anyone, so its arguments can be checked against its schema before
@@ -245,13 +341,14 @@ impl Surface for Fixed {
         &self,
         request: CallToolRequestParams,
         _from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         Ok(error_result(&ModelError::new(
             ErrorCode::UnknownTool,
             format!("There is no tool `{}` here.", request.name),
             "This server answers no tool calls.",
             "Use a tool from tools/list.",
-        )))
+        ))
+        .into())
     }
 
     fn tool(&self, name: &str) -> Option<Tool> {
@@ -460,11 +557,31 @@ impl ServerHandler for FrontEnd {
     ) -> Result<CallToolResponse, ErrorData> {
         let mut from = CallContext::new();
         // A 2025-11-25 client named itself in `initialize`; a 2026-07-28
-        // client names itself in each request's `_meta` (#36).
+        // client names itself in each request's `_meta` (#36), and declares
+        // its capabilities there too. A client that declared elicitation can
+        // be asked for an approval (APP-005).
         if let Some(info) = context.peer.peer_info() {
             from = from.with_client(&info.client_info.name);
-        } else if let Some(info) = context.meta.client_info() {
-            from = from.with_client(&info.name);
+            if info.capabilities.elicitation.is_some() {
+                from = from.with_ask(ClientAsk::Elicit(context.peer.clone()));
+            }
+        } else {
+            if let Some(info) = context.meta.client_info() {
+                from = from.with_client(&info.name);
+            }
+            if context
+                .meta
+                .client_capabilities()
+                .is_some_and(|capabilities| capabilities.elicitation.is_some())
+            {
+                from = from.with_ask(ClientAsk::InputRequired);
+            }
+        }
+        if let Some(state) = &request.request_state {
+            from = from.with_retry(Retry {
+                state: state.clone(),
+                responses: request.input_responses.clone().unwrap_or_default(),
+            });
         }
         if let Some(session) = session_of(&context.extensions) {
             from = from.with_session(session);
@@ -472,7 +589,11 @@ impl ServerHandler for FrontEnd {
         if let Some(token) = context.meta.get_progress_token() {
             from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
         }
-        self.surface.call_tool(request, &from).await.map(Into::into)
+        // `tracestate` is not read (ruling OQ2 on #223).
+        if let Some(traceparent) = context.meta.0.get("traceparent").and_then(|v| v.as_str()) {
+            from = from.with_traceparent(traceparent);
+        }
+        self.surface.call_tool(request, &from).await
     }
 }
 

@@ -1481,6 +1481,12 @@ fn render_config(files: &[ClientFile], servers: &[Server], store: Store) -> Stri
          version = 1\n\n[secrets]\n",
     );
     let _ = writeln!(text, "backend = {}", toml_string(store.backend()));
+    // Where a rule's asks go once there are rules (gate.md, "Channels"):
+    // the client, and `callgate approvals` in another shell (APP-005).
+    text.push_str(
+        "\n[approvals]\n# Where a rule's approval requests go: the client, and `callgate approvals`.\n\
+         channels = [\"mcp\", \"terminal\"]\n",
+    );
     for server in servers {
         let _ = writeln!(text, "\n[server.{}]", server.name);
         match &server.transport {

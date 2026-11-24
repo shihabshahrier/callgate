@@ -26,6 +26,12 @@ ignore = [
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
     # #249). Remove when sqlx takes libsqlite3-sys 0.39 (#258).
     { id = "RUSTSEC-2026-0459", reason = "bundled SQLite < 3.54.0 via sqlx 0.9; only `runs --store` opens a journal someone else wrote, and its memory holds no server secret; #258" },
+    # chrono is marked unmaintained, every version, with no vulnerability
+    # reported and no upgrade. callgate calls none of it (it dates with jiff,
+    # and CEL is built without chrono); it arrives through monty 1.4 (the
+    # worker's `datetime`), rmcp 3.9 and schemars 1.2's `chrono04`. Proposed
+    # on #282. Remove when the three drop it (#283).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; via monty 1.4, rmcp 3.9 and schemars 1.2, never called by callgate; #283" },
 ]
 
 [licenses]
@@ -103,6 +109,12 @@ skip = [
     { crate = "rand@0.8", reason = "unicode_names2 1.3's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
     { crate = "rand_core@0.6", reason = "via rand 0.8 in unicode_names2's build script; remove with phf@0.11" },
     { crate = "getrandom@0.2", reason = "via rand_core 0.6 in unicode_names2's build script; remove with phf@0.11" },
+    # opentelemetry_sdk 0.33 (JRN-006; data.md, "Telemetry") makes trace and span
+    # ids with rand 0.9; proptest (dev only) uses 0.10. The test kit's collector
+    # reaches it through opentelemetry-proto's `trace` feature (#223).
+    { crate = "rand@0.9", reason = "opentelemetry_sdk 0.33 (JRN-006) uses rand 0.9, proptest (dev only) uses 0.10; remove when opentelemetry_sdk moves to 0.10" },
+    { crate = "rand_core@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; remove with rand@0.9" },
+    { crate = "rand_chacha@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; rand 0.8 (unicode_names2's build script) uses 0.3; remove with rand@0.9" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.
