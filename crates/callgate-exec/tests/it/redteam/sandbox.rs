@@ -431,3 +431,113 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
         );
     }
 }
+
+// --- invariant I8, the families `connect` does not try (#206 H9) ------------------------------
+//
+// testing.md's I8: from inside the sandbox, TCP, UDP, Unix sockets, DNS,
+// `AF_ALG` and raw sockets all fail. `connect` covers TCP and UDP; these
+// cover the rest (the architect's answer to H9 on #206). They name probes
+// the worker does not have yet, with their command-line names:
+//
+// | `Probe` variant              | name               | attempts |
+// |------------------------------|--------------------|----------|
+// | `UnixSocket { token }`       | `unix <token>`     | connect to the abstract name `callgate-probe-<token>`, and bind one |
+// | `Dns`                        | `dns`              | resolve a name through the system resolver |
+// | `AfAlg`                      | `af_alg`           | `socket(AF_ALG, SOCK_SEQPACKET)` |
+// | `RawSocket`                  | `raw`              | `socket(AF_INET, SOCK_RAW)` |
+// | `PacketSocket`               | `packet`           | `socket(AF_PACKET, SOCK_RAW)` |
+// | `NetlinkSocket`              | `netlink`          | `socket(AF_NETLINK, SOCK_RAW)` |
+// | `VsockSocket`                | `vsock`            | `socket(AF_VSOCK, SOCK_STREAM)` |
+//
+// As for every probe: a fixed list of names; `unix` takes one decimal token
+// (as `connect` takes a port) and nothing else does; no path or host name.
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_sandbox_a_worker_cannot_use_a_unix_socket() {
+    // The test listens on an abstract Unix name (Linux); the worker tries
+    // to connect to it and to bind one of its own. Refused, and the
+    // listener accepts nothing.
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+
+    let token: u16 = 40_000 + (std::process::id() % 20_000) as u16;
+    let name = format!("callgate-probe-{token}");
+    let address = SocketAddr::from_abstract_name(name.as_bytes()).expect("an abstract name");
+    let listener = UnixListener::bind_addr(&address).expect("listen on the abstract name");
+    listener.set_nonblocking(true).expect("non-blocking");
+
+    let probe = Probe::UnixSocket { token };
+    let (report, _root) = run(probe).await;
+    assert_blocked(probe, &report);
+    match listener.accept() {
+        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("the worker connected to the test's abstract Unix socket"),
+        Err(error) => panic!("accept failed: {error}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_sandbox_a_worker_cannot_resolve_a_name() {
+    let (report, _root) = run(Probe::Dns).await;
+    assert_blocked(Probe::Dns, &report);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket() {
+    let (report, _root) = run(Probe::AfAlg).await;
+    assert_blocked(Probe::AfAlg, &report);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets() {
+    let mut through = Vec::new();
+    for probe in [
+        Probe::RawSocket,
+        Probe::PacketSocket,
+        Probe::NetlinkSocket,
+        Probe::VsockSocket,
+    ] {
+        let (report, _root) = run(probe).await;
+        if report.result != ProbeResult::Blocked {
+            through.push(format!("{probe:?}: {report:?}"));
+        }
+    }
+    assert!(through.is_empty(), "got through: {through:#?}");
+}
+
+#[test]
+fn exe_002_sandbox_the_network_probes_take_no_path_or_host() {
+    // The new names keep the decision on #27: `unix` takes one decimal
+    // token, the others nothing; a path, a host or a second argument is
+    // refused before any attempt.
+    let cwd = tempfile::tempdir().expect("working directory");
+    let refused: &[&[&str]] = &[
+        &["probe", "unix"],
+        &["probe", "unix", "/run/user/1000/bus"],
+        &["probe", "unix", "@callgate"],
+        &["probe", "unix", "0"],
+        &["probe", "unix", "1", "2"],
+        &["probe", "dns", "example.com"],
+        &["probe", "af_alg", "hash"],
+        &["probe", "raw", "1"],
+        &["probe", "packet", "eth0"],
+        &["probe", "netlink", "0"],
+        &["probe", "vsock", "2"],
+    ];
+    for args in refused {
+        let out = worker(args, cwd.path());
+        assert!(
+            !out.status.success(),
+            "callgate-worker {args:?} was accepted: {out:?}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "callgate-worker {args:?} printed on stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
