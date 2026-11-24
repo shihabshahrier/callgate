@@ -365,6 +365,8 @@ pub struct DecisionView {
     /// The call's labels it decided with, and where each came from
     /// (GAT-003).
     pub labels: Vec<LabelView>,
+    /// The run taint it decided with, sorted (GAT-004).
+    pub run_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
     /// Every budget that applied, as the decision recorded it (GAT-007):
@@ -466,6 +468,7 @@ impl CallView {
                         }
                         label
                     }).collect::<Vec<_>>(),
+                    "run_taint": d.run_taint,
                     "policy_hash": d.policy_hash,
                 });
                 // No field when no budget applied (data.md, "Phase 2 records").
@@ -570,6 +573,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
                     labels: label_views(&data["labels"]),
+                    run_taint: strings(&data["run_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
                 };
