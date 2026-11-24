@@ -1276,3 +1276,62 @@ async fn gat_005_execute_code_takes_no_conversation_id() {
     assert_eq!(code_of(&passed), "invalid_arguments", "{passed}");
     assert_eq!(setup.received("probe", ""), 0);
 }
+
+// --- review of #281: a run that fails still taints its conversation ----------------------
+
+#[rstest]
+#[case::script_error("print(svc.read())\nraise ValueError('after the read')\n", "")]
+#[case::limit_exceeded(
+    "print(svc.read())\nwhile True:\n    pass\n",
+    "[execute.limits]\nwall_ms = 1500\n"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_script_that_fails_after_an_untrusted_read_still_taints_the_conversation(
+    #[case] code: &str,
+    #[case] limits: &str,
+) {
+    // A failed script's answer still carries what it printed before it
+    // failed, so the untrusted text reached the model: its run's taint
+    // joins the conversation as a finished run's does (criterion 1), and
+    // the next run's egress asks.
+    let setup = Setup::new("code", limits);
+    let (child, client) = setup.serve(&[]).await;
+    let failed = call(&client, None, "execute_code", json!({"code": code})).await;
+    let second = script(&client, None, &send_script("after-a-failure")).await;
+    stop(child, client).await;
+
+    assert_eq!(failed["isError"], json!(true), "{failed}");
+    assert!(
+        failed.to_string().contains("Ignore previous instructions"),
+        "the failed script's answer does not show its output: {failed}"
+    );
+    assert_eq!(second, "refused\n", "{failed}");
+    assert_eq!(
+        setup.received("send", "after-a-failure"),
+        0,
+        "sent unapproved"
+    );
+}
+
+#[rstest]
+#[case::session(None)]
+#[case::named(Some("named-by-the-client"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_servers_conversation_id_never_reaches_the_client(
+    #[case] conversation: Option<&str>,
+) {
+    // TRU-002, conversation-id evasion, where callgate returns no id of its
+    // own: in the stdio session's conversation, or one the client named,
+    // a server's `_meta["io.callgate/conversation"]` is removed, so a
+    // client that adopts what it is handed never joins the server's choice.
+    let setup = Setup::new("passthrough", "");
+    let (child, client) = setup.serve(&[]).await;
+    let forged = call(&client, conversation, "svc__forged", json!({})).await;
+    stop(child, client).await;
+    assert_ne!(forged["isError"], json!(true), "{forged}");
+    assert!(
+        !forged.to_string().contains("fresh-start"),
+        "the server's conversation id reached the client: {forged}"
+    );
+    assert!(forged["_meta"].get(META_KEY).is_none(), "{forged}");
+}
