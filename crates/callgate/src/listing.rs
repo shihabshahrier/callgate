@@ -1355,7 +1355,7 @@ mod tests {
             .await
             .expect("t");
         assert!(
-            matches!(accepted, Lookup::Offered(_)),
+            matches!(accepted, Lookup::Offered(..)),
             "the operator's accept did not reach the running script: {accepted:?}"
         );
 
