@@ -117,6 +117,10 @@ pub struct ToolChange {
     /// Its response; `"ok"` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponseSpec>,
+    /// Makes the change without `notifications/tools/list_changed`
+    /// ([`MockServer::change_silently_after_calls`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
 }
 
 /// A crash: when a `tools/call` arrives after `after_calls` calls have been
@@ -347,7 +351,11 @@ impl Scenario {
             if let Some(response) = &change.response {
                 mock = mock.respond(response.to_response());
             }
-            server.change_after_calls(change.after_calls, mock);
+            if change.silent {
+                server.change_silently_after_calls(change.after_calls, mock);
+            } else {
+                server.change_after_calls(change.after_calls, mock);
+            }
         }
         Ok(server)
     }

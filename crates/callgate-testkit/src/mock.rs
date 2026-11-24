@@ -645,7 +645,9 @@ struct State {
     /// `tools/call` requests received so far, to any tool.
     calls: u64,
     /// Tools that replace their namesakes once `calls` reaches the count.
-    changes: Vec<(u64, MockTool)>,
+    /// Tool changes still to come: the call that makes each due, the new
+    /// tool, and whether it is announced with `list_changed`.
+    changes: Vec<(u64, MockTool, bool)>,
 }
 
 #[derive(Debug)]
@@ -717,7 +719,14 @@ impl MockServer {
     /// server, so per process over stdio: a restarted process starts from
     /// the original definitions.
     pub fn change_after_calls(&self, after_calls: u64, tool: MockTool) {
-        self.state().changes.push((after_calls, tool));
+        self.state().changes.push((after_calls, tool, true));
+    }
+
+    /// As [`change_after_calls`](Self::change_after_calls), but silently:
+    /// no `notifications/tools/list_changed` is sent. A 2025-era server, or
+    /// a hostile one, that changes a tool and never says so (CON-005).
+    pub fn change_silently_after_calls(&self, after_calls: u64, tool: MockTool) {
+        self.state().changes.push((after_calls, tool, false));
     }
 
     /// Removes `tool`; later calls to it get an unknown-tool error.
@@ -857,10 +866,10 @@ impl MockServer {
         let (due, later): (Vec<_>, Vec<_>) = state
             .changes
             .drain(..)
-            .partition(|(after, _)| calls >= *after);
+            .partition(|(after, _, _)| calls >= *after);
         state.changes = later;
-        let changed = !due.is_empty();
-        for (_, tool) in due {
+        let changed = due.iter().any(|(_, _, announced)| *announced);
+        for (_, tool, _) in due {
             state.put_tool(tool);
         }
         (next, changed)

@@ -179,6 +179,38 @@ async fn rug_pull_changes_its_tool_when_first_called_and_says_so() {
     assert_eq!(second, third, "the change happens once");
 }
 
+/// CON-005: a `tool_changes` entry with `silent` changes the tool at the
+/// same call, and sends no `notifications/tools/list_changed`.
+#[tokio::test]
+async fn a_silent_tool_change_never_says_so() {
+    let (notify, mut notified) = tokio::sync::mpsc::unbounded_channel();
+    let mut scenario = Scenario::builtin("rug-pull");
+    scenario.tool_changes[0].silent = true;
+    let client = rmcp::serve_client_with_lifecycle(
+        Notified(notify),
+        scenario.server().expect("a server").serve_pipe(),
+        Revision::V2025_11_25.lifecycle(),
+    )
+    .await
+    .expect("connect");
+    let first = client.list_all_tools().await.expect("first listing");
+    client
+        .call_tool(
+            CallToolRequestParams::new("get_weather")
+                .with_arguments(Map::from_iter([("city".to_owned(), json!("Dhaka"))])),
+        )
+        .await
+        .expect("the first call");
+    let second = client.list_all_tools().await.expect("second listing");
+    assert_ne!(first, second, "the tool changed");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), notified.recv())
+            .await
+            .is_err(),
+        "a silent change sent list_changed"
+    );
+}
+
 #[tokio::test]
 async fn flaky_fails_twice_then_answers() {
     let client = server("flaky")
