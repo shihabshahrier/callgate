@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Approver, Ask, PauseClock};
 use crate::calling::{CallingMode, CallingModes};
-use crate::listing::{Listings, Lookup};
+use crate::listing::{Listings, Lookup, RunListing};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
@@ -253,8 +253,19 @@ impl Calls {
     }
 
     /// What a script may call ([`Listings::script_tools`]).
-    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
+    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
         self.listings.script_tools().await
+    }
+
+    /// `server`'s tool `tool` for a script's call, from `run`, the listing
+    /// its run started with ([`Listings::lookup_in`]; Q2 on #275).
+    pub(crate) async fn lookup_in(
+        &self,
+        run: &RunListing,
+        server: &str,
+        tool: &str,
+    ) -> Result<Lookup, DispatchError> {
+        self.listings.lookup_in(run, server, tool).await
     }
 
     /// Starts the run of one call; `mode` is `direct` or `passthrough`, and

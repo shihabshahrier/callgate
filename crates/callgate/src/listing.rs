@@ -30,6 +30,16 @@
 //! server out of that answer, and an out-of-date listing is never served.
 //! Listings are kept by (principal, server), whatever `cacheScope` says
 //! (OQ1): `serve` has one principal, [`LOCAL_USER`].
+//!
+//! **A run's listing (Q2 on #275).** A script's calls look tools up in the
+//! listing its run started with, the one its stubs were written from
+//! ([`RunListing`]): its expiry does not apply during the run, so
+//! `ttlMs: 0` costs one listing a run. A tool the run's listing lacks lists
+//! that server again, once a run (the miss rule). When the server's listing
+//! epoch moves during the run (`notifications/tools/list_changed`, or a new
+//! connection), the run's next call to it lists it again, through the pin
+//! check, before the call is sent: a rug pull during a long script never
+//! reaches the changed tool.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,6 +89,20 @@ struct Kept {
     /// When it is out of date, in milliseconds since 1970 by `serve`'s
     /// clock: its `ttlMs` after it was taken, cut to the cap.
     expires_at_ms: u64,
+}
+
+/// The listing a script's run started with, by server (Q2 on #275): what
+/// its calls look tools up in. See the module's docs.
+#[derive(Debug, Default)]
+pub(crate) struct RunListing {
+    /// Each server's listing as the run has it: the one its stubs were
+    /// written from, or the one a miss or an epoch move listed since.
+    servers: Mutex<BTreeMap<String, Kept>>,
+    /// The servers a miss listed again during the run: once each.
+    missed: Mutex<HashSet<String>>,
+    /// The hash of the `callgate.lock` its listings were checked against:
+    /// when the lock changes during the run, they are checked again.
+    lock_hash: Mutex<Option<String>>,
 }
 
 /// A listing's place in [`Listings`]: the principal it was listed for, and
@@ -547,11 +571,7 @@ impl Listings {
         if fresh_at.is_some_and(|now| !self.fresh(server, entry, now)) {
             return None;
         }
-        let found = entry.tools.iter().find(|t| t.name == tool)?;
-        Some(match entry.quarantined.get(tool) {
-            Some(pinning) => Lookup::Quarantined(pinning.summary().unwrap_or_default()),
-            None => Lookup::Offered(found.clone()),
-        })
+        found_in(entry, tool)
     }
 
     /// `server`'s tool `tool`: from its fresh listing, or, when that is out
@@ -666,7 +686,7 @@ impl Listings {
     /// whose listing is out of date, or not listed yet, are listed first.
     /// No two servers share an identifier: `callgate check` refuses such a
     /// config.
-    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>) {
+    pub(crate) async fn script_tools(&self) -> (String, Vec<(String, String)>, RunListing) {
         self.refresh().await;
         let listed: BTreeMap<String, Kept> = self
             .snapshot(LOCAL_USER)
@@ -674,6 +694,11 @@ impl Listings {
             .into_iter()
             .filter_map(|(server, kept)| Some((server, kept.ok()?)))
             .collect();
+        let run = RunListing {
+            servers: Mutex::new(listed.clone()),
+            missed: Mutex::default(),
+            lock_hash: Mutex::new(self.pins.hash()),
+        };
         let hash = self.pins.hash();
         let mut stubs = String::new();
         let mut names = Vec::new();
@@ -721,8 +746,67 @@ impl Listings {
                 ));
             }
         }
-        (stubs, names)
+        (stubs, names, run)
     }
+
+    /// Checks `run`'s listings against the lock in force, when it changed
+    /// since they were checked: an operator's accept or a pin removed
+    /// applies to a running script's next call, as it does to every other.
+    fn recheck(&self, run: &RunListing) {
+        let hash = self.pins.hash();
+        let mut checked = lock(&run.lock_hash);
+        if *checked == hash {
+            return;
+        }
+        let pinned = self.pins.lock();
+        for (server, kept) in lock(&run.servers).iter_mut() {
+            let (epoch, expires_at_ms) = (kept.epoch, kept.expires_at_ms);
+            *kept = self.assess(server, std::mem::take(&mut kept.tools), &pinned);
+            kept.epoch = epoch;
+            kept.expires_at_ms = expires_at_ms;
+        }
+        *checked = hash;
+    }
+
+    /// `server`'s tool `tool` for a script's call, from `run`, the listing
+    /// its run started with (Q2 on #275). The server is listed again, and
+    /// `run` takes the new listing, when its epoch moved since `run`'s was
+    /// taken, or, once a run, when `run` lacks the tool or the server.
+    pub(crate) async fn lookup_in(
+        &self,
+        run: &RunListing,
+        server: &str,
+        tool: &str,
+    ) -> Result<Lookup, DispatchError> {
+        self.refresh().await;
+        self.recheck(run);
+        let epoch = self.dispatcher.list_epoch(server).ok();
+        let held = lock(&run.servers).get(server).cloned();
+        let current = held.filter(|kept| Some(kept.epoch) == epoch);
+        if let Some(kept) = &current
+            && let Some(found) = found_in(kept, tool)
+        {
+            return Ok(found);
+        }
+        // A miss lists the server again once a run; an epoch that moved
+        // lists it again whatever the run missed before.
+        if current.is_some() && !lock(&run.missed).insert(server.to_owned()) {
+            return Ok(Lookup::NotListed);
+        }
+        let kept = self.relist(LOCAL_USER, server).await?;
+        let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
+        lock(&run.servers).insert(server.to_owned(), kept);
+        Ok(found)
+    }
+}
+
+/// Tool `tool` in `kept`, with its quarantine as kept with it.
+fn found_in(kept: &Kept, tool: &str) -> Option<Lookup> {
+    let found = kept.tools.iter().find(|t| t.name == tool)?;
+    Some(match kept.quarantined.get(tool) {
+        Some(pinning) => Lookup::Quarantined(pinning.summary().unwrap_or_default()),
+        None => Lookup::Offered(found.clone()),
+    })
 }
 
 /// `tools` without those `quarantined` holds.
@@ -890,6 +974,72 @@ mod tests {
             );
             assert_eq!(listed(), after, "{principal}'s lookup");
         }
+        dispatcher.shutdown().await;
+    }
+
+    /// Q2 on #275: a script's calls look tools up in the listing its run
+    /// started with. With `ttlMs: 0`, the stubs' listing serves every call
+    /// of the run, where a lookup outside a run lists each time. A tool the
+    /// run's listing lacks lists the server again once a run; a second miss
+    /// in the run lists nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_runs_calls_use_the_listing_it_started_with() {
+        let scenario = callgate_testkit::stdio::Scenario::from_json(
+            r#"{"name": "svc", "tools": [{"name": "t", "inputSchema": {"type": "object"}}],
+                "list_result": {"ttlMs": 0}}"#,
+        )
+        .expect("a scenario");
+        let mock = callgate_testkit::stdio::StdioMock::new(&scenario);
+        let config = callgate_mcp::ServerConfig::stdio("svc", mock.program()).args(mock.args());
+        let dispatcher = Arc::new(Dispatcher::new(vec![config]).expect("dispatcher"));
+        let dir = tempfile::tempdir().expect("dir");
+        let pins = Pins::load(
+            dir.path().join("callgate.lock"),
+            1 << 20,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("pins");
+        let listings = Listings::new(
+            dispatcher.clone(),
+            vec!["svc".to_owned()],
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(pins),
+        );
+        let listed = || {
+            mock.requests()
+                .iter()
+                .filter(|request| request.method == "tools/list")
+                .count()
+        };
+        // `t` has no pin, so it is quarantined (CON-004): listed, not offered.
+        let (_, _, run) = listings.script_tools().await;
+        assert_eq!(listed(), 1, "the stubs' listing");
+        for _ in 0..3 {
+            let found = listings.lookup_in(&run, "svc", "t").await.expect("t");
+            assert!(matches!(found, Lookup::Quarantined(_)), "{found:?}");
+        }
+        assert_eq!(
+            listed(),
+            1,
+            "a run's calls use its listing, `ttlMs: 0` or not"
+        );
+        // A miss lists again, once a run.
+        for after in [2, 2] {
+            let missing = listings.lookup_in(&run, "svc", "nope").await.expect("nope");
+            assert!(matches!(missing, Lookup::NotListed), "{missing:?}");
+            assert_eq!(listed(), after, "the miss rule, once a run");
+        }
+        // Outside a run, `ttlMs: 0` lists for each lookup.
+        listings.lookup("svc", "t").await.expect("t");
+        assert_eq!(listed(), 3);
+        // Another run starts from a listing of its own.
+        let (_, _, other) = listings.script_tools().await;
+        assert_eq!(listed(), 4);
+        listings
+            .lookup_in(&other, "svc", "nope")
+            .await
+            .expect("nope");
+        assert_eq!(listed(), 5, "a miss in another run lists again");
         dispatcher.shutdown().await;
     }
 }

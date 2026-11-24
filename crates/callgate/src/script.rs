@@ -46,7 +46,7 @@ use serde_json::{Map, Value, json};
 use crate::approvals::PauseClock;
 use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
 use crate::config::ExecuteLimits;
-use crate::listing::Lookup;
+use crate::listing::{Lookup, RunListing};
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::redaction::LoadedSecrets;
 
@@ -184,7 +184,7 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
-        let (stubs, names) = calls.script_tools().await;
+        let (stubs, names, listing) = calls.script_tools().await;
         let request = self
             .limits
             .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
@@ -198,6 +198,7 @@ impl Scripts {
             scope: &scope,
             pause: PauseClock::default(),
             client: from,
+            listing,
         };
         // The whole output, redacted, under a handle (EXE-004).
         let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
@@ -373,6 +374,9 @@ struct Host<'a> {
     pause: PauseClock,
     /// The `execute_code` call the run is, whose client an approval can ask.
     client: &'a CallContext,
+    /// The listing the run started with, which its calls look tools up in
+    /// (Q2 on #275).
+    listing: RunListing,
 }
 
 impl Host<'_> {
@@ -501,7 +505,7 @@ impl Host<'_> {
         let calls = self.calls;
         let known = match tool.split_once('.') {
             Some((server, name)) if calls.servers().iter().any(|s| s == server) => calls
-                .lookup(server, name)
+                .lookup_in(&self.listing, server, name)
                 .await
                 .map(|found| (server, found)),
             _ => Ok(("", Lookup::NotListed)),
