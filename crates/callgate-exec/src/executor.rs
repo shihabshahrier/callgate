@@ -250,6 +250,11 @@ pub enum ToolOutcome {
     Result(Value),
     /// No result; the script sees an exception.
     Error(ModelError),
+    /// No result, and the run ends at this call: the worker is stopped, so
+    /// the script cannot catch it, and no further call is made. The run's
+    /// outcome is [`RunOutcome::Ended`] with this error (APP-008: a run's
+    /// `denials_per_run`th denial).
+    End(ModelError),
 }
 
 /// How a run ended.
@@ -283,6 +288,16 @@ pub enum RunOutcome {
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
         limit: Option<LimitKind>,
+    },
+    /// The host ended the run at a call ([`ToolOutcome::End`]), and the
+    /// worker was stopped.
+    Ended {
+        /// Why, as the host gave it.
+        error: ModelError,
+        /// What the script printed on stdout before the run ended.
+        partial_output: String,
+        /// What the run used.
+        stats: RunStats,
     },
 }
 

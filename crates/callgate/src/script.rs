@@ -45,7 +45,10 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
 use crate::approvals::PauseClock;
-use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
+use crate::calls::{
+    CallEnd, Calls, Dispatch, counts_as_denial, dispatch_error, quarantined_tool, too_many_denials,
+    unknown_tool,
+};
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
@@ -202,6 +205,8 @@ impl Scripts {
             scope: &scope,
             pause: PauseClock::default(),
             client: from,
+            denials: Mutex::new(Vec::new()),
+            denials_per_run: self.limits.denials_per_run,
         };
         // The whole output, redacted, under a handle (EXE-004).
         // With the run's taint at its end, which a read adds (GAT-004).
@@ -316,11 +321,39 @@ impl Scripts {
                             &answer,
                             Some(&shown),
                             Some(limit.as_str()),
+                            None,
                         )
                         .await;
                     return answer;
                 }
                 (answer, RunEnd::Failed, Some(shown))
+            }
+            // APP-008: the host ended the run at its `denials_per_run`th
+            // denial. It ends `denied`, with the error's code and no
+            // `limit` (data.md, "Phase 2 records").
+            Ok(RunOutcome::Ended {
+                error,
+                partial_output,
+                ..
+            }) => {
+                let partial = show(
+                    calls.secrets().text(&partial_output),
+                    self.limits.output_bytes(),
+                    keep,
+                );
+                let shown = partial.text.clone();
+                let answer = ended(&run_id, &error, partial, &summary);
+                calls
+                    .finish_script(
+                        &run_id,
+                        RunEnd::Denied,
+                        &answer,
+                        Some(&shown),
+                        None,
+                        Some(error.code().as_str()),
+                    )
+                    .await;
+                return answer;
             }
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
@@ -332,7 +365,7 @@ impl Scripts {
             }
         };
         calls
-            .finish_script(&run_id, end, &answer, shown.as_deref(), None)
+            .finish_script(&run_id, end, &answer, shown.as_deref(), None, None)
             .await;
         answer
     }
@@ -381,9 +414,29 @@ struct Host<'a> {
     pause: PauseClock,
     /// The `execute_code` call the run is, whose client an approval can ask.
     client: &'a CallContext,
+    /// The tools of the run's denied calls, in order (APP-008).
+    denials: Mutex<Vec<String>>,
+    /// `[limits] denials_per_run`: the denial that ends the run.
+    denials_per_run: Option<u32>,
 }
 
 impl Host<'_> {
+    /// Counts a denied call of `tool` toward the run's limit (APP-008):
+    /// at the `denials_per_run`th denial, the error that ends the run.
+    fn denied(&self, tool: &str, error: &ModelError) -> Option<ModelError> {
+        if !counts_as_denial(error.code()) {
+            return None;
+        }
+        let mut denials = self
+            .denials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        denials.push(tool.to_owned());
+        let limit = self.denials_per_run?;
+        (denials.len() >= usize::try_from(limit).unwrap_or(usize::MAX))
+            .then(|| too_many_denials(&denials, limit))
+    }
+
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
         let summary = Summary {
             seq,
@@ -604,6 +657,11 @@ impl Host<'_> {
             }
             CallEnd::Denied(error) => {
                 self.record(seq, tool, "denied", Some(&error));
+                // The run's `denials_per_run`th denial ends it: the worker
+                // is stopped, and no further call is made (APP-008).
+                if let Some(end) = self.denied(tool, &error) {
+                    return ToolOutcome::End(self.redacted(&end));
+                }
                 ToolOutcome::Error(self.redacted(&error))
             }
             CallEnd::Failed(error) => {
@@ -634,6 +692,9 @@ pub(crate) struct ScriptLimits {
     pub(crate) output_kb: u64,
     pub(crate) recursion: u32,
     pub(crate) calls_per_run: u32,
+    /// `[limits] denials_per_run`: the denied call that ends a run
+    /// (APP-008); `None`, the default, is no limit.
+    pub(crate) denials_per_run: Option<u32>,
 }
 
 impl Default for ScriptLimits {
@@ -645,6 +706,7 @@ impl Default for ScriptLimits {
             output_kb: 64,
             recursion: 1000,
             calls_per_run: 100,
+            denials_per_run: None,
         }
     }
 }
@@ -721,7 +783,11 @@ fn size(bytes: usize) -> String {
 
 impl ScriptLimits {
     /// The limits a config sets, over the defaults.
-    pub(crate) fn from_config(limits: &ExecuteLimits, calls_per_run: Option<u64>) -> Self {
+    pub(crate) fn from_config(
+        limits: &ExecuteLimits,
+        calls_per_run: Option<u64>,
+        denials_per_run: Option<u64>,
+    ) -> Self {
         let defaults = Self::default();
         Self {
             wall_ms: limits.wall_ms.unwrap_or(defaults.wall_ms),
@@ -732,6 +798,7 @@ impl ScriptLimits {
             calls_per_run: calls_per_run.map_or(defaults.calls_per_run, |n| {
                 u32::try_from(n).unwrap_or(u32::MAX)
             }),
+            denials_per_run: denials_per_run.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         }
     }
 
@@ -942,6 +1009,37 @@ fn failed(
     } else {
         format!(
             "What it printed before it failed:\n{}",
+            partial_output.with_notice()
+        )
+    };
+    result.content.push(ContentBlock::text(format!(
+        "{printed}\n\n{}",
+        trailer(run_id, summary)
+    )));
+    result
+}
+
+/// The answer when the host ended the run at a call (APP-008): its error,
+/// with the run's id and calls, then what the script printed and the calls.
+fn ended(
+    run_id: &str,
+    error: &ModelError,
+    partial_output: Shown,
+    summary: &[Summary],
+) -> CallToolResult {
+    let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
+    let mut details = error.details_value().cloned().unwrap_or_else(|| json!({}));
+    if let Some(map) = details.as_object_mut() {
+        map.insert("run_id".into(), json!(run_id));
+        map.insert("calls".into(), json!(calls));
+        map.insert("truncated".into(), partial_output.truncated.clone());
+    }
+    let mut result = error_result(&error.clone().details(details));
+    let printed = if partial_output.text.is_empty() {
+        "It printed nothing before the run ended.".to_owned()
+    } else {
+        format!(
+            "What it printed before the run ended:\n{}",
             partial_output.with_notice()
         )
     };

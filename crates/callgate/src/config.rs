@@ -204,7 +204,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
     later("taint", "conversation_ttl", &[], "GAT-005", 2),
-    later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
 
@@ -766,6 +765,9 @@ pub struct Loaded {
     pub tier: String,
     /// `calls_per_run` in `[limits]`: most tool calls one run may make.
     pub calls_per_run: Option<u64>,
+    /// `denials_per_run` in `[limits]`: the denied call that ends a run
+    /// (APP-008); `None` is no limit.
+    pub denials_per_run: Option<u64>,
     /// What one server's tool listing may hold: `listing_mb`,
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
@@ -878,7 +880,8 @@ pub struct CallbackSettings {
 /// built, and read back from it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Resolved {
-    /// `[execute.limits]` and `[limits] calls_per_run`.
+    /// `[execute.limits]`, and `calls_per_run` and `denials_per_run` in
+    /// `[limits]`.
     pub(crate) script: crate::script::ScriptLimits,
     /// `[execute] output_store_mb`.
     pub(crate) output_store_mb: u64,
@@ -894,6 +897,7 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
         script: crate::script::ScriptLimits::from_config(
             &loaded.execute_limits,
             loaded.calls_per_run,
+            loaded.denials_per_run,
         ),
         output_store_mb: loaded
             .output_store_mb
@@ -1293,6 +1297,9 @@ pub fn load_with(
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let denials_per_run = table(root, "limits")
+        .and_then(|t| number(t, "denials_per_run"))
+        .and_then(|n| u64::try_from(n).ok());
     let listing_key = |key: &str, default: usize| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1322,6 +1329,7 @@ pub fn load_with(
             .and_then(|t| text(t, "tier"))
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
+        denials_per_run,
         listing,
         secrets: secrets_settings(bytes),
         uses_secrets: uses_secrets

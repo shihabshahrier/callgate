@@ -319,6 +319,9 @@ pub struct Detail {
     pub output: Option<String>,
     /// The limit that stopped it (EXE-003).
     pub limit: Option<String>,
+    /// `run_finished`'s `code`, for a run that did not end `done` with one,
+    /// such as `too_many_denials` (APP-008; data.md, "Phase 2 records").
+    pub code: Option<String>,
     /// For a run whose only call was refused before the gate, the
     /// refusal's code, such as `unknown_tool`.
     pub rejected: Option<String>,
@@ -420,6 +423,8 @@ impl Detail {
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
+                fields.insert("code".into(), json!(code));
+            } else if let Some(code) = &self.code {
                 fields.insert("code".into(), json!(code));
             }
             if let Some(bytes) = self.script_cut {
@@ -639,6 +644,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
+        code: finished.and_then(|f| text(&f["code"])),
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,

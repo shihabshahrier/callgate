@@ -46,6 +46,10 @@ pub enum ErrorCode {
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
+    /// A run reached its `[limits] denials_per_run`th denied call, which
+    /// ended it (APP-008): the message names the refused tools, never
+    /// their arguments.
+    TooManyDenials,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -120,6 +124,7 @@ impl ErrorCode {
         ErrorCode::ApprovalExpired,
         ErrorCode::ApprovalDenied,
         ErrorCode::BudgetExceeded,
+        ErrorCode::TooManyDenials,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -153,6 +158,7 @@ impl ErrorCode {
             ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::ApprovalDenied => "approval_denied",
             ErrorCode::BudgetExceeded => "budget_exceeded",
+            ErrorCode::TooManyDenials => "too_many_denials",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",

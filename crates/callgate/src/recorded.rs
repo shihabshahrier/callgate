@@ -48,7 +48,11 @@ use serde_json::{Value, json};
 pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     match outcome {
         ToolOutcome::Result(value) => Some(json!({"result": value})),
-        ToolOutcome::Error(error) => Some(json!({"error": error.structured()})),
+        // A call that ended its run (APP-008) is recorded with the error
+        // that ended it: the run is over, so no resume serves it.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
+            Some(json!({"error": error.structured()}))
+        }
         _ => None,
     }
 }

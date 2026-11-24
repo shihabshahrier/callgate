@@ -16,7 +16,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use callgate_proto::errors::ErrorCode;
+use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::python::READ_OUTPUT;
 use callgate_proto::text::join_error_text;
 use callgate_proto::{
@@ -388,7 +388,9 @@ impl WorkerPool {
 fn wire(outcome: ToolOutcome) -> CallOutcome {
     match outcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
-        ToolOutcome::Error(error) => {
+        // An end never reaches the worker (`exchange` stops the run first);
+        // were it to, the script sees it as the error it is.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
             let kind = match error.code() {
                 // A direct-only tool's refusal is a denial too (EXP-004),
                 // and so are a person's (APP-005) and a budget's (GAT-007).
@@ -434,6 +436,8 @@ enum Broken {
     Timeout,
     /// The run hit a limit the host enforces (tool calls, logged bytes).
     Limit(LimitKind, String),
+    /// The host ended the run at a call ([`ToolOutcome::End`]).
+    Ended(ModelError),
 }
 
 impl From<ExecError> for Broken {
@@ -490,7 +494,9 @@ impl Run<'_> {
                 pooled.discard(match broken {
                     Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
-                    Broken::Timeout | Broken::Limit(..) => Kill::Limit,
+                    // A run the host ended is stopped mid-script, as one
+                    // past a limit is: its worker never serves another.
+                    Broken::Timeout | Broken::Limit(..) | Broken::Ended(_) => Kill::Limit,
                 });
                 self.broken(pooled.worker(), broken).await
             }
@@ -623,6 +629,11 @@ impl Run<'_> {
                     let outcome = within(deadline, host.call(seq, name, arguments, position))
                         .await
                         .ok_or(Broken::Timeout)?;
+                    // The host ended the run here: the worker never hears
+                    // of it, so the script cannot catch it (APP-008).
+                    if let ToolOutcome::End(error) = outcome {
+                        return Err(Broken::Ended(error));
+                    }
                     let result = HostMessage::Result {
                         seq,
                         outcome: wire(outcome),
@@ -681,6 +692,13 @@ impl Run<'_> {
         let mut violation = None;
         let mut limit = None;
         let (kind, message) = match broken {
+            Broken::Ended(error) => {
+                return RunOutcome::Ended {
+                    error,
+                    partial_output: std::mem::take(&mut self.output),
+                    stats: self.stats(None),
+                };
+            }
             Broken::Timeout => {
                 limit = Some(LimitKind::WallTime);
                 (
@@ -1189,6 +1207,81 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(pool.metrics().killed_limit, 1);
+    }
+
+    /// Ends the run at its second call (APP-008's `denials_per_run`).
+    #[derive(Default)]
+    struct Ender {
+        calls: Mutex<u64>,
+    }
+
+    impl ToolHost for Ender {
+        async fn call(
+            &self,
+            _: u64,
+            tool: &str,
+            _: Map<String, Value>,
+            _: Position,
+        ) -> ToolOutcome {
+            let mut calls = self.calls.lock().expect("calls");
+            *calls += 1;
+            let error = ModelError::new(
+                ErrorCode::Denied,
+                format!("{tool} is denied."),
+                "Policy denies it.",
+                "Ask the user.",
+            );
+            if *calls == 2 {
+                ToolOutcome::End(ModelError::new(
+                    ErrorCode::TooManyDenials,
+                    "The run was stopped.",
+                    "Too many denials.",
+                    "Ask the user.",
+                ))
+            } else {
+                ToolOutcome::Error(error)
+            }
+        }
+
+        fn output(&self, _: Stream, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn app_008_a_run_the_host_ends_stops_its_worker_and_the_script_cannot_catch_it() {
+        let (pool, _root) = pool(1).await;
+        let host = Ender::default();
+        // The script catches every error, and would print and call again.
+        let code = "for i in range(5):\n    print('try', i)\n    try:\n        repo.delete_repo(name='x')\n    except Exception:\n        print('caught', i)\n";
+        let request = RunRequest::new("run-e", Language::Python, code).tools(STUBS, names());
+        let outcome = pool.run(request, &host).await.expect("ran");
+        let RunOutcome::Ended {
+            error,
+            partial_output,
+            stats,
+        } = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        // The first denial was caught; the second call ended the run before
+        // the script heard of it.
+        assert_eq!(partial_output, "try 0\ncaught 0\ntry 1\n");
+        assert_eq!(stats.calls, 2);
+        assert_eq!(
+            *host.calls.lock().expect("calls"),
+            2,
+            "a call after the end"
+        );
+        // Stopped mid-script, as past a limit: never returned to the pool.
+        assert_eq!(pool.metrics().killed_limit, 1);
+        // The pool still serves the next run.
+        let next =
+            RunRequest::new("run-f", Language::Python, "print('next')").tools(STUBS, names());
+        let RunOutcome::Done { output, .. } = pool.run(next, &Host::default()).await.expect("ran")
+        else {
+            panic!("the next run did not finish");
+        };
+        assert_eq!(output, "next\n");
     }
 
     #[tokio::test]

@@ -65,6 +65,14 @@ budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h an
 budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
 ```
 
+### too_many_denials
+
+A script's run reached `[limits] denials_per_run` (APP-008): the gate refused that many of its calls, and the call that reached the limit ended the run. A denial is a deny by rule or by no matching rule, `budget_exceeded`, `approval_denied` or `approval_expired`. A call refused before the gate (`unknown_tool`, `invalid_arguments`, `tool_quarantined`) does not count, and neither does an ask still waiting. The worker is stopped, so the script cannot catch it, and no further call is made. The message names each refused tool once, at most 10, and never their arguments. `details` has `denials_per_run`, `run_id`, `calls` and `truncated`, as `script_error`'s, and the second text block has what the script printed and its calls. The run ends `denied`: its `run_finished` has this code and no `limit`. With no `denials_per_run`, runs have no denial limit. The conversation's limit, `denials_per_conversation`, is not in effect yet (#219).
+
+```text
+too_many_denials: The run was stopped: callgate refused 3 of its calls (`denials_per_run` in [limits]). Refused: `shop.orders_refund`, `shop.customers_delete`. A run ends at that many denials, and catching the error does not save it. Do not retry these calls or work around them; stop and ask the user how to go on.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -305,5 +313,5 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 |---|---|---|
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
-| `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
+| `too_many_denials` in a conversation | The conversation's denial limit was reached (a run's limit is in effect: see above) | APP-008 (#219), with GAT-005 |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |

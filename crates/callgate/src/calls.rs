@@ -849,6 +849,7 @@ impl Calls {
         answer: &CallToolResult,
         output: Option<&str>,
         limit: Option<&str>,
+        code: Option<&str>,
     ) {
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
@@ -857,6 +858,9 @@ impl Calls {
         }
         if let Some(limit) = limit {
             record = record.limit(limit);
+        }
+        if let Some(code) = code {
+            record = record.code(code);
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
@@ -1127,6 +1131,58 @@ fn denial(name: &str, decision: &Decision) -> ModelError {
         Some(rule) => error.details(json!({"rule": rule})),
         None => error,
     }
+}
+
+/// Whether a call the gate did not allow counts as a denial toward
+/// APP-008's limits (ruling 3 on #219): a deny by rule or by no matching
+/// rule, a spent budget, or an approval denied or expired. A call refused
+/// before the gate never reaches here, and neither an ask no channel could
+/// take nor a decision the journal could not record is a denial.
+pub(crate) fn counts_as_denial(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::Denied
+            | ErrorCode::BudgetExceeded
+            | ErrorCode::ApprovalDenied
+            | ErrorCode::ApprovalExpired
+    )
+}
+
+/// The most refused tools `too_many_denials` names; the rest are counted.
+const NAMED_REFUSALS: usize = 10;
+
+/// `too_many_denials` for a run (APP-008): its `limit`th denial ended it.
+/// `refused` are the tools the gate refused, in order, each a listed tool's
+/// name; they are named once each, never with their arguments.
+pub(crate) fn too_many_denials(refused: &[String], limit: u32) -> ModelError {
+    let mut names: Vec<&str> = Vec::new();
+    for tool in refused {
+        if !names.contains(&tool.as_str()) {
+            names.push(tool);
+        }
+    }
+    let mut listed: Vec<String> = names
+        .iter()
+        .take(NAMED_REFUSALS)
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if names.len() > NAMED_REFUSALS {
+        listed.push(format!("{} other tools", names.len() - NAMED_REFUSALS));
+    }
+    ModelError::new(
+        ErrorCode::TooManyDenials,
+        format!(
+            "The run was stopped: callgate refused {limit} of its calls (`denials_per_run` in \
+             [limits])."
+        ),
+        format!(
+            "Refused: {}. A run ends at that many denials, and catching the error does not \
+             save it.",
+            listed.join(", ")
+        ),
+        "Do not retry these calls or work around them; stop and ask the user how to go on.",
+    )
+    .details(json!({"denials_per_run": limit}))
 }
 
 /// What the model is told about a call that did not produce a result. The
@@ -1570,6 +1626,52 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    #[test]
+    fn app_008_only_gate_denials_count() {
+        for code in [
+            ErrorCode::Denied,
+            ErrorCode::BudgetExceeded,
+            ErrorCode::ApprovalDenied,
+            ErrorCode::ApprovalExpired,
+        ] {
+            assert!(counts_as_denial(code), "{code}");
+        }
+        for code in [
+            ErrorCode::ApprovalUnavailable,
+            ErrorCode::DecisionLogUnavailable,
+            ErrorCode::UnknownTool,
+            ErrorCode::InvalidArguments,
+            ErrorCode::ToolQuarantined,
+            ErrorCode::NotCallableFromCode,
+            ErrorCode::ToolError,
+            ErrorCode::Timeout,
+        ] {
+            assert!(!counts_as_denial(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn app_008_too_many_denials_names_each_refused_tool_once_and_at_most_ten() {
+        let refused: Vec<String> = ["svc.a", "svc.b", "svc.a"].map(str::to_owned).to_vec();
+        let error = too_many_denials(&refused, 3);
+        assert_eq!(error.code(), ErrorCode::TooManyDenials);
+        let text = error.text();
+        assert!(text.contains("refused 3 of its calls"), "{text}");
+        assert!(text.contains("Refused: `svc.a`, `svc.b`."), "{text}");
+        assert!(text.contains("ask the user"), "{text}");
+        assert_eq!(error.details_value(), Some(&json!({"denials_per_run": 3})));
+
+        let many: Vec<String> = (0..13).map(|n| format!("svc.t{n}")).collect();
+        let text = too_many_denials(&many, 13).text();
+        assert!(text.contains("`svc.t9`, 3 other tools."), "{text}");
+        assert!(!text.contains("svc.t10"), "{text}");
+        assert!(
+            too_many_denials(&many[..1], 1)
+                .text()
+                .contains("refused 1 of its calls ")
+        );
     }
 
     #[test]

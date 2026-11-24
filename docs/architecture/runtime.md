@@ -108,6 +108,8 @@ pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<
 
 `ToolOutcome` (host side) is distinct from the wire's `callgate_proto::CallOutcome`. The executor maps a `ModelError` to the wire's `CallErrorKind`: codes `denied` and `approval_unavailable` → `denied`; a downstream tool error (`isError`) → `tool_error`; `timeout` → `timeout`; everything else → `tool_error` with the error's rendered message. The worker only ever sees wire kinds.
 
+A host can also end a run at a call: `ToolOutcome::End(error)` is never sent to the worker, which is stopped and never returned to the pool, so the script cannot catch it, and the run returns `Ok(RunOutcome::Ended { error, partial_output, stats })`. callgate ends a run so at its `[limits] denials_per_run`th denied call (APP-008).
+
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
 The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008). The executor reads no clock: `RunRequest::new` starts `clock_ms` at 0, and the host sets it from the same `Clock` that dates the run's id and its journal (#266).
@@ -158,6 +160,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | CPU time | 30 s | `RLIMIT_CPU`, set by the host at checkout (Linux); wall time elsewhere |
 | Memory | 256 MiB | Monty allocator limit and `RLIMIT_AS` |
 | Tool calls per run | 100 | Host (`[limits] calls_per_run`) |
+| Denied calls per run | none | Host (`[limits] denials_per_run`, APP-008) |
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
