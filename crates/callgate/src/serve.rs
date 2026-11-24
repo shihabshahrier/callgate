@@ -100,6 +100,29 @@ pub const RESULT_KEY: HostKey = HostKey {
     noun: "result key",
 };
 
+/// The keys `serve` needs for `loaded`: the
+/// journal MAC key when redaction can apply, the approval and resume keys
+/// when approvals are in use or suspended runs are kept, the result key
+/// when results are recorded or suspended runs are kept. `doctor` checks
+/// them, and `init` lists them for a backend that cannot create them
+/// (Q5 on #280).
+pub fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
+    let mut keys = Vec::new();
+    if loaded.needs_journal_mac() {
+        keys.push(JOURNAL_MAC);
+    }
+    if loaded.needs_approval_key() {
+        keys.push(APPROVAL_KEY);
+    }
+    if loaded.needs_resume_key() {
+        keys.push(RESUME_KEY);
+    }
+    if loaded.needs_result_key() {
+        keys.push(RESULT_KEY);
+    }
+    keys
+}
+
 impl HostKey {
     /// Whether its value is a key ring, 1 to 8 lines of a base64 key and an
     /// optional expiry (the approval and resume keys), not one key.

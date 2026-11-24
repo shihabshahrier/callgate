@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC, RESULT_KEY, RESUME_KEY};
+use crate::serve::{HostKey, JOURNAL_MAC, RESULT_KEY, RESUME_KEY, host_keys};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1066,27 +1066,6 @@ fn secrets_check(
     Check::new("secrets", Status::Fail, problems.join("; "))
         .fix(fixes.join("; "))
         .details(details)
-}
-
-/// The keys `serve` needs for `loaded`: the journal MAC key when
-/// redaction can apply, the approval and resume keys when approvals are in
-/// use or suspended runs are kept, the result key when results are
-/// recorded or suspended runs are kept.
-fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
-    let mut keys = Vec::new();
-    if loaded.needs_journal_mac() {
-        keys.push(JOURNAL_MAC);
-    }
-    if loaded.needs_approval_key() {
-        keys.push(APPROVAL_KEY);
-    }
-    if loaded.needs_resume_key() {
-        keys.push(RESUME_KEY);
-    }
-    if loaded.needs_result_key() {
-        keys.push(RESULT_KEY);
-    }
-    keys
 }
 
 /// What the `secrets` check found for one of `serve`'s own keys.

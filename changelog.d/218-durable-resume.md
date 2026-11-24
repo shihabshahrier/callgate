@@ -21,3 +21,6 @@
   `serve` of the store, once: its `requestState` names the run and its user, signed under the
   new secret `callgate.resume-key`, which `serve` needs wherever it needs
   `callgate.approval-key`, in the same form.
+- `callgate init --secrets env|file` lists every key `serve` needs for the config it writes:
+  with its default `[approvals] channels`, the approval, resume and result keys too. The
+  README's quickstart adds them.
