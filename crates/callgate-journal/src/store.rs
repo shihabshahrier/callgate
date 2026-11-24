@@ -303,6 +303,17 @@ const SCHEMA: &[&str] = &[
     )",
 ];
 
+/// The tables [`SqliteStore::open`] creates, by name, as its schema
+/// statements name them.
+fn journal_tables() -> impl Iterator<Item = &'static str> {
+    SCHEMA
+        .iter()
+        .chain(crate::approvals::SCHEMA)
+        .chain(crate::results::SCHEMA)
+        .filter_map(|statement| statement.strip_prefix("CREATE TABLE IF NOT EXISTS "))
+        .filter_map(|rest| rest.split_whitespace().next())
+}
+
 /// How durable a stored entry is once the store acknowledges it
 /// (`[journal] durability`; data.md, "Journal").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -580,18 +591,20 @@ impl JournalReader {
         Ok(JournalReader { pool })
     }
 
-    /// Whether the database has the journal's table. A store that only
+    /// Whether the journal was ever opened on this database: whether any
+    /// table [`SqliteStore::open`] creates is there. A store that only
     /// `callgate tools` has opened holds the pending tools (CON-004), and no
     /// journal until `serve` first opens it: it has no runs, which is no
-    /// error (#295).
+    /// error (#295). A store with any of the journal's tables is read as a
+    /// journal, so one that lost `journal_entries` fails as it always has,
+    /// rather than reading as empty (#300).
     async fn has_journal(&self) -> Result<bool, StoreError> {
-        let found: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_entries'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(sql)?;
-        Ok(found.is_some())
+        let tables: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(sql)?;
+        Ok(journal_tables().any(|table| tables.iter().any(|found| found == table)))
     }
 
     /// The runs `query` selects, newest first ([`RunQuery`]).
@@ -993,6 +1006,71 @@ mod tests {
                 .entries
                 .is_empty()
         );
+    }
+
+    /// #300: the tables `has_journal` looks for are exactly the ones the
+    /// journal's store creates.
+    #[tokio::test]
+    async fn bench_295_the_journal_tables_are_the_ones_the_store_creates() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let made: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' \
+             AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .expect("tables");
+        let mut named: Vec<&str> = journal_tables().collect();
+        named.sort_unstable();
+        assert_eq!(made, named);
+    }
+
+    /// #300 (D2): a journal `serve` made, with a run in it, that lost its
+    /// `journal_entries` table (a damaged or partly restored file) still
+    /// fails to read, as before #295; it does not read as a journal with
+    /// no runs.
+    #[tokio::test]
+    async fn bench_295_a_journal_that_lost_its_table_is_not_read_as_empty() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("store");
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+             VALUES ('run_A', 0, 'run_started', '{\"mode\":\"direct\",\"at_ms\":1000}', NULL, 'h')",
+        )
+        .execute(&store.pool)
+        .await
+        .expect("insert");
+        for statement in [
+            "DROP TRIGGER journal_entries_no_update",
+            "DROP TRIGGER journal_entries_no_delete",
+            "DROP TABLE journal_entries",
+        ] {
+            sqlx::query(statement)
+                .execute(&store.pool)
+                .await
+                .expect(statement);
+        }
+        store.pool.close().await;
+        let reader = JournalReader::open(&path).await.expect("open");
+        let query = RunQuery {
+            now_ms: 2000,
+            since_ms: None,
+            status: None,
+            run_id: None,
+            limit: 10,
+        };
+        assert!(reader.runs(&query).await.is_err(), "runs() read as empty");
+        assert!(
+            reader.run("run_A", 2000).await.is_err(),
+            "run() read as absent"
+        );
+        assert!(reader.neighbours("run_A").await.is_err());
+        assert!(reader.entries("run_A").await.is_err());
+        assert!(reader.ids_with_prefix("run", 5).await.is_err());
     }
 
     fn rate(counter: &str, limit: u64, window_ms: i64) -> CounterCharge {

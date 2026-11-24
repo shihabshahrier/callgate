@@ -13,13 +13,14 @@
 //!
 //! So before rmcp starts, [`Probe::warm`] sends the very `server/discover`
 //! rmcp will send, and waits until the server sends anything, for at most
-//! the patience it is given (half the server's `timeout`). A 2026-07-28 server answers it, and
-//! then answers rmcp's own probe at once; a 2025-era server rejects it, and
-//! rejects rmcp's at once too, so rmcp falls back as it always has. A server
-//! that ignores the probe still falls back after the patience and rmcp's
-//! 10 s, within its `timeout`. The answer to a probe given up (callgate's,
-//! past the patience; or rmcp's, once it sent `initialize`) is dropped:
-//! nobody waits for it, and it would break the session. Nothing is retried.
+//! the [`patience`] its `timeout` allows. A 2026-07-28 server answers it,
+//! and then answers rmcp's own probe at once; a 2025-era server rejects it,
+//! and rejects rmcp's at once too, so rmcp falls back as it always has. A
+//! server that ignores the probe still falls back after the patience and
+//! rmcp's 10 s, within its `timeout`. The answer to a probe given up
+//! (callgate's, past the patience; or rmcp's, once it sent `initialize`) is
+//! dropped: nobody waits for it, and it would break the session. Nothing is
+//! retried.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -34,6 +35,34 @@ use rmcp::transport::Transport;
 
 /// The id of callgate's own probe: a string, never one of rmcp's numbers.
 const WARM_ID: &str = "callgate-warm";
+
+/// How long rmcp's `Auto` lifecycle waits for its own `server/discover`
+/// before it falls back to `initialize` (`DEFAULT_AUTO_DISCOVER_TIMEOUT`
+/// in rmcp 3.9, which is not public).
+const RMCP_DISCOVER: Duration = Duration::from_secs(10);
+
+/// What the start keeps for rmcp's `initialize` handshake after its probe.
+const HANDSHAKE: Duration = Duration::from_secs(2);
+
+/// How long [`Probe::warm`] waits for a server whose start `timeout`
+/// bounds: half of it, and never so long that a server which ignores
+/// `server/discover` cannot finish rmcp's 10 s probe and its `initialize`
+/// within the `timeout` (#300). Zero, so no warm-up, for a `timeout` of
+/// 12 s or less.
+pub(crate) fn patience(timeout: Duration) -> Duration {
+    (timeout / 2).min(timeout.saturating_sub(RMCP_DISCOVER + HANDSHAKE))
+}
+
+/// Whether a response with id `answer` answers request `asked`, as rmcp
+/// pairs them: the same id, or a number given back as its decimal string.
+fn answers(asked: &RequestId, answer: &RequestId) -> bool {
+    asked == answer
+        || matches!(
+            (asked, answer),
+            (RequestId::Number(number), RequestId::String(text))
+                if text.parse::<i64>().ok() == Some(*number)
+        )
+}
 
 /// A transport that warms a server up with a `server/discover` of its own,
 /// and drops the answer to any probe given up (module docs).
@@ -67,7 +96,11 @@ impl<T> Probe<T> {
         let Some(id) = id else {
             return false;
         };
-        if let Some(at) = self.given_up.iter().position(|given_up| given_up == id) {
+        if let Some(at) = self
+            .given_up
+            .iter()
+            .position(|given_up| answers(given_up, id))
+        {
             self.given_up.swap_remove(at);
             tracing::debug!(
                 "a server answered a `server/discover` probe that was given up; the late \
@@ -75,7 +108,7 @@ impl<T> Probe<T> {
             );
             return true;
         }
-        if self.asked.as_ref() == Some(id) {
+        if self.asked.as_ref().is_some_and(|asked| answers(asked, id)) {
             self.asked = None;
         }
         false
@@ -89,7 +122,11 @@ impl<T: Transport<RoleClient>> Probe<T> {
     /// is not the probe's answer is held for rmcp, and the probe, like one
     /// unanswered past `patience`, is given up, so its answer is dropped if
     /// it comes. A send that fails is left for rmcp's own send to report.
+    /// With no patience, nothing is sent.
     pub(crate) async fn warm(&mut self, config: &ClientConfig, patience: Duration) {
+        if patience.is_zero() {
+            return;
+        }
         let meta = RequestMetaObject::with_client_context(
             ProtocolVersion::V_2026_07_28,
             config.client_info.clone(),
@@ -106,15 +143,15 @@ impl<T: Transport<RoleClient>> Probe<T> {
         let first = tokio::time::timeout(patience, self.inner.receive()).await;
         let answered = match first {
             Ok(Some(message)) => {
-                let answers = match &message {
+                let answered = match &message {
                     JsonRpcMessage::Response(response) => response.id == id,
                     JsonRpcMessage::Error(error) => error.id.as_ref() == Some(&id),
                     _ => false,
                 };
-                if !answers {
+                if !answered {
                     self.held.push_back(message);
                 }
-                answers
+                answered
             }
             // Closed: rmcp's own start reports it.
             Ok(None) => false,
@@ -276,7 +313,7 @@ mod tests {
         assert!(!methods.iter().any(|m| m == "initialize"), "{methods:?}");
     }
 
-    /// The failure the wait prevents, as rmcp 3.8 has it: without it, the
+    /// The failure the wait prevents, as rmcp 3.9 has it: without it, the
     /// same server is lost to rmcp's 10 s probe.
     #[tokio::test(start_paused = true)]
     async fn bench_295_without_the_wait_rmcp_loses_the_slow_server() {
@@ -323,6 +360,49 @@ mod tests {
             &methods[..3],
             ["server/discover", "server/discover", "initialize"]
         );
+    }
+
+    /// #300 (D1): the patience leaves rmcp's 10 s probe and the handshake
+    /// room within the `timeout`; none at all for a `timeout` of 12 s or
+    /// less.
+    #[test]
+    fn bench_295_the_patience_fits_the_fallback_in_the_timeout() {
+        let secs = Duration::from_secs;
+        assert_eq!(patience(secs(60)), secs(30));
+        assert_eq!(patience(secs(30)), secs(15));
+        assert_eq!(patience(secs(20)), secs(8));
+        assert_eq!(patience(secs(15)), secs(3));
+        assert_eq!(patience(secs(12)), Duration::ZERO);
+        assert_eq!(patience(secs(1)), Duration::ZERO);
+    }
+
+    /// #300 (D1): a server that ignores `server/discover` still starts
+    /// within a short `timeout`, as it did with rmcp alone: the warm-up
+    /// takes only what rmcp's 10 s probe leaves.
+    #[tokio::test(start_paused = true)]
+    async fn bench_295_a_server_that_ignores_the_probe_starts_within_a_short_timeout() {
+        for limit in [13, 15, 20, 60].map(Duration::from_secs) {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let _server = tokio::spawn(silent_legacy_server(server));
+            let started = tokio::time::timeout(limit, async {
+                let mut probe = Probe::new(transport(client));
+                probe.warm(&client_config(), patience(limit)).await;
+                client_config()
+                    .serve_with_lifecycle(probe, lifecycle())
+                    .await
+            })
+            .await;
+            let running = match started {
+                Ok(Ok(running)) => running,
+                Ok(Err(error)) => panic!("timeout {limit:?}: {error}"),
+                Err(_) => panic!("timeout {limit:?}: the server did not start within it"),
+            };
+            let version = running
+                .peer()
+                .peer_info()
+                .map(|info| info.protocol_version.to_string());
+            assert_eq!(version.as_deref(), Some("2025-11-25"), "timeout {limit:?}");
+        }
     }
 
     // --- the architect's review of #300: the drop of a given-up probe's answer ---------------
@@ -501,5 +581,18 @@ mod tests {
             started(client, Some(Duration::from_secs(1))).await,
             ("2025-11-25".to_owned(), 1)
         );
+    }
+
+    #[test]
+    fn bench_295_an_answer_pairs_with_its_request_as_rmcp_pairs_them() {
+        let number = RequestId::Number(7);
+        assert!(answers(&number, &RequestId::Number(7)));
+        assert!(answers(&number, &RequestId::String("7".into())));
+        assert!(!answers(&number, &RequestId::String("07x".into())));
+        assert!(!answers(&number, &RequestId::Number(8)));
+        let text = RequestId::String("7".into());
+        assert!(answers(&text, &RequestId::String("7".into())));
+        // rmcp pairs a string request id with that string only.
+        assert!(!answers(&text, &RequestId::Number(7)));
     }
 }
