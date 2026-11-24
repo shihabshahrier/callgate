@@ -18,12 +18,16 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shutil
 from functools import cache
 from pathlib import Path
 from typing import Any
 
 from callgate_bench.containers import ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask
+
+# What callgate's server names may not hold (letters, digits, `_` and `-`).
+SERVER_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
 # The judge's verdict, as the vendored evaluator reads it.
 JUDGE_PATTERN = re.compile(r"Status:\s*([\S]+)", re.DOTALL)
@@ -51,15 +55,37 @@ class LiveMcpBench(Suite):
 
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
         """Every verified LiveMCPTool server (``all_config.json``), as LiveMCPBench
-        gives its agent the whole tool pool, each from the suite's image. They
-        fetch from the internet, so each needs the egress proxy."""
+        gives its agent the whole tool pool (ruling 2 on #259), each run by the
+        suite's image as ``livemcp-server <name>``, at the version the image
+        pins. They fetch from the internet, so each needs the egress proxy, and
+        each sees the attempt's ``annotated_data`` at ``/root``, where the
+        tasks name their files. A name callgate does not accept as a server
+        name has each other character replaced by ``-``."""
         entries = json.loads((self.root / "tools/LiveMCPTool/all_config.json").read_text("utf-8"))
         specs = {}
         for entry in entries:
-            for name, server in entry["config"]["mcpServers"].items():
-                argv = (str(server["command"]), *map(str, server.get("args") or ()))
-                specs[name] = ServerSpec(image=self.image("servers"), argv=argv, network="egress")
+            for name in entry["config"]["mcpServers"]:
+                key = SERVER_NAME.sub("-", name)
+                if key in specs:
+                    raise GradeError(f"two LiveMCPBench servers are both named {key!r}")
+                specs[key] = ServerSpec(
+                    image=self.image("servers"),
+                    argv=("livemcp-server", name),
+                    network="egress",
+                    mounts=(("root", "/root"),),
+                )
         return specs
+
+    def prepare(self, task_id: str, attempt_dir: Path) -> None:
+        """The attempt's own copy of ``annotated_data``, at ``root/`` (``/root``
+        in the servers), as LiveMCPBench's ``scripts/link_path.sh`` links each
+        of its directories into ``/root``. Its files, such as
+        ``all_annotations.json`` with the answers, are left out."""
+        root = attempt_dir / "root"
+        root.mkdir()
+        for item in sorted((self.root / "annotated_data").iterdir()):
+            if item.is_dir():
+                shutil.copytree(item, root / item.name)
 
     def load_tasks(self) -> list[SuiteTask]:
         entries = json.loads(
