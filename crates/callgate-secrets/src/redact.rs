@@ -122,19 +122,26 @@ impl Redactor {
     /// `value` with every string, every object key and every number that
     /// holds a secret redacted: the one function every path that shows or
     /// keeps JSON goes through (passthrough, `call_tool`, scripts, the
-    /// journal; #290). A number is matched on its decimal text, as written:
-    /// one that holds a secret, whole or as a run of its digits, becomes the
-    /// string of the first secret's marker, whatever else it holds (#290
-    /// criteria 1 and 2: fail-safe, and the type changes); any other number
-    /// is unchanged, byte for byte. Booleans and `null` are left alone. Keys
+    /// journal; #290). A number is matched on its decimal text, as written,
+    /// and on its value's plain digits ([`plain_digits`]), so a notation
+    /// cannot hide it: one that holds a secret, whole or as a run of its
+    /// digits, becomes the string of the first secret's marker, whatever
+    /// else it holds (#290 criteria 1 and 2: fail-safe, and the type
+    /// changes); any other number is unchanged, byte for byte. Booleans and `null` are left alone. Keys
     /// that meet once redacted are all kept ([`distinct_keys`]).
     pub fn redact_json(&self, value: &Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.redact(text)),
-            Value::Number(number) => match self.first_marker(&number.to_string()) {
-                Some(marker) => Value::String(marker.to_owned()),
-                None => value.clone(),
-            },
+            Value::Number(number) => {
+                let text = number.to_string();
+                let marker = self
+                    .first_marker(&text)
+                    .or_else(|| self.first_marker(&plain_digits(&text, self.inner.longest)));
+                match marker {
+                    Some(marker) => Value::String(marker.to_owned()),
+                    None => value.clone(),
+                }
+            }
             Value::Array(items) => {
                 Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
             }
@@ -216,6 +223,51 @@ impl RedactingStream {
     pub fn finish(self) -> String {
         self.redactor.redact(&self.pending)
     }
+}
+
+/// The value of the JSON number `text` as plain decimal digits: its sign,
+/// point and exponent gone, the exponent applied (#290, from the tester's
+/// review of #293). What `4.111111111111111e15`, `411111111111111.1e1` and
+/// `41111111111111110e-1` give all hold `4111111111111111`, and `4.11e6`
+/// gives `4110000`. The zeros the exponent adds on either side are
+/// kept to at most `zeros`, the longest secret's length: a run of zeros
+/// longer than any secret matches nothing more, so a secret is in the result
+/// exactly when it is in the full expansion, and `1e999999999` stays short.
+fn plain_digits(text: &str, zeros: usize) -> String {
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => (&unsigned[..at], &unsigned[at + 1..]),
+        None => (unsigned, "0"),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    // An exponent too large for an i64 is as good as infinite: the zeros
+    // are capped anyway.
+    let magnitude = exponent
+        .trim_start_matches(['+', '-'])
+        .parse::<i64>()
+        .unwrap_or(i64::MAX);
+    let exponent = if exponent.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    };
+    let digits = whole.len() + fraction.len();
+    // Where the point falls among the digits once the exponent moves it.
+    let point = i64::try_from(whole.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(exponent);
+    let leading = usize::try_from(point.saturating_neg())
+        .unwrap_or(0)
+        .min(zeros);
+    let trailing = usize::try_from(point.saturating_sub(i64::try_from(digits).unwrap_or(i64::MAX)))
+        .unwrap_or(0)
+        .min(zeros);
+    let mut out = String::with_capacity(leading + digits + trailing);
+    out.extend(std::iter::repeat_n('0', leading));
+    out.push_str(whole);
+    out.push_str(fraction);
+    out.extend(std::iter::repeat_n('0', trailing));
+    out
 }
 
 /// The forms of `value` that are matched.
@@ -386,6 +438,29 @@ mod tests {
         ] {
             let redacted = redactor.redact_json(&parsed(&format!(r#"{{"n": {input}}}"#)));
             assert_eq!(redacted, json!({"n": "[REDACTED:pin]"}), "{input}");
+        }
+    }
+
+    /// #290: a number's plain digits, in every notation JSON allows, with
+    /// the zeros an exponent adds kept to the longest secret's length.
+    #[test]
+    fn crd_003_plain_digits_apply_the_exponent() {
+        for (text, digits) in [
+            ("4111111111111111", "4111111111111111"),
+            ("-4.111111111111111e15", "4111111111111111"),
+            ("4.111111111111111E+15", "4111111111111111"),
+            ("411111111111111.1e1", "4111111111111111"),
+            ("0.4111111111111111e16", "04111111111111111"),
+            ("41111111111111110e-1", "41111111111111110"),
+            ("4.11e6", "4110000"),
+            ("1e-7", "000001"),
+            ("0.1", "01"),
+            ("-0", "0"),
+            ("1.5e300", "1500000"),
+            ("1e99999999999999999999999", "100000"),
+            ("1e-99999999999999999999", "000001"),
+        ] {
+            assert_eq!(plain_digits(text, 5), digits, "{text}");
         }
     }
 
