@@ -1,0 +1,36 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+script_error: The script failed at line 2: PermissionError: budget_exceeded: `svc.echo` is over a budget. Budget `echo-per-run` allows 1 call in a run, and this run has made it. Do not retry this call in this run; finish the task with the calls already made, or tell the user. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
+---
+It printed nothing before it failed.
+
+run [RUN]: 2 tool calls
+#1 svc.echo ok
+#2 svc.echo denied (budget_exceeded)
+
+{
+  "code": "script_error",
+  "details": {
+    "calls": [
+      {
+        "seq": 1,
+        "status": "ok",
+        "tool": "svc.echo"
+      },
+      {
+        "error_code": "budget_exceeded",
+        "seq": 2,
+        "status": "denied",
+        "tool": "svc.echo"
+      }
+    ],
+    "line": 2,
+    "run_id": "[RUN]",
+    "truncated": false
+  },
+  "message": "The script failed at line 2: PermissionError: budget_exceeded: `svc.echo` is over a budget. Budget `echo-per-run` allows 1 call in a run, and this run has made it. Do not retry this call in this run; finish the task with the calls already made, or tell the user.",
+  "next": "Fix the script and run it again; what it printed before is below.",
+  "reason": "It raised an exception that it did not catch."
+}

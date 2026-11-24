@@ -9,6 +9,7 @@ mod approval_key;
 mod approval_mcp;
 mod approval_processes;
 mod approval_wall_time;
+mod budgets;
 mod calling_modes;
 mod check;
 mod closed_output;

@@ -121,7 +121,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 | `conv.seen(label)` | bool | Conversation taint contains the label |
 | `user.id`, `user.groups` | string, list | Caller identity, in team mode (Phase 4). A condition that uses `user` is a load error until then |
 
-No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
+No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. The deciding crates (`callgate-policy`, `callgate-gate`) name no clock, I/O or randomness at all, which a test checks against an allowlist of standard library modules and dependencies. Their only I/O is through the host's trait objects, `DecisionLog` and `BudgetLedger`, by design, and what those return is recorded in the decision. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
 
 Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`, `uint`, `double`, `string`, `bool`, `type`, `dyn`), and `matches()`.
 - **`matches()`** (`s.matches("p")` or `matches(s, "p")`) takes a **string-literal** pattern in the syntax of Rust's `regex` crate. Matching is linear time, with no backtracking, so no ReDoS.
@@ -165,9 +165,15 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
    policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.
-5. Apply budgets (`[[budget]]`, GAT-007). The host works out, outside evaluation and with its own clock, whether this
-   call is over a budget, and the gate reads that fact. Over a budget → deny (`budget_exceeded`). `calls_per_run` is
-   not a budget: the executor enforces it as a hard limit (`limit_exceeded`).
+5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about. A rule's deny is not checked, and
+   keeps its own code and reason. The gate asks the host's `BudgetLedger`, which reads the host's clock, to check an
+   ask, or to check and take an allow, in one store transaction. A spent budget → deny (`budget_exceeded`), before
+   anyone is asked, and no approval or grant lifts it. An approved ask is an allowed call: its answer's decision
+   checks and takes from the budgets, so a budget spent while it waited refuses it (`budget_exceeded`). A ledger that
+   fails, or whose answer is not one use per budget
+   → deny (`decision_log_unavailable`, reason "the budget counters could not be read"), and the host logs its error at
+   `warn` with the budgets' ids. `calls_per_run` is not a budget: the executor enforces it as a hard limit
+   (`limit_exceeded`).
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
 
