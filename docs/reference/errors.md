@@ -211,6 +211,14 @@ A script called `callgate.read_output` with a handle this session no longer hold
 unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script that printed it again.
 ```
 
+### unknown_run
+
+`resume_run` named no run of the caller that waits for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, a run that finished, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent.
+
+```text
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval; a finished run cannot be resumed. Use the `run_id` from that answer; to run a finished script again, submit it with `execute_code`.
+```
+
 ## Downstream servers
 
 ### server_unavailable

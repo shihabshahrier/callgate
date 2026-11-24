@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/durable_resume.rs
+expression: tool.description.as_deref().unwrap_or_default()
+---
+Continue a script that `execute_code` reported as waiting for a person's approval. Call it with that answer's `run_id` once the user says the request is answered. If it is still waiting, you get the wait status again and nothing is sent; this tool never approves anything. Once it is answered, the script runs on, and you get what `execute_code` gives for a finished script; calls it made before are not made again.

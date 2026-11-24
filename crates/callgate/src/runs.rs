@@ -416,6 +416,11 @@ impl Detail {
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
+            // cli.md, "runs show": each `run_state` record, for a run that
+            // waited for a person (APP-006).
+            if !self.states.is_empty() {
+                fields.insert("states".into(), json!(self.states));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
@@ -439,9 +444,6 @@ impl Detail {
         }
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
-        }
-        if !self.states.is_empty() {
-            document["states"] = json!(self.states);
         }
         document
     }

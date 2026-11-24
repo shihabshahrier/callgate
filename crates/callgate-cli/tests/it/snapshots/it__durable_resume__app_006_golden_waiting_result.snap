@@ -1,0 +1,5 @@
+---
+source: crates/callgate-cli/tests/it/durable_resume.rs
+expression: "said.replace(&run_id, \"<run>\").replace(&approval, \"<approval>\")"
+---
+Run <run> is waiting for a person to approve a call (approval <approval>). Nothing more was sent. Ask the user to answer it: `callgate approvals approve <approval>`, or `callgate approvals deny <approval>`. Once it is answered, call `resume_run` with run_id "<run>" to continue the run; calls it already made are not made again.

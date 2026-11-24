@@ -101,7 +101,7 @@ Linux is not affected: Landlock and the seccomp filter refuse every way to anoth
 
 | Threat | Mitigation | Features |
 |---|---|---|
-| Tampered suspended run or resume token | Snapshots and resume tokens are authenticated (HMAC or AEAD) and bound to run and user; each is resumed at most once | APP-006, invariant I7 |
+| Tampered suspended run or resume token | A suspended run's state is sealed with XChaCha20-Poly1305 under `callgate.result-key`, with a domain tag, the run id and the user as associated data; the row's own fields must match the sealed ones, so a changed, moved or swapped row does not open and is never resumed. `resume_run` resumes only a run of the caller's, answering `unknown_run` alike for a run that does not exist, one that finished and another user's. A stored run is claimed by compare-and-set, once, on any replica, and its final answer is kept for every later resume, so none starts a second replay. A resume verifies the run's chain before it serves or sends anything. Resume tokens (`requestState`) come with Q3 on #280 | APP-006, invariant I7 |
 | Tampered journal | Append-only with hash chaining; receipts signed with Ed25519 | JRN-001, APP-007 |
 | Lost journal entries | With `[journal] durability = "process"` (the default), a power loss or OS crash can lose the last decisions while their calls were already sent; a crash of callgate itself loses none. `durability = "fsync"` keeps every decision on stable storage before its call (data.md, "Journal") | JRN-001, invariant I1 |
 | Sensitive data kept too long | Redaction and retention policies | JRN-007 |

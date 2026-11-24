@@ -40,7 +40,7 @@ pub use answer::{
     Verdict as AnswerVerdict,
 };
 
-pub(crate) use ask::{Approver, Ask, PauseClock};
+pub(crate) use ask::{Approver, Ask, PauseClock, Waited, now_ms};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 
@@ -325,8 +325,33 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
-    /// it pending.
+    /// it pending: [`prepare`](Self::prepare), then [`insert`](Self::insert),
+    /// as an ask does with nothing to store between them.
+    #[cfg(test)]
     pub(crate) async fn request(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+    ) -> Result<Pending, RequestError> {
+        let pending = self.prepare(run_id, kind, items, now_ms)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// now on it can be answered.
+    pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
+        self.store.insert_approval(&pending.row).await?;
+        Ok(())
+    }
+
+    /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
+    /// pending, without storing it: a suspendable run is stored first, under
+    /// the request's id (APP-006, ruling 4 on #218), and only then the
+    /// request ([`insert`](Self::insert)).
+    pub(crate) fn prepare(
         &self,
         run_id: &str,
         kind: Kind,
@@ -400,7 +425,6 @@ impl Approvals {
             );
             row.items.push(stored);
         }
-        self.store.insert_approval(&row).await?;
         Ok(Pending {
             approval_id,
             text,

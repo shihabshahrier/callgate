@@ -1359,8 +1359,9 @@ pub fn load_with(
                 .and_then(|t| duration(t, "timeout"))
                 .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
             short_wait: table(root, "approvals")
-                .and_then(|t| duration(t, "short_wait"))
-                .unwrap_or(DEFAULT_SHORT_WAIT),
+                .and_then(|t| text(t, "short_wait"))
+                .and_then(|value| zero_or_duration_ms(&value, &SHORT_WAIT))
+                .map_or(DEFAULT_SHORT_WAIT, Duration::from_millis),
             callback: table(root, "approvals")
                 .and_then(|t| table(t, "callback"))
                 .and_then(|t| {
@@ -3573,10 +3574,12 @@ impl Checker {
         } else {
             "`s`, `m`, `h` or `d`"
         };
-        match duration_ms(text, rule.millis) {
+        match zero_or_duration_ms(text, rule) {
             None => self.error(
                 Some(value.span()),
-                format!("{what} must be a whole number with a unit ({units}), found `{text}`"),
+                format!(
+                    "{what} must be a positive whole number with a unit ({units}), found `{text}`"
+                ),
                 Some(format!("for example `{}`", rule.example)),
             ),
             Some(ms) if !(rule.min_ms..=rule.max_ms).contains(&ms) => self.error(
@@ -3836,14 +3839,27 @@ fn duration_ms(text: &str, millis: bool) -> Option<u64> {
         };
         (&text[..text.len() - 1], scale)
     };
-    // No leading zero, but zero itself is a duration (`short_wait = "0s"`);
-    // each key's bounds say whether it may be zero.
-    if !(digits == "0" || digits.starts_with(|c: char| ('1'..='9').contains(&c)))
+    if !digits.starts_with(|c: char| ('1'..='9').contains(&c))
         || !digits.chars().all(|c| c.is_ascii_digit())
     {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// [`duration_ms`] for a key whose bounds start at zero (`[approvals]
+/// short_wait`), which also takes zero: `"0"` and a unit. Every other key
+/// refuses zero, as the parser does.
+fn zero_or_duration_ms(text: &str, rule: &DurationRule) -> Option<u64> {
+    let zero = rule.min_ms == 0
+        && text
+            .strip_prefix('0')
+            .is_some_and(|unit| ["s", "m", "h", "d"].contains(&unit));
+    if zero {
+        Some(0)
+    } else {
+        duration_ms(text, rule.millis)
+    }
 }
 
 /// `allow`, `ask` or `deny` ([`VERDICTS`]).

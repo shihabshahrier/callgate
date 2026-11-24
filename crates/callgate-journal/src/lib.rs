@@ -496,6 +496,8 @@ pub struct RunFinished {
     output: Option<String>,
     limit: Option<String>,
     code: Option<String>,
+    cause: Option<String>,
+    sequence: Option<u64>,
 }
 
 impl RunFinished {
@@ -508,7 +510,24 @@ impl RunFinished {
             output: None,
             limit: None,
             code: None,
+            cause: None,
+            sequence: None,
         }
+    }
+
+    /// Why, beside the code (data.md, "Phase 2 records"): `replay_diverged`
+    /// for a resume whose script made another call than it did the first
+    /// time (APP-006).
+    pub fn cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
+
+    /// The sequence of the call the run stopped at, beside the code: the
+    /// call that diverged, or whose outcome is unknown.
+    pub fn sequence(mut self, sequence: u64) -> Self {
+        self.sequence = Some(sequence);
+        self
     }
 
     /// What a script printed, as the client was shown it (cut at
@@ -1823,6 +1842,12 @@ impl Writer {
                     }
                     if let Some(code) = &finished.code {
                         fields.insert("code".into(), json!(code));
+                    }
+                    if let Some(cause) = &finished.cause {
+                        fields.insert("cause".into(), json!(cause));
+                    }
+                    if let Some(sequence) = finished.sequence {
+                        fields.insert("sequence".into(), json!(sequence));
                     }
                     if let Some(output) = &finished.output {
                         fields.insert("output".into(), json!(self.redact_text(output)));
@@ -3171,5 +3196,78 @@ mod tests {
             );
             assert!(journal.ensure_writable("run_2").is_ok());
         }
+    }
+
+    /// APP-006 criterion 9: a run whose last state waits for a person lists
+    /// as `waiting`, never `abandoned`, however long it waits; once resumed,
+    /// its wall time counts from the resume.
+    #[tokio::test]
+    async fn app_006_a_run_that_waits_lists_as_waiting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let journal = Journal::new(
+            Arc::new(SqliteStore::open(&path).await.expect("store")),
+            JournalConfig::default(),
+        );
+        journal
+            .run_started(RunRecord::new("run_W", "python").wall_ms(1000))
+            .await;
+        journal
+            .run_state("run_W", RunStateKind::AwaitingCallApproval)
+            .await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |now_ms: u64| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some("run_W".to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        let far = now_ms() + 30 * 24 * 60 * 60 * 1000;
+        assert_eq!(status(now_ms()).await, "waiting");
+        journal.run_state("run_W", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        assert_eq!(
+            status(far).await,
+            "waiting",
+            "a suspended run is never abandoned"
+        );
+        // Resumed: running, then abandoned only past its wall time and the
+        // grace after the resume.
+        journal.run_state("run_W", RunStateKind::Running).await;
+        journal.flush().await.expect("flush");
+        let resumed = now_ms();
+        assert_eq!(status(resumed).await, "running");
+        assert_eq!(
+            status(resumed + 1000 + GRACE_MS + 10_000).await,
+            "abandoned"
+        );
+        journal
+            .run_finished(RunFinished::new("run_W", RunEnd::Done))
+            .await;
+        journal.flush().await.expect("flush");
+        assert_eq!(status(far).await, "ok");
+        let entries = journal.entries("run_W").await.expect("entries");
+        let states: Vec<&Value> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::RunState)
+            .map(|e| &e.data["state"])
+            .collect();
+        assert_eq!(
+            states,
+            [
+                &json!("awaiting_call_approval"),
+                &json!("suspended"),
+                &json!("running")
+            ]
+        );
+        verify_chain(&entries).expect("the chain holds");
     }
 }

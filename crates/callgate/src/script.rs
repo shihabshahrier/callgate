@@ -26,6 +26,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,9 @@ use callgate_exec::{
     Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
     Violation, WorkerPool,
 };
-use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
+use callgate_journal::{
+    ApprovalState, OutputRead as ReadRecord, RunEnd, RunStateKind, SecretValues as _,
+};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
@@ -44,11 +47,17 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
 use crate::approvals::PauseClock;
-use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
+use crate::calls::{
+    CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
+};
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
+use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
+use crate::suspend::{
+    Snapshot, Suspend, Suspensions, state_unreadable, store_unavailable, unknown_run, waiting,
+};
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -70,6 +79,9 @@ pub(crate) struct Scripts {
     outputs: Outputs,
     /// What workers' stderr is redacted with before an error quotes it.
     redact: Option<Arc<dyn callgate_proto::text::Redact>>,
+    /// Where runs that wait for a person are stored, when approvals are in
+    /// use (APP-006).
+    suspensions: Option<Arc<Suspensions>>,
 }
 
 /// Where the pool is.
@@ -110,7 +122,23 @@ impl Scripts {
             state: tokio::sync::Mutex::new(PoolState::Idle),
             outputs,
             redact: None,
+            suspensions: None,
         }
+    }
+
+    /// Stores runs that wait for a person in `suspensions` (APP-006): they
+    /// give their worker back after the short wait, and `resume_run`
+    /// continues them.
+    #[must_use]
+    pub(crate) fn suspending(mut self, suspensions: Arc<Suspensions>) -> Self {
+        self.suspensions = Some(suspensions);
+        self
+    }
+
+    /// Whether runs that wait for a person can be stored and resumed: what
+    /// `resume_run` is offered for.
+    pub(crate) fn resumes(&self) -> bool {
+        self.suspensions.is_some()
     }
 
     /// Redacts what the workers write on stderr with `secrets` (the values
@@ -188,6 +216,13 @@ impl Scripts {
         let request = self
             .limits
             .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
+        // What a resume needs to start the same run, when runs that ask can
+        // be stored (APP-006).
+        let snapshot = self
+            .suspensions
+            .as_ref()
+            .map(|_| Snapshot::of(&request, LOCAL_USER, conversation));
+        let stored = AtomicBool::new(false);
         let scope = Scope::of(from);
         let host = Host {
             calls,
@@ -198,10 +233,173 @@ impl Scripts {
             scope: &scope,
             pause: PauseClock::default(),
             client: from,
+            suspend: self.suspend(snapshot.as_ref(), &stored),
+            replay: None,
+            stop: Mutex::new(None),
         };
+        let outcome = pool.run(request, &host).await;
+        self.conclude(calls, &run_id, host, outcome).await
+    }
+
+    /// The way a run whose [`Snapshot`] is `snapshot` is stored while it
+    /// asks, when runs can be stored.
+    fn suspend<'a>(
+        &'a self,
+        snapshot: Option<&'a Snapshot>,
+        stored: &'a AtomicBool,
+    ) -> Option<Suspend<'a>> {
+        Some(Suspend {
+            suspensions: self.suspensions.as_deref()?,
+            snapshot: snapshot?,
+            stored,
+        })
+    }
+
+    /// `resume_run(run_id)` (APP-006; rulings 5 to 8 on #218): continues a
+    /// run of the caller's that waits for a person, once the request is
+    /// answered, by replaying it in a fresh worker. Before the answer it
+    /// gives the wait status again and sends nothing; it never answers the
+    /// request itself.
+    pub(crate) async fn resume(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let refused = || error_result(&unknown_run());
+        let Some(suspensions) = self.suspensions.as_deref() else {
+            return refused();
+        };
+        if !is_run_id(run_id) {
+            return refused();
+        }
+        let row = match suspensions.peek(run_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return refused(),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                return error_result(&store_unavailable(run_id));
+            }
+        };
+        // Only the caller's own run (forward note 1 of the review of #242):
+        // the one principal until team mode. Another's is refused as if
+        // there were none.
+        if row.user != LOCAL_USER {
+            return refused();
+        }
+        if row.taken {
+            return suspensions.answer_of(&row).unwrap_or_else(|| {
+                // Claimed, and not ended yet: the replay is in flight.
+                waiting(run_id, &row.approval_id)
+            });
+        }
+        let Some(approver) = calls.approver() else {
+            return refused();
+        };
+        let now = crate::approvals::now_ms();
+        match approver.engine().row(&row.approval_id).await {
+            Ok(Some(request))
+                if request.state == ApprovalState::Pending && now < request.expires_at_ms =>
+            {
+                return waiting(run_id, &row.approval_id);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "an approval request cannot be read");
+                return error_result(&store_unavailable(run_id));
+            }
+        }
+        // A run is claimed only where it can run.
+        let pool = match self.pool().await {
+            Ok(pool) => pool,
+            Err(error) => return error_result(&error),
+        };
+        // Claimed once, on any replica (ruling 8): a second resume gets the
+        // answer, or the wait status while this replay runs.
+        let row = match suspensions.take(run_id, &row.approval_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                return match suspensions.peek(run_id).await {
+                    Ok(Some(row)) => suspensions
+                        .answer_of(&row)
+                        .unwrap_or_else(|| waiting(run_id, &row.approval_id)),
+                    _ => refused(),
+                };
+            }
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
+                return error_result(&store_unavailable(run_id));
+            }
+        };
+        let stored = match suspensions.open(&row) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run does not open; it is not resumed");
+                let answer = error_result(&state_unreadable(run_id));
+                calls
+                    .stop_script(run_id, &answer, ErrorCode::JournalError.as_str(), None)
+                    .await;
+                suspensions.keep_answer(run_id, &row.user, &answer).await;
+                return answer;
+            }
+        };
+        // What was sent is decided from the journal, so its chain is checked
+        // first: a broken one refuses the resume, and nothing is sent
+        // (forward note 3).
+        let recorded = match Recorded::read(calls.journal(), run_id).await {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                let answer = error_result(&error);
+                suspensions.keep_answer(run_id, &row.user, &answer).await;
+                return answer;
+            }
+        };
+        calls.resume_script(run_id, from).await;
+        let snapshot = stored.snapshot;
+        let request = snapshot.request();
+        let resumed = AtomicBool::new(true);
+        let scope = Scope::of(from);
+        let host = Host {
+            calls,
+            run_id,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            outputs: &self.outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: from,
+            suspend: self.suspend(Some(&snapshot), &resumed),
+            replay: Some(Replay {
+                recorded,
+                pending: stored.sequence,
+                approval_id: stored.approval_id,
+            }),
+            stop: Mutex::new(None),
+        };
+        let outcome = pool.run(request, &host).await;
+        self.conclude(calls, run_id, host, outcome).await
+    }
+
+    /// What the model gets for a run that ended with `outcome`, journaled:
+    /// its answer, or for a run stopped at a call, the wait or the error it
+    /// stopped with (APP-006).
+    async fn conclude(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        host: Host<'_>,
+        outcome: Result<RunOutcome, callgate_exec::ExecError>,
+    ) -> CallToolResult {
+        let run_id = run_id.to_owned();
+        let scope = host.scope.clone();
+        let suspend = host.suspend;
         // The whole output, redacted, under a handle (EXE-004).
         let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
-        let outcome = pool.run(request, &host).await;
+        let stop = host
+            .stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         let mut summary = host
             .summary
             .into_inner()
@@ -310,10 +508,42 @@ impl Scripts {
                             Some(limit.as_str()),
                         )
                         .await;
+                    if let Some(suspend) = suspend {
+                        suspend.answered(&answer).await;
+                    }
                     return answer;
                 }
                 (answer, RunEnd::Failed, Some(shown))
             }
+            // The host stopped the run at a call (APP-006): it waits for a
+            // person, stored, or it may not go on.
+            Ok(RunOutcome::Stopped { seq, .. }) => match stop {
+                Some(Stop::Suspended { approval_id }) => {
+                    calls
+                        .journal()
+                        .run_state(&run_id, RunStateKind::Suspended)
+                        .await;
+                    return waiting(&run_id, &approval_id);
+                }
+                Some(Stop::Failed(error)) => {
+                    let answer = error_result(&error);
+                    let cause = error
+                        .details_value()
+                        .and_then(|details| details["cause"].as_str())
+                        .map(str::to_owned);
+                    calls
+                        .stop_script(&run_id, &answer, error.code().as_str(), Some((seq, cause)))
+                        .await;
+                    if let Some(suspend) = suspend {
+                        suspend.answered(&answer).await;
+                    }
+                    return answer;
+                }
+                None => {
+                    tracing::warn!(run_id = %run_id, seq, "a script was stopped with no reason");
+                    (internal(&run_id, &summary, false), RunEnd::Failed, None)
+                }
+            },
             Ok(other) => {
                 tracing::warn!(outcome = ?other, "a script ended in a way this build does not know");
                 (internal(&run_id, &summary, false), RunEnd::Failed, None)
@@ -326,8 +556,43 @@ impl Scripts {
         calls
             .finish_script(&run_id, end, &answer, shown.as_deref(), None)
             .await;
+        if let Some(suspend) = suspend {
+            suspend.answered(&answer).await;
+        }
         answer
     }
+}
+
+/// A run being resumed (APP-006): what its journal holds, and the call that
+/// waits with the request it asked.
+struct Replay {
+    recorded: Recorded,
+    /// The sequence of the call that asked before the run was suspended.
+    pending: u64,
+    /// The request it asked.
+    approval_id: String,
+}
+
+/// Why a run stopped at a call (APP-006).
+#[derive(Debug)]
+enum Stop {
+    /// It is stored and waits for request `approval_id`.
+    Suspended { approval_id: String },
+    /// It may not go on: a resume that diverged, a recorded result that
+    /// does not open, a call whose outcome is unknown, or a run that could
+    /// not be stored.
+    Failed(ModelError),
+}
+
+/// Whether `id` has the form of a run id: `run_` and 26 Crockford base32
+/// characters (a ULID).
+fn is_run_id(id: &str) -> bool {
+    id.strip_prefix("run_").is_some_and(|ulid| {
+        ulid.len() == 26
+            && ulid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b)))
+    })
 }
 
 /// One tool call of a script, as the model sees it in the answer.
@@ -373,9 +638,49 @@ struct Host<'a> {
     pause: PauseClock,
     /// The `execute_code` call the run is, whose client an approval can ask.
     client: &'a CallContext,
+    /// How the run is stored while it asks, when runs can be (APP-006).
+    suspend: Option<Suspend<'a>>,
+    /// The run being resumed, when it is: its calls are served from what it
+    /// recorded before it was suspended.
+    replay: Option<Replay>,
+    /// Why the run stopped at a call, when it did.
+    stop: Mutex<Option<Stop>>,
 }
 
 impl Host<'_> {
+    /// Stops the run at this call, for `stop`: the worker gets no answer.
+    fn stop_with(&self, stop: Stop) -> ToolOutcome {
+        self.stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert(stop);
+        ToolOutcome::Stop
+    }
+
+    /// A call served from its recorded outcome, in the answer's calls:
+    /// with the status its outcome had the first time.
+    fn record_served(&self, seq: u64, tool: &str, outcome: &ToolOutcome) {
+        match outcome {
+            ToolOutcome::Error(error) => {
+                let status = match error.code() {
+                    ErrorCode::Denied
+                    | ErrorCode::ApprovalUnavailable
+                    | ErrorCode::ApprovalDenied
+                    | ErrorCode::ApprovalExpired => "denied",
+                    ErrorCode::ToolError => "tool_error",
+                    ErrorCode::InvalidArguments
+                    | ErrorCode::ToolSchemaInvalid
+                    | ErrorCode::UnknownTool
+                    | ErrorCode::NotCallableFromCode
+                    | ErrorCode::ToolQuarantined => "rejected",
+                    _ => "failed",
+                };
+                self.record(seq, tool, status, Some(error));
+            }
+            _ => self.record(seq, tool, "ok", None),
+        }
+    }
+
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
         let summary = Summary {
             seq,
@@ -434,6 +739,23 @@ impl ToolHost for Host<'_> {
         arguments: Map<String, Value>,
         _position: Position,
     ) -> ToolOutcome {
+        // A resumed run's call is served from what it recorded, and never
+        // recorded again (forward note 2 of the review of #242).
+        if let Some(replay) = &self.replay {
+            let args = Value::Object(arguments.clone());
+            match replay
+                .recorded
+                .serve(self.calls.journal(), seq, tool, &args)
+                .await
+            {
+                Served::Answer(outcome) => {
+                    self.record_served(seq, tool, &outcome);
+                    return outcome;
+                }
+                Served::Stop(error) => return self.stop_with(Stop::Failed(error)),
+                Served::Send => {}
+            }
+        }
         // Until it is answered; a call dropped mid-way stays in the map.
         self.in_flight
             .lock()
@@ -441,8 +763,11 @@ impl ToolHost for Host<'_> {
             .insert(seq, tool.to_owned());
         let outcome = self.answer(seq, tool, arguments).await;
         // Recorded before the call leaves `in_flight`: a call dropped while
-        // its outcome is queued was never answered, so it is abandoned.
-        self.calls.record_outcome(self.run_id, seq, &outcome).await;
+        // its outcome is queued was never answered, so it is abandoned. A
+        // call that stopped the run has no outcome.
+        if !matches!(outcome, ToolOutcome::Stop) {
+            self.calls.record_outcome(self.run_id, seq, &outcome).await;
+        }
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -552,6 +877,12 @@ impl Host<'_> {
             progress: None,
             pause: Some(&self.pause),
             client: Some(self.client),
+            suspend: self.suspend,
+            resume: self
+                .replay
+                .as_ref()
+                .filter(|replay| replay.pending == seq)
+                .map(|replay| replay.approval_id.as_str()),
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
@@ -587,6 +918,12 @@ impl Host<'_> {
             CallEnd::Failed(error) => {
                 self.record(seq, tool, "failed", Some(&error));
                 ToolOutcome::Error(self.redacted(&error))
+            }
+            // APP-006: the run is stored and waits without its worker.
+            CallEnd::Suspended { approval_id } => self.stop_with(Stop::Suspended { approval_id }),
+            CallEnd::Stopped(error) => {
+                self.record(seq, tool, "failed", Some(&error));
+                self.stop_with(Stop::Failed(error))
             }
         }
     }

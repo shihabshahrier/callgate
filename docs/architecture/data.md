@@ -205,7 +205,7 @@ The names the Phase 2 features add to the journal, in one place, so tests pin on
 | `run_started` | `seed`, `clock_ms`, `stubs_hash`, `cpu_ms`, `memory_mb`, `output_kb`, `recursion`, `calls_per_run` | The seed and clock the worker gets, the SHA-256 of the stubs (kept in the result store), and every limit in effect beside `wall_ms`: all of `[execute.limits]`, plus `calls_per_run` | JRN-005 (#222 item 1) | Ruled. Provisional: the name `stubs_hash` |
 | `run_started` | `conversation_id` | The conversation as the store keys it (#209 item 3): the client's id itself, `mac:<hex>` (its MAC under the journal MAC key) when redaction changed it, or a minted `conv_…` id as it is. `runs show`'s `conversation_id` shows the same | GAT-005 (#209) | Provisional |
 | `run_state` (new) | `state`, `at_ms` | One record per change of run state: `analyzing`, `awaiting_plan_approval`, `running`, `awaiting_call_approval`, `suspended` (runtime.md, "Run lifecycle"). A resume is the `run_state` that leaves `suspended`. The final state stays in `run_finished` | APP-001 (#213 item 7) | Ruled |
-| `run_finished` | `code` | The code of a run that did not end `done`: `too_many_denials` (with `state: denied` and no `limit`), `journal_error` (a recorded row that does not open, naming the run and sequence), `internal_error` with `cause: "replay_diverged"` and the sequence, `unknown_outcome` | APP-008 (#219 item 2), JRN-004 (#221 item 3), APP-006 (#218 item 2) | Ruled: the codes. Provisional: the field names `code` and `cause` |
+| `run_finished` | `code` | The code of a run that did not end `done`: `too_many_denials` (with `state: denied` and no `limit`), `journal_error` (a recorded row that does not open, naming the run and sequence), `internal_error` with `cause: "replay_diverged"` and the sequence, `unknown_outcome` | APP-008 (#219 item 2), JRN-004 (#221 item 3), APP-006 (#218 item 2) | Ruled: the codes. Provisional: the field names `code`, `cause` and `sequence` |
 | `run_finished` | `limit` | New value `results`: the run's results passed `[limits] run_results_mb` | DAT-002 (#231) | Ruled |
 | `replayed` (new) | `sequence`, `idempotency_key` or `idempotency_key_mac`, `result_hash` or `result_mac`, `at_ms` | One per call served from the recorded results, with no decision (invariant I1 counts sent requests). `result_hash` (or `result_mac`) covers the recorded value, `{"result": …}` or `{"error": …}`, as the script saw it, so it never equals the call's own `result.result_hash`, which covers the server's answer | JRN-004 (#221 item 4) | Ruled: the record. Provisional: fields |
 | `approval` (new) | `approval_id`, `kind: "plan" \| "call"`, `text`, `items`, `expires_at_ms`, `channel`, `approver`, `response`, `latency_ms`, `at_ms` | One per approval request. `text` is the request as every channel shows it (redacted, escaped and cut as APP-003 says). `items` has one entry per call, or per site of a plan: `{"item", "tool", "arguments", "args_hash" or "args_mac", "verdict", "rules", "why"}`, where `arguments` are redacted but not cut, `args_hash` or `args_mac` is the value the request bound (R7.2 on #241; `args_mac` comes with `"redacted": true`), the hash is there when every argument is literal, and `why` names the first call that added each label of the taint, as `{"label", "tool"}`, with `run_id` when another run of the conversation made that call (#215 item 5, finding 13 on #241). A call's item adds `sequence`. A plan's item adds `"site": {"line", "column"}` and `context` (`once`, `in loop` or `conditional`), and a dynamic argument shows as `"dynamic(<expression text>)"`. A plan request also has `sites_total`, `sites_shown` (at most 100) and `unresolved`, the tool references the extractor could not follow (#213 items 1, 3). `channel` is `terminal`, `mcp` or `callback`; `response` is `approved`, `denied`, `granted` or `expired` | APP-001 (#213), APP-002 (#214), APP-003 (#215), APP-005 (#217) | Ruled: id, request, items, approver, response, latency, channel, `why`. Provisional: the other names, `text`, `expires_at_ms` and the plan fields |
@@ -261,6 +261,15 @@ When a script fails, the model's error lists the calls that completed (`ok` and 
 
 `callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the run's recorded results (the sealed result store, not the journal), and diffs the output against the recording. It is used for debugging, and the test kit uses it for regression tests built from real runs.
 
+### Suspended runs (APP-006)
+
+Beside the journal, the store's `suspended` table holds one row per script run that asked a person (rulings 3, 4 and 8 on #218):
+- **Columns.** The run id, its user, the request it waits for, the sequence of the call that asked, whether it was claimed (`taken`), its state sealed, and, once the run ended, its final answer sealed.
+- **The state** is what a replay needs to start the same run again: the code, the stubs and names it started with, the seed, `clock_ms`, the limits, and the request and the sequence. It is sealed with XChaCha20-Poly1305 under `callgate.result-key`, with a domain tag, the run id and the user as associated data, so a row moved to another run or user does not open, and the row's own fields must match the sealed ones. A row that does not open is never resumed: the run ends with `journal_error`, and nothing is sent.
+- **Stored first.** A run is stored before its request goes out, once its results so far are stored. A run that cannot be stored stops with `journal_error`, and no request exists.
+- **Claimed once.** By compare-and-set, for its request: by the live run when the answer comes within the short wait, or by the one `resume_run` that replays it, on any replica. The run's next ask stores a new row in its place.
+- **The answer.** A run with a row keeps its final answer in the row, sealed the same way under its own domain tag, so every later `resume_run` of the run gets it and starts nothing.
+
 ### Pending tools (CON-004)
 
 Beside the journal, the store's `pending_tools` table holds what an operator would accept for each tool a listing did not match against `callgate.lock` (interface.md, "Pinning"; ruling 3 on #224). One row per tool:
@@ -279,8 +288,10 @@ pub trait Store: Send + Sync {
     async fn append(&self, records: &[JournalRecord]) -> Result<()>;
     async fn run(&self, id: RunId) -> Result<Option<RunView>>;
     async fn recorded_result(&self, run: RunId, sequence: u64) -> Result<Option<SealedResult>>;
-    async fn put_suspended(&self, run: RunId, sealed: SealedState) -> Result<()>;
-    async fn take_suspended(&self, run: RunId) -> Result<Option<SealedState>>;   // at most once
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<()>;
+    async fn suspended(&self, run: RunId) -> Result<Option<SuspendedRow>>;
+    async fn take_suspended(&self, run: RunId, approval: ApprovalId) -> Result<Option<SuspendedRow>>;   // at most once
+    async fn put_answer(&self, run: RunId, sealed: &[u8]) -> Result<()>;
     async fn approvals(&self, filter: ApprovalFilter) -> Result<Vec<Approval>>;
 }
 ```

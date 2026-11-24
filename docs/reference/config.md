@@ -6,7 +6,7 @@ Some keys are accepted so that configs written for later phases load today, but 
 
 ## Values
 
-- **Durations** are strings: a whole number with no leading zero and a unit, `ms`, `s`, `m`, `h` or `d`, such as `"0s"`, `"500ms"`, `"30s"`, `"10m"`, `"1h"` or `"2d"`. Each duration key gives its bounds, and only `[approvals] short_wait` may be zero. `[taint] conversation_ttl`, `[approvals] timeout` and `[approvals] short_wait` take no `ms`.
+- **Durations** are strings: a positive whole number with no leading zero and a unit, `ms`, `s`, `m`, `h` or `d`, such as `"500ms"`, `"30s"`, `"10m"`, `"1h"` or `"2d"`. Each duration key gives its bounds. `[approvals] short_wait` also takes zero (`"0s"`). `[taint] conversation_ttl`, `[approvals] timeout` and `[approvals] short_wait` take no `ms`.
 - **Tool patterns** are `*` (every tool) or `<server>.<tool>`, each part letters, digits, `_`, `-` and `*` (the tool part may also hold `.`), where `*` matches any run of characters within its part: `github.*` is every tool of `github`, and `*.read_*` every tool whose name starts with `read_`.
 - **Secret references** are `secret:<name>`, where a name is 1 to 64 characters of `a-z`, `0-9`, `_`, `.` and `-`, starting with a letter or a digit. The value comes from the `[secrets]` store when the server starts (data.md, "Secrets").
 - **Labels** are `untrusted`, `private`, `write`, `egress`, `public` and `destructive`, and any name declared in `[label_kinds]`. A label name is a lower-case letter, then up to 31 lower-case letters, digits, `_` and `-`.

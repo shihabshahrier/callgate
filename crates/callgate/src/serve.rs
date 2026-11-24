@@ -29,6 +29,7 @@ use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
+use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
 
@@ -135,6 +136,9 @@ pub(crate) struct Parts {
     pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
+    /// Where scripts that wait for a person are stored (APP-006), when
+    /// approvals are in use in code mode.
+    pub(crate) suspensions: Option<Arc<Suspensions>>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -202,10 +206,12 @@ impl Service {
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let scripts = Arc::new(
-                    Scripts::new(worker_path(), size, limits, outputs)
-                        .redacting(calls.shared_secrets()),
-                );
+                let mut scripts = Scripts::new(worker_path(), size, limits, outputs)
+                    .redacting(calls.shared_secrets());
+                if let Some(suspensions) = &parts.suspensions {
+                    scripts = scripts.suspending(suspensions.clone());
+                }
+                let scripts = Arc::new(scripts);
                 scripts.warm();
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
@@ -331,9 +337,14 @@ pub(crate) async fn open(
             .mac_key(journal_mac_key(store.as_ref()).await?)
             .secret_values(secrets_loaded.clone());
     }
+    // The result key seals recorded results, and runs that wait for a
+    // person (APP-006).
+    let mut result_key = None;
     if let (Some(store), true) = (&secrets, recording) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
-        config = config.result_key(ResultKey::new(decode_key(RESULT_KEY, key.expose_secret())?));
+        let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
+        config = config.result_key(ResultKey::new(bytes));
+        result_key = Some(Arc::new(ResultKey::new(bytes)));
     }
     let path = loaded.journal.path.as_deref().ok_or_else(|| {
         ServeError(
@@ -363,6 +374,20 @@ pub(crate) async fn open(
             Some(Arc::new(
                 Callback::new(&settings.url, settings.listen, key).map_err(ServeError)?,
             ))
+        }
+        _ => None,
+    };
+    // A script that asks is stored before its request goes out, and gives
+    // its worker back after the short wait (APP-006): when it can ask
+    // (approvals in use) and its results are recorded and sealed.
+    let suspensions = match (&ring, &result_key) {
+        (Some(_), Some(key)) if loaded.expose != ExposeMode::Passthrough => {
+            Some(Arc::new(Suspensions::new(
+                Arc::new(store.clone()),
+                key.clone(),
+                journal.clone(),
+                loaded.approvals.short_wait,
+            )))
         }
         _ => None,
     };
@@ -447,6 +472,7 @@ pub(crate) async fn open(
             journal,
             listener,
             telemetry,
+            suspensions,
         },
     ))
 }

@@ -68,14 +68,14 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
 | `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
 | `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
-| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status |
+| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status: `structuredContent.status = "waiting"`, with `run_id` and `approval_id` |
 
 No meta-tool takes a conversation id: the conversation comes from the client, never from arguments the model writes. gate.md ("Taint tracking") lists where callgate reads it (decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 
 In Phase 1, code mode (EXP-002) works like this:
-- `tools/list` shows exactly these four meta-tools; `resume_run` comes in Phase 2.
+- `tools/list` shows exactly these four meta-tools. From Phase 2, with approvals in use, it shows `resume_run` beside them (APP-006).
 - Each input schema is closed (`additionalProperties: false`). callgate checks the arguments itself, so a mistake comes back as an `invalid_arguments` result, not a protocol error.
 - `search_tools` lists every server the first time it is used.
 - `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.

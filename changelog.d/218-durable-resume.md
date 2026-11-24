@@ -1,0 +1,13 @@
+### Added
+
+- A script that waits for a person's approval survives restarts, and gives its worker back
+  while it waits (APP-006). It is stored before its request goes out. Within `[approvals]
+  short_wait` (default 30 s) an answer continues it live; past it, `execute_code` answers that
+  the run is waiting, and `resume_run(run_id)` continues it once the request is answered, on
+  any `serve` of the same store, by replaying it: calls it made are not made again, and the
+  call that asked is decided again under the current policy.
+- `[approvals] short_wait`, from `0s` to `5m`, and `[execute] pool_size`, from 1 to 256 (by
+  default one worker per CPU).
+- `callgate runs list` shows a run waiting for an approval as `waiting`, and `runs show`
+  lists its changes of state.
+- The model-facing code `unknown_run`, for a `resume_run` of no run of yours that waits.

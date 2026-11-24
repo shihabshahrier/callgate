@@ -57,6 +57,7 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod suspend;
 mod telemetry;
 mod tool_labels;
 

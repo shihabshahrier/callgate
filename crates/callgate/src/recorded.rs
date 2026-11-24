@@ -25,12 +25,7 @@
 //!   `unknown` marks it for `callgate runs show`.
 //! - **Neither.** The call is made as any call is.
 //!
-//! The lookup is complete but not called yet: APP-006 (#218) resumes runs
-//! through it (ruling 1 on #221's builder questions).
-#![allow(
-    dead_code,
-    reason = "APP-006 (#218) resumes runs through the lookup (ruling 1 on #221)"
-)]
+//! `resume_run` (APP-006) serves a resumed run's calls through it.
 
 use std::collections::{BTreeMap, BTreeSet};
 

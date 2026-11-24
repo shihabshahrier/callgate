@@ -7,10 +7,11 @@
 //!
 //! A row is claimed once ([`SuspendedStore::take_suspended`]): by the live
 //! run when its answer comes within the short wait, or by the one resume
-//! that replays it, on any replica. A claimed row stays, so a later
-//! `resume_run` of the same run knows it was suspended and reads its
-//! result from the journal; the run's next ask stores a new row in its
-//! place.
+//! that replays it, on any replica. A claimed row stays, and gets the run's
+//! final answer, sealed the same way ([`SuspendedStore::put_answer`]), so
+//! every later `resume_run` of the run, on any replica, gets that answer
+//! and starts nothing (ruling 8). The run's next ask stores a new row in
+//! its place.
 
 use std::collections::HashMap;
 
@@ -26,6 +27,9 @@ use crate::store::{MemoryStore, SqliteStore, StoreError, sql};
 /// associated data (a call's result row has its own).
 const STATE_TAG: &[u8] = b"callgate.suspended.v1";
 
+/// The domain tag of a suspended run's final answer.
+const ANSWER_TAG: &[u8] = b"callgate.suspended.answer.v1";
+
 /// The most bytes a suspended run's sealed state may hold: its code, stubs
 /// and names are each bounded well below this.
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -37,7 +41,8 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS suspended (
         approval_id TEXT    NOT NULL,
         sequence    INTEGER NOT NULL,
         taken       INTEGER NOT NULL,
-        sealed      BLOB    NOT NULL
+        sealed      BLOB    NOT NULL,
+        answer      BLOB
     )"];
 
 /// One row of the `suspended` table.
@@ -55,6 +60,9 @@ pub struct SuspendedRow {
     pub taken: bool,
     /// Its state, sealed by [`ResultKey::seal_state`].
     pub sealed: Vec<u8>,
+    /// The run's final answer, once it ended, sealed by
+    /// [`ResultKey::seal_answer`].
+    pub answer: Option<Vec<u8>>,
 }
 
 /// Where suspended runs are kept.
@@ -76,6 +84,10 @@ pub trait SuspendedStore: Send + Sync {
         run_id: &str,
         approval_id: &str,
     ) -> Result<Option<SuspendedRow>, StoreError>;
+
+    /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
+    /// later `resume_run` of the run gets. A run with no row keeps none.
+    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
 }
 
 impl ResultKey {
@@ -83,6 +95,44 @@ impl ResultKey {
     /// nonce, then the ciphertext and its tag.
     pub fn seal_state(
         &self,
+        run_id: &str,
+        user: &str,
+        state: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
+        self.seal_tagged(STATE_TAG, run_id, user, state)
+    }
+
+    /// The state `row` holds, if it is the one sealed for run `run_id` of
+    /// `user` under this key.
+    pub fn open_state(&self, run_id: &str, user: &str, row: &[u8]) -> Result<Vec<u8>, ResultError> {
+        self.open_tagged(STATE_TAG, run_id, user, row)
+    }
+
+    /// `answer`, the final answer of run `run_id` of `user`, sealed as a
+    /// state is, under its own domain tag.
+    pub fn seal_answer(
+        &self,
+        run_id: &str,
+        user: &str,
+        answer: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
+        self.seal_tagged(ANSWER_TAG, run_id, user, answer)
+    }
+
+    /// The answer `sealed` holds, if it is the one sealed for run `run_id`
+    /// of `user` under this key.
+    pub fn open_answer(
+        &self,
+        run_id: &str,
+        user: &str,
+        sealed: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
+        self.open_tagged(ANSWER_TAG, run_id, user, sealed)
+    }
+
+    fn seal_tagged(
+        &self,
+        tag: &[u8],
         run_id: &str,
         user: &str,
         state: &[u8],
@@ -97,7 +147,7 @@ impl ResultKey {
         }
         let mut nonce = [0u8; NONCE_BYTES];
         getrandom::fill(&mut nonce).map_err(|e| ResultError::Randomness(e.to_string()))?;
-        let aad = state_data(run_id, user);
+        let aad = state_data(tag, run_id, user);
         let sealed = self
             .cipher()
             .encrypt(
@@ -114,9 +164,13 @@ impl ResultKey {
         Ok(row)
     }
 
-    /// The state `row` holds, if it is the one sealed for run `run_id` of
-    /// `user` under this key.
-    pub fn open_state(&self, run_id: &str, user: &str, row: &[u8]) -> Result<Vec<u8>, ResultError> {
+    fn open_tagged(
+        &self,
+        tag: &[u8],
+        run_id: &str,
+        user: &str,
+        row: &[u8],
+    ) -> Result<Vec<u8>, ResultError> {
         let does_not_open = || ResultError::DoesNotOpen {
             run_id: run_id.to_owned(),
             sequence: 0,
@@ -124,7 +178,7 @@ impl ResultKey {
         let (nonce, sealed) = row
             .split_first_chunk::<NONCE_BYTES>()
             .ok_or_else(does_not_open)?;
-        let aad = state_data(run_id, user);
+        let aad = state_data(tag, run_id, user);
         self.cipher()
             .decrypt(
                 &XNonce::from(*nonce),
@@ -137,11 +191,12 @@ impl ResultKey {
     }
 }
 
-/// The associated data of a state: its domain tag, then the run id and the
-/// user, each after its length, so no two (run, user) give the same bytes.
-fn state_data(run_id: &str, user: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(STATE_TAG.len() + 1 + 16 + run_id.len() + user.len());
-    aad.extend_from_slice(STATE_TAG);
+/// The associated data of a state or an answer: its domain tag, then the
+/// run id and the user, each after its length, so no two (run, user) give
+/// the same bytes.
+fn state_data(tag: &[u8], run_id: &str, user: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(tag.len() + 1 + 16 + run_id.len() + user.len());
+    aad.extend_from_slice(tag);
     aad.push(0);
     for part in [run_id, user] {
         aad.extend_from_slice(&(part.len() as u64).to_be_bytes());
@@ -158,9 +213,17 @@ impl SuspendedStore for MemoryStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
         let row = SuspendedRow {
             taken: false,
+            answer: None,
             ..row.clone()
         };
         self.suspended_rows().insert(row.run_id.clone(), row);
+        Ok(())
+    }
+
+    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+            row.answer = Some(sealed.to_vec());
+        }
         Ok(())
     }
 
@@ -200,6 +263,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
         sequence: u64::try_from(sequence).map_err(|_| StoreError::new("a negative sequence"))?,
         taken: taken != 0,
         sealed: row.try_get("sealed").map_err(sql)?,
+        answer: row.try_get("answer").map_err(sql)?,
     })
 }
 
@@ -211,7 +275,8 @@ impl SuspendedStore for SqliteStore {
              VALUES (?1, ?2, ?3, ?4, 0, ?5)
              ON CONFLICT (run_id) DO UPDATE SET
                  user = excluded.user, approval_id = excluded.approval_id,
-                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed",
+                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
+                 answer = NULL",
         )
         .bind(&row.run_id)
         .bind(&row.user)
@@ -226,7 +291,7 @@ impl SuspendedStore for SqliteStore {
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT run_id, user, approval_id, sequence, taken, sealed
+            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer
              FROM suspended WHERE run_id = ?1",
         )
         .bind(run_id)
@@ -245,7 +310,7 @@ impl SuspendedStore for SqliteStore {
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1
              WHERE run_id = ?1 AND approval_id = ?2 AND taken = 0
-             RETURNING run_id, user, approval_id, sequence, 0 AS taken, sealed",
+             RETURNING run_id, user, approval_id, sequence, 0 AS taken, sealed, answer",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -253,6 +318,16 @@ impl SuspendedStore for SqliteStore {
         .await
         .map_err(sql)?;
         row.as_ref().map(row_of).transpose()
+    }
+
+    async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
+        sqlx::query("UPDATE suspended SET answer = ?1 WHERE run_id = ?2")
+            .bind(sealed)
+            .bind(run_id)
+            .execute(self.pool())
+            .await
+            .map_err(sql)?;
+        Ok(())
     }
 }
 
@@ -270,6 +345,7 @@ mod tests {
             sequence: 2,
             taken: false,
             sealed: vec![1, 2, 3],
+            answer: None,
         }
     }
 
@@ -293,6 +369,16 @@ mod tests {
         assert!(
             key.open_state("run_1", "local", &sealed[..sealed.len() - 1])
                 .is_err()
+        );
+        // An answer is not a state, nor a state an answer.
+        let answer = key
+            .seal_answer("run_1", "local", b"STATE-CANARY")
+            .expect("seals");
+        assert!(key.open_state("run_1", "local", &answer).is_err());
+        assert!(key.open_answer("run_1", "local", &sealed).is_err());
+        assert_eq!(
+            key.open_answer("run_1", "local", &answer).expect("opens"),
+            b"STATE-CANARY"
         );
         // A call's result row of the same run does not open as a state.
         let result = key.seal("run_1", 0, b"STATE-CANARY").expect("seals");
@@ -347,6 +433,20 @@ mod tests {
             store.take_suspended("run_9", "apr_1").await.expect("take"),
             None
         );
+        // The run's answer stays with its row, for every later resume; a
+        // new ask clears it.
+        store.put_answer("run_1", b"ANSWER").await.expect("answer");
+        let kept = store.suspended("run_1").await.expect("peek").expect("kept");
+        assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
+        store
+            .put_suspended(&row("run_1", "apr_3"))
+            .await
+            .expect("put");
+        let kept = store.suspended("run_1").await.expect("peek").expect("kept");
+        assert_eq!(kept.answer, None);
+        // A run with no row keeps none.
+        store.put_answer("run_9", b"ANSWER").await.expect("answer");
+        assert_eq!(store.suspended("run_9").await.expect("peek"), None);
     }
 
     #[tokio::test]

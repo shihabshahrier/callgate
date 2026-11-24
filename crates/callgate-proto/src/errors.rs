@@ -59,6 +59,9 @@ pub enum ErrorCode {
     /// An answer named an approval request there is none of (APP-005; an
     /// answer code).
     UnknownApproval,
+    /// `resume_run` named no run of the caller suspended for approval
+    /// (APP-006): a made-up, malformed or finished run, alike.
+    UnknownRun,
     /// A resumed run's call was sent before callgate stopped, and its
     /// result was never recorded: it is never sent again, and the run stops
     /// (JRN-004).
@@ -122,6 +125,7 @@ impl ErrorCode {
         ErrorCode::InvalidAnswer,
         ErrorCode::ApprovalDecided,
         ErrorCode::UnknownApproval,
+        ErrorCode::UnknownRun,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
@@ -151,6 +155,7 @@ impl ErrorCode {
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
+            ErrorCode::UnknownRun => "unknown_run",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::UnknownOutcome => "unknown_outcome",
