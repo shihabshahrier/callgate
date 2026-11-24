@@ -482,6 +482,80 @@ mod tests {
         }
     }
 
+    /// A redactor holding one secret, `name` = `value`.
+    fn holding(name: &str, value: &str) -> Redactor {
+        Redactor::new([(
+            SecretName::parse(name).expect("name"),
+            SecretString::from(value.to_owned()),
+        )])
+    }
+
+    /// `number` in an object, through `redactor`: what it becomes, as JSON.
+    fn shown(redactor: &Redactor, number: &str) -> String {
+        redactor.redact_json(&parsed(&format!(r#"{{"n":{number}}}"#)))["n"].to_string()
+    }
+
+    /// #290, from the architect's review of #293 (a mutation that survived:
+    /// the match on the number's text as written removed). The secret in a
+    /// number's exponent is in no plain-digit form of its value, only in its
+    /// text.
+    #[test]
+    fn crd_003_a_secret_in_an_exponent_is_redacted() {
+        let redactor = numeric();
+        for input in ["1e4111111111111111", "1E-4111111111111111"] {
+            assert_eq!(shown(&redactor, input), "\"[REDACTED:pin]\"", "{input}");
+        }
+    }
+
+    /// #290, from the architect's review of #293 (a mutation that survived:
+    /// the zeros an exponent adds capped at 0). A secret that ends in zeros
+    /// is made whole only by the zeros the exponent adds.
+    #[test]
+    fn crd_003_the_zeros_an_exponent_adds_complete_a_secret() {
+        let redactor = holding("amt", "4110000000000000");
+        for input in ["4.11e15", "411e13", "4110000000000000"] {
+            assert_eq!(shown(&redactor, input), "\"[REDACTED:amt]\"", "{input}");
+        }
+    }
+
+    /// #290, B2 of the architect's review of #293. JSON writes no leading
+    /// zeros, so a server holding the secret `0004111111111` as a number
+    /// sends `4111111111`. A secret's significant digits count: with 4 or
+    /// more, a number holding them anywhere is redacted (criterion 2's
+    /// fail-safe); with fewer, only a number whose value equals the secret.
+    #[test]
+    fn crd_003_a_secret_with_leading_zeros_is_matched_by_its_significant_digits() {
+        let long = holding("acct", "0004111111111");
+        for input in ["4111111111", "4111111111.0", "4.111111111e9", "94111111111"] {
+            assert_eq!(shown(&long, input), "\"[REDACTED:acct]\"", "{input}");
+        }
+        let short = holding("pin", "0042");
+        for input in ["42", "42.0", "4.2e1", "0.042e3"] {
+            assert_eq!(shown(&short, input), "\"[REDACTED:pin]\"", "{input}");
+        }
+        for input in ["420", "142", "4.21e1", "0.42", "4200"] {
+            assert_eq!(shown(&short, input), input, "{input}: only the value 42");
+        }
+    }
+
+    /// #290, B2's ruling on #293, at the line itself: a secret of exactly 4
+    /// significant digits is redacted wherever its digits appear in a
+    /// number (criterion 2's fail-safe); one of 3 only on the exact value.
+    #[test]
+    fn crd_003_four_significant_digits_is_where_a_partial_match_starts() {
+        let four = holding("acct", "01234");
+        for input in ["1234", "91234", "12345", "1.2345e4", "0.1234"] {
+            assert_eq!(shown(&four, input), "\"[REDACTED:acct]\"", "{input}");
+        }
+        let three = holding("pin", "0123");
+        for input in ["123", "123.0", "1.23e2"] {
+            assert_eq!(shown(&three, input), "\"[REDACTED:pin]\"", "{input}");
+        }
+        for input in ["1230", "9123", "1234", "12.3"] {
+            assert_eq!(shown(&three, input), input, "{input}: only the value 123");
+        }
+    }
+
     /// #290, criterion 3: numbers that hold no secret are unchanged, byte for
     /// byte: large integers, floats, exponents, negatives, zero, and digit
     /// runs shorter than the secret.
