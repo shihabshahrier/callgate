@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from fakes import ANTHROPIC, CANARY_KEYS, KEY_VARIABLES, Answer, FakeProvider, replay
-from test_ben_002_regrade import SUCCESS, judged_results, regrade_round
+from test_ben_002_regrade import SUCCESS, judged_results, of_round, regrade_round
 
 
 def strings(value: Any) -> list[str]:
@@ -47,7 +47,9 @@ def test_ben_002_regrade_sends_the_judge_the_recorded_request_unchanged(
     before = records(results)
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
-        done = run_cli("regrade", "--results", results, regrade_round(tmp_path, fake))
+        done = run_cli(
+            "regrade", "--results", results, of_round(results, regrade_round(tmp_path, fake))
+        )
         requests = fake.model_requests()
     assert done.code == 0, done.err
     sent = [strings(request.body) for request in requests]
@@ -71,7 +73,10 @@ def test_ben_002_a_regrade_stops_before_a_request_that_could_pass_the_budget(
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
         done = run_cli(
-            "regrade", "--results", results, regrade_round(tmp_path, fake, budget_usd=0.034)
+            "regrade",
+            "--results",
+            results,
+            of_round(results, regrade_round(tmp_path, fake, budget_usd=0.034)),
         )
         requests = fake.model_requests()
     assert "within budget" in done.out, done.out
@@ -95,7 +100,9 @@ def test_ben_002_a_judge_record_of_the_wrong_shape_is_refused_before_any_request
     broken.write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
-        done = run_cli("regrade", "--results", results, regrade_round(tmp_path, fake))
+        done = run_cli(
+            "regrade", "--results", results, of_round(results, regrade_round(tmp_path, fake))
+        )
         requests = fake.model_requests()
     assert done.code == 1, (done.code, done.err)
     assert "livemcpbench-attempt-1" in done.err, done.err
@@ -110,7 +117,9 @@ def test_ben_002_a_regrade_never_shows_or_records_the_key(
     results = judged_results(tmp_path)
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
-        done = run_cli("regrade", "--results", results, regrade_round(tmp_path, fake))
+        done = run_cli(
+            "regrade", "--results", results, of_round(results, regrade_round(tmp_path, fake))
+        )
     assert done.code == 0, done.err
     key = CANARY_KEYS[ANTHROPIC]
     assert key not in done.out and key not in done.err
