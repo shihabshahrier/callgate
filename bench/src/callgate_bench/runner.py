@@ -365,9 +365,16 @@ class Runner:
                     mismatch = True
             if mismatch:
                 # The attempt's directory goes below; what explains the
-                # mismatch is kept beside the records (#295).
-                kept = self.keep(directory, attempt_name(client.model, condition, repetition, task))
-                attempt.harness_error += f"; the attempt's files are kept in {kept}"
+                # mismatch is kept beside the records (#295). A keep that
+                # fails (a full disk, no permission) loses neither the attempt
+                # nor its record (#143).
+                name = attempt_name(client.model, condition, repetition, task)
+                try:
+                    kept = self.keep(directory, name)
+                except OSError as error:
+                    attempt.harness_error += f"; the attempt's files could not be kept: {error}"
+                else:
+                    attempt.harness_error += f"; the attempt's files are kept in {kept}"
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         latency_ms = round((time.monotonic() - began) * 1000)
