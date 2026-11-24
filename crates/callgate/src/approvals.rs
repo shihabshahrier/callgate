@@ -61,6 +61,7 @@ use callgate_journal::{
 use serde_json::{Value, json};
 
 use crate::calls::LOCAL_USER;
+use crate::clock::{Clock, SystemClock};
 use crate::outputs::random_id;
 use crate::serve::APPROVAL_KEY_SECRET;
 
@@ -240,6 +241,8 @@ pub(crate) struct Approvals {
     /// no run's chain has two writers.
     journal: Option<Arc<Journal>>,
     timeout_ms: u64,
+    /// The host's clock, which dates every request and answer (#266).
+    clock: Arc<dyn Clock>,
 }
 
 impl fmt::Debug for Approvals {
@@ -266,6 +269,7 @@ impl Approvals {
             store,
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            clock: Arc::new(SystemClock),
         }
     }
 
@@ -278,7 +282,20 @@ impl Approvals {
             store,
             journal: None,
             timeout_ms: 0,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// The engine, reading the time from `clock` (#266): `serve`'s one
+    /// clock, or the terminal's.
+    pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Now on the engine's clock, in milliseconds since 1970.
+    pub(crate) fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
     }
 
     /// [`sign_for`](callgate_gate::approvals::sign_for)'s token for `bytes`

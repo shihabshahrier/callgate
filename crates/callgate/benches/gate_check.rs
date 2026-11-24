@@ -41,8 +41,9 @@ impl DecisionLog for Discard {
 /// #240, finding 2, and fix 5 of its re-review): every condition runs. 80
 /// of them (40%) read only arguments, so no label test can decide them;
 /// the other 120 read arguments and labels, as written policies do, and
-/// label tests decide 40 of those. None of the deny or ask rules holds for
-/// the call, so it is allowed.
+/// label tests decide 40 of those. 60 of the 120 read run taint too
+/// (GAT-004 criterion 12, #208), and the run has read untrusted and finance
+/// data. None of the deny or ask rules holds for the call, so it is allowed.
 fn policy() -> Policy {
     let rules = (0..200).map(|i| {
         let (verdict, when) = match i % 10 {
@@ -52,15 +53,15 @@ fn policy() -> Policy {
             ),
             1 => (
                 Verdict::Deny,
-                r#""destructive" in tool.sinks && args.database == "prod""#,
+                r#"run.seen("private") && "destructive" in tool.sinks && args.database == "prod""#,
             ),
             2 => (
                 Verdict::Ask,
-                r#""untrusted" in tool.sources && "egress" in tool.sinks"#,
+                r#"run.seen("untrusted") && "egress" in tool.sinks"#,
             ),
             3 => (
                 Verdict::Allow,
-                r#"!("private" in tool.sources) && args.repo.startsWith("docs")"#,
+                r#"!run.seen("private") && !("private" in tool.sources) && args.repo.startsWith("docs")"#,
             ),
             4 => (
                 Verdict::Deny,
@@ -127,7 +128,9 @@ fn gate_check(c: &mut Criterion) {
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
     )
     .labels(labels());
-    let run = RunState::new("run_bench").calls(3);
+    let run = RunState::new("run_bench")
+        .calls(3)
+        .taint(["untrusted", "finance"]);
     let check_once = || async {
         let begun = Instant::now();
         let outcome = gate.check(&call, &run).await;

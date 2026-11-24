@@ -11,6 +11,7 @@ pub mod approvals;
 mod budgets;
 mod canonical;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -249,20 +250,33 @@ impl Call {
 pub struct RunState {
     run_id: String,
     calls: u64,
+    /// The run's taint, sorted and without repeats.
+    taint: Vec<String>,
 }
 
 impl RunState {
-    /// A run with no calls yet.
+    /// A run with no calls yet, and no taint.
     pub fn new(run_id: impl Into<String>) -> Self {
         Self {
             run_id: run_id.into(),
             calls: 0,
+            taint: Vec::new(),
         }
     }
 
     /// Calls already made in this run (`run.calls` in conditions).
     pub fn calls(mut self, calls: u64) -> Self {
         self.calls = calls;
+        self
+    }
+
+    /// The run's taint (GAT-004): the source labels of the results the run
+    /// has read, which the host keeps in the run's state (`run.seen` in
+    /// conditions). The gate decides with it and records it, sorted, in the
+    /// decision; it never reads taint from anywhere else.
+    pub fn taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let labels: BTreeSet<String> = labels.into_iter().map(Into::into).collect();
+        self.taint = labels.into_iter().collect();
         self
     }
 
@@ -298,6 +312,9 @@ pub struct Decision {
     /// by label, then by where it came from (GAT-003; data.md, "Phase 2
     /// records").
     pub labels: Vec<LabelUse>,
+    /// The run taint it decided with, sorted (GAT-004; data.md, "Phase 2
+    /// records").
+    pub run_taint: Vec<String>,
     /// The call's sequence in its run, as the host gave it
     /// ([`Call::sequence`]): the call record the journal writes this
     /// decision at.
@@ -631,7 +648,8 @@ impl Gate {
             .caller(call.caller)
             .sources(sources)
             .sinks(sinks)
-            .run_calls(run.calls);
+            .run_calls(run.calls)
+            .run_taint(run.taint.iter().cloned());
         let evaluation = self.policy.evaluate(&facts);
         let code = match (evaluation.verdict, evaluation.code) {
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
@@ -653,6 +671,7 @@ impl Gate {
             rules: evaluation.matched,
             reason: evaluation.reason,
             labels: used,
+            run_taint: run.taint.clone(),
             sequence: call.sequence,
             rule: evaluation.rule,
             args_hash: args_hash(&call.args),
