@@ -1,0 +1,9 @@
+# #266 (finding 7b of the architect's review of #260): one time source.
+# Every wall-clock read in `serve`'s path goes through the host's `Clock`,
+# so the test clock (`CALLGATE_TEST_CLOCK`) dates a run's id, its journal
+# and its worker alike. `SystemClock` in `crates/callgate/src/clock.rs` is
+# the one reader of the system time, under an `#[allow]`. Monotonic timers
+# (`Instant`) for timeouts are not the time of day and stay allowed.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "read the time of day through the host's `Clock` (callgate::clock), #266" },
+]
