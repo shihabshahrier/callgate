@@ -76,12 +76,9 @@ fn dx_001_check_accepts_policy_example() {
         &[
             ("policy.toml", 12, "`no-trifecta` has no effect yet"),
             ("policy.toml", 29, "names no channel"),
-            // Denial limits have no effect yet either (the ruling on #177).
-            (
-                "policy.toml",
-                40,
-                "`denials_per_run` in [limits] has no effect until APP-008",
-            ),
+            // The conversation's denial limit has no effect yet (the ruling
+            // on #177); `denials_per_run` on line 40 has, since APP-008
+            // (#219, criterion 5).
             (
                 "policy.toml",
                 41,
@@ -1331,12 +1328,8 @@ fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
 fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     for value in ["1", "3", "1000"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
     for value in ["0", "-3", "1001"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
