@@ -1,11 +1,12 @@
 //! The host's clock (#206, ruling 1).
 //!
-//! Budgets read the time of day through a [`Clock`], and so does the test
-//! clock. Policy evaluation never reads it: the host reads the clock and
-//! passes facts (a budget is spent, a window resets at) to the gate. Run
-//! ids, the journal's `at_ms` and the executor still read `SystemTime`, so
-//! under the test clock a decision's `at_ms` and its `resets_at_ms` come
-//! from different clocks; #266 moves them onto one `Clock`.
+//! Everything in `serve` that needs the time of day reads it through one
+//! [`Clock`] (#266): run ids, the journal's `at_ms`, the worker's
+//! `clock_ms`, approvals and their channels, budget windows and spans, so
+//! under the test clock they agree. [`SystemClock`] is the one reader of the
+//! system time in callgate, callgate-journal and callgate-exec. Policy
+//! evaluation never reads a clock: the host reads it and passes facts (a
+//! budget is spent, a window resets at) to the gate.
 //!
 //! Builds with the `test-hooks` feature read `CALLGATE_TEST_CLOCK=<file>`:
 //! "now" is that file's content, as RFC 3339, on every reading, so a test

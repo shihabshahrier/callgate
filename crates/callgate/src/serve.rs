@@ -418,8 +418,9 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
-    // Budgets count in the journal's store, at the host's clock (GAT-007).
-    let ledger = crate::budgets::StoreLedger::new(store, crate::clock::from_env());
+    // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
+    // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
+    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals);
