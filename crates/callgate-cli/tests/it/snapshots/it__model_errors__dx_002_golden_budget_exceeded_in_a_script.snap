@@ -5,7 +5,7 @@ expression: "normalize(&golden, setup.dir.path())"
 script_error: The script failed at line 2: PermissionError: budget_exceeded: `svc.echo` is over a budget. Budget `echo-per-run` allows 1 call in a run, and this run has made it. Do not retry this call in this run; finish the task with the calls already made, or tell the user. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
 ---
 It printed nothing before it failed.
-
+---
 run [RUN]: 2 tool calls
 1 call completed.
 #1 svc.echo ok, 7 bytes

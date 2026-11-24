@@ -4,7 +4,6 @@ expression: golden(&answer)
 ---
 script_error: The script failed at line 7: ValueError: boom. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
 It printed nothing before it failed.
-
 run [RUN]: 6 tool calls
 6 calls completed.
 #1 svc.ping ok, 6 bytes

@@ -5,7 +5,7 @@ expression: "normalize(&golden, setup.dir.path())"
 script_error: The script failed at line 1: PermissionError: not_callable_from_code: `svc.console` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
 ---
 It printed nothing before it failed.
-
+---
 run [RUN]: 1 tool call
 0 calls completed.
 #1 svc.console rejected (not_callable_from_code)

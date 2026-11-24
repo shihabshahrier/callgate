@@ -7,7 +7,7 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 What it printed before it failed:
 before
 
-
+---
 run [RUN]: 0 tool calls
 
 {
