@@ -15,7 +15,9 @@
 //!   item it approves, from 1 (ruling 2 on #215); `args` is
 //!   `BoundArgs::Hash(ArgsHash)`, or `BoundArgs::Mac(ArgsMac)` for redacted
 //!   arguments (R7.2 on #241)
-//! - `KeyRing::parse(&str) -> Result<KeyRing, KeyRingError>`,
+//! - `KeyRing::new(Vec<KeyLine>) -> Result<KeyRing, KeyRingError>`, with
+//!   `KeyLine { secret: [u8; 32], expires_at_ms: Option<u64> }`: the host
+//!   parses the secret's text (ruling on #260),
 //!   `KeyRing::key_ids(&self) -> Vec<String>` (the first signs);
 //!   `KeyRingError { line, message }` (`Display`)
 //! - `sign(&KeyRing, &Binding) -> String`
@@ -33,10 +35,8 @@
 
 use std::collections::HashSet;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use callgate_gate::approvals::{
-    Binding, BoundArgs, Invalid, Item, KeyRing, Request, Taint, render, sign, verify,
+    Binding, BoundArgs, Invalid, Item, KeyLine, KeyRing, Request, Taint, render, sign, verify,
 };
 use callgate_gate::args_hash;
 use proptest::prelude::*;
@@ -47,12 +47,21 @@ use sha2::{Digest, Sha256};
 const NOW_MS: u64 = 1_793_982_600_000;
 const TEN_MINUTES_MS: u64 = 10 * 60 * 1000;
 
-fn key(byte: u8) -> String {
-    STANDARD.encode([byte; 32])
-}
+/// 2099-01-01T00:00:00Z and 2020-01-01T00:00:00Z, in milliseconds: the
+/// expiries these tests gave as RFC 3339 before the parse moved to the host.
+const FUTURE_MS: u64 = 4_070_908_800_000;
+const PAST_MS: u64 = 1_577_836_800_000;
 
-fn ring(text: &str) -> KeyRing {
-    KeyRing::parse(text).unwrap_or_else(|e| panic!("{text:?} is a key ring: {e}"))
+/// A ring of `[byte; 32]` keys, in order, each with its expiry.
+fn ring(keys: &[(u8, Option<u64>)]) -> KeyRing {
+    let lines = keys
+        .iter()
+        .map(|&(byte, expires_at_ms)| KeyLine {
+            secret: [byte; 32],
+            expires_at_ms,
+        })
+        .collect();
+    KeyRing::new(lines).unwrap_or_else(|e| panic!("{keys:?} is a key ring: {e}"))
 }
 
 fn binding() -> Binding {
@@ -72,7 +81,7 @@ fn binding() -> Binding {
 /// A token verifies for its own binding, before its expiry, once.
 #[test]
 fn app_003_a_token_verifies_once_for_its_own_binding() {
-    let ring = ring(&key(1));
+    let ring = ring(&[(1, None)]);
     let binding = binding();
     let token = sign(&ring, &binding);
     let mut spent = HashSet::new();
@@ -88,7 +97,7 @@ fn app_003_a_token_verifies_once_for_its_own_binding() {
 /// The expiry is exclusive: valid before it, expired at it and after.
 #[test]
 fn app_003_a_token_expires_at_its_binding_expiry() {
-    let ring = ring(&key(1));
+    let ring = ring(&[(1, None)]);
     let binding = binding();
     let token = sign(&ring, &binding);
 
@@ -110,7 +119,7 @@ fn app_003_a_token_expires_at_its_binding_expiry() {
 /// use the approval after a forged one was refused.
 #[test]
 fn app_003_a_refused_token_spends_nothing() {
-    let ring = ring(&key(1));
+    let ring = ring(&[(1, None)]);
     let binding = binding();
     let token = sign(&ring, &binding);
     let mut spent = HashSet::new();
@@ -127,7 +136,7 @@ fn app_003_a_refused_token_spends_nothing() {
 /// A token that is not one this code wrote is malformed, whatever it holds.
 #[test]
 fn app_003_a_malformed_token_is_refused() {
-    let ring = ring(&key(1));
+    let ring = ring(&[(1, None)]);
     for token in ["", "x", "not.a.token", &"A".repeat(10_000)] {
         assert_eq!(
             verify(&ring, token, &binding(), NOW_MS, &mut HashSet::new()),
@@ -183,7 +192,7 @@ proptest! {
         binding in arb_binding(),
         field in 0usize..7,
     ) {
-        let ring = ring(&key(7));
+        let ring = ring(&[(7, None)]);
         let token = sign(&ring, &binding);
         let other = changed(&binding, field);
         prop_assert_eq!(
@@ -196,7 +205,7 @@ proptest! {
     /// Changing any one character of a token makes it authorize nothing.
     #[test]
     fn app_003_a_changed_token_authorizes_nothing(binding in arb_binding(), at in any::<prop::sample::Index>()) {
-        let ring = ring(&key(7));
+        let ring = ring(&[(7, None)]);
         let token = sign(&ring, &binding);
         let mut bytes = token.clone().into_bytes();
         let i = at.index(bytes.len());
@@ -222,9 +231,9 @@ fn key_id(byte: u8) -> String {
 /// line signs, so a single line is a ring of one.
 #[test]
 fn app_003_a_key_id_is_derived_from_the_key() {
-    assert_eq!(ring(&key(1)).key_ids(), [key_id(1)]);
+    assert_eq!(ring(&[(1, None)]).key_ids(), [key_id(1)]);
     assert_eq!(
-        ring(&format!("{}\n{} 2099-01-01T00:00:00Z\n", key(2), key(1))).key_ids(),
+        ring(&[(2, None), (1, Some(FUTURE_MS))]).key_ids(),
         [key_id(2), key_id(1)]
     );
 }
@@ -234,9 +243,9 @@ fn app_003_a_key_id_is_derived_from_the_key() {
 #[test]
 fn app_003_old_keys_verify_until_they_expire() {
     let binding = binding();
-    let token = sign(&ring(&key(1)), &binding);
+    let token = sign(&ring(&[(1, None)]), &binding);
 
-    let rotated = ring(&format!("{}\n{} 2099-01-01T00:00:00Z", key(2), key(1)));
+    let rotated = ring(&[(2, None), (1, Some(FUTURE_MS))]);
     assert_eq!(
         verify(&rotated, &token, &binding, NOW_MS, &mut HashSet::new()),
         Ok(())
@@ -244,7 +253,7 @@ fn app_003_old_keys_verify_until_they_expire() {
     let new_token = sign(&rotated, &binding);
     assert_eq!(
         verify(
-            &ring(&key(2)),
+            &ring(&[(2, None)]),
             &new_token,
             &binding,
             NOW_MS,
@@ -254,14 +263,14 @@ fn app_003_old_keys_verify_until_they_expire() {
         "the first line signs"
     );
 
-    let retired = ring(&format!("{}\n{} 2020-01-01T00:00:00Z", key(2), key(1)));
+    let retired = ring(&[(2, None), (1, Some(PAST_MS))]);
     assert_eq!(
         verify(&retired, &token, &binding, NOW_MS, &mut HashSet::new()),
         Err(Invalid::ExpiredKey)
     );
     assert_eq!(
         verify(
-            &ring(&key(3)),
+            &ring(&[(3, None)]),
             &token,
             &binding,
             NOW_MS,
@@ -269,36 +278,6 @@ fn app_003_old_keys_verify_until_they_expire() {
         ),
         Err(Invalid::UnknownKey)
     );
-}
-
-/// The secret's value is parsed strictly. Errors name the line, never the
-/// value.
-#[test]
-fn app_003_a_bad_key_ring_names_the_line_never_the_value() {
-    let short = STANDARD.encode([9u8; 31]);
-    let nine = vec![key(1); 9].join("\n");
-    let bad_date = format!("{}\n{} yesterday", key(1), key(2));
-    let extra = format!("{} 2099-01-01T00:00:00Z extra", key(1));
-    let cases: [(&str, Option<usize>); 6] = [
-        ("", None),
-        ("not-base64!!", Some(1)),
-        (short.as_str(), Some(1)),
-        (bad_date.as_str(), Some(2)),
-        (extra.as_str(), Some(1)),
-        (nine.as_str(), None),
-    ];
-    for (value, line) in cases {
-        let error = KeyRing::parse(value)
-            .err()
-            .unwrap_or_else(|| panic!("{value:?} is refused"));
-        if let Some(line) = line {
-            assert_eq!(error.line, line, "{value:?}: {error}");
-        }
-        let text = error.to_string();
-        for part in value.split_whitespace() {
-            assert!(!text.contains(part), "the error quotes the value: {text}");
-        }
-    }
 }
 
 // --- criteria 3, 4, 5 and 7: the request text --------------------------------------------------

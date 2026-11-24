@@ -43,6 +43,9 @@ pub enum ErrorCode {
     /// The policy asked for a person's approval, and the person refused
     /// the call (APP-005).
     ApprovalDenied,
+    /// A budget or rate limit refused the call (GAT-007): the message names
+    /// the first refusing budget and, for a rate, when its window resets.
+    BudgetExceeded,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -116,6 +119,7 @@ impl ErrorCode {
         ErrorCode::ApprovalUnavailable,
         ErrorCode::ApprovalExpired,
         ErrorCode::ApprovalDenied,
+        ErrorCode::BudgetExceeded,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -148,6 +152,7 @@ impl ErrorCode {
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::ApprovalDenied => "approval_denied",
+            ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",

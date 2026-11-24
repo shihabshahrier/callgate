@@ -1,20 +1,31 @@
 //! GAT-003 criterion 11 (ruling 3 on #207; fix 4 of the re-review of
-//! #240): the code that decides calls names no path to a clock, I/O, the
-//! environment, a process, a thread or randomness. A list of banned
-//! functions misses new ones, so this refuses whole modules instead. It
-//! parses every `src/**/*.rs` of each crate with `syn` and refuses any path
-//! that goes through one of [`REFUSED`]: in items, types, expressions,
-//! patterns and attributes, inside macro calls too, after expanding the
-//! file's `use` imports and renames. A `core::` or `alloc::` path counts as
-//! its `std::` twin. [`ALLOWED`] names each exception and why. Items
-//! under `#[cfg(test)]` are skipped: unit tests never run in a decision (the
-//! policy's timing test reads the clock).
+//! #240; ruling 6 of the architect's review of #260): the code that decides
+//! calls names no path to a clock, I/O, the environment, a process, a
+//! thread or randomness. A deny list misses new ways in (`UNIX_EPOCH
+//! .elapsed()`, `jiff::Timestamp::now()`), so this is an allowlist:
 //!
-//! `clippy.toml` stays, for methods reached without a path (`p.exists()`
-//! on a `Path` a caller passes in), and so does its probe test.
+//! - a standard library path (`core::` and `alloc::` count as `std::`)
+//!   must start with one of [`STD_MODULES`], or be one of [`STD_ITEMS`],
+//!   and must not go through one of [`STD_REFUSED`];
+//! - a path that names a crate must name one of [`CRATES_ALLOWED`];
+//! - each deciding crate's normal dependencies, from `cargo metadata`, must
+//!   be on [`CRATES_ALLOWED`].
+//!
+//! It parses every `src/**/*.rs` of each crate with `syn` and checks every
+//! path: in items, types, expressions, patterns and attributes, inside
+//! macro calls too, after expanding the file's `use` imports and renames.
+//! Items under `#[cfg(test)]` are skipped: unit tests never run in a
+//! decision (the policy's timing test reads the clock).
+//!
+//! I/O through the host's trait objects (`DecisionLog`, `BudgetLedger`) is
+//! by design, and its results are recorded (gate.md). `clippy.toml` stays,
+//! for methods reached without a path (`p.exists()` on a `Path` a caller
+//! passes in), and so does its probe test.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 
 use proc_macro2::{Span, TokenStream, TokenTree};
 use syn::visit::{self, Visit};
@@ -23,26 +34,101 @@ use syn::{Attribute, Ident, Item, ItemExternCrate, ItemUse, Macro, Meta, UseTree
 /// The crates whose code decides calls.
 const CRATES: [&str; 2] = ["callgate-policy", "callgate-gate"];
 
-/// What no path may go through, the path itself included.
-const REFUSED: &[&str] = &[
-    "std::fs",
-    "std::net",
-    "std::env",
-    "std::process",
-    "std::thread",
-    "std::os",
-    "std::io",
-    "std::time::SystemTime",
-    "std::time::Instant",
-    "std::collections::hash_map::RandomState",
-    // The same type, re-exported since Rust 1.76.
-    "std::hash::RandomState",
-    "std::sync::mpsc",
-    "tokio",
-    "rand",
-    "getrandom",
-    "chrono",
+/// The standard library modules a deciding path may start with: data,
+/// formatting, arithmetic and the primitive types, none of which reads a
+/// clock, does I/O or draws randomness.
+const STD_MODULES: &[&str] = &[
+    "collections",
+    "fmt",
+    "cmp",
+    "ops",
+    "str",
+    "string",
+    "vec",
+    "borrow",
+    "iter",
+    "num",
+    "hash",
+    "convert",
+    "error",
+    "marker",
+    "mem",
+    "slice",
+    "char",
+    "option",
+    "result",
+    "boxed",
+    "rc",
+    "sync",
+    "cell",
+    "any",
+    "default",
+    "array",
+    "ptr",
+    // The primitive type modules.
+    "primitive",
+    "bool",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
 ];
+
+/// Single standard library items allowed outside [`STD_MODULES`].
+const STD_ITEMS: &[&str] = &[
+    // A length of time; no clock.
+    "std::time::Duration",
+];
+
+/// Paths refused inside [`STD_MODULES`], each with why.
+const STD_REFUSED: &[(&str, &str)] = &[
+    (
+        "std::collections::hash_map::RandomState",
+        "random hashing seeds",
+    ),
+    // The same type, re-exported since Rust 1.76.
+    ("std::hash::RandomState", "random hashing seeds"),
+    ("std::sync::mpsc", "a channel to another thread"),
+];
+
+/// The crates the deciding code may depend on and name, each with why.
+const CRATES_ALLOWED: &[(&str, &str)] = &[
+    ("callgate-proto", "callgate's own wire types: data, no I/O"),
+    ("callgate-policy", "the policy the gate evaluates"),
+    (
+        "cel",
+        "conditions are CEL; evaluated over the facts it is given",
+    ),
+    ("regex", "`matches()` in conditions"),
+    ("regex-syntax", "checking `matches()` patterns at load"),
+    ("serde_json", "arguments and facts are JSON values"),
+    (
+        "async-trait",
+        "the host's `DecisionLog` and `BudgetLedger` traits",
+    ),
+    ("sha2", "`args_hash`, the canonical arguments' hash"),
+    (
+        "base64",
+        "approval tokens and seals carry their tag in base64url",
+    ),
+    (
+        "hmac",
+        "approval tokens and seals, and `args_mac`: HMAC-SHA256, pure computation",
+    ),
+];
+
+/// Crates refused by name, whether or not the lockfile holds them.
+const CRATES_REFUSED: &[&str] = &["jiff", "tokio", "sqlx", "rand", "getrandom", "chrono"];
 
 /// Macros that write to the process's output, reached without a path.
 const REFUSED_MACROS: [&str; 5] = ["print", "println", "eprint", "eprintln", "dbg"];
@@ -50,12 +136,6 @@ const REFUSED_MACROS: [&str; 5] = ["print", "println", "eprint", "eprintln", "db
 /// Macros that pull in another file's code or bytes, which this test does
 /// not read (#261 ruling 3): each fails the test, and none is followed.
 const INCLUDE_MACROS: [&str; 3] = ["include", "include_str", "include_bytes"];
-
-/// The exceptions, each with why: a path under one of these is not
-/// refused. None is needed today. `std::time::Duration` (a length of time,
-/// no clock) and `std::fmt::Write` (formatting into a string) are not
-/// refused to begin with; `std::io::Write` would need an entry here.
-const ALLOWED: &[(&str, &str)] = &[];
 
 /// The roots that count as `std`.
 const STD_ROOTS: [&str; 3] = ["std", "core", "alloc"];
@@ -79,13 +159,61 @@ fn under(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with("::"))
 }
 
-/// Why `path` is refused, if it is: the entry of [`REFUSED`] it goes
-/// through.
-fn refused(path: &str) -> Option<&'static str> {
-    if ALLOWED.iter().any(|(allowed, _)| under(path, allowed)) {
-        return None;
+/// A crate name as a path names it (`-` becomes `_`).
+fn crate_path(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// Every crate a path could name: each package in the workspace's lockfile,
+/// and [`CRATES_REFUSED`].
+fn known_crates() -> &'static BTreeSet<String> {
+    static KNOWN: OnceLock<BTreeSet<String>> = OnceLock::new();
+    KNOWN.get_or_init(|| {
+        let lock = crate_dir("callgate-gate")
+            .parent()
+            .and_then(Path::parent)
+            .expect("the workspace")
+            .join("Cargo.lock");
+        let text = std::fs::read_to_string(&lock).expect("Cargo.lock");
+        text.lines()
+            .filter_map(|line| line.strip_prefix("name = \""))
+            .filter_map(|rest| rest.strip_suffix('"'))
+            .chain(CRATES_REFUSED.iter().copied())
+            .map(crate_path)
+            .collect()
+    })
+}
+
+fn crate_allowed(name: &str) -> bool {
+    CRATES_ALLOWED
+        .iter()
+        .any(|(allowed, _)| crate_path(allowed) == crate_path(name))
+}
+
+/// Why `path` is refused, if it is. A one-segment path is a crate only in
+/// an import (`whole`), since a local name may share a crate's.
+fn refused(path: &str, whole: bool) -> Option<String> {
+    let mut segments = path.split("::");
+    let first = segments.next().unwrap_or_default();
+    if first == "std" {
+        let module = segments.next()?;
+        if let Some((entry, why)) = STD_REFUSED.iter().find(|(entry, _)| under(path, entry)) {
+            return Some(format!("{entry}: {why}"));
+        }
+        if STD_MODULES.contains(&module) || STD_ITEMS.iter().any(|item| under(path, item)) {
+            return None;
+        }
+        return Some(format!(
+            "std::{module} is not on the standard library allowlist"
+        ));
     }
-    REFUSED.iter().copied().find(|prefix| under(path, prefix))
+    let names_a_crate = (whole || path.contains("::")) && known_crates().contains(first);
+    if names_a_crate && !crate_allowed(first) {
+        return Some(format!(
+            "crate `{first}` is not on the dependency allowlist"
+        ));
+    }
+    None
 }
 
 /// One refused path in one file.
@@ -93,7 +221,7 @@ fn refused(path: &str) -> Option<&'static str> {
 struct Finding {
     line: usize,
     path: String,
-    entry: &'static str,
+    entry: String,
 }
 
 /// The names a file's `use` items and `extern crate` renames bring into
@@ -214,7 +342,7 @@ struct Paths<'i> {
 impl Paths<'_> {
     fn check(&mut self, line: usize, segments: &[String]) {
         for path in self.imports.expansions(segments) {
-            if let Some(entry) = refused(&path) {
+            if let Some(entry) = refused(&path, false) {
                 self.findings.push(Finding { line, path, entry });
             }
         }
@@ -292,7 +420,7 @@ impl<'ast> Visit<'ast> for Paths<'_> {
                 self.findings.push(Finding {
                     line: line_of(last.ident.span()),
                     path: format!("{name}!"),
-                    entry: "a macro that writes to the process's output",
+                    entry: "a macro that writes to the process's output".into(),
                 });
             }
             // #261 ruling 3: code or data from another file is not read by
@@ -301,7 +429,7 @@ impl<'ast> Visit<'ast> for Paths<'_> {
                 self.findings.push(Finding {
                     line: line_of(last.ident.span()),
                     path: format!("{name}!"),
-                    entry: "a macro that includes a file this test does not read",
+                    entry: "a macro that includes a file this test does not read".into(),
                 });
             }
         }
@@ -320,7 +448,8 @@ impl<'ast> Visit<'ast> for Paths<'_> {
             self.findings.push(Finding {
                 line: line_of(attribute.pound_token.span),
                 path: "#[path]".into(),
-                entry: "an attribute that loads a module from a file this test does not read",
+                entry: "an attribute that loads a module from a file this test does not read"
+                    .into(),
             });
         }
         visit::visit_attribute(self, attribute);
@@ -372,7 +501,7 @@ fn findings_in(source: &str) -> Result<Vec<Finding>, syn::Error> {
         findings: Vec::new(),
     };
     for (line, path) in &imports.paths {
-        if let Some(entry) = refused(path) {
+        if let Some(entry) = refused(path, true) {
             paths.findings.push(Finding {
                 line: *line,
                 path: path.clone(),
@@ -382,11 +511,11 @@ fn findings_in(source: &str) -> Result<Vec<Finding>, syn::Error> {
     }
     for (line, path) in &imports.globs {
         let root = path.split("::").next().unwrap_or_default();
-        if root == "std" || refused(path).is_some() {
+        if root == "std" || refused(path, true).is_some() {
             paths.findings.push(Finding {
                 line: *line,
                 path: format!("{path}::*"),
-                entry: "a glob import from the standard library",
+                entry: "a glob import from the standard library".into(),
             });
         }
     }
@@ -420,6 +549,112 @@ fn sources(dir: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
+}
+
+/// Each package's normal dependencies in the manifest at `manifest`, from
+/// `cargo metadata --no-deps`, which reads manifests only.
+fn dependencies(manifest: &Path) -> BTreeMap<String, Vec<String>> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .output()
+        .expect("cargo metadata runs");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
+    metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .map(|package| {
+            let normal = package["dependencies"]
+                .as_array()
+                .expect("dependencies")
+                .iter()
+                .filter(|dependency| dependency["kind"].is_null())
+                .map(|dependency| dependency["name"].as_str().expect("a name").to_owned())
+                .collect();
+            (package["name"].as_str().expect("a name").to_owned(), normal)
+        })
+        .collect()
+}
+
+/// The normal dependencies of `packages` that are not on [`CRATES_ALLOWED`].
+fn unlisted(found: &BTreeMap<String, Vec<String>>, packages: &[&str]) -> Vec<String> {
+    packages
+        .iter()
+        .flat_map(|package| {
+            found
+                .get(*package)
+                .unwrap_or_else(|| panic!("no package {package}"))
+                .iter()
+                .filter(|dependency| !crate_allowed(dependency))
+                .map(move |dependency| format!("{package} depends on {dependency}"))
+        })
+        .collect()
+}
+
+/// Ruling 6 on #260: each deciding crate depends only on crates on the
+/// allowlist, each with its reason.
+#[test]
+fn gat_003_the_deciding_crates_depend_only_on_the_allowlist() {
+    let workspace = crate_dir("callgate-gate")
+        .parent()
+        .and_then(Path::parent)
+        .expect("the workspace")
+        .join("Cargo.toml");
+    let found = dependencies(&workspace);
+    let off = unlisted(&found, &CRATES);
+    assert!(
+        off.is_empty(),
+        "a deciding crate depends on a crate off the allowlist (add it to CRATES_ALLOWED \
+         with why, or move the work to the host):\n{}",
+        off.join("\n")
+    );
+}
+
+/// Ruling 6 on #260: a manifest with a dependency off the allowlist fails
+/// the dependency check; one with listed dependencies only passes.
+#[test]
+fn gat_003_the_dependency_check_finds_an_unlisted_crate() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).expect("src/");
+    std::fs::write(root.join("src/lib.rs"), "").expect("lib.rs");
+    let manifest = root.join("Cargo.toml");
+    let write = |dependencies: &str| {
+        std::fs::write(
+            &manifest,
+            format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
+                 [workspace]\n\n[dependencies]\n{dependencies}\n\n\
+                 [dev-dependencies]\ntokio = \"1\"\n"
+            ),
+        )
+        .expect("Cargo.toml");
+    };
+    write("jiff = \"0.2\"\nserde_json = \"1\"");
+    assert_eq!(
+        unlisted(&dependencies(&manifest), &["fixture"]),
+        ["fixture depends on jiff"]
+    );
+    write("serde_json = \"1\"\nregex = \"1\"");
+    assert_eq!(
+        unlisted(&dependencies(&manifest), &["fixture"]),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -547,6 +782,20 @@ fn gat_003_the_path_test_finds_each_form() {
         (
             "const T: &str = core::include_str!(\"x.txt\");",
             "include_str!",
+        ),
+        // Ruling 6 on #260: the allowlist catches what the deny list did not.
+        (
+            "fn f() { let _ = std::time::UNIX_EPOCH.elapsed(); }",
+            "std::time::UNIX_EPOCH",
+        ),
+        (
+            "fn f() { let _ = jiff::Timestamp::now(); }",
+            "jiff::Timestamp::now",
+        ),
+        ("use jiff::Timestamp;", "jiff::Timestamp"),
+        (
+            "fn f() { let _ = std::path::Path::new(\"x\"); }",
+            "std::path::Path::new",
         ),
     ] {
         let found = found_in(source);

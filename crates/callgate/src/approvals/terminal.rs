@@ -14,9 +14,9 @@ use callgate_journal::{ApprovalRow, SqliteStore};
 use serde_json::{Value, json};
 
 use super::answer::{AnswerForm, Verdict};
-use super::ask::now_ms;
 use super::body::request_body;
 use super::{Answer, AnswerError, Approvals, decided_how};
+use crate::clock::Clock;
 use crate::config::Loaded;
 
 /// Who answers through the terminal, until team mode (ruling 5 on #217).
@@ -103,6 +103,8 @@ pub struct Shown {
 pub struct Terminal {
     engine: Option<Approvals>,
     conversation_ttl: Duration,
+    /// The host's clock (#266): the test clock in test builds.
+    clock: Arc<dyn Clock>,
 }
 
 impl Terminal {
@@ -111,11 +113,13 @@ impl Terminal {
     /// secrets backend.
     pub async fn open(loaded: &Loaded) -> Result<Terminal, Refusal> {
         let conversation_ttl = super::answer::CONVERSATION_TTL;
+        let clock = crate::clock::from_env();
         let path: Option<PathBuf> = loaded.journal.path.clone();
         let Some(path) = path.filter(|path| path.exists()) else {
             return Ok(Terminal {
                 engine: None,
                 conversation_ttl,
+                clock,
             });
         };
         let store = SqliteStore::open(&path).await.map_err(|error| {
@@ -128,9 +132,17 @@ impl Terminal {
             .await
             .map_err(|error| Refusal::new("io_error", error.to_string()))?;
         Ok(Terminal {
-            engine: Some(Approvals::answering(Arc::new(ring), Arc::new(store))),
+            engine: Some(
+                Approvals::answering(Arc::new(ring), Arc::new(store)).clocked(clock.clone()),
+            ),
             conversation_ttl,
+            clock,
         })
+    }
+
+    /// Now on the host's clock, in milliseconds since 1970.
+    fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
     }
 
     /// Every pending request, oldest first.
@@ -157,7 +169,7 @@ impl Terminal {
         };
         let mut shown = Vec::new();
         for row in self.rows().await? {
-            if engine.shown(&row.approval_id, now_ms()).await.is_ok() {
+            if engine.shown(&row.approval_id, self.now_ms()).await.is_ok() {
                 shown.push(Shown {
                     id: row.approval_id.clone(),
                     body: request_body(&row),
@@ -187,7 +199,7 @@ impl Terminal {
             Verdict::Deny => Answer::Deny,
         };
         match engine
-            .answer(&form.id, answer, APPROVER, CHANNEL, now_ms())
+            .answer(&form.id, answer, APPROVER, CHANNEL, self.now_ms())
             .await
         {
             Ok(()) => Ok(()),
@@ -220,7 +232,7 @@ impl Terminal {
             return Ok(Vec::new());
         };
         engine
-            .pending(now_ms())
+            .pending(self.now_ms())
             .await
             .map_err(|error| Refusal::new("io_error", error.to_string()))
     }
@@ -253,7 +265,7 @@ impl Terminal {
             None => None,
         };
         let how = match row {
-            Some(row) => decided_how(&row, now_ms()),
+            Some(row) => decided_how(&row, self.now_ms()),
             None => "it is no longer pending".to_owned(),
         };
         Refusal::new(
