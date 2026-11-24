@@ -1966,3 +1966,176 @@ async fn app_006_a_resumed_run_keeps_the_taint_it_had_when_it_asked() {
         "{fetch}"
     );
 }
+
+// --- the architect's re-review of #280 at d4aa2f3: E1 to E3 -----------------------------------
+
+/// A `once` answer as JSON: a complete result, or what else it was.
+fn answered(response: rmcp::model::CallToolResponse) -> Value {
+    match response {
+        rmcp::model::CallToolResponse::Complete(result) => {
+            serde_json::to_value(result).expect("json")
+        }
+        other => json!({"not_complete": format!("{other:?}")}),
+    }
+}
+
+/// `resume_run` of `run_id` from a client with any handler.
+async fn resume_as<H: ClientHandler>(
+    client: &RunningService<RoleClient, H>,
+    run_id: &str,
+) -> Value {
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(
+            CallToolRequestParams::new("resume_run")
+                .with_arguments(object(json!({"run_id": run_id}))),
+        ),
+    )
+    .await
+    .expect("resume_run in time")
+    .expect("resume_run");
+    serde_json::to_value(answer).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later() {
+    // E1: a `requestState` retry starts the replay, and callgate is killed
+    // with the approved refund sent and not answered. Within the claim's
+    // lease, a retry of the same `requestState` is told to retry later,
+    // as `resume_run` is (errors.md: `run_resuming` is for "`resume_run`,
+    // or a `requestState` retry"). It is never told that the call went on
+    // with its decision (`approval_decided`): no answer was kept. The
+    // refund is sent once.
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = StdioMock::new(&slow_refund(20_000));
+    let setup = Setup {
+        dir,
+        svc,
+        channels: MCP,
+    };
+    setup.write_config("0s", false, "", "ask");
+    setup.set_clock(T1);
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let asked = input_required(once(&client, execute(SEEDED)).await);
+    let (_, state) = the_request(&asked);
+    let (_, run_id) = setup.one_pending().await;
+    kill(child, client).await;
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    tokio::select! {
+        answer = once(&client, retry(execute(SEEDED), &state, approve())) => {
+            panic!("the replay finished before the kill: {answer:?}")
+        }
+        () = wait_for("the refund at the server", || setup.received("refund") == 1) => {}
+    }
+    kill(child, client).await;
+
+    let (child, client) = setup.serve_as(answering_client(), &[]).await;
+    let within = answered(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    let by_resume = resume_as(&client, &run_id).await;
+    stop(child, client).await;
+    assert!(retry_later(&by_resume), "{by_resume}");
+    assert!(
+        retry_later(&within),
+        "a requestState retry within the lease is not told to retry later: {within}"
+    );
+    assert_eq!(
+        within["structuredContent"]["code"], by_resume["structuredContent"]["code"],
+        "the retry and resume_run are answered alike: {within}\n{by_resume}"
+    );
+    assert!(!within.to_string().contains("approval_decided"), "{within}");
+    assert_eq!(setup.received("refund"), 1, "refund twice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_replay_that_ends_before_the_call_that_asked_is_diverged() {
+    // E2 (A1): the replay calls `svc.ping` (sequence 1, as recorded), then
+    // ends, done or failed, before sequence 2, the refund a person
+    // approved. That is a divergence, not a success: the run stops with
+    // `replay_diverged` at sequence 2, journaled with its cause and
+    // sequence, and nothing is sent.
+    let ping = json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                      "position": {"line": 1, "column": 1}});
+    let done = json!({"type": "done", "output": "", "value": null,
+                      "stats": {"duration_ms": 1, "calls": 1, "peak_memory_bytes": 1}});
+    let failed = json!({"type": "failed", "kind": "runtime", "message": "m", "line": null,
+                        "partial_output": "", "limit": null});
+    for (how, end) in [("done", done), ("failed", failed)] {
+        let setup = Setup::new("0s", false, "");
+        let (approval, run_id) = suspended(&setup).await;
+        setup.approve(&approval);
+        let before = setup.calls();
+        let fake =
+            callgate_testkit::fake_worker::install_scripted(setup.path(), &[ping.clone(), end]);
+        let worker = fake.display().to_string();
+        let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+        let resumed = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_eq!(setup.calls(), before, "{how}: a call was sent: {resumed}");
+        assert_eq!(resumed["isError"], json!(true), "{how}: {resumed}");
+        assert_eq!(
+            resumed["structuredContent"]["details"]["cause"], "replay_diverged",
+            "{how}: the replay ended early and passed for a success: {resumed}"
+        );
+        let finished = entries_of(
+            setup.path(),
+            &run_id,
+            callgate_journal::EntryKind::RunFinished,
+        )
+        .await;
+        let last = finished
+            .last()
+            .unwrap_or_else(|| panic!("{how}: no run_finished"));
+        assert_eq!(last["cause"], "replay_diverged", "{how}: {last}");
+        assert_eq!(last["sequence"], 2, "{how}: {last}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_replayed_read_with_another_limit_is_diverged() {
+    // E3 (A1, A5): the run read a page of a kept output with `limit = 6`
+    // and passed it to the refund. The replay asks for the same page with
+    // `limit = 100`: that read is not the recorded one, so the run stops
+    // with `replay_diverged`, and the refund is not sent.
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let first = call(
+        &client,
+        "execute_code",
+        json!({"code": "for i in range(20000):\n    print('line', i)\n"}),
+    )
+    .await;
+    let handle = first["structuredContent"]["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {first}"))
+        .to_owned();
+    let code = format!(
+        "page = callgate.read_output({handle:?}, offset=0, limit=6)\n\
+         print(svc.refund(order=page))\n"
+    );
+    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+    let before = setup.calls();
+    let fake = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "callgate.read_output",
+                   "arguments": {"handle": handle, "offset": 0, "limit": 100},
+                   "position": {"line": 1, "column": 1}}),
+            json!({"type": "call", "seq": 2, "tool": "svc.refund",
+                   "arguments": {"order": "line 0"}, "position": {"line": 2, "column": 1}}),
+        ],
+    );
+    let worker = fake.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(setup.calls(), before, "the refund was sent: {resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "replay_diverged",
+        "a read with another limit at a recorded sequence was served: {resumed}"
+    );
+}
