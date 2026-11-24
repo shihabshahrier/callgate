@@ -201,7 +201,22 @@ executor_unavailable: callgate cannot run scripts here. The script sandbox could
 
 ### script_error
 
-The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`) and `calls`, and the answer has a second text block with what the script printed before it failed.
+The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
+- `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`, and `size`, the bytes of the server's answer, for a call its server answered. No entry quotes a result.
+- `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
+
+The answer has a second text block: what the script printed before it failed, then the report. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer (a `timeout`, a `server_unavailable` for a call that was sent), then the line the script failed at. When a call completed, it ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
+
+```text
+run run_01M6F82WVH4357MM8TFSW2CWXV: 3 tool calls
+2 calls completed.
+#1 repo.list_issues ok, 2311 bytes
+#2 repo.get_issue ok, 845 bytes
+#3 repo.get_issue failed (timeout), outcome unknown
+Then the script failed at line 4.
+
+Submitting this script again starts a new run and repeats these calls.
+```
 
 ```text
 script_error: The script failed at line 2: ZeroDivisionError: division by zero. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
@@ -292,6 +307,8 @@ credentials_unavailable: The call to `repo__list_issues` failed: server `repo` h
 ### internal_error
 
 callgate failed in a way the call did not cause. The log has the details.
+
+For `execute_code`, it also covers a worker that stopped while running the script (it is replaced) or broke the sandbox protocol. `details` then holds `run_id`, `calls`, `calls_total` and `calls_shown`, and the answer has the partial-failure report as a second text block, as for `script_error`, without a line.
 
 ```text
 internal_error: The call to `repo__list_issues` failed inside callgate. This is not caused by the call. Tell the user; callgate's log has the details.

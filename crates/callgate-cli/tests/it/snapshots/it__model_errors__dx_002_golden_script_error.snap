@@ -14,6 +14,8 @@ run [RUN]: 0 tool calls
   "code": "script_error",
   "details": {
     "calls": [],
+    "calls_shown": 0,
+    "calls_total": 0,
     "line": 2,
     "run_id": "[RUN]",
     "truncated": false

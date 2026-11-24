@@ -1,0 +1,48 @@
+---
+source: crates/callgate-cli/tests/it/failure_report.rs
+expression: golden(&answer)
+---
+limit_exceeded: The script was stopped: it tried to make more than 3 tool calls (`calls_per_run`); the call past the limit was not made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+It printed nothing before it failed.
+
+run [RUN]: 3 tool calls
+3 calls completed.
+#1 svc.ping ok, 83 bytes
+#2 svc.ping ok, 83 bytes
+#3 svc.ping ok, 83 bytes
+
+Submitting this script again starts a new run and repeats these calls.
+
+{
+  "code": "limit_exceeded",
+  "details": {
+    "calls": [
+      {
+        "seq": 1,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 2,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 3,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      }
+    ],
+    "calls_shown": 3,
+    "calls_total": 3,
+    "line": null,
+    "run_id": "[RUN]",
+    "truncated": false
+  },
+  "message": "The script was stopped: it tried to make more than 3 tool calls (`calls_per_run`); the call past the limit was not made.",
+  "next": "Do less in one script: fewer calls, smaller values, or print only what you need.",
+  "reason": "It hit one of its run's limits, so callgate stopped it; catching the error does not save a run."
+}

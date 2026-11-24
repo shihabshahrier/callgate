@@ -1,0 +1,70 @@
+---
+source: crates/callgate-cli/tests/it/failure_report.rs
+expression: golden(&answer)
+---
+script_error: The script failed at line 7: ValueError: boom. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
+It printed nothing before it failed.
+
+run [RUN]: 6 tool calls
+6 calls completed.
+#1 svc.ping ok, 83 bytes
+#2 svc.ping ok, 83 bytes
+#3 svc.ping ok, 83 bytes
+#4 svc.ping ok, 83 bytes
+#5 svc.ping ok, 83 bytes
+#6 svc.ping ok, 83 bytes
+Then the script failed at line 7.
+
+Submitting this script again starts a new run and repeats these calls.
+
+{
+  "code": "script_error",
+  "details": {
+    "calls": [
+      {
+        "seq": 1,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 2,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 3,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 4,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 5,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      },
+      {
+        "seq": 6,
+        "size": 83,
+        "status": "ok",
+        "tool": "svc.ping"
+      }
+    ],
+    "calls_shown": 6,
+    "calls_total": 6,
+    "line": 7,
+    "run_id": "[RUN]",
+    "truncated": false
+  },
+  "message": "The script failed at line 7: ValueError: boom.",
+  "next": "Fix the script and run it again; what it printed before is below.",
+  "reason": "It raised an exception that it did not catch."
+}

@@ -7,8 +7,12 @@ script_error: The script failed at line 2: PermissionError: budget_exceeded: `sv
 It printed nothing before it failed.
 
 run [RUN]: 2 tool calls
-#1 svc.echo ok
+1 call completed.
+#1 svc.echo ok, 116 bytes
 #2 svc.echo denied (budget_exceeded)
+Then the script failed at line 2.
+
+Submitting this script again starts a new run and repeats these calls.
 
 {
   "code": "script_error",
@@ -16,6 +20,7 @@ run [RUN]: 2 tool calls
     "calls": [
       {
         "seq": 1,
+        "size": 116,
         "status": "ok",
         "tool": "svc.echo"
       },
@@ -26,6 +31,8 @@ run [RUN]: 2 tool calls
         "tool": "svc.echo"
       }
     ],
+    "calls_shown": 2,
+    "calls_total": 2,
     "line": 2,
     "run_id": "[RUN]",
     "truncated": false

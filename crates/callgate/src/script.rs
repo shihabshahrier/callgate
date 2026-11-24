@@ -227,6 +227,8 @@ impl Scripts {
                 tool,
                 status: "abandoned",
                 error_code: None,
+                size: None,
+                unknown: true,
             });
         }
         summary.sort_by_key(|call| call.seq);
@@ -337,15 +339,53 @@ struct Summary {
     tool: String,
     status: &'static str,
     error_code: Option<&'static str>,
+    /// Bytes of the server's answer, for a call that reached it and was
+    /// answered (JRN-003): never its content.
+    size: Option<u64>,
+    /// Whether the call may have taken effect without an answer: a
+    /// `timeout`, a `server_unavailable` for a call that may have been sent,
+    /// a call abandoned in flight (ruling 4 on #220's review).
+    unknown: bool,
 }
 
 impl Summary {
+    /// The call as a finished run's `calls` lists it (the `execute_code`
+    /// output schema's items).
     fn json(&self) -> Value {
         let mut call = json!({"seq": self.seq, "tool": self.tool, "status": self.status});
         if let (Some(code), Value::Object(fields)) = (self.error_code, &mut call) {
             fields.insert("error_code".into(), json!(code));
         }
         call
+    }
+
+    /// The call as a failure's `details.calls` lists it (JRN-003): with the
+    /// size of its answer, when its server answered.
+    fn report_json(&self) -> Value {
+        let mut call = self.json();
+        if let (Some(size), Value::Object(fields)) = (self.size, &mut call) {
+            fields.insert("size".into(), json!(size));
+        }
+        call
+    }
+
+    /// Whether the call reached its server and was answered: `ok` or
+    /// `tool_error` (ruling 4 on #220's review).
+    fn completed(&self) -> bool {
+        matches!(self.status, "ok" | "tool_error")
+    }
+
+    /// The call as a failure report lists it (JRN-003): its `#<seq>`, tool,
+    /// status and code, the answer's size, or that its outcome is unknown.
+    fn report_line(&self) -> String {
+        let mut line = self.line();
+        if let Some(size) = self.size {
+            line.push_str(&format!(", {size} bytes"));
+        }
+        if self.unknown {
+            line.push_str(", outcome unknown");
+        }
+        line
     }
 
     fn line(&self) -> String {
@@ -377,11 +417,26 @@ struct Host<'a> {
 
 impl Host<'_> {
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
+        self.record_sized(seq, tool, status, error, None);
+    }
+
+    /// [`record`](Self::record), for a call its server answered with `size`
+    /// bytes.
+    fn record_sized(
+        &self,
+        seq: u64,
+        tool: &str,
+        status: &'static str,
+        error: Option<&ModelError>,
+        size: Option<u64>,
+    ) {
         let summary = Summary {
             seq,
             tool: tool.to_owned(),
             status,
             error_code: error.map(|e| e.code().as_str()),
+            size,
+            unknown: error.is_some_and(outcome_unknown),
         };
         self.summary
             .lock()
@@ -556,9 +611,12 @@ impl Host<'_> {
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result) => {
+                // The size of the server's answer, never its content
+                // (JRN-003, ruling 1 on #220).
+                let size = Some(json_len(&result));
                 match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
                     Normalized::Value(value) => {
-                        self.record(seq, tool, "ok", None);
+                        self.record_sized(seq, tool, "ok", None, size);
                         // The script never holds a loaded secret (CRD-003).
                         ToolOutcome::Result(calls.secrets().redact(&value))
                     }
@@ -571,7 +629,7 @@ impl Host<'_> {
                          another tool.",
                             Some(calls.secrets()),
                         );
-                        self.record(seq, tool, "tool_error", Some(&error));
+                        self.record_sized(seq, tool, "tool_error", Some(&error), size);
                         ToolOutcome::Error(self.redacted(&error))
                     }
                 }
@@ -907,13 +965,12 @@ fn failed(
         ),
         FailureKind::Internal => return internal(run_id, summary, false),
     };
-    let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
-    let error = ModelError::new(code, what, reason, next).details(json!({
-        "run_id": run_id,
-        "line": line,
-        "calls": calls,
-        "truncated": partial_output.truncated,
-    }));
+    let mut base = Map::new();
+    base.insert("run_id".into(), json!(run_id));
+    base.insert("line".into(), json!(line));
+    base.insert("truncated".into(), partial_output.truncated.clone());
+    let (details, listed) = report_details(base, summary);
+    let error = ModelError::new(code, what, reason, next).details(details);
     let mut result = error_result(&error);
     let printed = if partial_output.text.is_empty() {
         "It printed nothing before it failed.".to_owned()
@@ -925,15 +982,136 @@ fn failed(
     };
     result.content.push(ContentBlock::text(format!(
         "{printed}\n\n{}",
-        trailer(run_id, summary)
+        report(run_id, summary, &listed, line)
     )));
     result
+}
+
+/// A failure's `details` (JRN-003; data.md, "Partial-failure report"):
+/// `base`, then `calls`, `calls_total` and `calls_shown`, within
+/// [`callgate_proto::errors::MAX_DETAILS_BYTES`] serialized, so they stay
+/// JSON (ruling 3 on #220's review). When every call does not fit, the
+/// first ones that do are kept, and the last call, the one the script
+/// failed at or after. Also the indexes of the calls kept.
+fn report_details(base: Map<String, Value>, summary: &[Summary]) -> (Value, Vec<usize>) {
+    let details = |listed: &[usize]| {
+        let mut details = base.clone();
+        details.insert(
+            "calls".into(),
+            Value::Array(listed.iter().map(|&i| summary[i].report_json()).collect()),
+        );
+        details.insert("calls_total".into(), json!(summary.len()));
+        details.insert("calls_shown".into(), json!(listed.len()));
+        Value::Object(details)
+    };
+    let fits = |listed: &[usize]| {
+        details(listed).to_string().len() <= callgate_proto::errors::MAX_DETAILS_BYTES
+    };
+    let all: Vec<usize> = (0..summary.len()).collect();
+    if fits(&all) {
+        return (details(&all), all);
+    }
+    let last = summary.len() - 1;
+    let mut listed = vec![last];
+    for index in 0..last {
+        let mut tried = listed[..listed.len() - 1].to_vec();
+        tried.push(index);
+        tried.push(last);
+        if !fits(&tried) {
+            break;
+        }
+        listed = tried;
+    }
+    if !fits(&listed) {
+        listed.clear();
+    }
+    (details(&listed), listed)
+}
+
+/// What a failure report tells the model after what the script printed
+/// (JRN-003): how many calls completed, each call `listed` as
+/// [`Summary::report_line`] in order, the line the script failed at, and,
+/// when any call completed, that submitting it again repeats them (ruling
+/// 1 on #220's review: a failed run is never resumed).
+fn report(run_id: &str, summary: &[Summary], listed: &[usize], line: Option<u32>) -> String {
+    let count = summary.len();
+    let completed = summary.iter().filter(|call| call.completed()).count();
+    let mut out = format!(
+        "run {run_id}: {count} tool call{}",
+        if count == 1 { "" } else { "s" }
+    );
+    if count > 0 {
+        out.push_str(&format!(
+            "\n{completed} call{} completed",
+            if completed == 1 { "" } else { "s" }
+        ));
+        if listed.len() < count {
+            out.push_str(&format!(
+                "; {} of the {count} calls are listed, and `callgate runs show {run_id}` lists \
+                 them all",
+                listed.len()
+            ));
+        }
+        out.push('.');
+    }
+    for &index in listed {
+        out.push('\n');
+        out.push_str(&summary[index].report_line());
+    }
+    // After the calls, the line the script failed at; the error's message
+    // names it already when there is no call to follow.
+    if let (Some(line), true) = (line, count > 0) {
+        out.push_str(&format!("\nThen the script failed at line {line}."));
+    }
+    if completed > 0 {
+        out.push_str(&format!("\n\n{AGAIN}"));
+    }
+    out
+}
+
+/// The last sentence of a failure report that lists a completed call
+/// (ruling 1 on #220's review).
+const AGAIN: &str = "Submitting this script again starts a new run and repeats these calls.";
+
+/// Whether a call that failed with `error` may have taken effect: a
+/// `timeout`, or a `server_unavailable` other than a refusal before
+/// anything was sent (ruling 4 on #220's review).
+fn outcome_unknown(error: &ModelError) -> bool {
+    match error.code() {
+        ErrorCode::Timeout => true,
+        ErrorCode::ServerUnavailable => !error
+            .details_value()
+            .and_then(|details| details.get("cause"))
+            .and_then(Value::as_str)
+            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large")),
+        _ => false,
+    }
+}
+
+/// The size of `value`'s compact JSON, counted without building it.
+fn json_len(value: &impl serde::Serialize) -> u64 {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => counter.0,
+        Err(_) => u64::MAX,
+    }
 }
 
 /// The answer when the worker itself failed. With `journaled`, it broke the
 /// sandbox protocol, and the run's journal entry has the cause.
 fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResult {
-    let calls: Vec<Value> = summary.iter().map(Summary::json).collect();
     let (reason, next) = if journaled {
         (
             "The sandboxed worker running it broke the sandbox protocol, so callgate stopped it."
@@ -950,14 +1128,24 @@ fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResul
             format!("Run the script again; if it keeps failing, tell the user (run `{run_id}`)."),
         )
     };
+    let mut base = Map::new();
+    base.insert("run_id".into(), json!(run_id));
+    let (details, listed) = report_details(base, summary);
     let error = ModelError::new(
         ErrorCode::InternalError,
         "callgate could not finish running the script.",
         reason,
         next,
     )
-    .details(json!({"run_id": run_id, "calls": calls}));
-    error_result(&error)
+    .details(details);
+    let mut result = error_result(&error);
+    // The same report as any failure's (JRN-003).
+    if !summary.is_empty() {
+        result
+            .content
+            .push(ContentBlock::text(report(run_id, summary, &listed, None)));
+    }
+    result
 }
 
 /// `text` ending in a full stop, unless it ends in one already.
@@ -977,10 +1165,10 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 900;
 
 /// A script's failure as the model and the journal get it (#146): the
 /// worker's message, which can quote what the script holds or a model wrote
-/// in it, redacted, then cut to fit the error's first sentence, the start
-/// of a secret at the cut dropped. The worker cut a long message (at 4,000
-/// characters, `…`) before anything could redact it: the start of a secret
-/// at that cut is dropped too.
+/// in it, redacted, its control characters escaped, then cut to fit the
+/// error's first sentence, the start of a secret at the cut dropped. The
+/// worker cut a long message (at 4,000 characters, `…`) before anything
+/// could redact it: the start of a secret at that cut is dropped too.
 fn failure_message(message: &str, secrets: &LoadedSecrets) -> String {
     let cut_by_worker = message.ends_with('…')
         && message.chars().count() == callgate_proto::MAX_FAILURE_MESSAGE_CHARS + 1;
@@ -993,7 +1181,11 @@ fn failure_message(message: &str, secrets: &LoadedSecrets) -> String {
         }
         redacted = format!("{}…", &kept[..end]);
     }
-    redact_and_cut_bytes(&redacted, MAX_FAILURE_MESSAGE_BYTES, "…", Some(secrets))
+    // A tool's or a script's text can hold control characters: escaped, so
+    // it can neither drive a terminal nor show other text than it holds
+    // (JRN-003 criterion 7).
+    let escaped = callgate_proto::text::escape_untrusted(&redacted, false);
+    redact_and_cut_bytes(&escaped, MAX_FAILURE_MESSAGE_BYTES, "…", Some(secrets))
 }
 
 /// A name a worker asked for, as the journal and the log keep it: redacted
@@ -1291,18 +1483,24 @@ mod tests {
                 tool: "repo.list_issues".into(),
                 status: "ok",
                 error_code: None,
+                size: Some(42),
+                unknown: false,
             },
             Summary {
                 seq: 2,
                 tool: "repo.delete".into(),
                 status: "denied",
                 error_code: Some("denied"),
+                size: None,
+                unknown: false,
             },
             Summary {
                 seq: 3,
                 tool: "repo.slow".into(),
                 status: "failed",
                 error_code: Some("timeout"),
+                size: None,
+                unknown: true,
             },
         ]
     }

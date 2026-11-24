@@ -7,8 +7,11 @@ limit_exceeded: The script was stopped: it tried to make more than 2 tool calls 
 It printed nothing before it failed.
 
 run [RUN]: 2 tool calls
-#1 svc.echo ok
-#2 svc.echo ok
+2 calls completed.
+#1 svc.echo ok, 116 bytes
+#2 svc.echo ok, 116 bytes
+
+Submitting this script again starts a new run and repeats these calls.
 
 {
   "code": "limit_exceeded",
@@ -16,15 +19,19 @@ run [RUN]: 2 tool calls
     "calls": [
       {
         "seq": 1,
+        "size": 116,
         "status": "ok",
         "tool": "svc.echo"
       },
       {
         "seq": 2,
+        "size": 116,
         "status": "ok",
         "tool": "svc.echo"
       }
     ],
+    "calls_shown": 2,
+    "calls_total": 2,
     "line": null,
     "run_id": "[RUN]",
     "truncated": false

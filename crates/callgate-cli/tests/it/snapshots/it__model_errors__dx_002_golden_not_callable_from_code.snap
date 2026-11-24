@@ -7,7 +7,9 @@ script_error: The script failed at line 1: PermissionError: not_callable_from_co
 It printed nothing before it failed.
 
 run [RUN]: 1 tool call
+0 calls completed.
 #1 svc.console rejected (not_callable_from_code)
+Then the script failed at line 1.
 
 {
   "code": "script_error",
@@ -20,6 +22,8 @@ run [RUN]: 1 tool call
         "tool": "svc.console"
       }
     ],
+    "calls_shown": 1,
+    "calls_total": 1,
     "line": 1,
     "run_id": "[RUN]",
     "truncated": false
