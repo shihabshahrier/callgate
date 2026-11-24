@@ -67,7 +67,7 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 
 **Gate**
 
-- Zero bypasses in the red-team suite and in the conformance suite run against callgate itself (BEN-005 is built in this phase; third-party runs and publication follow in Phase 3).
+- Zero bypasses in the red-team suite and in the conformance suite run against callgate itself (BEN-005 is built in this phase; third-party runs and publication follow the public launch, D7).
 - AgentDojo wrapped as MCP: attack success ≤ 2% with the `no-trifecta` preset; task success no more than 5 points below the same setup without policy.
 - The crash-during-approval test (APP-006) passes: kill, restart, approve, identical result, no duplicate side effects.
 - The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks for approval (terminal, MCP elicitation in a real client, and the local signed HTTP callback), and the legitimate version of the same task still completes. The BikroyBuddy run of this scenario moves to the integration gate (D6).
@@ -76,7 +76,9 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 
 ## Phase 3: launch v0.1 (weeks 14–17)
 
-**Goal:** a public, signed, documented release with a benchmark report people can reproduce.
+**Goal:** a signed, documented release with a benchmark report people can reproduce.
+
+Under D7, the release work is built here, privately. D4, the public launch of v0.1, the private alpha with outside teams, and the third-party conformance publication follow Phase 5's features.
 
 **Features:** CON-002 (remaining clients), DIS-005, GAT-009, APP-009, OPS-004, DX-001 (`policy`, `replay`, `bench`), DX-003, DX-004, TRU-004, TRU-006, BEN-005 (third-party harnesses, publication), BEN-006.
 
@@ -148,7 +150,7 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 | D1 | Lead message: governance first or runtime first | End of Phase 0 | Open |
 | D2 | Pull Tier 1 forward if Tier 0 fallback rate > 15% | End of Phase 1 | Open |
 | D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
-| D4 | Move to `Shahriar-Labs`, go public | Start of Phase 3 | Open |
+| D4 | Move to `Shahriar-Labs`, go public | After Phase 5's features (D7) | Open |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
 | D7 | Build everything to 1.0 before going public; outside-party gate items follow the launch | 2026-11-24 | Decided (owner) |
