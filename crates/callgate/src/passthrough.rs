@@ -68,6 +68,10 @@ impl Passthrough {
 
 #[async_trait]
 impl Surface for Passthrough {
+    async fn activity(&self, from: &CallContext) {
+        self.calls.conversation_activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         let mut tools = Vec::new();
         for (server, listed) in self.calls.list_all().await {
@@ -227,6 +231,11 @@ impl Hybrid {
 
 #[async_trait]
 impl Surface for Hybrid {
+    /// Both halves share one set of calls, so one report is enough.
+    async fn activity(&self, from: &CallContext) {
+        self.direct.activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         let mut tools = self.code.list_tools().await?;
         tools.extend(self.direct.list_tools().await?);

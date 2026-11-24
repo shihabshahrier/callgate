@@ -59,6 +59,8 @@ mod recorded;
 mod redaction;
 mod script;
 mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_store;
 mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).

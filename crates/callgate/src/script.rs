@@ -175,16 +175,13 @@ impl Scripts {
         &self,
         calls: &Calls,
         code: &str,
-        conversation: Option<&str>,
         from: &CallContext,
     ) -> CallToolResult {
         let pool = match self.pool().await {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        let run_id = calls
-            .start_script(code, self.limits.wall_ms, conversation, from)
-            .await;
+        let run_id = calls.start_script(code, self.limits.wall_ms, from).await;
         let (stubs, names) = calls.script_tools().await;
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
@@ -309,7 +306,7 @@ impl Scripts {
                 let shown = partial.text.clone();
                 let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
                 if let Some(limit) = limit {
-                    calls
+                    return calls
                         .finish_script(
                             &run_id,
                             RunEnd::Failed,
@@ -318,7 +315,6 @@ impl Scripts {
                             Some(limit.as_str()),
                         )
                         .await;
-                    return answer;
                 }
                 (answer, RunEnd::Failed, Some(shown))
             }
@@ -333,8 +329,7 @@ impl Scripts {
         };
         calls
             .finish_script(&run_id, end, &answer, shown.as_deref(), None)
-            .await;
-        answer
+            .await
     }
 }
 
@@ -1153,9 +1148,7 @@ mod tests {
 
         let (calls, _journal) = calls();
         let begun = Instant::now();
-        let answer = scripts
-            .run(&calls, "print(1)", None, &CallContext::new())
-            .await;
+        let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
         let took = begun.elapsed();
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
         assert_eq!(
@@ -1215,7 +1208,7 @@ mod tests {
         let mut ids = Vec::new();
         for n in 0..4 {
             let answer = scripts
-                .run(&calls, &format!("run {n}"), None, &CallContext::new())
+                .run(&calls, &format!("run {n}"), &CallContext::new())
                 .await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
@@ -1269,9 +1262,7 @@ mod tests {
             let worker = callgate_testkit::fake_worker::install(mode, dir.path());
             let scripts = Scripts::new(worker, 1, ScriptLimits::default(), Outputs::default());
             let (calls, journal) = calls();
-            let answer = scripts
-                .run(&calls, "print(1)", None, &CallContext::new())
-                .await;
+            let answer = scripts.run(&calls, "print(1)", &CallContext::new()).await;
             let shown = serde_json::to_value(&answer).expect("json");
             assert_eq!(
                 shown["structuredContent"]["code"], "internal_error",

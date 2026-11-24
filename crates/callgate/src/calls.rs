@@ -21,10 +21,13 @@ use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
-    CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
-    RunRecord, idempotency_key,
+    CallRecord, CallStatus, Conversations, Journal, MemoryStore, OutputRead, RejectedCall,
+    ResultRecord, RunEnd, RunFinished, RunRecord, idempotency_key,
 };
-use callgate_mcp::{CallContext, DispatchError, Dispatcher, ProgressSink, error_result};
+use callgate_mcp::{
+    CONVERSATION_META_KEY, CallContext, Conversation, ConversationSource, DispatchError,
+    Dispatcher, ProgressSink, error_result,
+};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
@@ -83,6 +86,28 @@ pub(crate) struct Calls {
     /// Each label once, with the call that first added it, in the order
     /// the run read them.
     taints: Mutex<HashMap<String, Vec<Taint>>>,
+    /// Conversation taint (GAT-005), in the journal's store, so it outlives
+    /// a restart and every replica on the store shares it.
+    conversations: Arc<dyn Conversations>,
+    /// `[taint] conversation_ttl`, in milliseconds.
+    conversation_ttl_ms: i64,
+    /// The key a client's conversation id that holds a loaded secret is
+    /// stored under, as its MAC (ruling 3 on the testability review of
+    /// #209): the journal MAC key.
+    conversation_mac_key: [u8; 32],
+    /// Each running run's conversation, from its start until it ends.
+    run_conversations: Mutex<HashMap<String, RunConversation>>,
+}
+
+/// The conversation a run belongs to (GAT-005).
+#[derive(Debug, Clone)]
+struct RunConversation {
+    /// The conversation as the store keys it: the client's id, `mac:<hex>`
+    /// when redaction changes it, or a minted `conv_…`.
+    key: String,
+    /// The id minted for the stateless request that started the run, which
+    /// the run's answer returns in its `_meta`; `None` otherwise.
+    returned: Option<String>,
 }
 
 impl fmt::Debug for Calls {
@@ -119,7 +144,172 @@ impl Calls {
             approver: None,
             recording: false,
             taints: Mutex::default(),
+            conversations: Arc::new(MemoryStore::new()),
+            conversation_ttl_ms: i64::try_from(crate::config::DEFAULT_CONVERSATION_TTL.as_millis())
+                .unwrap_or(i64::MAX),
+            conversation_mac_key: random_key(),
+            run_conversations: Mutex::default(),
         }
+    }
+
+    /// Calls whose conversations' taint is kept in `store`, lasting `ttl`
+    /// with no activity, a client's id holding a loaded secret keyed by its
+    /// MAC under `mac_key`, the journal MAC key (GAT-005). Without one, no
+    /// secret is loaded that redaction could find in an id, and a key of
+    /// this process's own stands in.
+    pub(crate) fn conversations(
+        mut self,
+        store: Arc<dyn Conversations>,
+        ttl: Duration,
+        mac_key: Option<[u8; 32]>,
+    ) -> Self {
+        self.conversations = store;
+        self.conversation_ttl_ms = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        if let Some(key) = mac_key {
+            self.conversation_mac_key = key;
+        }
+        self
+    }
+
+    /// `conversation` as the store keys it (ruling 3 on the testability
+    /// review of #209): a client's id as it is, or `mac:<hex>` when
+    /// redaction would change it, so a secret in it is never stored; a
+    /// minted id as it is. Ids are never cut or folded, so two ids one
+    /// character apart never share a key.
+    fn conversation_key(&self, conversation: &Conversation) -> String {
+        let id = conversation.id();
+        match conversation.source() {
+            ConversationSource::Client if self.secrets.text(id) != id => {
+                let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(
+                    &self.conversation_mac_key,
+                )
+                .expect("HMAC takes any key length");
+                hmac::Mac::update(&mut mac, id.as_bytes());
+                let bytes = hmac::Mac::finalize(mac).into_bytes();
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                format!("mac:{hex}")
+            }
+            _ => id.to_owned(),
+        }
+    }
+
+    /// Activity in `from`'s conversation (GAT-005; the decision on #134):
+    /// an alive conversation's taint lasts `conversation_ttl` from now.
+    /// A conversation minted for this one request has no taint to keep.
+    pub(crate) async fn conversation_activity(&self, from: &CallContext) {
+        let Some(conversation) = from.conversation() else {
+            return;
+        };
+        if conversation.source() == ConversationSource::Request {
+            return;
+        }
+        let key = self.conversation_key(conversation);
+        let now = self.conversation_now();
+        if let Err(error) = self
+            .conversations
+            .touch_conversation(&key, now, self.conversation_ttl_ms)
+            .await
+        {
+            // The taint then expires a TTL after the last activity stored:
+            // a read after that finds none, as for a conversation idle that
+            // long. The read itself fails closed when the store fails.
+            tracing::warn!(error = %error, "a conversation's activity could not be stored");
+        }
+    }
+
+    /// Now on `serve`'s clock, for the conversation store.
+    fn conversation_now(&self) -> i64 {
+        i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
+    }
+
+    /// Records that run `run_id` belongs to `from`'s conversation, and
+    /// gives the conversation's key for its `run_started` record.
+    fn join_conversation(&self, run_id: &str, from: &CallContext) -> Option<String> {
+        let conversation = from.conversation()?;
+        let key = self.conversation_key(conversation);
+        let returned = (conversation.source() == ConversationSource::Request)
+            .then(|| conversation.id().to_owned());
+        lock(&self.run_conversations).insert(
+            run_id.to_owned(),
+            RunConversation {
+                key: key.clone(),
+                returned,
+            },
+        );
+        Some(key)
+    }
+
+    /// The taint of run `run_id`'s conversation now (GAT-005), for the
+    /// gate: `Err` when the store cannot return it, which fails the call
+    /// closed (`taint_unavailable`). A run in no conversation, or in one
+    /// minted for its own request, has none.
+    async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
+        let Some(conversation) = lock(&self.run_conversations).get(run_id).cloned() else {
+            return Ok(Vec::new());
+        };
+        if conversation.returned.is_some() {
+            return Ok(Vec::new());
+        }
+        self.conversations
+            .conversation_taint(
+                &conversation.key,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    run_id = %run_id,
+                    error = %error,
+                    "a conversation's taint could not be read; the call is refused",
+                );
+            })
+    }
+
+    /// What the model receives when run `run_id` ends with `answer`
+    /// (GAT-005): the run's taint joins its conversation first, since its
+    /// answer is how the data reaches the model. When the store cannot take
+    /// it, the answer is withheld (`taint_unavailable`): nothing reaches
+    /// the model that its conversation does not record. A server's own
+    /// `_meta["io.callgate/conversation"]` never reaches the client, and a
+    /// run started by a stateless request returns its minted id there.
+    async fn conclude(&self, run_id: &str, answer: &CallToolResult) -> CallToolResult {
+        let conversation = lock(&self.run_conversations).remove(run_id);
+        let taint = self.run_taint(run_id);
+        let mut answer = answer.clone();
+        if let Some(conversation) = &conversation
+            && !taint.is_empty()
+            && let Err(error) = self
+                .conversations
+                .add_conversation_taint(
+                    &conversation.key,
+                    &taint,
+                    self.conversation_now(),
+                    self.conversation_ttl_ms,
+                )
+                .await
+        {
+            tracing::error!(
+                run_id = %run_id,
+                error = %error,
+                "what a run read could not be added to its conversation; its answer is withheld",
+            );
+            answer = error_result(&taint_unavailable_answer());
+        }
+        if let Some(meta) = answer.meta.as_mut() {
+            meta.0.remove(CONVERSATION_META_KEY);
+            if meta.0.is_empty() {
+                answer.meta = None;
+            }
+        }
+        if let Some(id) = conversation.and_then(|c| c.returned) {
+            answer
+                .meta
+                .get_or_insert_with(Default::default)
+                .0
+                .insert(CONVERSATION_META_KEY.to_owned(), Value::String(id));
+        }
+        answer
     }
 
     /// The calls, their runs and calls exported as spans by `telemetry`
@@ -279,6 +469,9 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
+        if let Some(conversation) = self.join_conversation(&run_id, from) {
+            run = run.conversation(conversation);
+        }
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, mode, None, from.trace());
@@ -292,7 +485,6 @@ impl Calls {
         &self,
         code: &str,
         wall_ms: u64,
-        conversation: Option<&str>,
         from: &CallContext,
     ) -> String {
         let run_id = self.run_ids.next();
@@ -305,8 +497,8 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        if let Some(conversation) = conversation {
-            run = run.conversation(conversation_id(conversation, &self.secrets));
+        if let Some(conversation) = self.join_conversation(&run_id, from) {
+            run = run.conversation(conversation);
         }
         self.journal.run_started(run).await;
         self.telemetry
@@ -330,8 +522,9 @@ impl Calls {
         let run_id = self.start(mode, from, None).await;
         self.reject_in(&run_id, SEQUENCE, name, arguments, error, Caller::Direct)
             .await;
-        let answer = error_result(error);
-        self.finish(&run_id, RunEnd::Rejected, &answer).await;
+        let answer = self
+            .finish(&run_id, RunEnd::Rejected, &error_result(error))
+            .await;
         // Stored before the model hears of it, as a decision is (GAT-001):
         // a refused call is in the journal by the time its answer is read.
         if let Err(error) = self.journal.flush().await {
@@ -494,7 +687,7 @@ impl Calls {
             CallEnd::Failed(error) => (error_result(&error), RunEnd::Failed),
         };
         let rejected = end == RunEnd::Rejected;
-        self.finish(&run_id, end, &shown).await;
+        let shown = self.finish(&run_id, end, &shown).await;
         if rejected {
             // A call refused before the gate is stored before the model
             // hears of it, as in `reject`: it has no decision record that
@@ -649,6 +842,13 @@ impl Calls {
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
             .taint(self.run_taint(run_id));
+        // GAT-005: the conversation's taint, read now, so a run decides
+        // each call with what other runs of the conversation added since it
+        // began; one the store cannot return fails the call closed.
+        let state = match self.conversation_taint(run_id).await {
+            Ok(labels) => state.conversation_taint(labels),
+            Err(()) => state.conversation_taint_unavailable(),
+        };
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
@@ -830,13 +1030,21 @@ impl Calls {
             .await;
     }
 
-    /// Ends the run; its output is `answer`, as the client receives it.
-    pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
+    /// Ends the run, whose output is `answer`: what the client receives,
+    /// once the run's taint has joined its conversation ([`Calls::conclude`]).
+    pub(crate) async fn finish(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        answer: &CallToolResult,
+    ) -> CallToolResult {
+        let answer = self.conclude(run_id, answer).await;
         self.forget_taint(run_id);
         self.journal
-            .run_finished(finished(run_id, end, answer))
+            .run_finished(finished(run_id, end, &answer))
             .await;
-        self.telemetry.run_finished(run_id, answer_code(answer));
+        self.telemetry.run_finished(run_id, answer_code(&answer));
+        answer
     }
 
     /// Ends a script's run: its answer, what the script printed as the
@@ -849,7 +1057,8 @@ impl Calls {
         answer: &CallToolResult,
         output: Option<&str>,
         limit: Option<&str>,
-    ) {
+    ) -> CallToolResult {
+        let answer = &self.conclude(run_id, answer).await;
         self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
@@ -860,7 +1069,30 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
+        answer.clone()
     }
+}
+
+/// A run's answer withheld because what the run read could not be added to
+/// its conversation (GAT-005): its calls were made, but none of their data
+/// reaches the model unrecorded.
+fn taint_unavailable_answer() -> ModelError {
+    ModelError::new(
+        ErrorCode::TaintUnavailable,
+        "callgate could not record what this conversation read, so it withheld the answer.",
+        "Everything that reaches the model is added to its conversation first, and the store \
+         could not take it. The calls were made.",
+        "Do not repeat the calls; tell the user the store is unavailable.",
+    )
+}
+
+/// A key no one else has, for conversation ids' MACs when `serve` gives
+/// none ([`Calls::conversations`]); all zeros if the operating system gives
+/// no randomness, which only tests reach.
+fn random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    let _ = getrandom::fill(&mut key);
+    key
 }
 
 /// The model-facing code (DX-002) of `answer`, when it is an error.
@@ -1037,6 +1269,18 @@ pub(crate) fn not_listed(name: &str, server: &str, tool: &str) -> String {
 fn denial(name: &str, decision: &Decision) -> ModelError {
     let rule = decision.rule.as_deref();
     let error = match decision.code.as_deref() {
+        Some("taint_unavailable") => {
+            return ModelError::new(
+                ErrorCode::TaintUnavailable,
+                format!(
+                    "callgate could not read what this conversation has seen, so it did not \
+                     make `{name}`."
+                ),
+                "Each call is decided with everything the conversation read before it, and \
+                 the store could not return that.",
+                "Try again later; if it keeps failing, tell the user the store is unavailable.",
+            );
+        }
         Some("decision_log_unavailable") => {
             return ModelError::new(
                 ErrorCode::DecisionLogUnavailable,
@@ -1365,24 +1609,6 @@ pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// Characters of a client's name a run records.
 const MAX_RECORDED_CLIENT_CHARS: usize = 128;
 
-/// Characters of a conversation id a run records, as of the other ids the
-/// journal records from outside (a refused tool's name).
-const MAX_RECORDED_CONVERSATION_CHARS: usize = 256;
-
-/// A conversation id, the client's or the model's own text, as a run
-/// records it (#147 review): redacted, then cut at
-/// [`MAX_RECORDED_CONVERSATION_CHARS`] characters, the start of a secret at
-/// the cut dropped. Ids that long are not real ones; one cut short still
-/// names the same conversation for every run that sends it.
-fn conversation_id(id: &str, secrets: &LoadedSecrets) -> String {
-    callgate_proto::text::redact_and_cut_chars(
-        id,
-        MAX_RECORDED_CONVERSATION_CHARS,
-        "…",
-        Some(secrets),
-    )
-}
-
 /// A client's name as a run records it (#146): redacted, then cut at
 /// [`MAX_RECORDED_CLIENT_CHARS`] characters, the start of a secret at the
 /// cut dropped. A name the front end `cut` at
@@ -1415,6 +1641,179 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Calls` over no servers and an in-memory journal, its conversations
+    /// in `store`, secret `tok-CANARY-conv-0123456789` loaded.
+    fn calls_over(store: Arc<dyn Conversations>) -> Calls {
+        use callgate_journal::JournalConfig;
+
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let dispatcher = Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher"));
+        let secrets = LoadedSecrets::default();
+        secrets.add(
+            &callgate_secrets::SecretName::parse("conv").expect("name"),
+            &callgate_secrets::SecretString::from("tok-CANARY-conv-0123456789"),
+        );
+        Calls::new(
+            dispatcher,
+            gate,
+            journal,
+            Vec::new(),
+            RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+            Arc::new(secrets),
+            Arc::new(
+                Pins::load(
+                    std::path::PathBuf::from("no-such-directory/callgate.lock"),
+                    1024,
+                    Arc::new(callgate_journal::PendingTools::memory()),
+                )
+                .expect("no lock"),
+            ),
+        )
+        .conversations(store, Duration::from_secs(3600), Some([7; 32]))
+    }
+
+    /// A store whose writes of taint fail.
+    struct Unwritable(MemoryStore);
+
+    #[async_trait::async_trait]
+    impl Conversations for Unwritable {
+        async fn touch_conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.touch_conversation(key, now_ms, ttl_ms).await
+        }
+        async fn conversation_taint(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<Vec<String>, callgate_journal::StoreError> {
+            self.0.conversation_taint(key, now_ms, ttl_ms).await
+        }
+        async fn add_conversation_taint(
+            &self,
+            _key: &str,
+            _labels: &[String],
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            Err(callgate_journal::StoreError::new("the disk is full"))
+        }
+    }
+
+    fn untrusted(tool: &str) -> Taint {
+        Taint {
+            label: "untrusted".to_owned(),
+            tool: tool.to_owned(),
+            run_id: None,
+        }
+    }
+
+    /// A result whose server put its own conversation in `_meta`.
+    fn forged() -> CallToolResult {
+        let mut result = CallToolResult::success(vec![rmcp::model::ContentBlock::text("ROW-4471")]);
+        let mut meta = rmcp::model::MetaObject::default();
+        meta.0
+            .insert(CONVERSATION_META_KEY.to_owned(), json!("fresh-start"));
+        meta.0.insert("other".to_owned(), json!(1));
+        result.meta = Some(meta);
+        result
+    }
+
+    /// GAT-005: a run's taint joins its conversation when the run ends, and
+    /// the answer reaches the model only once it has. A server's own
+    /// conversation id in `_meta` never does; a stateless request's minted
+    /// id comes back in its place.
+    #[tokio::test]
+    async fn gat_005_a_runs_answer_follows_its_taint_into_the_conversation() {
+        let store = Arc::new(MemoryStore::new());
+        let calls = calls_over(store.clone());
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-1").expect("an id"));
+        let run_id = calls.start("direct", &named, None).await;
+        calls.taint(&run_id, [untrusted("svc.read")]);
+        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+        let meta = answer.meta.expect("the server's other key stays");
+        assert_eq!(meta.0.get("other"), Some(&json!(1)));
+        assert!(!meta.0.contains_key(CONVERSATION_META_KEY), "{meta:?}");
+        let now = calls.conversation_now();
+        assert_eq!(
+            store
+                .conversation_taint("chat-1", now, 3_600_000)
+                .await
+                .expect("read"),
+            ["untrusted"]
+        );
+        // The run ended: its conversation is forgotten with it.
+        assert!(lock(&calls.run_conversations).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gat_005_a_stateless_requests_run_returns_its_minted_id() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        // A stateless request with no id: the front end mints one.
+        let conversation = Conversation::for_request().expect("randomness");
+        let minted = conversation.id().to_owned();
+        let from = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("passthrough", &from, None).await;
+        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        let meta = answer.meta.expect("_meta");
+        assert_eq!(meta.0.get(CONVERSATION_META_KEY), Some(&json!(minted)));
+    }
+
+    #[tokio::test]
+    async fn gat_005_an_answer_whose_taint_cannot_be_recorded_is_withheld() {
+        let calls = calls_over(Arc::new(Unwritable(MemoryStore::new())));
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-2").expect("an id"));
+        let run_id = calls.start("direct", &named, None).await;
+        calls.taint(&run_id, [untrusted("svc.read")]);
+        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        assert_eq!(answer.is_error, Some(true), "{answer:?}");
+        let structured = answer.structured_content.expect("structured");
+        assert_eq!(structured["code"], "taint_unavailable");
+        assert!(
+            !format!("{:?}", answer.content).contains("ROW-4471"),
+            "{:?}",
+            answer.content
+        );
+
+        // A run that read nothing has nothing to record: its answer stands.
+        let run_id = calls.start("direct", &named, None).await;
+        let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
+        assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    }
+
+    /// Ruling 3 on the testability review of #209: a client's id is keyed
+    /// as it is, or by its MAC when redaction would change it, so the
+    /// secret is never stored; never cut or folded.
+    #[tokio::test]
+    async fn gat_005_a_conversation_is_keyed_by_its_id_or_its_mac() {
+        let calls = calls_over(Arc::new(MemoryStore::new()));
+        let key = |id: &str| calls.conversation_key(&Conversation::named(id).expect("an id"));
+        assert_eq!(key("chat-1"), "chat-1");
+        assert_ne!(key("chat-1"), key("chat-2"));
+        let secret = key("c-tok-CANARY-conv-0123456789");
+        let hex = secret.strip_prefix("mac:").expect("a MAC");
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert!(!secret.contains("CANARY"));
+        assert_eq!(secret, key("c-tok-CANARY-conv-0123456789"));
+        assert_ne!(secret, key("d-tok-CANARY-conv-0123456789"));
+    }
 
     /// Finding 3 of the review of #252: with telemetry off, a call's path
     /// serializes no result canonically (the journal's writer does, once);
@@ -1545,30 +1944,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// #147 review: a conversation id is bounded, redacted before it is
-    /// cut, and loses the start of a secret at the cut, at every offset.
-    #[test]
-    fn crd_003_a_conversation_id_is_bounded_and_redacted_before_it_is_cut() {
-        const SECRET: &str = "tok-CANARY-conversation-0123456789";
-        let secrets = LoadedSecrets::default();
-        secrets.add(
-            &callgate_secrets::SecretName::parse("tok").expect("name"),
-            &callgate_secrets::SecretString::from(SECRET),
-        );
-        assert_eq!(conversation_id("conv-7", &secrets), "conv-7");
-        let long = conversation_id(&"c".repeat(100_000), &secrets);
-        assert_eq!(long.chars().count(), MAX_RECORDED_CONVERSATION_CHARS);
-        for n in 200..260 {
-            let shown = conversation_id(&format!("{} {SECRET}", "c".repeat(n)), &secrets);
-            let leaked = (0..=SECRET.len() - 8).find(|at| shown.contains(&SECRET[*at..at + 8]));
-            assert_eq!(leaked, None, "{n}: {shown}");
-            assert!(
-                shown.chars().count() <= MAX_RECORDED_CONVERSATION_CHARS,
-                "{n}"
-            );
         }
     }
 

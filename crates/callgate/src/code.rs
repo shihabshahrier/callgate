@@ -203,15 +203,10 @@ impl CodeMode {
             .await
     }
 
-    async fn execute_code(
-        &self,
-        code: &str,
-        conversation: Option<&str>,
-        from: &CallContext,
-    ) -> CallToolResult {
-        self.scripts
-            .run(&self.calls, code, conversation, from)
-            .await
+    /// A script's run belongs to its request's conversation, which the
+    /// client names, never the model (ruling 1 on #209).
+    async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
+        self.scripts.run(&self.calls, code, from).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -231,6 +226,10 @@ impl CodeMode {
 
 #[async_trait]
 impl Surface for CodeMode {
+    async fn activity(&self, from: &CallContext) {
+        self.calls.conversation_activity(from).await;
+    }
+
     async fn list_tools(&self) -> Result<Vec<Tool>, ErrorData> {
         Ok(self.tools.clone())
     }
@@ -275,10 +274,7 @@ impl CodeMode {
             Ok(MetaToolCall::CallTool { tool, arguments }) => {
                 Ok(self.call_tool(tool, arguments, from).await)
             }
-            Ok(MetaToolCall::ExecuteCode {
-                code,
-                conversation_id,
-            }) => Ok(self.execute_code(code, conversation_id, from).await),
+            Ok(MetaToolCall::ExecuteCode { code }) => Ok(self.execute_code(code, from).await),
         };
         // Whatever the answer (search results, stubs, a tool's result or an
         // error), a loaded secret in it does not reach the model (CRD-003).
@@ -344,12 +340,11 @@ pub enum MetaToolCall<'a> {
         /// Its arguments; `{}` when `None`.
         arguments: Option<&'a JsonObject>,
     },
-    /// `execute_code`.
+    /// `execute_code`. It takes no conversation id: the client names the
+    /// conversation, never the model (ruling 1 on #209).
     ExecuteCode {
         /// The script.
         code: &'a str,
-        /// The conversation it belongs to, when the client says.
-        conversation_id: Option<&'a str>,
     },
 }
 
@@ -413,18 +408,10 @@ impl<'a> MetaToolCall<'a> {
                 Ok(Self::CallTool { tool, arguments })
             }
             EXECUTE_CODE => {
-                let args = Args::of(
-                    EXECUTE_CODE,
-                    arguments,
-                    &["code", "language", "conversation_id"],
-                )?;
+                let args = Args::of(EXECUTE_CODE, arguments, &["code", "language"])?;
                 let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
                 args.language()?;
-                let conversation_id = args.string("conversation_id")?;
-                Ok(Self::ExecuteCode {
-                    code,
-                    conversation_id,
-                })
+                Ok(Self::ExecuteCode { code })
             }
             other => Err(unknown_tool(
                 other,
@@ -620,10 +607,6 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                         "enum": ["python"],
                         "default": "python",
                         "description": "The script's language."
-                    },
-                    "conversation_id": {
-                        "type": "string",
-                        "description": "The conversation this run belongs to, if the client tracks one."
                     }
                 },
                 "required": ["code"],

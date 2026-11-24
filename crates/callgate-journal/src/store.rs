@@ -184,6 +184,7 @@ impl std::error::Error for StoreError {}
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     counters: Mutex<HashMap<String, CounterRow>>,
+    conversations: Mutex<HashMap<String, crate::conversations::ConversationRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
 }
@@ -217,6 +218,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn conversations(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
+        self.conversations.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -383,6 +390,7 @@ impl SqliteStore {
             .iter()
             .chain(crate::approvals::SCHEMA)
             .chain(crate::results::SCHEMA)
+            .chain(crate::conversations::SCHEMA)
         {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }

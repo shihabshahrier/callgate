@@ -203,7 +203,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
-    later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
 ];
@@ -284,6 +283,10 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// `[taint] conversation_ttl` when unset (GAT-005): a conversation's taint
+/// lasts 24 hours with no activity.
+pub const DEFAULT_CONVERSATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -783,6 +786,9 @@ pub struct Loaded {
     pub calling_modes: crate::calling::CallingModes,
     /// `[approvals]` (APP-005).
     pub approvals: ApprovalSettings,
+    /// `[taint] conversation_ttl` (GAT-005): how long a conversation's taint
+    /// lasts with no activity.
+    pub conversation_ttl: Duration,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -975,6 +981,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     let approvals = &loaded.approvals;
     map.insert("approvals.channels".into(), toml_array(&approvals.channels));
     map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    map.insert(
+        "taint.conversation_ttl".into(),
+        toml_duration(loaded.conversation_ttl),
+    );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
         // `check` refuses one with a user name or password.
@@ -1330,6 +1340,9 @@ pub fn load_with(
                 .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
         telemetry,
         calling_modes,
+        conversation_ttl: table(root, "taint")
+            .and_then(|t| duration(t, "conversation_ttl"))
+            .unwrap_or(DEFAULT_CONVERSATION_TTL),
         approvals: ApprovalSettings {
             channels: table(root, "approvals")
                 .map(|t| strings(t, "channels"))

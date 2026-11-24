@@ -46,6 +46,10 @@ pub enum ErrorCode {
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
+    /// The conversation's taint could not be read from the store, so the
+    /// call was refused before it was sent; or what a run read could not be
+    /// added to it, so its answer was withheld (GAT-005; fail closed).
+    TaintUnavailable,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -120,6 +124,7 @@ impl ErrorCode {
         ErrorCode::ApprovalExpired,
         ErrorCode::ApprovalDenied,
         ErrorCode::BudgetExceeded,
+        ErrorCode::TaintUnavailable,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -153,6 +158,7 @@ impl ErrorCode {
             ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::ApprovalDenied => "approval_denied",
             ErrorCode::BudgetExceeded => "budget_exceeded",
+            ErrorCode::TaintUnavailable => "taint_unavailable",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",

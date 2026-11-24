@@ -109,7 +109,7 @@ impl Bench {
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
             CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
         };
-        self.calls.finish(&run_id, end, &answer).await;
+        let answer = self.calls.finish(&run_id, end, &answer).await;
         answered(&name, &answer)?;
         Ok(took)
     }

@@ -14,7 +14,9 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
+use callgate_journal::{
+    Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
+};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -329,10 +331,12 @@ pub(crate) async fn open(
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
-    if let (Some(store), true) = (&secrets, redaction) {
-        config = config
-            .mac_key(journal_mac_key(store.as_ref()).await?)
-            .secret_values(secrets_loaded.clone());
+    let mac_key = match (&secrets, redaction) {
+        (Some(store), true) => Some(journal_mac_key(store.as_ref()).await?),
+        _ => None,
+    };
+    if let Some(key) = mac_key {
+        config = config.mac_key(key).secret_values(secrets_loaded.clone());
     }
     if let (Some(store), true) = (&secrets, recording) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
@@ -420,7 +424,12 @@ pub(crate) async fn open(
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
-    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Conversation taint (GAT-005) is kept in the same store, so it outlives
+    // a restart and every replica on the store shares it.
+    let conversations: Arc<dyn Conversations> = store;
+    #[cfg(feature = "test-hooks")]
+    let conversations = crate::test_store::from_env(conversations);
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals);
@@ -445,7 +454,8 @@ pub(crate) async fn open(
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
-    .excluding(excluded);
+    .excluding(excluded)
+    .conversations(conversations, loaded.conversation_ttl, mac_key);
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),
         None => calls,

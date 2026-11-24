@@ -145,6 +145,9 @@ pub struct CallFacts {
     run_calls: u64,
     /// The labels the run has seen (GAT-004), as `run.seen` reads them.
     run_taint: Vec<String>,
+    /// The labels the conversation has seen (GAT-005), as `conv.seen`
+    /// reads them.
+    conversation_taint: Vec<String>,
 }
 
 impl CallFacts {
@@ -159,6 +162,7 @@ impl CallFacts {
             labels_known: false,
             run_calls: 0,
             run_taint: Vec::new(),
+            conversation_taint: Vec::new(),
         }
     }
 
@@ -194,6 +198,18 @@ impl CallFacts {
     /// has read so far, which `run.seen` tests in every form.
     pub fn run_taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.run_taint = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The conversation's taint (GAT-005): the source labels of everything
+    /// that reached the model in this conversation before the call, which
+    /// `conv.seen` tests in every form. The host reads it from the store,
+    /// expired or not, with its own clock; the policy reads no clock.
+    pub fn conversation_taint(
+        mut self,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.conversation_taint = labels.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -272,15 +288,15 @@ struct Compiled {
     source: Rule,
 }
 
-/// What a condition reads beyond the call itself. Conversation taint is not
-/// tracked yet (GAT-005): until it is, a condition that reads it evaluates
-/// fail-closed, like a condition that fails at run time (false for an allow
-/// rule, true for an ask or deny rule). Run taint is tracked (GAT-004), so
-/// `run.seen` evaluates.
+/// What a condition reads beyond the call itself. Run taint (GAT-004) and
+/// conversation taint (GAT-005) are tracked, so `run.seen` and `conv.seen`
+/// evaluate. A `seen()` on anything else reads no taint: a condition with
+/// it evaluates fail-closed, like a condition that fails at run time (false
+/// for an allow rule, true for an ask or deny rule).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// Conversation taint: `conv`, `conv.seen()` (GAT-005), or `seen()` on
-    /// anything but `run`.
+    /// Taint that is not tracked: `seen()` on anything but `run` and `conv`
+    /// (`args.seen("x")`, whose list the model writes).
     pub taint: bool,
     /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). A label's own
     /// condition cannot read them.
@@ -494,6 +510,7 @@ impl Policy {
             sources,
             sinks,
             run_taint: &call.run_taint,
+            conversation_taint: &call.conversation_taint,
         };
         let matching: Vec<&Compiled> = self
             .rules
@@ -673,8 +690,8 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 // --- conditions ------------------------------------------------------------------
 
 /// The variables a condition may use (gate.md, "Expression context";
-/// `run.seen` is the run's taint since GAT-004, and `conv.seen` arrives with
-/// GAT-005).
+/// `run.seen` is the run's taint since GAT-004, and `conv.seen` the
+/// conversation's since GAT-005).
 const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 
 /// Functions a condition may call, besides operators. Nothing here reads a
@@ -682,8 +699,9 @@ const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
     "matches",
-    // `run.seen()` tests the run's taint (GAT-004). `conv.seen()` compiles,
-    // and evaluates fail-closed until GAT-005 ([`Needs::taint`]).
+    // `run.seen()` tests the run's taint (GAT-004) and `conv.seen()` the
+    // conversation's (GAT-005). On anything else it reads no taint, and
+    // evaluates fail-closed ([`Needs::taint`]).
     "seen",
     "size",
     "contains",
@@ -750,13 +768,13 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
     all
 }
 
-/// What the condition reads that may not be known yet: conversation taint
-/// (`conv`, or a `seen()` call on anything but `run`) and labels
+/// What the condition reads that may not be known yet: taint that is not
+/// tracked (a `seen()` call on anything but `run` and `conv`) and labels
 /// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
 /// and `tool.server`). An index by a string literal is its field
 /// (`tool["name"]` is `tool.name`); an index by anything else counts as
-/// another use. `run` is known in every form: its calls and its taint
-/// (GAT-004). `callgate check` warns from this same analysis, so it warns
+/// another use. `run` and `conv` are known in every form: the run's calls
+/// and taint (GAT-004), and the conversation's taint (GAT-005). `callgate check` warns from this same analysis, so it warns
 /// for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
     use cel::common::ast::{Expr, LiteralValue, operators};
@@ -767,15 +785,11 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
         // literal, reads.
         let (operand, field) = match &node.expr {
             Expr::Call(call) if call.func_name == "seen" => {
-                let on_run = matches!(
-                    call.target.as_deref().map(|target| &target.expr),
-                    Some(Expr::Ident(name)) if name == "run"
-                );
-                needs.taint |= !on_run;
-                continue;
-            }
-            Expr::Ident(name) if name == "conv" => {
-                needs.taint = true;
+                let on_taint = call
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| taint_variable(target).is_some());
+                needs.taint |= !on_taint;
                 continue;
             }
             Expr::Ident(name) if name == "tool" => {
@@ -1220,12 +1234,16 @@ fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'sta
     // The run's taint, a list of labels: `"pii" in run.seen`,
     // `run.seen.size()`, and `run.seen("pii")` through [`Base`]'s `seen`.
     run.insert("seen", list(&call.run_taint));
+    // The conversation's taint (GAT-005), read the same ways as the run's.
+    let mut conv: HashMap<&str, cel::Value> = HashMap::new();
+    conv.insert("seen", list(&call.conversation_taint));
 
     let mut context = base.0.new_inner_scope();
     context.add_variable_from_value("args", args);
     context.add_variable_from_value("caller", call.caller.as_str());
     context.add_variable_from_value("tool", tool);
     context.add_variable_from_value("run", run);
+    context.add_variable_from_value("conv", conv);
     Some(context)
 }
 
@@ -1367,15 +1385,17 @@ enum Within {
     Sources,
     Sinks,
     RunTaint,
+    ConversationTaint,
 }
 
-/// What label tests read: the call's sources and sinks, and its run's
-/// taint.
+/// What label tests read: the call's sources and sinks, its run's taint and
+/// its conversation's.
 #[derive(Debug, Clone, Copy)]
 struct Known<'a> {
     sources: &'a [String],
     sinks: &'a [String],
     run_taint: &'a [String],
+    conversation_taint: &'a [String],
 }
 
 impl Shortcut {
@@ -1436,6 +1456,7 @@ impl Shortcut {
                 Within::Sources => known.sources,
                 Within::Sinks => known.sinks,
                 Within::RunTaint => known.run_taint,
+                Within::ConversationTaint => known.conversation_taint,
             };
             let value = labels.contains(&test.label) != test.negated;
             if value == self.any {
@@ -1451,9 +1472,10 @@ impl Shortcut {
 }
 
 /// `expr` as a label test, under any number of `!`: `"x" in tool.sources`
-/// or `tool.sinks` (also `tool["…"]`), or a test of the run's taint,
-/// `run.seen("x")` or `"x" in run.seen` (also `run["seen"]`). Neither can
-/// error: `run` is always the run's map, and its `seen` a list of strings.
+/// or `tool.sinks` (also `tool["…"]`), or a test of the run's or the
+/// conversation's taint, `run.seen("x")` or `"x" in run.seen` (also
+/// `run["seen"]`, and the same on `conv`). None can error: `run` and `conv`
+/// are always their maps, and each `seen` a list of strings.
 fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     use cel::common::ast::{Expr, LiteralValue, operators};
     let Expr::Call(call) = &expr.expr else {
@@ -1469,21 +1491,15 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
         _ => None,
     };
-    // `run.seen("x")`, the function Base registers.
+    // `run.seen("x")` or `conv.seen("x")`, the function Base registers.
     if call.func_name == "seen" {
-        let on_run = matches!(
-            call.target.as_deref().map(|target| &target.expr),
-            Some(Expr::Ident(name)) if name == "run"
-        );
+        let within = taint_variable(call.target.as_deref()?)?;
         let [label] = call.args.as_slice() else {
             return None;
         };
-        if !on_run {
-            return None;
-        }
         return Some(LabelTest {
             label: literal(label)?,
-            within: Within::RunTaint,
+            within,
             negated: false,
         });
     }
@@ -1491,8 +1507,8 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         return None;
     }
     let label = literal(&call.args[0])?;
-    let within = if is_run_seen(&call.args[1]) {
-        Within::RunTaint
+    let within = if let Some(within) = taint_list(&call.args[1]) {
+        within
     } else if label_list(&call.args[1])? {
         Within::Sinks
     } else {
@@ -1505,17 +1521,32 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     })
 }
 
-/// Whether `expr` is `run.seen`, selected or indexed by a string literal.
-fn is_run_seen(expr: &cel::IdedExpr) -> bool {
-    use cel::common::ast::{Expr, LiteralValue, operators};
-    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+/// The taint `expr` names when it is the variable `run` (the run's) or
+/// `conv` (the conversation's).
+fn taint_variable(expr: &cel::IdedExpr) -> Option<Within> {
     match &expr.expr {
-        Expr::Select(select) => !select.test && is_run(&select.operand) && select.field == "seen",
-        Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
-            is_run(&call.args[0])
-                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen")
+        cel::common::ast::Expr::Ident(name) if name == "run" => Some(Within::RunTaint),
+        cel::common::ast::Expr::Ident(name) if name == "conv" => Some(Within::ConversationTaint),
+        _ => None,
+    }
+}
+
+/// The taint `expr` is when it is `run.seen` or `conv.seen`, selected or
+/// indexed by a string literal.
+fn taint_list(expr: &cel::IdedExpr) -> Option<Within> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    match &expr.expr {
+        Expr::Select(select) if !select.test && select.field == "seen" => {
+            taint_variable(&select.operand)
         }
-        _ => false,
+        Expr::Call(call)
+            if call.func_name == operators::INDEX
+                && call.args.len() == 2
+                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen") =>
+        {
+            taint_variable(&call.args[0])
+        }
+        _ => None,
     }
 }
 
