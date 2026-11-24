@@ -43,8 +43,10 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, unknown_tool};
+use crate::approvals::PauseClock;
+use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
 use crate::config::ExecuteLimits;
+use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::redaction::LoadedSecrets;
 
@@ -194,6 +196,8 @@ impl Scripts {
             in_flight: Mutex::new(BTreeMap::new()),
             outputs: &self.outputs,
             scope: &scope,
+            pause: PauseClock::default(),
+            client: from,
         };
         // The whole output, redacted, under a handle (EXE-004).
         let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
@@ -364,6 +368,11 @@ struct Host<'a> {
     in_flight: Mutex<BTreeMap<u64, String>>,
     outputs: &'a Outputs,
     scope: &'a Scope,
+    /// The time the run waits for people, which its wall time does not
+    /// count (APP-005).
+    pause: PauseClock,
+    /// The `execute_code` call the run is, whose client an approval can ask.
+    client: &'a CallContext,
 }
 
 impl Host<'_> {
@@ -431,6 +440,9 @@ impl ToolHost for Host<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq, tool.to_owned());
         let outcome = self.answer(seq, tool, arguments).await;
+        // Recorded before the call leaves `in_flight`: a call dropped while
+        // its outcome is queued was never answered, so it is abandoned.
+        self.calls.record_outcome(self.run_id, seq, &outcome).await;
         self.in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -440,6 +452,10 @@ impl ToolHost for Host<'_> {
 
     fn output(&self, _stream: Stream, _chunk: &str) {
         // What the script printed comes with its end (`done` or `failed`).
+    }
+
+    fn paused(&self) -> std::time::Duration {
+        self.pause.paused()
     }
     async fn read_output(&self, seq: u64, read: OutputRead) -> ToolOutcome {
         match self
@@ -488,11 +504,22 @@ impl Host<'_> {
                 .lookup(server, name)
                 .await
                 .map(|found| (server, found)),
-            _ => Ok(("", None)),
+            _ => Ok(("", Lookup::NotListed)),
         };
         let (server, found) = match known {
-            Ok((server, Some(found))) => (server, found),
-            Ok((_, None)) => {
+            // EXP-004: `Calls::call` refuses a direct-only tool before the
+            // gate; the script sees `PermissionError`.
+            Ok((server, Lookup::Offered(found))) => (server, found),
+            Ok((server, Lookup::Quarantined(changed))) => {
+                let name = tool.split_once('.').map_or(tool, |(_, name)| name);
+                let error = quarantined_tool(server, name, &changed);
+                calls
+                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
+                    .await;
+                self.record(seq, tool, "rejected", Some(&error));
+                return ToolOutcome::Error(error);
+            }
+            Ok((_, Lookup::NotListed)) => {
                 let error = unknown_tool(tool, "No connected server offers it now.", NEXT_TOOL);
                 calls
                     .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
@@ -523,6 +550,8 @@ impl Host<'_> {
             // A script's calls are not the client's: no progress for them
             // (decision on #19).
             progress: None,
+            pause: Some(&self.pause),
+            client: Some(self.client),
         };
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
@@ -1047,6 +1076,15 @@ mod tests {
             Vec::new(),
             crate::calls::RunIds::new().expect("run ids"),
             Arc::new(crate::redaction::LoadedSecrets::default()),
+            // No servers, so nothing to pin: a lock that does not exist.
+            Arc::new(
+                crate::pins::Pins::load(
+                    PathBuf::from("no-such-directory/callgate.lock"),
+                    1024,
+                    Arc::new(callgate_journal::PendingTools::memory()),
+                )
+                .expect("no lock"),
+            ),
         );
         (calls, journal)
     }

@@ -60,6 +60,7 @@ macro_rules! errln {
     };
 }
 
+mod approvals;
 mod codes;
 mod doctor;
 mod escape;
@@ -258,6 +259,7 @@ fn cli() -> Command {
         )
         .subcommand(doctor::command())
         .subcommand(runs::command())
+        .subcommand(approvals::command())
         .subcommand(tools::command())
         .subcommand(
             Command::new("secrets")
@@ -360,6 +362,7 @@ fn main() -> ExitCode {
         Some(("secrets", args)) => secrets(args, output),
         Some(("doctor", args)) => doctor::run(args, output),
         Some(("runs", args)) => runs::run(args, output),
+        Some(("approvals", args)) => approvals::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
         Some(("init", args)) => init::run(
             &init::Options {

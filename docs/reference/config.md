@@ -18,6 +18,7 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `version` | integer | required | `1` | The format version. |
 | `include` | array of strings | none | at most 32 files | Paths relative to the main file's directory, each at most 1 MiB. An included file may hold only `[[label]]`, `[label_kinds]` and `[[rule]]`. No file twice, and not the main file. Only the main file may include. ([interface.md](../architecture/interface.md#included-files)) |
 | `server` | table of tables | none | | `[server.<name>]`, below. |
+| `servers` | table | none | | `[servers]`: which servers may start (CON-006), below. |
 | `expose` | table | | | `[expose]`, below. |
 | `execute` | table | | | `[execute]`, below. |
 | `label` | array of tables | none | | `[[label]]`, below. Each call is decided with its tool's labels (GAT-003). |
@@ -32,6 +33,8 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `secrets` | table | | | `[secrets]`, below. |
 
 A config is at most 1 MiB of UTF-8.
+
+`callgate.lock`, beside the main config, pins each tool (CON-004; interface.md, "Pinning"). It is read as the config is: a regular file only, never a pipe or a device, and at most the number of servers (at least one) × `[limits] listing_mb` × 4, plus 1 MiB. With two servers at the default 16 MiB, that is 129 MiB. A lock pins whole tool definitions, pretty-printed, so it can grow to about four times a listing. A lock that pins more than every listing can return would pin tools that can never be listed, so the bound loses nothing. A larger lock is refused, naming the file and the bound.
 
 ## `[server.<name>]`
 
@@ -50,17 +53,39 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
 
-**Planned:** a `[servers]` table in the main file, with `allow` and `deny` lists of servers by name (glob), command (resolved path) or URL (origin, with an optional path prefix); included files cannot hold it (CON-006, Phase 2; #226). `check` refuses it until then.
+## `[servers]`
+
+Which configured servers may start (CON-006; rulings on #226). Use it to exclude servers that `init` imported or that a shared config names, without deleting them. Only the main file may hold it.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `allow` | array of entries | none | each `{ name = "<glob>" }`, `{ command = "<absolute path>" }` or `{ url = "<url>" }` | With an allow list, a server no entry matches is excluded. Without one, every server not denied is allowed. |
+| `deny` | array of entries | `[]` | the same | A server any entry matches is excluded, even when an allow entry matches too. |
+
+```toml
+[servers]
+allow = [{ name = "github*" }, { command = "/usr/bin/npx" }, { url = "https://mcp.linear.app/mcp" }]
+deny  = [{ name = "scratch-*" }]
+```
+
+- **One kind per entry.** An entry has exactly one of `name`, `command` and `url`; `check` refuses one with two, or none, at its line.
+- **`name`** is a glob over server names: `*` matches any run of characters, `?` one.
+- **`command`** must be an absolute path. It matches a stdio server whose command, found on the `PATH` that server gets (its own `env`'s `PATH`, else `serve`'s), is the same program: both are canonicalized, so a relative name, `./`, `..` or a symlink cannot dodge a `deny` entry. Arguments are not matched: an entry for `npx` covers every package it runs. When the lists have a `command` entry, a stdio server that is allowed starts as the canonical program it was matched as, so a later change to `PATH` or a symlink cannot swap it. Its `argv[0]` is still the path its command resolved to (the configured path, or where a bare name was found on `PATH`), which is what it would have been without the lists. So a venv's `bin/python` still finds its venv, and a busybox-style program behind a symlink still runs as the name it was given, while the file that runs is the one matched. A command that cannot be found matches no entry, so it is excluded.
+- **`url`** must be `http://` or `https://` with a host. It matches an HTTP server by origin (scheme, host and port, with the default port filled in) and by the entry's path as a prefix on segment boundaries: `/mcp` matches `/mcp` and `/mcp/x`, not `/mcpx`. The query and fragment are ignored. Both the entry and the server's URL are normalized first: one trailing dot is stripped from the host (`localhost.` is `localhost`), an IPv4-mapped IPv6 address is its IPv4 address (`[::ffff:127.0.0.1]` is `127.0.0.1`), and percent-encoded unreserved characters are decoded (`/%61dmin` is `/admin`). A path segment is ambiguous when, after that, it holds a `;` (literal or `%3B`), an encoded `%` (`%25`), an encoded `/` or `\` (`%2F`, `%5C`, in any case) or a literal `\`, or decodes to `.` or `..`. So `/api/..;/admin`, `/api/.;/x`, `/api/..%252Fadmin` and `/admin;x` are all ambiguous. An ambiguous URL matches every deny entry and no allow entry, and an entry with an ambiguous path is refused. MCP endpoint paths do not need these characters, so this rarely refuses a real server. A deny entry's path matches in any ASCII case (`/ADMIN` is denied by `/admin`), while an allow entry's path matches only as written. Both choices fail safe. Another DNS name or address for the same host is out of reach, and so is a server's own reading of its paths: a deny entry cannot anticipate every spelling a server treats as the same. So an allow list is what confines a server. A redirect is followed only to a URL that passes both lists for the same server. Otherwise the request fails with `not_allowed`, and the target receives nothing. At the start, the server is then not started. After the start, only the call whose request was redirected fails, with `server_unavailable` and `details.cause: "not_allowed"`. That call is journaled as failed with that code, and the server's other calls go on. The redirect is judged as the same server, name included: a server that a `name` entry allows may follow a redirect to any URL that no deny entry matches. To confine where a server's requests go, allow it by a `url` entry and by no `name` entry.
+- **An excluded server is never started:** no process, no request. Its tools are not offered, and a call to one is refused before anything is sent, with `server_unavailable` and `details.cause: "not_allowed"`, journaled as a rejected call. A script has no module for it: its name raises `NameError`. `check` warns for each excluded server, naming it and why. `doctor` and `callgate tools` report it with why ([cli.md](cli.md)).
+- Nothing a model, a script or a tool sends can change the lists (invariant I4).
 
 
 ## `[expose]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `mode` | string | `"code"` | `code`, `passthrough` | What the model sees: the four meta-tools, or every downstream tool as `server__tool` ([interface.md](../architecture/interface.md#modes)). `hybrid` arrives with EXP-004 (Phase 2); until then `check` refuses it (#181). |
-| `direct` | array of tool patterns | none | | **Not in effect yet**: EXP-004 (Phase 2). The tools `hybrid` will expose directly. |
+| `mode` | string | `"code"` | `code`, `passthrough`, `hybrid` | What the model sees: the four meta-tools, every downstream tool as `server__tool`, or the meta-tools plus the tools `direct` names ([interface.md](../architecture/interface.md#modes)). |
+| `direct` | array of tool patterns | none | | The tools `hybrid` lists directly, as `server__tool`, besides the meta-tools. A tool it does not name is still callable through `call_tool` and from scripts; its `server__tool` name is `unknown_tool`. |
+| `code_only` | array of tool patterns | none | | Tools callable only from scripts (EXP-004). They are in no direct listing, and a direct call (`call_tool`, passthrough, `hybrid`'s direct tools) is refused before the gate with `not_callable_directly`. |
+| `direct_only` | array of tool patterns | none | | Tools callable only directly (EXP-004). Their stubs stay, marked "direct only", and a script's call is refused before the gate with `not_callable_from_code`, which the script sees as `PermissionError`. |
 
-**Planned:** `code_only` and `direct_only`, lists of tool patterns that may be called only from scripts or only directly; `check` refuses a tool that both match (EXP-004, Phase 2; #227). `check` refuses both keys until then.
+Every tool neither list matches is `both`. `check` refuses a `code_only` pattern and a `direct_only` pattern that some tool name matches both, and a `direct` pattern that overlaps a `code_only` one, naming both patterns (rulings on #227). A calling mode only removes calls: every call it lets through is still decided by the gate. Modes come only from this config, never from a server's tool definition, annotations or `_meta` (a server's `allowed_callers` is never read).
 
 
 ## `[execute]`
@@ -151,12 +176,22 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
-| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
+| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask. `callgate init` writes `["mcp", "terminal"]`. |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer. A run waits live meanwhile, its wall time paused; then the call is denied with `approval_expired`. |
+| `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 
 **Planned**, each refused by `check` until its feature lands with its row:
 - `short_wait`, a duration from `0s` to `5m`, default `"30s"`: how long a run waiting for approval keeps its worker (APP-006, Phase 2; #214).
-- `[approvals.callback]`, the local signed HTTP callback: `url`, `listen` and `secret` (APP-005, Phase 2; gate.md, "Channels"; interface.md, "Approval callback"; #217).
+
+## `[approvals.callback]`
+
+The local signed HTTP callback (APP-005; interface.md, "Approval callback"): callgate POSTs each request to `url`, and the approver POSTs its answer to `listen`. Every key is required when the table is set, and the table is required when `channels` lists `callback`.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `url` | string | none | `http://` or `https://` to `127.0.0.0/8` or `[::1]` | Where requests go. A literal loopback address only: a host name is refused, `localhost` included (write `127.0.0.1`), and so are a user name or password and a fragment. Redirects are not followed. A URL on another host is Phase 4's webhook. |
+| `listen` | string | none | `<loopback address>:<port>` | Where answers come: `127.0.0.1:8091` or `[::1]:8091`. A listener of its own, apart from `/mcp`, in every transport. |
+| `secret` | string | none | `secret:<name>` | The secret both directions are signed with: `Callgate-Signature`, an HMAC-SHA256 whose key is the secret's value. A reference only; a value written here is refused and never repeated. |
 
 ## `[journal]`
 
@@ -169,19 +204,19 @@ The record of every run and call (data.md, "Journal").
 | `queue_capacity` | integer | `10000` | 100 to 1,000,000 | Records waiting to be written; when it is full, calls wait for room, and no record is dropped. |
 | `write_timeout` | duration | `"30s"` | `1s` to `10m` | A write that takes longer counts as a store error: the run is marked `journal_error`, and no further call in it is sent. |
 | `durability` | string | `"process"` | `process`, `fsync` | `fsync` makes every commit survive a power loss, at a cost per write. |
+| `record_results` | boolean | `false` | | Record every code-mode run's results, sealed, in the store's `results` table, not only when approvals are in use; `callgate replay` reads them (JRN-005). Direct and passthrough calls record none, so in `passthrough` mode nothing is recorded (data.md, "Recorded results"). |
 
-When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`.
+When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`. When approvals are in use (the policy can ask and `[approvals] channels` names a channel), `serve` also needs the approval key, `callgate.approval-key`, by the same rules: 1 to 8 lines of a base64 key and an optional expiry (data.md, "Keys and cryptography").
 
-**Planned:** `record_results`, a boolean, default `false`: record every code-mode run's results for `callgate replay`, not only when approvals are in use (JRN-005, Phase 2; data.md, "Recorded results"; #221). `check` refuses it until then.
+When results are recorded (`[expose] mode` is `code` or `hybrid`, and `record_results` is set or approvals are in use), `serve` needs the result key, the secret `callgate.result-key` (32 random bytes, base64), the same way. It is one key, not a ring: replacing or deleting it makes every recorded result unreadable, which is how they are erased (data.md, "Recorded results").
 
 
 ## `[telemetry]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
-
-**Planned:** `headers`, a table of headers sent with each export, each value literal or `secret:<name>` (JRN-006, Phase 2; #223). `check` refuses it until then.
+| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused, and so is an address written another way (`http://2130706433`, `http://127.1`). The endpoint has no user info, query or fragment, and `check` parses it as the exporter does, so what passes is what loads. Spans go to the endpoint directly: no proxy from the environment (`HTTP_PROXY`, `ALL_PROXY` and the like) is used, so the headers never pass through one. A build without the `telemetry` feature refuses a set endpoint. |
+| `headers` | table of strings | `{}` | names are HTTP tokens, case-insensitive, once; each value literal, with no control character, or `secret:<name>` | Sent with every export, such as a collector's API key. `Content-Type`, `Host`, `Content-Length` and `Connection` are refused: the exporter sets them. A secret is resolved when `serve` starts, redacted from logs and never exported. |
 
 
 ## `[secrets]`

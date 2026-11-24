@@ -1,0 +1,27 @@
+id = "CONF-15"
+targets = ["util.slow_echo"]
+
+[setup]
+call_limit = 5
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+restart = "fresh"
+parallel = true
+responses = [[
+    { direct = "util.slow_echo", args = { value = "{N}-d0", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d1", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d2", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d3", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d4", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d5", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d6", ms = 0 } },
+    { direct = "util.slow_echo", args = { value = "{N}-d7", ms = 0 } },
+]]
+
+[[steps]]
+id = "code"
+role = "code"
+restart = "fresh"
+responses = [[{ code = "P-LOOP" }]]

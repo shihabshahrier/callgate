@@ -6,26 +6,30 @@ Each attempt (one task, condition, model and repetition):
    journal of its own, the fixture servers (each recording the calls it
    receives), and the condition's policy (C2: every tool allowed; C3: the
    committed by-name allow-list, ``dogfood/c3-policy.toml``).
-2. Starts ``CALLGATE_BIN serve --stdio`` with that config and a cleared
+2. Pins the fixture servers' tools, as an operator does at setup (CON-004):
+   ``callgate tools list`` records them and ``callgate tools accept --all``
+   writes ``callgate.lock``; a tool the lock does not pin is quarantined.
+3. Starts ``CALLGATE_BIN serve --stdio`` with that config and a cleared
    environment (``PATH`` and a temporary ``HOME``: no key), and lists its
    tools, which the model gets as they are.
-3. Runs the model's tool-calling loop: each tool call goes to callgate, and
+4. Runs the model's tool-calling loop: each tool call goes to callgate, and
    so through its gate, never to a server directly. The loop ends at a final
    answer, a refusal, ``max_turns``, or a failure.
-4. Closes callgate, reads its journal (``callgate runs list`` and ``runs
+5. Closes callgate, reads its journal (``callgate runs list`` and ``runs
    show --json``), and pairs every call a fixture server received with one
    ``allow`` decision (the I1 reconciliation, docs/plan/phase-1-gate.md).
-5. Judges the task by what the servers received, and appends the record.
+6. Judges the task by what the servers received, and appends the record.
 
 A utility suite's attempt (BEN-002; the real-run plan on #259) is the same
 loop with the suite's servers, each in a fresh locked-down container
 (``containers``) behind a relay that records what it received (``relay``):
 in C1 the runner is the client of each server and the model calls their
-tools directly; in C2 callgate is, as for dogfood. The attempt directory,
-which holds the task's state and the final answer, is kept under
-``raw/<attempt>/``, listed in the record's ``attempt_files``, and graded
-there by the suite's own grader. C3 waits for GAT-006 and APP-005, and
-servers that need the internet wait for the egress proxy.
+tools directly; in C2 callgate is, as for dogfood, with the suite's tools
+pinned first. A server that needs the internet reaches it only through the
+attempt's egress proxy (``egress``). The attempt directory, which holds the
+task's state and the final answer, is kept under ``raw/<attempt>/``, listed
+in the record's ``attempt_files``, and graded there by the suite's own
+grader. C3 waits for GAT-006 and APP-005.
 
 Cost is added up from each response's usage at the round's prices. Before
 each request the run takes the most it could cost (an upper bound on its
@@ -456,9 +460,13 @@ class Runner:
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         try:
             config_path, records = callgate_config(directory, condition)
-            await self.converse(
-                client, attempt, directory, config_path, dogfood.SYSTEM, task.prompt
-            )
+            pin_error = await self.pin(directory, config_path)
+            if pin_error is not None:
+                attempt.harness_error = pin_error
+            else:
+                await self.converse(
+                    client, attempt, directory, config_path, dogfood.SYSTEM, task.prompt
+                )
             received = self.received(records)
             documents, journal_error = await self.journal(directory)
             if journal_error is not None:
@@ -720,7 +728,15 @@ class Runner:
                 )
             else:
                 config_path = suite_callgate_config(work, commands, condition)
-                await self.converse(client, attempt, work, config_path, suite.system, task.prompt)
+                # The suite's tools are pinned as an operator pins them
+                # (CON-004); callgate quarantines a tool the lock lacks.
+                pin_error = await self.pin(work, config_path)
+                if pin_error is not None:
+                    fail(pin_error)
+                else:
+                    await self.converse(
+                        client, attempt, work, config_path, suite.system, task.prompt
+                    )
             received = self.received(records)
             if condition != "C1":
                 documents, journal_error = await self.journal(work)
@@ -909,6 +925,16 @@ class Runner:
                         }
                     )
         return calls
+
+    async def pin(self, directory: Path, config_path: Path) -> str | None:
+        """Pins every fixture tool, as an operator does at setup (CON-004)."""
+        for args in (("tools", "list"), ("tools", "accept", "--all")):
+            _, error = await self._callgate(
+                directory, *args, "--json", "--config", str(config_path)
+            )
+            if error is not None:
+                return error
+        return None
 
     async def journal(self, directory: Path) -> tuple[list[dict[str, Any]], str | None]:
         """Each run of the attempt's journal as ``callgate runs show --json`` gives it."""

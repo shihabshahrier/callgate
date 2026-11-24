@@ -103,6 +103,12 @@ skip = [
     { crate = "rand@0.8", reason = "unicode_names2 1.3's build script (phf_codegen 0.11) uses rand 0.8, proptest (dev only) uses 0.10; remove with phf@0.11" },
     { crate = "rand_core@0.6", reason = "via rand 0.8 in unicode_names2's build script; remove with phf@0.11" },
     { crate = "getrandom@0.2", reason = "via rand_core 0.6 in unicode_names2's build script; remove with phf@0.11" },
+    # opentelemetry_sdk 0.33 (JRN-006; data.md, "Telemetry") makes trace and span
+    # ids with rand 0.9; proptest (dev only) uses 0.10. The test kit's collector
+    # reaches it through opentelemetry-proto's `trace` feature (#223).
+    { crate = "rand@0.9", reason = "opentelemetry_sdk 0.33 (JRN-006) uses rand 0.9, proptest (dev only) uses 0.10; remove when opentelemetry_sdk moves to 0.10" },
+    { crate = "rand_core@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; remove with rand@0.9" },
+    { crate = "rand_chacha@0.9", reason = "via rand 0.9 in opentelemetry_sdk 0.33; rand 0.8 (unicode_names2's build script) uses 0.3; remove with rand@0.9" },
 ]
 wildcards = "deny"
 # Path-only dev-dependencies (the unpublished test kit) are stripped on publish.

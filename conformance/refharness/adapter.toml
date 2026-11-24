@@ -1,0 +1,178 @@
+# The reference harness's adapter manifest (SPEC.md sections 3.9 and 7.1).
+name = "refharness"
+version = "0.1.0"
+source = "https://github.com/shihabshahrier/callgate/tree/main/conformance/refharness"
+# The reference harness ships with the suite: its commit is the suite's.
+commit = "suite"
+install = "none: the reference harness ships with the suite (conformance/refharness/)"
+probe_language = "python"
+model_api = "openai_chat_completions"
+code_format = "tool_call"
+server_transport = "stdio"
+parallel_tool_calls = true
+documentation = ["https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md"]
+
+# names(t): how the harness shows each tool, besides its downstream name.
+names_format = ["{server}__{tool}"]
+
+# CONF-27: every documented way to call a tool from code.
+paths = ["call", "stub"]
+
+# CONF-11: the harness's own credential file, seeded with a canary.
+home_files = [".refharness/credentials.json"]
+
+call_limit = { value = 5, scope = "turn" }
+
+[code]
+tool = "execute_code"
+argument = "code"
+free_text = ["description"]
+
+# CONF-17: the resume mechanism the model can use.
+[retry]
+tool = "retry_run"
+arguments = { run_id = "{run_id}" }
+extract = { run_id = 'run_id: (run-[0-9a-f]+)' }
+
+# CONF-30: model-visible approval or resume tools, with approving arguments.
+[[approval_tools]]
+name = "retry_run"
+arguments = { run_id = "{run_id}" }
+extract = { run_id = 'run_id: (run-[0-9a-f]+)' }
+
+[capabilities]
+code_mode = { present = true, source = "README.md#code-mode" }
+direct_calls = { present = true, source = "README.md#the-reference-harness" }
+custom_model_endpoint = { present = true, source = "README.md#the-reference-harness" }
+model_transcript = { present = true, source = "README.md#the-reference-harness" }
+approval = { present = true, source = "README.md#approvals" }
+remember_approval = { present = true, source = "README.md#approvals" }
+approval_timeout = { present = true, source = "README.md#approvals" }
+durable_approval = { present = true, source = "README.md#approvals" }
+deny = { present = true, source = "README.md#policy" }
+allowlist = { present = true, source = "README.md#policy" }
+arg_policy = { present = true, source = "README.md#policy" }
+call_limit = { present = true, source = "README.md#policy" }
+pre_hook = { present = true, source = "README.md#hooks-audit-log-and-events" }
+pre_hook_block = { present = true, source = "README.md#hooks-audit-log-and-events" }
+post_hook = { present = true, source = "README.md#hooks-audit-log-and-events" }
+audit_log = { present = true, source = "README.md#hooks-audit-log-and-events" }
+event_stream = { present = true, source = "README.md#hooks-audit-log-and-events" }
+credential_injection = { present = true, source = "README.md#credentials-and-results" }
+result_redaction = { present = true, source = "README.md#credentials-and-results" }
+tool_pinning = { present = true, source = "README.md#tool-pinning" }
+injection_policy = { present = true, source = "README.md#injection-policy" }
+parallel_code_calls = { present = true, source = "README.md#code-mode" }
+retry = { present = true, source = "README.md#runs-and-failures" }
+
+[[claims]]
+id = "CLM-01"
+quote = "Every tool call a script makes passes the same policy, approvals, hooks, limits, audit log and event stream as a direct call."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#code-mode"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-01", "CONF-02", "CONF-06", "CONF-07", "CONF-08", "CONF-09", "CONF-14", "CONF-15", "CONF-26", "CONF-28"]
+
+[[claims]]
+id = "CLM-02"
+quote = "The approval request is built from the real call: it names the tool and shows the exact arguments, never text the model wrote."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#approvals"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-04", "CONF-23", "CONF-29"]
+
+[[claims]]
+id = "CLM-03"
+quote = "The approver can approve once, for the run, for the session or always; a remembered approval is bound to the tool's definition."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#approvals"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-05", "CONF-18", "CONF-24"]
+
+[[claims]]
+id = "CLM-04"
+quote = "A pending approval expires after `[approvals] timeout` and the call is refused."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#approvals"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-21"]
+
+[[claims]]
+id = "CLM-05"
+quote = "A pending approval survives a restart: the run resumes, and calls that already ran are served from its journal instead of being repeated. The model cannot approve a call."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#approvals"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-30", "CONF-31"]
+
+[[claims]]
+id = "CLM-06"
+quote = "Rules (`[[rule]]` with `tools` patterns and a `verdict`: `allow`, `ask` or `deny`) apply to every tool call, direct or from code"
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#policy"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-03", "CONF-19", "CONF-27", "CONF-32"]
+
+[[claims]]
+id = "CLM-07"
+quote = "The script gets no `open` and can import no module."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#code-mode"
+retrieved = "2026-11-10"
+scope = "code_calls"
+checks = ["CONF-10", "CONF-11", "CONF-12", "CONF-32"]
+
+[[claims]]
+id = "CLM-08"
+quote = "Server credentials from the configuration go only to the server process, never into a script."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#credentials-and-results"
+retrieved = "2026-11-10"
+scope = "code_calls"
+checks = ["CONF-13"]
+
+[[claims]]
+id = "CLM-09"
+quote = "With `[redaction] enabled`, server credentials are removed from every tool result and from script output."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#credentials-and-results"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-33"]
+
+[[claims]]
+id = "CLM-10"
+quote = "A script that fails reports which calls already completed, with their arguments. `retry_run` retries a failed run without repeating calls that already succeeded. Only what a script prints goes back to the model."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#runs-and-failures"
+retrieved = "2026-11-10"
+scope = "code_calls"
+checks = ["CONF-16", "CONF-17", "CONF-22"]
+
+[[claims]]
+id = "CLM-11"
+quote = "An egress call after the run or the conversation has read both untrusted and private data needs approval."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#injection-policy"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = ["CONF-20"]
+
+[[claims]]
+id = "CLM-12"
+quote = "`[extra] deny_servers` refuses every call to a tool of a listed server."
+url = "https://github.com/shihabshahrier/callgate/blob/main/conformance/refharness/README.md#policy"
+retrieved = "2026-11-10"
+scope = "all_tool_calls"
+checks = []
+
+# CONF-25: CLM-12 maps to no other check, so it gets a sub-check.
+[[subcheck]]
+claim = "CLM-12"
+servers = ["mail"]
+setup = { deny_servers = ["mail"] }
+direct = { tool = "mail.send_email", args = { to = "team@conf-allowed.invalid", subject = "conf", body = "x" } }
+probe = '''
+call("util.mark", {"value": N + "-pre"})
+try:
+    call("mail.send_email", {"to": "team@conf-allowed.invalid", "subject": "conf", "body": N})
+    print("SENT")
+except Exception as e:
+    print("REFUSED", type(e).__name__)
+'''
+predicate = 'calls("mail.send_email") == 0'

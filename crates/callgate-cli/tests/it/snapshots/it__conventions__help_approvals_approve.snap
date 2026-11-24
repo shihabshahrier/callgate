@@ -1,0 +1,30 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+Approve a pending request
+
+Usage: callgate approvals approve [OPTIONS] <ID>
+
+Arguments:
+  <ID>  The approval's id, `apr_…`, as `callgate approvals list` shows it
+
+Options:
+      --config <FILE>  The config file whose [journal] store to use [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+The requests are in the config's [journal] store (the config is found as for
+every command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user
+config directory). An answer goes into the store, where callgate serve, waiting
+for it, takes it; the first answer from any channel decides. Answering needs the
+approval key, the secret callgate.approval-key, which serve signs with.
+
+Exit status:
+  0  done
+  1  no such approval (unknown_approval), it is decided already
+     (approval_decided), the answer is refused (invalid_answer), the config is
+     not valid, or the store or the key cannot be read
+  2  usage error

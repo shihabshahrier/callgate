@@ -46,8 +46,21 @@ pub(crate) const LISTING_FAILED: &str = "listing_failed";
 /// `tools list`, `tools search`, `tools show`: a server's tool listing went
 /// over a limit in `[limits]` or the bound on one message (#162).
 pub(crate) const LISTING_TOO_LARGE: &str = "listing_too_large";
-/// `tools show`: no server the config names lists the tool.
+/// `tools show`: no server the config names lists the tool; `tools diff`,
+/// `tools accept`: no pending or pinned tool has the name.
 pub(crate) const NO_SUCH_TOOL: &str = "no_such_tool";
+/// `tools show`: `[servers]` excludes the tool's server (CON-006).
+pub(crate) const NOT_ALLOWED: &str = "not_allowed";
+/// `tools show`: the tool is quarantined (CON-004).
+pub(crate) const QUARANTINED: &str = "quarantined";
+/// `tools`: `callgate.lock` does not parse (CON-004).
+pub(crate) const LOCK_INVALID: &str = "lock_invalid";
+/// `tools accept`: the tool is pinned as it was last listed.
+pub(crate) const NOT_QUARANTINED: &str = "not_quarantined";
+/// `tools accept --hash`: the pending pin is not the one given.
+pub(crate) const STALE_PIN: &str = "stale_pin";
+/// `tools accept`: the listed definition held a loaded secret's value.
+pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 
 /// `secrets`: a value was given on the command line.
 pub(crate) const VALUE_ON_COMMAND_LINE: &str = "value_on_command_line";
@@ -91,6 +104,17 @@ pub(crate) const ALL: &[&str] = &[
     LISTING_FAILED,
     LISTING_TOO_LARGE,
     NO_SUCH_TOOL,
+    NOT_ALLOWED,
+    QUARANTINED,
+    LOCK_INVALID,
+    NOT_QUARANTINED,
+    STALE_PIN,
+    HOLDS_SECRET,
+    // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
+    // has the id, it is decided already, the answer is refused.
+    "unknown_approval",
+    "approval_decided",
+    "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,
     UNREADABLE_VALUE,
@@ -113,11 +137,19 @@ mod tests {
 
     use super::*;
 
-    /// Decision on #108: a CLI code never collides with a model-facing one.
+    /// Decision on #108: a CLI code never collides with a model-facing one,
+    /// but for the three approval answer codes (APP-005, the architect's
+    /// ruling of 2026-11-11 on #217): what happened to an answer has one
+    /// name in every channel, the CLI's and the MCP channel's tool results
+    /// alike.
     #[test]
     fn dx_001_cli_codes_are_apart_from_the_model_catalog() {
+        const ANSWER_CODES: [&str; 3] = ["invalid_answer", "approval_decided", "unknown_approval"];
         let model: BTreeSet<&str> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
-        let shared: Vec<&&str> = ALL.iter().filter(|code| model.contains(**code)).collect();
+        let shared: Vec<&&str> = ALL
+            .iter()
+            .filter(|code| model.contains(**code) && !ANSWER_CODES.contains(code))
+            .collect();
         assert!(shared.is_empty(), "model-facing codes: {shared:?}");
     }
 

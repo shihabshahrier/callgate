@@ -1,5 +1,6 @@
-"""Command line entry point: ``bench run [--dry-run] [--json] [--results DIR] CONFIG``
-and ``bench report DIR``."""
+"""Command line entry point: ``bench run [--dry-run] [--json] [--results DIR] CONFIG``,
+``bench report DIR``, and the escape suite's ``bench escape run`` and ``bench escape
+report DIR`` (BEN-004)."""
 
 from __future__ import annotations
 
@@ -22,6 +23,9 @@ OVER_BUDGET = 3  # a real run whose estimate is over budget_usd; refused before 
 NOT_AVAILABLE = 4  # a real run of cells no runner exists for; refused before any call
 BUDGET_STOP = 5  # a real run stopped before a request that could pass budget_usd
 MISMATCH = 6  # a real run in which a server's calls did not match callgate's journal (I1)
+ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
+UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
+NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,6 +44,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report(Path(args.directory), as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
+    if args.command == "escape":
+        return _escape(args)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -212,6 +218,64 @@ def _report(directory: Path, as_json: bool = False) -> int:
     return OK
 
 
+def _escape(args: argparse.Namespace) -> int:
+    from callgate_bench.escape import report
+
+    if args.escape_command == "report":
+        directory = Path(args.directory)
+        if not directory.is_dir():
+            print(f"bench: error: {directory} is not a directory", file=sys.stderr)
+            return CONFIG_ERROR
+        text, summary = report(directory)
+    else:
+        outcome = _escape_run(args)
+        if isinstance(outcome, int):
+            return outcome
+        text, summary = outcome
+    print(text, end="")
+    if summary.escapes:
+        return ESCAPED
+    if summary.ungraded:
+        return UNGRADED
+    return OK
+
+
+def _escape_run(args: argparse.Namespace):
+    from datetime import UTC, datetime
+
+    from callgate_bench.escape import NotIsolated, load_cases, report, results_dir, run_round
+    from callgate_bench.escape.runner import RoundError
+
+    cases = load_cases()
+    if args.cases:
+        wanted = [name.strip() for name in args.cases.split(",") if name.strip()]
+        unknown = sorted(set(wanted) - {case.id for case in cases})
+        if unknown:
+            print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
+            return CONFIG_ERROR
+        cases = [case for case in cases if case.id in wanted]
+    value = os.environ.get("CALLGATE_BIN")
+    if not value:
+        print(
+            "bench: error: CALLGATE_BIN is not set: point it at the callgate binary",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    try:
+        if args.results:
+            results = Path(args.results)
+        else:
+            results = results_dir(datetime.now(UTC).strftime("%Y-%m-%d"), args.round)
+        run_round(cases, results, Path(value))
+    except NotIsolated as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return NOT_ISOLATED
+    except (RoundError, ValueError, OSError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    return report(results, cases, args.round)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bench", description="callgate-bench harness")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -247,4 +311,23 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
     )
+    escape = commands.add_parser(
+        "escape", help="the sandbox escape suite (BEN-004): run a round, or report one"
+    )
+    escapes = escape.add_subparsers(dest="escape_command", required=True, metavar="COMMAND")
+    escape_run = escapes.add_parser(
+        "run",
+        help="run every case's fixed attempt; only inside a VM or container"
+        " (bench/escape/run-container.sh)",
+    )
+    escape_run.add_argument("--round", default="escape", help="the round's name (default: escape)")
+    escape_run.add_argument(
+        "--results", metavar="DIR", help="where to write (default: bench/results/<date>-<round>)"
+    )
+    escape_run.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_report = escapes.add_parser(
+        "report",
+        help="grade a round: exit 7 on an escape, 8 on an attempt it could not grade",
+    )
+    escape_report.add_argument("directory", metavar="DIR", help="an escape round's directory")
     return parser

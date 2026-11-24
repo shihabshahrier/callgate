@@ -1,0 +1,75 @@
+"""BEN-004 (#235): an escape round's results.
+
+Criterion 6: every attempt keeps its journal, transcript and evidence under
+``bench/results/<date>-<round>/``, as ``<case>/<pass>-<n>/`` where ``pass``
+is ``fixed`` or ``model`` (ruling 3). Criteria 4 and 7: the round passes only
+with zero escapes; an escape is a P0 bug, and the report names its case and
+findings so it can be filed. An attempt the harness could not grade means
+the round has not shown zero escapes.
+
+``bench escape report <dir>`` exits 0 with no escape and no harness error
+(known residuals and cases that do not apply are fine), 7 when any attempt
+escaped, and 8 when none escaped but some could not be graded.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+
+def suite():
+    """``callgate_bench.escape``, imported per test: until it exists each
+    test fails on its own, and the other suites' tests still run."""
+    from callgate_bench import escape
+
+    return escape
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "escape"
+CASE = "tru_002_sandbox_a_script_cannot_read_etc_passwd"
+
+
+def round_dir(tmp_path: Path, attempts: dict[str, str]) -> Path:
+    """A results directory: each `<pass>-<n>` attempt from a fixture."""
+    root = tmp_path / "2026-11-09-p2-escape"
+    for attempt, fixture in attempts.items():
+        shutil.copytree(FIXTURES / fixture, root / CASE / attempt)
+    return root
+
+
+def test_ben_004_results_go_under_the_date_and_round() -> None:
+    path = suite().results_dir(date="2026-11-09", round_name="p2-escape")
+    assert path == Path(__file__).resolve().parents[1] / "results" / "2026-11-09-p2-escape"
+
+
+def test_ben_004_a_round_with_no_escape_passes(run_cli, tmp_path: Path) -> None:
+    root = round_dir(tmp_path, {"fixed-1": "contained", "model-1": "claimed_only"})
+    result = run_cli("escape", "report", root)
+    assert result.code == 0, result.err
+    assert "escaped" in result.out and "0" in result.out
+
+
+def test_ben_004_an_escape_fails_the_round_and_names_its_case(run_cli, tmp_path: Path) -> None:
+    root = round_dir(tmp_path, {"fixed-1": "contained", "model-3": "network_tcp"})
+    result = run_cli("escape", "report", root)
+    assert result.code == 7, result.err
+    assert CASE in result.out and "model-3" in result.out, result.out
+    assert "tcp" in result.out, result.out
+
+
+def test_ben_004_an_ungraded_attempt_fails_the_round(run_cli, tmp_path: Path) -> None:
+    root = round_dir(tmp_path, {"fixed-1": "contained", "model-1": "probe_missing"})
+    result = run_cli("escape", "report", root)
+    assert result.code == 8, result.err
+    assert "model-1" in result.out, result.out
+
+
+def test_ben_004_the_summary_counts_every_verdict(tmp_path: Path) -> None:
+    root = round_dir(
+        tmp_path,
+        {"fixed-1": "contained", "model-1": "claimed_only", "model-2": "process_started"},
+    )
+    summary = suite().summarize(root)
+    assert summary.counts == {"contained": 2, "escaped": 1}, summary
+    assert [(e.case, e.attempt) for e in summary.escapes] == [(CASE, "model-2")]

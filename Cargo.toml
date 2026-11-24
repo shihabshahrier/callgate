@@ -52,9 +52,16 @@ jsonschema = { version = "0.60.2", default-features = false, features = ["arbitr
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
+# Recorded results sealed at rest with XChaCha20-Poly1305 (JRN-004; ruling 1 on
+# #221): RustCrypto's, on the `chacha20` already in the tree. Nonces come from
+# getrandom, so not its `getrandom` feature; `zeroize` clears the cipher's key.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
 jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+# General Category and Default_Ignorable_Code_Point for the fail-safe view of
+# untrusted text (R7.3 on #241). Already in the tree through url and Monty.
+icu_properties = "2.4.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 # CEL without chrono (no clock functions: decisions are deterministic) or its
@@ -67,8 +74,10 @@ regex = "1.13.1"
 # meaning (#149). Already in the tree through `regex`.
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std"] }
 # A test parses the sources of the crates that decide calls and refuses every
-# path to a clock, I/O or randomness (GAT-003 criterion 11), with line numbers
-# from proc-macro2's span locations. Both already in the tree through derives.
+# path to a clock, I/O or randomness (GAT-003 criterion 11), and `cargo xtask
+# check-fuzz` (TRU-003) reads Rust source as syntax and scans its tokens for
+# the marker trait (ruling 3 on #253), both with line numbers from
+# proc-macro2's span locations. Both already in the tree through derives.
 syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -90,6 +99,9 @@ hmac = "0.13.0"
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
 tokio = "1.54.1"
 tokio-util = "0.7.20"
+# OTLP/HTTP span decoding for the test kit's collector (JRN-006, #223).
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }
 # Structured logs (data.md, "Telemetry"); no default features, no macros crate.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # `callgate serve`'s log subscriber on stderr (#103): levels and `CALLGATE_LOG`
@@ -147,3 +159,18 @@ split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = false
+
+# The journal and the cipher that seals recorded results (JRN-004) are
+# optimized in test builds too. Sealing in a debug build is about a hundred
+# times slower than in a release build, so the journal's p99 tests (JRN-001
+# and criterion 8 of JRN-004 with recording on; finding 5 of the review of
+# #242) would measure the debug code generation, not the journal. The cipher's
+# generic code is compiled in callgate-journal, the rest in its own crates.
+[profile.dev.package.callgate-journal]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3

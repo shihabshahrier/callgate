@@ -37,12 +37,32 @@ pub enum ErrorCode {
     /// The policy asks for a person's approval, and approvals are not
     /// available yet, so the call is refused.
     ApprovalUnavailable,
+    /// The policy asked for a person's approval, and the request expired
+    /// before anyone answered it, so the call is refused (APP-003).
+    ApprovalExpired,
+    /// The policy asked for a person's approval, and the person refused
+    /// the call (APP-005).
+    ApprovalDenied,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
+    /// An answer to an approval request was refused: its `requestState`
+    /// does not verify, or it is not in the answer's form. The request
+    /// stays pending (APP-005; an answer code, the same in every channel).
+    InvalidAnswer,
+    /// An answer came for an approval request that is decided already, or
+    /// expired (APP-005; an answer code).
+    ApprovalDecided,
+    /// An answer named an approval request there is none of (APP-005; an
+    /// answer code).
+    UnknownApproval,
+    /// A resumed run's call was sent before callgate stopped, and its
+    /// result was never recorded: it is never sent again, and the run stops
+    /// (JRN-004).
+    UnknownOutcome,
     /// A call's arguments do not match its tool's input schema (or a
     /// meta-tool's).
     InvalidArguments,
@@ -50,6 +70,14 @@ pub enum ErrorCode {
     ToolSchemaInvalid,
     /// No connected server offers a tool by that name.
     UnknownTool,
+    /// The tool is direct only, and a script called it (EXP-004); the script
+    /// sees `PermissionError`.
+    NotCallableFromCode,
+    /// The tool is code only, and it was called directly (EXP-004).
+    NotCallableDirectly,
+    /// The tool changed, or is new, since an operator pinned the server's
+    /// tools, and waits for an operator to accept it (CON-004).
+    ToolQuarantined,
     /// The tool ran and reported an error (`isError: true`).
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
@@ -86,11 +114,20 @@ impl ErrorCode {
     pub const ALL: &[ErrorCode] = &[
         ErrorCode::Denied,
         ErrorCode::ApprovalUnavailable,
+        ErrorCode::ApprovalExpired,
+        ErrorCode::ApprovalDenied,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
+        ErrorCode::UnknownOutcome,
+        ErrorCode::InvalidAnswer,
+        ErrorCode::ApprovalDecided,
+        ErrorCode::UnknownApproval,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
+        ErrorCode::NotCallableFromCode,
+        ErrorCode::NotCallableDirectly,
+        ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
         ErrorCode::ScriptError,
@@ -109,11 +146,20 @@ impl ErrorCode {
         match self {
             ErrorCode::Denied => "denied",
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
+            ErrorCode::ApprovalExpired => "approval_expired",
+            ErrorCode::ApprovalDenied => "approval_denied",
+            ErrorCode::InvalidAnswer => "invalid_answer",
+            ErrorCode::ApprovalDecided => "approval_decided",
+            ErrorCode::UnknownApproval => "unknown_approval",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
+            ErrorCode::UnknownOutcome => "unknown_outcome",
             ErrorCode::InvalidArguments => "invalid_arguments",
             ErrorCode::ToolSchemaInvalid => "tool_schema_invalid",
             ErrorCode::UnknownTool => "unknown_tool",
+            ErrorCode::NotCallableFromCode => "not_callable_from_code",
+            ErrorCode::NotCallableDirectly => "not_callable_directly",
+            ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
             ErrorCode::ScriptError => "script_error",
@@ -126,6 +172,19 @@ impl ErrorCode {
             ErrorCode::CredentialsUnavailable => "credentials_unavailable",
             ErrorCode::InternalError => "internal_error",
         }
+    }
+}
+
+impl std::str::FromStr for ErrorCode {
+    type Err = String;
+
+    /// The code `text` names, as [`as_str`](Self::as_str) writes it.
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|code| code.as_str() == text)
+            .ok_or_else(|| format!("unknown error code `{text}`"))
     }
 }
 

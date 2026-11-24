@@ -1,0 +1,1032 @@
+//! Approval binding and approval text (APP-003; gate.md, "Approvals";
+//! data.md, "Keys and cryptography"; rulings on #215).
+//!
+//! - **Binding (invariant I3).** An approval authorizes exactly one
+//!   [`Binding`]: one item of one request, for one tool, arguments hash
+//!   (or MAC, when they are redacted), run and user, before its expiry,
+//!   once. [`sign`] mints a token for it
+//!   when an answer is accepted, `v1.<key id>.<base64url HMAC-SHA256>`
+//!   over the binding's canonical JSON (RFC 8785), and [`verify`] checks
+//!   it, and spends it, when the approval becomes a permit. The token never
+//!   leaves the host.
+//! - **Key ring.** `callgate.approval-key` is 1 to 8 lines of
+//!   `<base64 32 bytes> [<expires RFC 3339>]` ([`KeyRing::parse`]). The
+//!   first line signs; the others only verify, until they expire. A key's
+//!   id is the first 16 hex characters of its SHA-256. Nothing here prints
+//!   a key.
+//! - **Request text.** [`render`] builds what a person sees from the call
+//!   and its decision only, never from text the model wrote: every
+//!   argument key and value is escaped and stays on its item's line, so no
+//!   value can add, hide or forge a line.
+//!
+//! Like the rest of the gate, nothing here reads a clock: `now` is given.
+
+use std::collections::HashSet;
+use std::fmt::{self, Write as _};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use callgate_proto::text::raw_chars;
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
+
+/// Most keys a ring holds.
+pub const MAX_KEYS: usize = 8;
+
+/// Longest token [`verify`] reads; any longer one is malformed.
+const MAX_TOKEN_CHARS: usize = 128;
+
+/// Characters of an argument value a request shows, after escaping; the
+/// rest is cut with a marker (ruling 6 on #215).
+pub const MAX_VALUE_CHARS: usize = 200;
+
+/// Most arguments an item line shows, in sorted key order; the rest are
+/// counted (R7.4 on #241).
+pub const MAX_SHOWN_ARGUMENTS: usize = 50;
+
+/// What one approval authorizes (invariant I3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    /// The approval request.
+    pub approval_id: String,
+    /// The request item it approves, from 1: a plan request has several.
+    pub item: u32,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments, by their hash or, when anything in them is
+    /// redacted, their MAC (R7.2 on #241).
+    pub args: BoundArgs,
+    /// The run.
+    pub run_id: String,
+    /// The user the run acts for.
+    pub user: String,
+    /// When the approval expires, in milliseconds since 1970; it is valid
+    /// strictly before.
+    pub expires_at_ms: u64,
+}
+
+impl Binding {
+    /// The binding's seven fields, as the canonical JSON a token and a seal
+    /// are computed over: the arguments as `args_hash`, or as `args_mac`
+    /// when they are redacted.
+    fn fields(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("approval_id".into(), json!(self.approval_id));
+        fields.insert("item".into(), json!(self.item));
+        fields.insert("tool".into(), json!(self.tool));
+        let (name, value) = match self.args {
+            BoundArgs::Hash(hash) => ("args_hash", hash.to_string()),
+            BoundArgs::Mac(mac) => ("args_mac", mac.to_string()),
+        };
+        fields.insert(name.into(), json!(value));
+        fields.insert("run_id".into(), json!(self.run_id));
+        fields.insert("user".into(), json!(self.user));
+        fields.insert("expires_at_ms".into(), json!(self.expires_at_ms));
+        fields
+    }
+
+    /// The bytes a token is computed over: the canonical JSON (RFC 8785)
+    /// of every field.
+    fn signed_bytes(&self) -> String {
+        canonical_json(&Value::Object(self.fields()))
+    }
+}
+
+/// How an approval binds a call's arguments, as the call's journal record
+/// does (R7.2 on #241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundArgs {
+    /// Nothing in them is redacted: the hash of their canonical JSON.
+    Hash(ArgsHash),
+    /// Something in them is redacted: their MAC under the journal MAC key,
+    /// so a redacted value cannot be found again by hashing guesses.
+    Mac(ArgsMac),
+}
+
+impl BoundArgs {
+    /// Whether anything in the arguments is redacted.
+    pub fn is_redacted(self) -> bool {
+        matches!(self, Self::Mac(_))
+    }
+}
+
+/// `sha256 <hex>` or `mac <hex>`.
+impl fmt::Display for BoundArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hash(hash) => write!(f, "sha256 {hash}"),
+            Self::Mac(mac) => write!(f, "mac {mac}"),
+        }
+    }
+}
+
+/// Bound arguments as [`Display`](fmt::Display) writes them, read back
+/// from a store.
+impl std::str::FromStr for BoundArgs {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.split_once(' ') {
+            Some(("sha256", hash)) => hash.parse().map(Self::Hash),
+            Some(("mac", mac)) => mac.parse().map(Self::Mac),
+            _ => Err("bound arguments are `sha256 <hex>` or `mac <hex>`".to_owned()),
+        }
+    }
+}
+
+/// One key of a ring.
+struct RingKey {
+    id: String,
+    secret: [u8; 32],
+    /// Valid strictly before this, in milliseconds since 1970.
+    expires_at_ms: Option<u64>,
+}
+
+/// `callgate.approval-key`, parsed: its first key signs, every key
+/// verifies until it expires.
+pub struct KeyRing {
+    keys: Vec<RingKey>,
+}
+
+impl fmt::Debug for KeyRing {
+    /// The key ids only, never a key.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyRing")
+            .field("key_ids", &self.key_ids())
+            .finish()
+    }
+}
+
+/// Why a key ring does not parse, or cannot be used. It names the line,
+/// never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRingError {
+    /// The line, from 1; 0 when the error is about the whole value.
+    pub line: usize,
+    /// What is wrong with it.
+    pub message: String,
+}
+
+impl fmt::Display for KeyRingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "line {}: {}", self.line, self.message)
+        }
+    }
+}
+
+impl std::error::Error for KeyRingError {}
+
+impl KeyRing {
+    /// The secret's value: 1 to [`MAX_KEYS`] lines, each a base64 key of
+    /// exactly 32 bytes, then optionally its expiry as an RFC 3339 time
+    /// with an offset. Surrounding whitespace is ignored; anything else is
+    /// refused, naming the line and never quoting it.
+    pub fn parse(text: &str) -> Result<KeyRing, KeyRingError> {
+        let whole = |message: &str| KeyRingError {
+            line: 0,
+            message: message.to_owned(),
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(whole("the key ring is empty: it needs a base64 key"));
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() > MAX_KEYS {
+            return Err(whole(&format!(
+                "the key ring holds {} lines, and at most {MAX_KEYS} keys are allowed",
+                lines.len()
+            )));
+        }
+        let mut keys: Vec<RingKey> = Vec::with_capacity(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            let at = index + 1;
+            let error = |message: &str| KeyRingError {
+                line: at,
+                message: message.to_owned(),
+            };
+            let mut fields = line.split_whitespace();
+            let Some(encoded) = fields.next() else {
+                return Err(error("the line is empty; each line holds one key"));
+            };
+            let expiry = fields.next();
+            if fields.next().is_some() {
+                return Err(error(
+                    "the line holds more than a key and its expiry, separated by a space",
+                ));
+            }
+            let secret: [u8; 32] = STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| error("the key is not exactly 32 bytes in base64"))?;
+            let expires_at_ms = match expiry {
+                None => None,
+                Some(expiry) => Some(parse_rfc3339_ms(expiry).ok_or_else(|| {
+                    error(
+                        "the expiry is not an RFC 3339 time with an offset, such as \
+                         2027-01-01T00:00:00Z",
+                    )
+                })?),
+            };
+            let id = key_id(&secret);
+            if let Some(first) = keys.iter().position(|key| key.id == id) {
+                return Err(error(&format!(
+                    "the key repeats the key on line {}",
+                    first + 1
+                )));
+            }
+            keys.push(RingKey {
+                id,
+                secret,
+                expires_at_ms,
+            });
+        }
+        Ok(KeyRing { keys })
+    }
+
+    /// The keys' ids, in the ring's order: the first signs.
+    pub fn key_ids(&self) -> Vec<String> {
+        self.keys.iter().map(|key| key.id.clone()).collect()
+    }
+
+    /// The ring at startup, at `now_ms`: an error if the signing (first)
+    /// key has expired, else the ids of the other keys that have, which
+    /// verify nothing any more (ruling 3 on #215).
+    pub fn check(&self, now_ms: u64) -> Result<Vec<String>, KeyRingError> {
+        let expired = |key: &RingKey| key.expires_at_ms.is_some_and(|at| at <= now_ms);
+        if self.keys.first().is_some_and(expired) {
+            return Err(KeyRingError {
+                line: 1,
+                message: "the signing key (the first line) has expired: put a new key first"
+                    .to_owned(),
+            });
+        }
+        Ok(self
+            .keys
+            .iter()
+            .skip(1)
+            .filter(|key| expired(key))
+            .map(|key| key.id.clone())
+            .collect())
+    }
+
+    fn signing(&self) -> &RingKey {
+        // `parse` never builds an empty ring.
+        &self.keys[0]
+    }
+
+    fn find(&self, id: &str) -> Option<&RingKey> {
+        self.keys.iter().find(|key| key.id == id)
+    }
+}
+
+/// A key's id: the first 16 hex characters of its SHA-256.
+fn key_id(secret: &[u8; 32]) -> String {
+    Sha256::digest(secret)
+        .iter()
+        .take(8)
+        .fold(String::with_capacity(16), |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        })
+}
+
+/// An RFC 3339 time with an offset, in milliseconds since 1970; `None`
+/// when it is not one, or is before 1970.
+fn parse_rfc3339_ms(text: &str) -> Option<u64> {
+    if !is_rfc3339(text) {
+        return None;
+    }
+    let at: jiff::Timestamp = text.parse().ok()?;
+    u64::try_from(at.as_millisecond()).ok()
+}
+
+/// Whether `text` has exactly RFC 3339's form,
+/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` with upper-case `T` and `Z`,
+/// each field in range (finding 10 on #241). jiff reads more than this (a
+/// basic format, a lower-case `t` or `z`, `+00`, a `[UTC]` annotation,
+/// `-00:00`, a leap second, a six-digit year, a comma), so this runs
+/// first, and jiff then checks the day of the month.
+fn is_rfc3339(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |at: usize, count: usize| {
+        bytes
+            .get(at..at + count)
+            .is_some_and(|run| run.iter().all(u8::is_ascii_digit))
+    };
+    let two = |at: usize| u32::from(bytes[at] - b'0') * 10 + u32::from(bytes[at + 1] - b'0');
+    let shape = digits(0, 4)
+        && bytes.get(4) == Some(&b'-')
+        && digits(5, 2)
+        && bytes.get(7) == Some(&b'-')
+        && digits(8, 2)
+        && bytes.get(10) == Some(&b'T')
+        && digits(11, 2)
+        && bytes.get(13) == Some(&b':')
+        && digits(14, 2)
+        && bytes.get(16) == Some(&b':')
+        && digits(17, 2);
+    if !shape
+        || !(1..=12).contains(&two(5))
+        || !(1..=31).contains(&two(8))
+        || two(11) > 23
+        || two(14) > 59
+        || two(17) > 59
+    {
+        return false;
+    }
+    let mut at = 19;
+    if bytes.get(at) == Some(&b'.') {
+        let fraction = bytes[at + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if !(1..=9).contains(&fraction) {
+            return false;
+        }
+        at += 1 + fraction;
+    }
+    match &bytes[at..] {
+        b"Z" => true,
+        [
+            sign @ (b'+' | b'-'),
+            b'0'..=b'9',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'9',
+            b'0'..=b'9',
+        ] => {
+            two(at + 1) <= 23
+                && two(at + 4) <= 59
+                && !(*sign == b'-' && &bytes[at + 1..] == b"00:00")
+        }
+        _ => false,
+    }
+}
+
+fn mac(key: &RingKey, bytes: &str) -> Hmac<Sha256> {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(&key.secret).expect("HMAC takes any key length");
+    mac.update(bytes.as_bytes());
+    mac
+}
+
+/// `v1.<key id>.<base64url HMAC-SHA256>` over `bytes`, with `ring`'s first
+/// key.
+fn signed(ring: &KeyRing, bytes: &str) -> String {
+    let key = ring.signing();
+    let tag = mac(key, bytes).finalize().into_bytes();
+    format!("v1.{}.{}", key.id, URL_SAFE_NO_PAD.encode(tag))
+}
+
+/// The token for `binding`, signed with `ring`'s first key:
+/// `v1.<key id>.<base64url HMAC-SHA256>`.
+pub fn sign(ring: &KeyRing, binding: &Binding) -> String {
+    signed(ring, &binding.signed_bytes())
+}
+
+/// The bytes an item's seal is computed over (R7.1 on #241): the canonical
+/// JSON of the binding's seven fields, `"purpose": "seal"`, and the SHA-256
+/// of the request text and of the canonical JSON of the item's detail. A
+/// token's bytes have no `purpose`, so a seal is never a token.
+fn seal_bytes(binding: &Binding, text: &str, detail: &Value) -> String {
+    let mut fields = binding.fields();
+    fields.insert("purpose".into(), json!("seal"));
+    fields.insert("text_sha256".into(), json!(sha256_hex(text)));
+    fields.insert(
+        "detail_sha256".into(),
+        json!(sha256_hex(&canonical_json(detail))),
+    );
+    canonical_json(&Value::Object(fields))
+}
+
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// The seal of a request item, made when the request is (R7.1 on #241):
+/// in the token's form, under `ring`'s first key, over `binding`, the
+/// request `text` a person reads and the item's `detail`. Whoever can
+/// write the store cannot change what an approver sees, or what the item
+/// binds, without breaking it, and cannot use it as a token.
+pub fn seal(ring: &KeyRing, binding: &Binding, text: &str, detail: &Value) -> String {
+    signed(ring, &seal_bytes(binding, text, detail))
+}
+
+/// Whether `seal` seals `binding`, `text` and `detail` at `now_ms`: its
+/// form, then its key, then its MAC. A request is checked before it is
+/// shown and before it is answered. A seal that is not one this code
+/// writes, or that covers anything else, is [`Invalid::Tampered`]; it does
+/// not expire with the binding.
+pub fn check_seal(
+    ring: &KeyRing,
+    seal: &str,
+    binding: &Binding,
+    text: &str,
+    detail: &Value,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, seal, now_ms).map_err(|invalid| match invalid {
+        Invalid::Malformed => Invalid::Tampered,
+        other => other,
+    })?;
+    mac(key, &seal_bytes(binding, text, detail))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::Tampered)
+}
+
+/// Why a token authorizes nothing (ruling 3 on #215). The journal records
+/// it as the reason of an `approval_invalid` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalid {
+    /// Not a token this code writes.
+    Malformed,
+    /// Signed with a key the ring does not hold.
+    UnknownKey,
+    /// Signed with a key that has expired.
+    ExpiredKey,
+    /// Signed for another binding: another item, tool, arguments, run,
+    /// user, approval or expiry.
+    WrongBinding,
+    /// The approval has expired.
+    Expired,
+    /// The approval was used already.
+    AlreadyUsed,
+    /// A request's seal does not cover what the store holds: its binding,
+    /// its text or an item's detail was changed (R7.1 on #241).
+    Tampered,
+}
+
+impl Invalid {
+    /// The reason as the journal records it, such as `wrong_binding`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::UnknownKey => "unknown_key",
+            Self::ExpiredKey => "expired_key",
+            Self::WrongBinding => "wrong_binding",
+            Self::Expired => "expired",
+            Self::AlreadyUsed => "already_used",
+            Self::Tampered => "tampered",
+        }
+    }
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where used approvals are kept: `serve` keeps them in the store, in the
+/// transaction that turns the approval into a permit.
+pub trait Spend {
+    /// Marks item `item` of approval `approval_id` used; `false` when it
+    /// was already. It is keyed by the item, not the token, so a binding is
+    /// spent once whichever key of the ring signed its token (finding 9 on
+    /// #241).
+    fn spend(&mut self, approval_id: &str, item: u32) -> bool;
+}
+
+impl Spend for HashSet<(String, u32)> {
+    fn spend(&mut self, approval_id: &str, item: u32) -> bool {
+        self.insert((approval_id.to_owned(), item))
+    }
+}
+
+/// A token for `bytes` with `purpose`, in the token's form under `ring`'s
+/// signing key: what callgate hands a client to echo back, such as an MCP
+/// `requestState` (APP-005). The purpose is part of what is signed, so it is
+/// never a binding's token or a seal, and one purpose's token is not
+/// another's.
+pub fn sign_for(ring: &KeyRing, purpose: &str, bytes: &str) -> String {
+    signed(ring, &purpose_bytes(purpose, bytes))
+}
+
+/// Whether `token` is [`sign_for`]'s token for `purpose` and `bytes` under a
+/// key of `ring` that is unexpired at `now_ms`.
+pub fn check_for(
+    ring: &KeyRing,
+    purpose: &str,
+    token: &str,
+    bytes: &str,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &purpose_bytes(purpose, bytes))
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)
+}
+
+fn purpose_bytes(purpose: &str, bytes: &str) -> String {
+    canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
+}
+
+/// A token's or a seal's key and tag: its form (at most
+/// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
+/// then its key, which must be in `ring` and unexpired at `now_ms`.
+fn parse_signed<'r>(
+    ring: &'r KeyRing,
+    token: &str,
+    now_ms: u64,
+) -> Result<(&'r RingKey, Vec<u8>), Invalid> {
+    if token.len() > MAX_TOKEN_CHARS {
+        return Err(Invalid::Malformed);
+    }
+    let mut parts = token.split('.');
+    let (Some("v1"), Some(id), Some(tag), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Invalid::Malformed);
+    };
+    if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(Invalid::Malformed);
+    }
+    let tag = URL_SAFE_NO_PAD
+        .decode(tag)
+        .ok()
+        .filter(|tag| tag.len() == 32)
+        .ok_or(Invalid::Malformed)?;
+    let key = ring.find(id).ok_or(Invalid::UnknownKey)?;
+    if key.expires_at_ms.is_some_and(|at| at <= now_ms) {
+        return Err(Invalid::ExpiredKey);
+    }
+    Ok((key, tag))
+}
+
+/// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
+/// binding, the approval's expiry, then whether it was used. Only a token
+/// that passes every check is spent, so a refused one leaves the approval
+/// usable by the right call.
+pub fn verify(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    if !spend.spend(&binding.approval_id, binding.item) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(())
+}
+
+/// The call an approval is held to, as the host made it.
+#[derive(Debug, Clone, Copy)]
+pub struct Called<'a> {
+    /// The tool, as `server.tool`.
+    pub tool: &'a str,
+    /// The call's real arguments.
+    pub arguments: &'a Value,
+    /// Their MAC under the journal MAC key, which the host holds: what a
+    /// binding of redacted arguments is held to (R7.2 on #241).
+    pub args_mac: Option<ArgsMac>,
+    /// The run.
+    pub run_id: &'a str,
+    /// The user the run acts for.
+    pub user: &'a str,
+}
+
+/// Proof that a person's approval was verified and spent for one call
+/// (APP-005; finding 11 of the architect's review of #273). Only
+/// [`approve`] makes one, once the item's token verified for its binding,
+/// the binding matched the call and the item was spent.
+/// [`Gate::answer`](crate::Gate::answer) allows an ask with it only for that
+/// call. No crate outside the gate can build or copy one, so none turns an
+/// ask into a permit without a token.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Approval {
+    approval_id: String,
+    tool: String,
+    args_hash: ArgsHash,
+    run_id: String,
+}
+
+impl Approval {
+    /// The approval request it proves.
+    pub fn approval_id(&self) -> &str {
+        &self.approval_id
+    }
+
+    /// Whether it proves an approval of the call `tool`, with arguments
+    /// hashing to `args_hash`, in run `run_id`.
+    pub(crate) fn proves(&self, tool: &str, args_hash: &ArgsHash, run_id: &str) -> bool {
+        self.tool == tool && &self.args_hash == args_hash && self.run_id == run_id
+    }
+}
+
+/// Whether `token` authorizes `binding` for `call` at `now_ms`, spending
+/// nothing: [`verify`]'s checks of its form, its key, its binding and the
+/// approval's expiry, then the binding against the call. The tool, the run
+/// and the user must be the call's. The arguments must be the call's by
+/// hash, or by the host's MAC when the binding is a MAC.
+pub fn check(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+) -> Result<(), Invalid> {
+    let (key, tag) = parse_signed(ring, token, now_ms)?;
+    mac(key, &binding.signed_bytes())
+        .verify_slice(&tag)
+        .map_err(|_| Invalid::WrongBinding)?;
+    if binding.expires_at_ms <= now_ms {
+        return Err(Invalid::Expired);
+    }
+    let same_args = match binding.args {
+        BoundArgs::Hash(hash) => hash == args_hash(call.arguments),
+        BoundArgs::Mac(mac) => call.args_mac == Some(mac),
+    };
+    let same = binding.tool == call.tool
+        && same_args
+        && binding.run_id == call.run_id
+        && binding.user == call.user;
+    if same {
+        Ok(())
+    } else {
+        Err(Invalid::WrongBinding)
+    }
+}
+
+/// The proof that `token` approves `call`: [`check`], then the item spent
+/// through `spend`. A token that does not pass spends nothing.
+pub fn approve(
+    ring: &KeyRing,
+    token: &str,
+    binding: &Binding,
+    call: Called<'_>,
+    now_ms: u64,
+    spend: &mut dyn Spend,
+) -> Result<Approval, Invalid> {
+    check(ring, token, binding, call, now_ms)?;
+    if !spend.spend(&binding.approval_id, binding.item) {
+        return Err(Invalid::AlreadyUsed);
+    }
+    Ok(Approval {
+        approval_id: binding.approval_id.clone(),
+        tool: call.tool.to_owned(),
+        args_hash: args_hash(call.arguments),
+        run_id: call.run_id.to_owned(),
+    })
+}
+
+// --- the request text ---------------------------------------------------------------
+
+/// An approval request, as callgate builds it from the real calls and their
+/// decisions (APP-003).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    /// The request's id, which `callgate approvals approve` and `show` take.
+    pub approval_id: String,
+    /// The run asking.
+    pub run_id: String,
+    /// The user the run acts for.
+    pub user: String,
+    /// When the request expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
+    /// One per call, or per site of a plan, numbered from 1 in this order.
+    pub items: Vec<Item>,
+}
+
+/// One call a request asks about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The call's arguments, redacted (CRD-003) by the host.
+    pub arguments: Value,
+    /// What the approval binds them by: their hash, or their MAC when
+    /// anything in them is redacted (R7.2 on #241).
+    pub args: BoundArgs,
+    /// The call's labels.
+    pub labels: Vec<String>,
+    /// The deciding rule.
+    pub rule: Option<String>,
+    /// The deciding rule's reason.
+    pub reason: Option<String>,
+    /// For each label of the taint, the call that first added it (ruling 5
+    /// on #215).
+    pub why: Vec<Taint>,
+}
+
+/// A label of the run's or the conversation's taint, and the call whose
+/// result first added it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taint {
+    /// The label, such as `untrusted`.
+    pub label: String,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The run whose call added it, when that is another run of the
+    /// conversation; `None` for the run asking (finding 13 on #241).
+    pub run_id: Option<String>,
+}
+
+/// The request as a person sees it, in gate.md's layout, at `now_ms`:
+///
+/// ```text
+/// Approval needed · run r_8f2c · user shihab · expires in 10 min
+///   1  github.create_pull_request  owner=acme repo=public-docs title="Sync notes"
+///      labels: write, public · rule: no-public-after-untrusted
+///      reason: This run read untrusted content and is about to publish something.
+///      why: this run read untrusted content (github.get_issue) and private content (github.get_file)
+///      arguments: sha256 4f1c…
+///   [approve] [deny]
+/// ```
+///
+/// The last line of an item is `arguments: mac <hex> (redacted)` instead
+/// when anything in its arguments is redacted (R7.2 on #241).
+///
+/// Every part is built from the request, and every text in it is escaped,
+/// so each item has exactly these lines whatever its arguments hold.
+pub fn render(request: &Request, now_ms: u64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Approval needed · run {} · user {} · {}",
+        line_text(&request.run_id),
+        line_text(&request.user),
+        expires_in(request.expires_at_ms, now_ms)
+    );
+    for (index, item) in request.items.iter().enumerate() {
+        let arguments = arguments_text(&item.arguments, &request.approval_id);
+        let _ = writeln!(
+            out,
+            "  {}  {}  {}",
+            index + 1,
+            line_text(&item.tool),
+            arguments
+        );
+        let labels = if item.labels.is_empty() {
+            "-".to_owned()
+        } else {
+            line_text(&item.labels.join(", "))
+        };
+        let rule = item
+            .rule
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), line_text);
+        let _ = writeln!(out, "     labels: {labels} · rule: {rule}");
+        let reason = item
+            .reason
+            .as_deref()
+            .map_or_else(|| "-".to_owned(), line_text);
+        let _ = writeln!(out, "     reason: {reason}");
+        let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
+        match item.args {
+            BoundArgs::Hash(_) => {
+                let _ = writeln!(out, "     arguments: {}", item.args);
+            }
+            BoundArgs::Mac(_) => {
+                let _ = writeln!(out, "     arguments: {} (redacted)", item.args);
+            }
+        }
+    }
+    out.push_str("  [approve] [deny]\n");
+    out
+}
+
+/// `expires in 10 min`, rounded up: minutes under two hours, then hours
+/// under two days, then days.
+fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
+    let left = expires_at_ms.saturating_sub(now_ms);
+    if left == 0 {
+        return "expired".to_owned();
+    }
+    let minutes = left.div_ceil(60_000);
+    if minutes < 120 {
+        return format!("expires in {minutes} min");
+    }
+    let hours = minutes.div_ceil(60);
+    if hours < 48 {
+        return format!("expires in {hours} h");
+    }
+    format!("expires in {} d", hours.div_ceil(24))
+}
+
+/// "this run read untrusted content (github.get_issue) and private content
+/// (github.get_file)"; a label another run of the conversation added is
+/// "run r_7 in this conversation read private content (github.get_file)"
+/// (finding 13 on #241). This run's labels come first, then each other
+/// run's in the order they appear, joined by "; ".
+fn why_text(why: &[Taint], run_id: &str) -> String {
+    let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
+    for taint in why {
+        let run = taint.run_id.as_deref().filter(|run| *run != run_id);
+        let part = format!(
+            "{} content ({})",
+            line_text(&taint.label),
+            line_text(&taint.tool)
+        );
+        match runs.iter_mut().find(|(seen, _)| *seen == run) {
+            Some((_, parts)) => parts.push(part),
+            None => runs.push((run, vec![part])),
+        }
+    }
+    if runs.is_empty() {
+        return "the policy asks for this call".to_owned();
+    }
+    runs.sort_by_key(|(run, _)| run.is_some());
+    runs.iter()
+        .map(|(run, parts)| {
+            let who = match run {
+                None => "this run".to_owned(),
+                Some(run) => format!("run {} in this conversation", line_text(run)),
+            };
+            let read = match parts.as_slice() {
+                [rest @ .., last] if !rest.is_empty() => {
+                    format!("{} and {last}", rest.join(", "))
+                }
+                _ => parts.concat(),
+            };
+            format!("{who} read {read}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The arguments on one line (R7.4 on #241): `key=value` for at most
+/// [`MAX_SHOWN_ARGUMENTS`] of them, in sorted key order, then how many more
+/// there are. Each key and value is escaped and cut at
+/// [`MAX_VALUE_CHARS`], and quoted unless it is a plain word.
+fn arguments_text(arguments: &Value, approval_id: &str) -> String {
+    let Value::Object(map) = arguments else {
+        return value_text(arguments, approval_id);
+    };
+    if map.is_empty() {
+        return "(no arguments)".to_owned();
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut parts: Vec<String> = keys
+        .iter()
+        .take(MAX_SHOWN_ARGUMENTS)
+        .map(|key| {
+            format!(
+                "{}={}",
+                cut(key, !is_word(key), approval_id),
+                value_text(&map[key.as_str()], approval_id)
+            )
+        })
+        .collect();
+    match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
+        0 => {}
+        1 => parts.push("… 1 more argument not shown".to_owned()),
+        more => parts.push(format!("… {more} more arguments not shown")),
+    }
+    parts.join(" ")
+}
+
+/// One argument value (R7.4 on #241). A string is bare only when it is a
+/// plain word that does not read as `true`, `false`, `null` or a number,
+/// so it never passes for the literal. An object or array is compact JSON,
+/// quoted like a string, so nothing in it passes for another argument. A
+/// number, `true`, `false` or `null` is itself, bare.
+fn value_text(value: &Value, approval_id: &str) -> String {
+    match value {
+        Value::String(text) => cut(text, !is_word(text) || is_literal(text), approval_id),
+        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true, approval_id),
+        literal => cut(&literal.to_string(), false, approval_id),
+    }
+}
+
+/// Whether `text` reads as a JSON literal: `true`, `false`, `null` or a
+/// number.
+fn is_literal(text: &str) -> bool {
+    matches!(
+        serde_json::from_str::<Value>(text),
+        Ok(Value::Bool(_) | Value::Null | Value::Number(_))
+    )
+}
+
+/// `text` escaped, cut at [`MAX_VALUE_CHARS`] escaped characters with a
+/// marker that says how many are left and where to read them all, and
+/// quoted when `quote` is set (ruling 6 on #215).
+fn cut(text: &str, quote: bool, approval_id: &str) -> String {
+    let units = escape_units(text);
+    let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            break;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    let shown = if quote { quoted(&shown) } else { shown };
+    if used == total {
+        return shown;
+    }
+    format!(
+        "{shown}… ({} more characters; callgate approvals show {})",
+        total - used,
+        line_text(approval_id)
+    )
+}
+
+fn quoted(escaped: &str) -> String {
+    format!("\"{escaped}\"")
+}
+
+/// A plain word, printed as it is, unquoted: ASCII letters, digits and
+/// `_-./:@`, so a word never reorders the text around it.
+fn is_word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
+}
+
+/// `text` as the escapes it prints as, one per character, so a cut never
+/// splits one: `\\`, `\"`, `\n`, `\r`, `\t`, `\u{…}` for any other
+/// character the fail-safe rule does not show raw
+/// ([`callgate_proto::text::raw_chars`], R7.3 on #241), else the character.
+fn escape_units(text: &str) -> Vec<String> {
+    raw_chars(text)
+        .map(|(c, raw)| match c {
+            '\\' => "\\\\".to_owned(),
+            '"' => "\\\"".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// `text` escaped for a line of the request.
+fn line_text(text: &str) -> String {
+    escape_units(text).concat()
+}
+
+/// A request's arguments as its JSON body shows them (interface.md,
+/// "Approval callback"; APP-005): each key and string value escaped by the
+/// fail-safe rule, as the text is, and cut at [`MAX_VALUE_CHARS`] escaped
+/// characters ending with `…`; an object or array as its compact JSON, so
+/// escaped and cut the same way; a number, `true`, `false` or `null` as it
+/// is. JSON quotes `"` and `\` itself, so only what the rule does not show
+/// raw is escaped here.
+pub fn shown_arguments(arguments: &Value) -> Value {
+    let Value::Object(map) = arguments else {
+        return shown_value(arguments);
+    };
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (shown_text(key), shown_value(value)))
+            .collect(),
+    )
+}
+
+fn shown_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(shown_text(text)),
+        Value::Object(_) | Value::Array(_) => Value::String(shown_text(&value.to_string())),
+        literal => literal.clone(),
+    }
+}
+
+fn shown_text(text: &str) -> String {
+    let units: Vec<String> = raw_chars(text)
+        .map(|(c, raw)| match c {
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            shown.push('…');
+            return shown;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    shown
+}

@@ -67,11 +67,15 @@ impl Bench {
 
     /// `server`'s tool `tool`, listing the server when needed.
     pub async fn tool(&self, server: &str, tool: &str) -> Result<Tool, String> {
-        self.calls
+        match self
+            .calls
             .lookup(server, tool)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("`{server}` offers no tool `{tool}`"))
+        {
+            crate::listing::Lookup::Offered(found) => Ok(found),
+            _ => Err(format!("`{server}` offers no tool `{tool}`")),
+        }
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
@@ -93,6 +97,8 @@ impl Bench {
             tool,
             caller: Caller::Direct,
             progress: None,
+            pause: None,
+            client: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments).await;
@@ -129,9 +135,11 @@ impl Bench {
         answered("execute_code", &answer)
     }
 
-    /// Stops the downstream servers and waits for the journal.
+    /// Stops the downstream servers, sends the spans queued (with
+    /// telemetry on), and waits for the journal.
     pub async fn close(self) -> Result<(), String> {
         self.parts.dispatcher.shutdown().await;
+        self.parts.telemetry.stop().await;
         self.parts
             .journal
             .flush()
@@ -149,10 +157,15 @@ async fn call_tool(
         return Err("arguments must be an object".into());
     };
     let request = CallToolRequestParams::new(name.to_owned()).with_arguments(arguments);
-    surface
+    match surface
         .call_tool(request, &CallContext::new())
         .await
-        .map_err(|error| error.message.to_string())
+        .map_err(|error| error.message.to_string())?
+    {
+        rmcp::model::CallToolResponse::Complete(result) => Ok(result),
+        // A bench's calls are allowed by rule: none waits for a person.
+        _ => Err("the call waits for input".into()),
+    }
 }
 
 /// `Ok` for an answer that is not an error.
@@ -166,4 +179,83 @@ fn answered(name: &str, answer: &CallToolResult) -> Result<(), String> {
         return Err(format!("`{name}` failed: {}", text.join("\n")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use callgate_proto::errors::ErrorCode;
+    use callgate_testkit::{MockServer, MockTool, Response};
+    use serde_json::json;
+
+    use super::*;
+
+    /// Ruling 3 of the architect's review of #248: the calling mode is
+    /// checked in `Calls::call`, after the lookup and before the gate, so a
+    /// caller other than the three surfaces is refused by mode too.
+    /// `Bench::call`, a direct call, is refused for a code-only tool, and a
+    /// script's call (`Caller::Code`) to a direct-only tool through
+    /// `Calls::call` is refused; the server receives neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exp_004_every_caller_of_calls_is_refused_by_mode() {
+        let tool = |name: &str| {
+            MockTool::new(name)
+                .input_schema(json!({"type": "object", "properties": {}}))
+                .respond(Response::text("ok"))
+        };
+        let mock = MockServer::builder("svc")
+            .tool(tool("secret"))
+            .tool(tool("ping"))
+            .build();
+        let http = mock.serve_http().await.expect("svc on loopback");
+        let dir = tempfile::tempdir().expect("a directory");
+        let config = format!(
+            "version = 1\n\n[expose]\ncode_only = [\"svc.secret\"]\ndirect_only = [\"svc.ping\"]\n\n\
+             [journal]\nstore = {store:?}\n\n[server.svc]\nurl = {url:?}\n\n\
+             [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+            store = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            url = http.url(),
+        );
+        let path = dir.path().join("callgate.toml");
+        // With the lock that pins `svc`'s tools, so none is quarantined
+        // (CON-004).
+        callgate_testkit::home::write_config_with(&path, &config, &[("svc", &mock)]);
+        let loaded = crate::config::load(&path, config.as_bytes())
+            .unwrap_or_else(|problems| panic!("the config: {problems:?}"));
+        // No script runs, so no worker is started.
+        let bench = Bench::open(loaded, dir.path().join("no-worker"))
+            .await
+            .expect("callgate's calls");
+
+        let secret = bench.tool("svc", "secret").await.expect("svc.secret");
+        let refused = bench.call("svc", &secret, json!({})).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.contains("can be called only from a script")),
+            "{refused:?}"
+        );
+
+        let ping = bench.tool("svc", "ping").await.expect("svc.ping");
+        let run_id = bench.calls.start("code", &CallContext::new(), None).await;
+        let dispatch = Dispatch {
+            run_id: &run_id,
+            seq: 1,
+            name: "svc.ping",
+            server: "svc",
+            tool: &ping,
+            caller: Caller::Code,
+            progress: None,
+            pause: None,
+            client: None,
+        };
+        match bench.calls.call(dispatch, json!({})).await {
+            CallEnd::Rejected(error) => {
+                assert_eq!(error.code(), ErrorCode::NotCallableFromCode, "{error}");
+            }
+            other => panic!("a script's call to a direct-only tool: {other:?}"),
+        }
+        mock.recorder().assert_never_called("secret");
+        mock.recorder().assert_never_called("ping");
+        bench.close().await.expect("closed");
+    }
 }

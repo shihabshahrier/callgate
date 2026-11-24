@@ -1,0 +1,11 @@
+---
+source: crates/callgate-gate/tests/it/approvals.rs
+expression: "render(&request(pr_arguments()), NOW_MS)"
+---
+Approval needed · run run_8f2c · user shihab · expires in 10 min
+  1  github.create_pull_request  owner=acme repo=public-docs title="Sync notes"
+     labels: write, public · rule: no-public-after-untrusted
+     reason: This run read untrusted content and is about to publish something.
+     why: this run read untrusted content (github.get_issue) and private content (github.get_file)
+     arguments: sha256 52b11bb947583a88c3c62024b60a2d483f5d371b4252d66bf47f0fb739471bca
+  [approve] [deny]

@@ -94,16 +94,30 @@ struct Project {
 
 impl Project {
     fn new(mode: &str, limits: &str, servers: &[String]) -> Project {
+        Project::with(mode, limits, servers, true)
+    }
+
+    /// [`Project::new`] with no `callgate.lock`: every tool is new to the
+    /// lock, so quarantined, but listed all the same.
+    fn without_lock(mode: &str, limits: &str, servers: &[String]) -> Project {
+        Project::with(mode, limits, servers, false)
+    }
+
+    /// `pinned`: a lock pinning every mock tool, as `write_config` writes it.
+    fn with(mode: &str, limits: &str, servers: &[String], pinned: bool) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
-        callgate_testkit::home::write_config(
-            &dir.path().join("callgate.toml"),
-            &format!(
-                "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[limits]\n{limits}\n\n{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
-                format!("sqlite:{}", dir.path().join("journal.db").display()),
-                servers.join("\n")
-            ),
+        let path = dir.path().join("callgate.toml");
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n[limits]\n{limits}\n\n{}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\nverdict = \"allow\"\n",
+            format!("sqlite:{}", dir.path().join("journal.db").display()),
+            servers.join("\n")
         );
+        if pinned {
+            callgate_testkit::home::write_config(&path, &config);
+        } else {
+            std::fs::write(&path, &config).expect("write the config");
+        }
         Project { dir, home }
     }
 
@@ -624,7 +638,10 @@ fn con_003_a_huge_listing_keeps_memory_bounded() {
     const BOUND: u64 = 128 * 1_048_576;
     let flood = mock(json!({"name": "flood", "tools_page_size": 250,
         "generated_tools": {"count": 25_000, "description_bytes": 65_000}}));
-    let project = Project::new("passthrough", "", &[server_entry("flood", &flood)]);
+    // No lock: one pinning every tool of the flood would be 1.6 GB, which
+    // `serve` refuses as over what the listing caps allow a lock (#243
+    // review). The tools are still listed, and quarantined.
+    let project = Project::without_lock("passthrough", "", &[server_entry("flood", &flood)]);
     let mut serve = std::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
         .args(["serve", "--stdio"])
         .current_dir(project.dir.path())

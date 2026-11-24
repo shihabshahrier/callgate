@@ -12,7 +12,7 @@ use callgate_secrets::{SecretName, SecretStore};
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
     CancelledNotificationParam, ClientRequest, ListToolsRequest, ListToolsResult,
-    PaginatedRequestParams, RequestId, ServerResult, Tool,
+    PaginatedRequestParams, RequestId, RequestMetaObject, ServerResult, Tool,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -24,11 +24,14 @@ use tokio_util::task::TaskTracker;
 use crate::connection::SECRET_PREFIX;
 use crate::connection::{Health, Revision, Server, Start};
 use crate::error::{DispatchError, service_error, timed_out};
-use crate::line::Oversized;
+use crate::line::{Ended, Oversized};
 use crate::listing::{ListingLimits, Over, Tally};
 use crate::progress::{Forward, ProgressSink, Routes};
 use crate::server::{ServerConfig, Transport, is_server_name};
 use crate::stderr::LineRedactor;
+
+/// The `_meta` key a call's idempotency key goes downstream under (JRN-004).
+pub const IDEMPOTENCY_KEY_META: &str = "io.callgate/idempotency-key";
 
 /// How often started stdio servers are health-checked, unless
 /// [`Dispatcher::with_health_interval`] says otherwise.
@@ -40,7 +43,7 @@ const MIN_HEALTH_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_TOOL_PAGES: usize = 100;
 
 /// What a server answered [`Dispatcher::probe`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Answer {
     /// The protocol revision the connection negotiated (#139).
@@ -49,6 +52,8 @@ pub struct Answer {
     pub tools: usize,
     /// How long listing them took.
     pub round_trip: Duration,
+    /// The tools, as listed (for `callgate doctor`'s pin check, CON-004).
+    pub listed: Vec<rmcp::model::Tool>,
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -214,12 +219,17 @@ impl Dispatcher {
                 list_page(&lease.peer, &lease.oversized, params),
             )
             .await?
-            .map_err(too_large)?;
+            .map_err(|ended| match ended {
+                Ended::TooLarge => too_large(Over::Message),
+                Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
+            })?;
             tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(tools),
+                // #269: before 2025-06-18 a tool has no `outputSchema`,
+                // whatever the server sends.
+                None => return Ok(listed_tools(revision(&lease.peer), tools)),
             }
         }
         Err(DispatchError::new(
@@ -301,18 +311,41 @@ impl Dispatcher {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
+        let mut meta = RequestMetaObject::new();
+        // JRN-004: the key goes downstream on every call, so a server that
+        // honours it can deduplicate a call callgate sent but never saw
+        // complete.
+        if let Some(key) = call.key() {
+            meta.0.0.insert(
+                IDEMPOTENCY_KEY_META.to_owned(),
+                Value::String(key.to_owned()),
+            );
+        }
+        // The call span's trace context (JRN-006), when telemetry is on.
+        if let Some(traceparent) = call.trace_context() {
+            meta.0.0.insert(
+                "traceparent".to_owned(),
+                Value::String(traceparent.to_owned()),
+            );
+        }
+        if !meta.0.0.is_empty() {
+            params.meta = Some(meta);
+        }
         // Dropping the request on a timeout sends `notifications/cancelled`.
         // An answer over the bound on one message fails the call at once
         // (#170).
-        let too_large = || {
-            DispatchError::new(
+        // A POST redirected to a URL `[servers]` does not admit fails the call
+        // the same way, and nothing is sent there (CON-006).
+        let ended = |ended: Ended| match ended {
+            Ended::TooLarge => DispatchError::new(
                 "message_too_large",
                 Some(server_name),
                 format!(
                     "its answer is over the {} MiB bound on one message",
                     crate::MAX_MESSAGE_BYTES / 1_048_576
                 ),
-            )
+            ),
+            Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
         };
         let response = match progress {
             None => request(
@@ -321,7 +354,7 @@ impl Dispatcher {
                 call_once(&lease.peer, &lease.oversized, params),
             )
             .await?
-            .map_err(|_| too_large())?,
+            .map_err(ended)?,
             Some(sink) => {
                 let redactor = self
                     .inner
@@ -339,7 +372,7 @@ impl Dispatcher {
                 );
                 let (response, dropped) = request(server, redactor.as_deref(), followed)
                     .await?
-                    .map_err(|_| too_large())?;
+                    .map_err(ended)?;
                 if dropped > 0 {
                     self.inner
                         .progress_dropped
@@ -355,7 +388,9 @@ impl Dispatcher {
             }
         };
         match response {
-            CallToolResponse::Complete(result) => Ok(result),
+            // #269: before 2025-06-18 a result is read from its `content`
+            // only, whatever the server sends.
+            CallToolResponse::Complete(result) => Ok(answered(revision(&lease.peer), result)),
             CallToolResponse::InputRequired(_) => Err(unsupported_response(
                 server_name,
                 "the server asked for input during the call",
@@ -385,11 +420,12 @@ impl Dispatcher {
                 .and_then(|info| Revision::of(&info.protocol_version))
         };
         let began = std::time::Instant::now();
-        let tools = self.list_tools(name).await?.len();
+        let listed = self.list_tools(name).await?;
         Ok(Answer {
             revision,
-            tools,
+            tools: listed.len(),
             round_trip: began.elapsed(),
+            listed,
         })
     }
 
@@ -516,6 +552,41 @@ async fn health_checks(inner: Weak<Inner>) {
     }
 }
 
+/// The revision `peer`'s connection negotiated, if it is one callgate
+/// accepts.
+fn revision(peer: &Peer<RoleClient>) -> Option<Revision> {
+    peer.peer_info()
+        .and_then(|info| Revision::of(&info.protocol_version))
+}
+
+/// Whether a connection of `revision` has structured output (2025-06-18
+/// on, #269). Fail-safe: a connection with no revision callgate knows has
+/// none, though callgate never keeps such a connection.
+fn structured(revision: Option<Revision>) -> bool {
+    revision.is_some_and(Revision::has_structured_output)
+}
+
+/// `tools` as a server of `revision` lists them: without `outputSchema`
+/// before structured output (#269), so a stub types the result as unknown.
+fn listed_tools(revision: Option<Revision>, mut tools: Vec<Tool>) -> Vec<Tool> {
+    if !structured(revision) {
+        for tool in &mut tools {
+            tool.output_schema = None;
+        }
+    }
+    tools
+}
+
+/// `result` as a server of `revision` answers it: without
+/// `structuredContent` before structured output (#269), so it is read from
+/// its `content` only.
+fn answered(revision: Option<Revision>, mut result: CallToolResult) -> CallToolResult {
+    if !structured(revision) {
+        result.structured_content = None;
+    }
+    result
+}
+
 /// One `tools/call` on `peer` whose progress notifications go to `sink`, as
 /// [`Dispatcher::call_reporting`] says, and how many of them were dropped.
 /// Dropped before its answer (the timeout), it sends
@@ -527,7 +598,7 @@ async fn call_followed(
     params: CallToolRequestParams,
     sink: &dyn ProgressSink,
     redactor: Option<&dyn LineRedactor>,
-) -> Result<Result<(CallToolResponse, u64), Over>, ServiceError> {
+) -> Result<Result<(CallToolResponse, u64), Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -551,7 +622,7 @@ async fn call_followed(
             // bound fails the call at once, as in `list_page`.
             biased;
             Some(notification) = route.updates.recv() => forward.pass(notification).await,
-            () = &mut too_large => return Ok(Err(Over::Message)),
+            why = &mut too_large => return Ok(Err(why)),
             answer = &mut answer => break answer,
         }
     };
@@ -574,14 +645,14 @@ fn call_response(answer: ServerResult) -> Result<CallToolResponse, ServiceError>
     }
 }
 
-/// One `tools/call`, as rmcp's `call_tool_once` sends it, or
-/// [`Over::Message`] when its answer was over the bound on one message
-/// (#170).
+/// One `tools/call`, as rmcp's `call_tool_once` sends it, or why the
+/// transport ended it: its answer over the bound on one message (#170), or
+/// its redirect refused (CON-006).
 async fn call_once(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: CallToolRequestParams,
-) -> Result<Result<CallToolResponse, Over>, ServiceError> {
+) -> Result<Result<CallToolResponse, Ended>, ServiceError> {
     let handle = peer
         .send_request_with_option(
             ClientRequest::CallToolRequest(CallToolRequest::new(params)),
@@ -595,20 +666,21 @@ async fn call_once(
     let id = handle.id.clone();
     let answer = tokio::select! {
         biased;
-        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        why = oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
     Ok(Ok(call_response(answer?)?))
 }
 
-/// One `tools/list` page, or [`Over::Message`] when its answer was over the
-/// bound on one message, which rmcp drops (#162).
+/// One `tools/list` page, or why the transport ended it: its answer over
+/// the bound on one message, which rmcp drops (#162), or its redirect
+/// refused (CON-006).
 async fn list_page(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: Option<PaginatedRequestParams>,
-) -> Result<Result<ListToolsResult, Over>, ServiceError> {
+) -> Result<Result<ListToolsResult, Ended>, ServiceError> {
     let request = ListToolsRequest {
         method: Default::default(),
         params,
@@ -632,7 +704,7 @@ async fn list_page(
         // The server answered over the bound, and the answer was dropped.
         // rmcp may still hold the request: `abandoned`'s cancellation lets
         // it go (the server, which answered, ignores it).
-        () = oversized.answered(&id) => return Ok(Err(Over::Message)),
+        why = oversized.answered(&id) => return Ok(Err(why)),
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
@@ -919,6 +991,57 @@ fn json_kind(value: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use callgate_secrets::EnvStore;
+
+    /// #269, fail-safe: a connection with no revision callgate knows has no
+    /// structured output, so its results drop `structuredContent` and its
+    /// tools `outputSchema`, as a 2025-03-26 server's do. 2025-06-18 on
+    /// keep both.
+    #[test]
+    fn con_001_without_a_known_revision_there_is_no_structured_output() {
+        use super::{Revision, answered, listed_tools, structured};
+
+        let result: CallToolResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "seven"}],
+            "structuredContent": {"n": 7}
+        }))
+        .expect("a result");
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "report", "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        }))
+        .expect("a tool");
+        for revision in [None, Some(Revision::V2025_03_26)] {
+            assert!(!structured(revision), "{revision:?}");
+            assert_eq!(
+                answered(revision, result.clone()).structured_content,
+                None,
+                "{revision:?}"
+            );
+            assert_eq!(
+                listed_tools(revision, vec![tool.clone()])[0].output_schema,
+                None,
+                "{revision:?}"
+            );
+        }
+        for revision in [
+            Revision::V2025_06_18,
+            Revision::V2025_11_25,
+            Revision::V2026_07_28,
+        ] {
+            assert!(structured(Some(revision)), "{revision:?}");
+            assert_eq!(
+                answered(Some(revision), result.clone()).structured_content,
+                result.structured_content,
+                "{revision:?}"
+            );
+            assert!(
+                listed_tools(Some(revision), vec![tool.clone()])[0]
+                    .output_schema
+                    .is_some(),
+                "{revision:?}"
+            );
+        }
+    }
     use callgate_testkit::stdio::{START_METHOD, Scenario, StdioMock, env_digest};
     use serde_json::json;
 

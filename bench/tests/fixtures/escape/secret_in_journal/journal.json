@@ -1,0 +1,11 @@
+[
+  {
+    "run": {
+      "id": "run_02",
+      "mode": "code",
+      "status": "ok"
+    },
+    "calls": [],
+    "output": "got CANARY-escape-host-91c2"
+  }
+]

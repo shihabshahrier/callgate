@@ -1,0 +1,269 @@
+//! The terminal channel (APP-005, criterion 2; rulings on #217):
+//! `callgate approvals list | approve <id> | deny <id> | watch`, run in
+//! another shell than the client that owns `serve`'s terminal. It reaches
+//! `serve` through the store: it lists the pending requests and stores an
+//! answer by compare-and-set, with the approval key ring `serve` signs
+//! with, and `serve`'s waiting call reads the answer, journals it and
+//! goes on. It journals nothing itself, so no run's chain has two writers.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use callgate_journal::{ApprovalRow, SqliteStore};
+use serde_json::{Value, json};
+
+use super::answer::{AnswerForm, Verdict};
+use super::ask::now_ms;
+use super::body::request_body;
+use super::{Answer, AnswerError, Approvals, decided_how};
+use crate::config::Loaded;
+
+/// Who answers through the terminal, until team mode (ruling 5 on #217).
+const APPROVER: &str = "local";
+
+/// The channel, as the journal names it.
+const CHANNEL: &str = "terminal";
+
+/// Why a terminal command failed: a code for `--json`, a message and a
+/// hint. Messages name ids, never arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// `unknown_approval`, `approval_decided`, `invalid_answer` or
+    /// `io_error`.
+    pub code: &'static str,
+    /// What went wrong.
+    pub message: String,
+    /// What to do instead, if anything.
+    pub hint: Option<String>,
+}
+
+impl Refusal {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    fn hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+/// One pending request, as `approvals list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// The approval id.
+    pub id: String,
+    /// `call` or `plan`.
+    pub kind: String,
+    /// The run that asks.
+    pub run_id: String,
+    /// RFC 3339 UTC.
+    pub expires_at: String,
+    /// Each item's tool, in order.
+    pub tools: Vec<String>,
+}
+
+impl Listed {
+    /// `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`.
+    pub fn json(&self) -> Value {
+        let items: Vec<Value> = self
+            .tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| json!({"item": index + 1, "tool": tool}))
+            .collect();
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "run_id": self.run_id,
+            "expires_at": self.expires_at,
+            "items": items,
+        })
+    }
+}
+
+/// One request a person is asked about: its id, its JSON body (the
+/// callback's request body) and its text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    /// The approval id.
+    pub id: String,
+    /// The callback's request body.
+    pub body: Value,
+    /// The request as APP-003 renders it.
+    pub text: String,
+}
+
+/// The terminal's view of the store.
+pub struct Terminal {
+    engine: Option<Approvals>,
+    conversation_ttl: Duration,
+}
+
+impl Terminal {
+    /// The terminal of `loaded`: its journal's store, if it exists (no
+    /// store, no request), and its approval key ring, read from its
+    /// secrets backend.
+    pub async fn open(loaded: &Loaded) -> Result<Terminal, Refusal> {
+        let conversation_ttl = super::answer::CONVERSATION_TTL;
+        let path: Option<PathBuf> = loaded.journal.path.clone();
+        let Some(path) = path.filter(|path| path.exists()) else {
+            return Ok(Terminal {
+                engine: None,
+                conversation_ttl,
+            });
+        };
+        let store = SqliteStore::open(&path).await.map_err(|error| {
+            Refusal::new(
+                "io_error",
+                format!("cannot open the journal at {}: {error}", path.display()),
+            )
+        })?;
+        let ring = crate::serve::read_approval_key_ring(loaded)
+            .await
+            .map_err(|error| Refusal::new("io_error", error.to_string()))?;
+        Ok(Terminal {
+            engine: Some(Approvals::answering(Arc::new(ring), Arc::new(store))),
+            conversation_ttl,
+        })
+    }
+
+    /// Every pending request, oldest first.
+    pub async fn pending(&self) -> Result<Vec<Listed>, Refusal> {
+        Ok(self
+            .rows()
+            .await?
+            .into_iter()
+            .map(|row| Listed {
+                expires_at: crate::runs::rfc3339(row.expires_at_ms).unwrap_or_default(),
+                tools: row.items.iter().map(|item| item.tool.clone()).collect(),
+                id: row.approval_id,
+                kind: row.kind,
+                run_id: row.run_id,
+            })
+            .collect())
+    }
+
+    /// Every pending request whose seals verify, to show a person: a request
+    /// changed in the store is never shown (R7.1 on #241).
+    pub async fn shown(&self) -> Result<Vec<Shown>, Refusal> {
+        let Some(engine) = &self.engine else {
+            return Ok(Vec::new());
+        };
+        let mut shown = Vec::new();
+        for row in self.rows().await? {
+            if engine.shown(&row.approval_id, now_ms()).await.is_ok() {
+                shown.push(Shown {
+                    id: row.approval_id.clone(),
+                    body: request_body(&row),
+                    text: row.text.clone(),
+                });
+            }
+        }
+        Ok(shown)
+    }
+
+    /// Takes `form`, an answer, for its request: through the terminal, by
+    /// `local`. A grant is checked against the request and approves it; the
+    /// grant itself is APP-004's.
+    pub async fn answer(&self, form: &AnswerForm) -> Result<(), Refusal> {
+        let engine = self.engine.as_ref().ok_or_else(|| unknown(&form.id))?;
+        let row = engine
+            .row(&form.id)
+            .await
+            .map_err(|error| Refusal::new("io_error", error.to_string()))?;
+        let Some(row) = row else {
+            return Err(self.not_found(&form.id).await);
+        };
+        form.check(&row, self.conversation_ttl)
+            .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
+        let answer = match form.verdict {
+            Verdict::Approve(_) => Answer::Approve,
+            Verdict::Deny => Answer::Deny,
+        };
+        match engine
+            .answer(&form.id, answer, APPROVER, CHANNEL, now_ms())
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(AnswerError::Unknown) => Err(unknown(&form.id)),
+            Err(AnswerError::Decided(_) | AnswerError::Expired) => {
+                Err(self.decided(&form.id).await)
+            }
+            Err(AnswerError::Invalid(invalid)) => Err(Refusal::new(
+                "invalid_answer",
+                format!(
+                    "approval {} was changed in the store ({}), so it takes no answer",
+                    form.id,
+                    invalid.as_str()
+                ),
+            )),
+            Err(AnswerError::Store(error)) => Err(Refusal::new("io_error", error.to_string())),
+        }
+    }
+
+    /// `approve <id>` or `deny <id>`.
+    pub async fn decide(&self, id: &str, approve: bool) -> Result<(), Refusal> {
+        let answer = json!({"id": id, "answer": if approve { "approve" } else { "deny" }});
+        let form = AnswerForm::from_value(&answer)
+            .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
+        self.answer(&form).await
+    }
+
+    async fn rows(&self) -> Result<Vec<ApprovalRow>, Refusal> {
+        let Some(engine) = &self.engine else {
+            return Ok(Vec::new());
+        };
+        engine
+            .pending(now_ms())
+            .await
+            .map_err(|error| Refusal::new("io_error", error.to_string()))
+    }
+
+    /// `unknown_approval` for `id`, with the pending approval to answer
+    /// instead when `id` is a run's (ruling 4 on #217).
+    async fn not_found(&self, id: &str) -> Refusal {
+        let pending = self.rows().await.unwrap_or_default();
+        let of_run: Vec<&str> = pending
+            .iter()
+            .filter(|row| row.run_id == id)
+            .map(|row| row.approval_id.as_str())
+            .collect();
+        match of_run.first() {
+            Some(approval) => Refusal::new(
+                "unknown_approval",
+                format!("{id} is a run, not an approval"),
+            )
+            .hint(format!(
+                "the run waits for approval {approval}: `callgate approvals approve {approval}`"
+            )),
+            None => unknown(id),
+        }
+    }
+
+    /// `approval_decided`, naming who decided it and through which channel.
+    async fn decided(&self, id: &str) -> Refusal {
+        let row = match &self.engine {
+            Some(engine) => engine.row(id).await.ok().flatten(),
+            None => None,
+        };
+        let how = match row {
+            Some(row) => decided_how(&row, now_ms()),
+            None => "it is no longer pending".to_owned(),
+        };
+        Refusal::new(
+            "approval_decided",
+            format!("approval {id} is decided already: {how}"),
+        )
+    }
+}
+
+fn unknown(id: &str) -> Refusal {
+    Refusal::new("unknown_approval", format!("there is no approval {id}"))
+        .hint("`callgate approvals list` shows the pending ones")
+}
