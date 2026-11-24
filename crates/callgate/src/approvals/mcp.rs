@@ -766,8 +766,7 @@ mod tests {
         use base64::engine::general_purpose::STANDARD;
         use callgate_journal::{Journal, JournalConfig, MemoryStore};
 
-        let keys =
-            callgate_gate::approvals::KeyRing::parse(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
         let journal = Arc::new(Journal::new(
             Arc::new(MemoryStore::new()),
             JournalConfig::default(),
