@@ -1,0 +1,169 @@
+//! GAT-004 with APP-005: an approval request names, for each label of the
+//! run's taint, the call that first added it (ruling 5 on #215), from the
+//! taint the host keeps in the run's state.
+
+use std::time::Duration;
+
+use callgate_testkit::Revision;
+use callgate_testkit::model::Answer;
+use serde_json::Value;
+use tokio::io::AsyncBufReadExt;
+
+use crate::approval_flows::{Setup, script_in_background, stop};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_004_an_approval_request_names_the_calls_that_tainted_the_run() {
+    // `svc` has no labels, so each of its results adds the pessimistic
+    // default's sources, `private` and `untrusted`. The first `svc.ping()`
+    // adds them; the second adds nothing new, and the request still names
+    // the first. The refund asks, and the request says why: in its text,
+    // and in each item's `why` (`watch --json`, the callback's body).
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let script = script_in_background(
+        &client,
+        "svc.ping()\nsvc.ping()\ntry:\n    svc.refund(order='o-1')\nexcept PermissionError:\n    print('denied')\n",
+    );
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    assert_eq!(
+        request["items"][0]["why"],
+        "this run read private content (svc.ping) and untrusted content (svc.ping)",
+        "{request}"
+    );
+    let text = request["text"].as_str().unwrap_or_default();
+    assert!(
+        text.contains("why: this run read private content (svc.ping)"),
+        "{text}"
+    );
+    let id = request["id"].as_str().expect("id").to_owned();
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_004_a_request_names_the_call_that_first_added_each_label() {
+    // Ruling 5 on #215: each label names the call that FIRST added it, and
+    // a label `callgate.read_output` carried in names the run that printed
+    // the output. Run A pings (the pessimistic default's `private` and
+    // `untrusted`) and prints enough to be kept under a handle. Run B reads
+    // A's output, then pings: both labels came first from run A. Run C
+    // pings, then reads A's output: both came first from C's own ping. A
+    // later call that adds a label the run has replaces nothing.
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let kept = script_in_background(&client, "svc.ping()\nprint('x' * 100000)\n")
+        .await
+        .expect("the script's task");
+    let Answer::Result(kept) = kept else {
+        panic!("run A failed: {kept:?}");
+    };
+    let structured = kept.structured_content.clone().unwrap_or_default();
+    let run_a = structured["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {structured}"))
+        .to_owned();
+    let handle = structured["truncated"]["handle"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no handle: {structured}"))
+        .to_owned();
+    let read = format!("callgate.read_output({handle:?}, offset=0, limit=10)\n");
+    let refund =
+        "try:\n    svc.refund(order='o-1')\nexcept PermissionError:\n    print('denied')\n";
+    let both = "private content (svc.ping) and untrusted content (svc.ping)";
+    for (code, why) in [
+        (
+            format!("{read}svc.ping()\n{refund}"),
+            format!("run {run_a} in this conversation read {both}"),
+        ),
+        (
+            format!("svc.ping()\n{read}{refund}"),
+            format!("this run read {both}"),
+        ),
+    ] {
+        let script = script_in_background(&client, &code);
+        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        let request: Value = serde_json::from_str(&line).expect("a JSON request");
+        assert_eq!(
+            request["items"][0]["why"],
+            why.as_str(),
+            "{code}\n{request}"
+        );
+        let text = request["text"].as_str().unwrap_or_default();
+        assert!(text.contains(&format!("why: {why}")), "{code}\n{text}");
+        let id = request["id"].as_str().expect("id").to_owned();
+        assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+        let _ = script.await;
+    }
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_004_a_request_names_the_labels_in_the_order_the_run_read_them() {
+    // Ruling 5 on #215 keeps each label's first `(seq, tool)`, and the
+    // request text in gate.md ("Approvals") and interface.md reads
+    // "this run read untrusted content (github.get_issue) and private
+    // content (github.get_file)": the order the calls added the labels, not
+    // the labels' sorted order. `svc.ping` is labeled by its argument: an
+    // `issue` ping adds `untrusted`, a `file` ping adds `private`, so a run
+    // that pings for an issue and then for a file reads them in the
+    // opposite of their sorted order.
+    let labels = r#"
+[[label]]
+tools = ["svc.ping"]
+add   = []
+
+[[label]]
+tools = ["svc.ping"]
+when  = 'has(args.kind) && args.kind == "issue"'
+add   = ["untrusted"]
+
+[[label]]
+tools = ["svc.ping"]
+when  = 'has(args.kind) && args.kind == "file"'
+add   = ["private"]
+"#;
+    let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"60s\"", labels);
+    let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+    let mut watch = setup.watch(&["--json"]);
+    let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let script = script_in_background(
+        &client,
+        "svc.ping(kind='issue')\nsvc.ping(kind='file')\ntry:\n    svc.refund(order='o-1')\n\
+         except PermissionError:\n    print('denied')\n",
+    );
+    let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    assert_eq!(
+        request["items"][0]["why"],
+        "this run read untrusted content (svc.ping) and private content (svc.ping)",
+        "{request}"
+    );
+    let id = request["id"].as_str().expect("id").to_owned();
+    assert_eq!(setup.callgate(&["approvals", "deny", &id]).code, Some(0));
+    let _ = script.await;
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+}
