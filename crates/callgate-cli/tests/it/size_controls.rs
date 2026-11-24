@@ -788,14 +788,26 @@ async fn dat_002_kept_content_is_redacted_and_never_journaled() {
     let result = session.call_tool("leaky").await;
     let (_, notice) = body_and_notice(&result);
     let (handle, offset) = read_output_call(&notice.expect("cut"));
-    let rest = session
+    // The script does not print the rest: what a script prints is journaled
+    // as its run's output (JRN-002), so printing it would put the cut
+    // content in the journal through the reading run, not through the cut.
+    // It prints the rest's length, how many redaction marks it holds and
+    // its last 4 characters instead.
+    let expected = format!(
+        "{} account: [REDACTED:svc-token] {TAIL}",
+        "a".repeat(70_000 - offset)
+    );
+    let printed = session
         .printed(&format!(
-            "print(callgate.read_output({handle:?}, offset={offset}, limit=65536))\n"
+            "r = callgate.read_output({handle:?}, offset={offset}, limit=65536)\n\
+             print(len(r), r.count('[REDACTED:svc-token]'), r[-4:])\n"
         ))
         .await;
-    assert!(!rest.contains(TOKEN), "the kept rest holds the credential");
-    assert!(rest.contains("[REDACTED:svc-token]"), "{rest}");
-    assert!(rest.contains(TAIL), "{rest}");
+    assert_eq!(
+        printed,
+        format!("{} 1 {}\n", expected.len(), &TAIL[TAIL.len() - 4..]),
+        "the kept rest is not the redacted rest: the credential, or not the tail"
+    );
     session.stop().await;
 
     let journal = journal_bytes(setup.dir.path());
