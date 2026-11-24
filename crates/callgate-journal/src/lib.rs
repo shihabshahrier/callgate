@@ -1032,7 +1032,7 @@ enum Body {
     Call(CallRecord),
     Rejected(RejectedCall),
     Result(Box<ResultRecord>),
-    RunFinished(RunFinished),
+    RunFinished(Box<RunFinished>),
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
@@ -1044,7 +1044,7 @@ enum Body {
     RunState(RunStateKind),
     /// A call the run's chain already holds, admitted to one more decision:
     /// not an entry (a resumed run's call that asked; APP-006).
-    Readmit(CallRecord),
+    Readmit(Box<CallRecord>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1147,14 +1147,15 @@ impl Journal {
     /// caller checks first that `call` is the recorded one.
     pub async fn readmit(&self, call: CallRecord) {
         let run_id = call.run_id.clone();
-        self.enqueue(run_id, Body::Readmit(call)).await;
+        self.enqueue(run_id, Body::Readmit(Box::new(call))).await;
     }
 
     /// Records that a run ended. Does not wait for the store; waits only
     /// while the queue is full.
     pub async fn run_finished(&self, finished: RunFinished) {
         let run_id = finished.run_id.clone();
-        self.enqueue(run_id, Body::RunFinished(finished)).await;
+        self.enqueue(run_id, Body::RunFinished(Box::new(finished)))
+            .await;
     }
 
     /// Records a script's `callgate.read_output`. Does not wait for the
