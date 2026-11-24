@@ -100,7 +100,7 @@ impl OpenCall {
     /// Ends the span with `end`, and queues it.
     pub(crate) fn end(mut self, end: CallEnd) {
         if let Some((exporter, _, span)) = self.open.take() {
-            let ended = exporter.call_span(span, end, now());
+            let ended = exporter.call_span(span, end, exporter.now());
             exporter.queue(ended);
         }
     }
@@ -168,22 +168,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Now, in nanoseconds since the Unix epoch.
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-}
-
 /// `N` random bytes, not all zero.
 fn random_id<const N: usize>() -> [u8; N] {
+    static DRAWN: AtomicU64 = AtomicU64::new(1);
     let mut id = [0u8; N];
     while id == [0u8; N] {
-        // getrandom fails only without an OS source; the id is still unique
-        // enough to tell spans apart within one export.
+        // getrandom fails only without an OS source; the process and a count
+        // still tell spans apart within one export.
         if getrandom::fill(&mut id).is_err() {
-            let nanos = now().to_le_bytes();
-            for (byte, from) in id.iter_mut().zip(nanos.iter().cycle()) {
+            let drawn = DRAWN.fetch_add(1, Ordering::Relaxed);
+            let seed = (u64::from(std::process::id()) << 32 ^ drawn).to_le_bytes();
+            for (byte, from) in id.iter_mut().zip(seed.iter().cycle()) {
                 *byte = *from | 1;
             }
         }
@@ -336,7 +331,7 @@ impl Telemetry {
             RunSpan {
                 context,
                 parent: parent.map(|p| p.span_id),
-                start: now(),
+                start: exporter.now(),
                 attributes,
                 cut_off: Vec::new(),
             },
@@ -357,7 +352,7 @@ impl Telemetry {
                     span_id: random_id::<8>(),
                 },
                 parent: run.context.span_id,
-                start: now(),
+                start: exporter.now(),
                 seq,
                 tool: tool.to_owned(),
                 decided: None,
@@ -377,7 +372,7 @@ impl Telemetry {
         let Some(run) = lock(&exporter.runs).remove(run_id) else {
             return;
         };
-        let at = now();
+        let at = exporter.now();
         for span in run.cut_off {
             // A run that answers without an error has no call in flight.
             let code = code.unwrap_or(OUTLIVED_RUN);
@@ -391,7 +386,7 @@ impl Telemetry {
             name: "callgate.run".to_owned(),
             kind: SpanKind::Server as i32,
             start_time_unix_nano: run.start,
-            end_time_unix_nano: now().max(run.start),
+            end_time_unix_nano: at.max(run.start),
             attributes: run.attributes,
             ..Span::default()
         });
@@ -463,7 +458,7 @@ impl Exporter {
             return;
         }
         drop(runs);
-        let ended = self.call_span(span, CallEnd::default(), now());
+        let ended = self.call_span(span, CallEnd::default(), self.now());
         self.queue(with_code(ended, OUTLIVED_RUN));
     }
 
@@ -551,12 +546,27 @@ fn with_code(mut span: Span, code: &str) -> Span {
 }
 
 impl Exporter {
+    /// Now on the host's clock, in nanoseconds since the Unix epoch: every
+    /// span's times (#266); 0 when it cannot be read.
+    fn now(&self) -> u64 {
+        self.clock
+            .now()
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            })
+    }
+
     /// Warns of the spans dropped since the last warning, when there are
     /// any and a minute of the clock has passed since it (`warned`): once
     /// a minute at most, naming each cause with its count (ruling 1 of the
     /// review of #252).
     fn warn_of_drops(&self, warned: &mut Option<SystemTime>) {
-        let now = self.clock.now().unwrap_or_else(|_| SystemTime::now());
+        // A clock that cannot be read warns of nothing until it can.
+        let Ok(now) = self.clock.now() else {
+            return;
+        };
         let due = warned.is_none_or(|at| {
             now.duration_since(at)
                 .is_ok_and(|since| since >= DROP_WARNING_EVERY)

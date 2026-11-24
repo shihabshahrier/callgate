@@ -36,8 +36,9 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict};
-use super::ask::{Approver, now_ms};
+use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
+use crate::clock::Clock;
 
 /// Who answers through the callback, until team mode (ruling 5 on #217):
 /// the operator's own screen.
@@ -68,6 +69,8 @@ pub(crate) struct Callback {
     listen: SocketAddr,
     key: SecretString,
     client: reqwest::Client,
+    /// The host's clock: deliveries' and answers' signed times (#266).
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for Callback {
@@ -82,7 +85,12 @@ impl std::fmt::Debug for Callback {
 
 impl Callback {
     /// The callback to `url`, listening on `listen`, signing with `key`.
-    pub(crate) fn new(url: &str, listen: SocketAddr, key: SecretString) -> Result<Self, String> {
+    pub(crate) fn new(
+        url: &str,
+        listen: SocketAddr,
+        key: SecretString,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -94,6 +102,7 @@ impl Callback {
             listen,
             key,
             client,
+            clock,
         })
     }
 
@@ -110,12 +119,23 @@ impl Callback {
         mac.finalize().into_bytes().to_vec()
     }
 
+    /// Now on the host's clock, in milliseconds since 1970.
+    fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
+    }
+
+    /// Now on the host's clock, in seconds since 1970: what a signature's
+    /// `t` is.
+    fn now_s(&self) -> u64 {
+        self.now_ms() / 1000
+    }
+
     /// Whether `header` signs `body` as an answer within the clock skew.
     fn verifies(&self, header: Option<&str>, body: &[u8]) -> bool {
         let Some((t, tag)) = header.and_then(parse_signature) else {
             return false;
         };
-        if now_s().abs_diff(t) > MAX_SKEW_S {
+        if self.now_s().abs_diff(t) > MAX_SKEW_S {
             return false;
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(self.key.expose_secret().as_bytes())
@@ -151,12 +171,12 @@ impl Callback {
         loop {
             let pending = matches!(
                 approver.engine().row(&approval_id).await,
-                Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > now_ms()
+                Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > self.now_ms()
             );
             if !pending {
                 return;
             }
-            let signed = self.signature("request", now_s(), &bytes);
+            let signed = self.signature("request", self.now_s(), &bytes);
             let sent = self
                 .client
                 .post(&self.url)
@@ -312,8 +332,9 @@ async fn answer(
             );
         }
     };
-    if row.state != ApprovalState::Pending || row.expires_at_ms <= now_ms() {
-        return decided(&row);
+    let now = listener.callback.now_ms();
+    if row.state != ApprovalState::Pending || row.expires_at_ms <= now {
+        return decided(&row, now);
     }
     if let Err(error) = form.check(&row, CONVERSATION_TTL) {
         return invalid(error.message());
@@ -323,7 +344,7 @@ async fn answer(
         Verdict::Deny => Answer::Deny,
     };
     match engine
-        .answer(&id, answer, APPROVER, CHANNEL, now_ms())
+        .answer(&id, answer, APPROVER, CHANNEL, listener.callback.now_ms())
         .await
     {
         Ok(()) => {
@@ -336,7 +357,7 @@ async fn answer(
             "there is no approval with that id",
         ),
         Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.row(&id).await {
-            Ok(Some(row)) => decided(&row),
+            Ok(Some(row)) => decided(&row, listener.callback.now_ms()),
             _ => refused(
                 StatusCode::CONFLICT,
                 "approval_decided",
@@ -357,12 +378,13 @@ async fn answer(
     }
 }
 
-/// 409 `approval_decided`, saying how and through which channel.
-fn decided(row: &ApprovalRow) -> Response {
+/// 409 `approval_decided`, saying how and through which channel at
+/// `now_ms`.
+fn decided(row: &ApprovalRow, now_ms: u64) -> Response {
     let message = format!(
         "approval {} is decided already: {}",
         row.approval_id,
-        decided_how(row, now_ms())
+        decided_how(row, now_ms)
     );
     refused(StatusCode::CONFLICT, "approval_decided", &message)
 }
@@ -400,10 +422,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn now_s() -> u64 {
-    now_ms() / 1000
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +431,7 @@ mod tests {
             "http://127.0.0.1:1/approvals",
             "127.0.0.1:1".parse().expect("an address"),
             SecretString::from("cb-secret".to_owned()),
+            Arc::new(crate::clock::SystemClock),
         )
         .expect("a callback")
     }
@@ -421,7 +440,7 @@ mod tests {
     fn app_005_answers_are_signed_as_answers_within_five_minutes() {
         let callback = callback();
         let body = br#"{"id":"apr_1","answer":"approve"}"#;
-        let now = now_s();
+        let now = callback.now_s();
         let answer = callback.signature("answer", now, body);
         assert!(callback.verifies(Some(&answer), body));
         assert!(!callback.verifies(Some(&answer), b"{}"), "another body");

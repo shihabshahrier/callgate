@@ -49,7 +49,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::answer::{AnswerForm, CONVERSATION_TTL, MAX_ANSWER_BYTES, Verdict, offer};
-use super::ask::{Approver, now_ms};
+use super::ask::Approver;
 use super::{Answer, AnswerError, decided_how};
 
 /// Who answers through the client, until team mode (ruling 5 on #217).
@@ -229,7 +229,7 @@ impl Approver {
         let task = tokio::spawn(async move {
             let result = call.await;
             // Kept for its retry a while yet; calls no longer kept go.
-            let now = now_ms();
+            let now = approver.engine().now_ms();
             ended.store(now.max(1), Ordering::SeqCst);
             if let Some(mcp) = approver.mcp() {
                 mcp.sweep(now);
@@ -256,7 +256,7 @@ impl Approver {
             return Ok(refusal("the requestState does not verify").into());
         };
         let id = state.approval_id.clone();
-        let now = now_ms();
+        let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
         // A stored run whose call no longer runs here (it was suspended
         // after the short wait, or callgate restarted): the retry's answer
@@ -335,7 +335,7 @@ impl Approver {
         }
         match waiting {
             Some(waiting) => self.drive(mcp, waiting).await,
-            None => Ok(self.ended(id, now_ms()).await.into()),
+            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
         }
     }
 
@@ -398,7 +398,7 @@ impl Approver {
                     else {
                         continue;
                     };
-                    let now = now_ms();
+                    let now = self.engine().now_ms();
                     let pending = matches!(
                         self.engine().row(&state.approval_id).await,
                         Ok(Some(row)) if row.state == ApprovalState::Pending && row.expires_at_ms > now
@@ -540,7 +540,10 @@ impl Approver {
                 ));
             }
         };
-        match engine.answer(id, answer, APPROVER, CHANNEL, now_ms()).await {
+        match engine
+            .answer(id, answer, APPROVER, CHANNEL, engine.now_ms())
+            .await
+        {
             Ok(()) => {
                 self.answered(id);
                 Ok(Took::Stored)
@@ -593,7 +596,7 @@ impl Approver {
         let parsed: Value = serde_json::from_str(&claims).ok()?;
         let approval_id = parsed["approval_id"].as_str()?.to_owned();
         let expires_at_ms = parsed["expires_at_ms"].as_u64()?;
-        let now = now_ms();
+        let now = self.engine().now_ms();
         if parsed.get("run_id").is_some() {
             let run_id = parsed["run_id"].as_str()?.to_owned();
             let user = parsed["user"].as_str()?;
@@ -1002,7 +1005,7 @@ mod tests {
         let sleep = |ms: u64| tokio::time::sleep(std::time::Duration::from_millis(ms));
         let row_of = |id: &str| ApprovalRow {
             approval_id: id.into(),
-            expires_at_ms: now_ms() + TTL_MS,
+            expires_at_ms: crate::clock::now_ms(&crate::clock::SystemClock) + TTL_MS,
             ..row()
         };
 
@@ -1048,7 +1051,10 @@ mod tests {
     #[tokio::test]
     async fn app_005_a_retry_for_no_stored_request_is_unknown_approval() {
         let (approver, _store) = approver(KEEP_ENDED);
-        for expires_at_ms in [now_ms() + 60_000, now_ms().saturating_sub(1)] {
+        for expires_at_ms in [
+            crate::clock::now_ms(&crate::clock::SystemClock) + 60_000,
+            crate::clock::now_ms(&crate::clock::SystemClock).saturating_sub(1),
+        ] {
             let gone = ApprovalRow {
                 expires_at_ms,
                 ..row()

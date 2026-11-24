@@ -357,23 +357,33 @@ pub(crate) async fn open(
     let approvals = loaded.needs_approval_key();
     let sealing = loaded.needs_result_key();
     let recording = loaded.records_results();
+    // One time source for everything `serve` dates (#266): run ids, the
+    // journal, the worker's clock, approvals and spans.
+    let clock = crate::clock::from_env();
     let secrets_loaded = seen.0;
     let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing).await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     let ring = match (&secrets, approvals) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(store.as_ref(), APPROVAL_KEY, now_ms()).await?,
+            key_ring(
+                store.as_ref(),
+                APPROVAL_KEY,
+                crate::clock::now_ms(clock.as_ref()),
+            )
+            .await?,
         )),
         _ => None,
     };
-    let telemetry = start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded).await?;
+    let telemetry =
+        start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()).await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
         .redact(loaded.journal.redact.iter().cloned())
         .queue_capacity(resolved.queue_capacity)
-        .write_timeout(resolved.write_timeout);
+        .write_timeout(resolved.write_timeout)
+        .clock(clock.clone());
     if let (Some(store), true) = (&secrets, redaction) {
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)
@@ -392,7 +402,12 @@ pub(crate) async fn open(
     // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
     let resume_ring = match (&secrets, loaded.needs_resume_key()) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(store.as_ref(), RESUME_KEY, now_ms()).await?,
+            key_ring(
+                store.as_ref(),
+                RESUME_KEY,
+                crate::clock::now_ms(clock.as_ref()),
+            )
+            .await?,
         )),
         _ => None,
     };
@@ -422,7 +437,8 @@ pub(crate) async fn open(
                     ))
                 })?;
             Some(Arc::new(
-                Callback::new(&settings.url, settings.listen, key).map_err(ServeError)?,
+                Callback::new(&settings.url, settings.listen, key, clock.clone())
+                    .map_err(ServeError)?,
             ))
         }
         _ => None,
@@ -447,7 +463,8 @@ pub(crate) async fn open(
             store.clone(),
             journal.clone(),
             loaded.approvals.timeout,
-        );
+        )
+        .clocked(clock.clone());
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
             approver = approver.resuming(resume_ring.clone());
@@ -491,13 +508,14 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
-    // Budgets count in the journal's store, at the host's clock (GAT-007).
-    let ledger = crate::budgets::StoreLedger::new(store, crate::clock::from_env());
+    // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
+    // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
+    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
-    let run_ids = RunIds::new().map_err(|error| {
+    let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
         ))
@@ -541,6 +559,7 @@ async fn start_telemetry(
     loaded: &Loaded,
     _store: Option<&dyn SecretStore>,
     _seen: &Arc<LoadedSecrets>,
+    _clock: Arc<dyn crate::clock::Clock>,
 ) -> Result<Telemetry, ServeError> {
     match &loaded.telemetry {
         None => Ok(Telemetry::off()),
@@ -560,6 +579,7 @@ async fn start_telemetry(
     loaded: &Loaded,
     store: Option<&dyn SecretStore>,
     seen: &Arc<LoadedSecrets>,
+    clock: Arc<dyn crate::clock::Clock>,
 ) -> Result<Telemetry, ServeError> {
     let Some(settings) = &loaded.telemetry else {
         return Ok(Telemetry::off());
@@ -594,13 +614,7 @@ async fn start_telemetry(
         value.set_sensitive(true);
         headers.insert(header, value);
     }
-    Telemetry::start(
-        &settings.endpoint,
-        headers,
-        seen.clone(),
-        crate::clock::from_env(),
-    )
-    .map_err(ServeError)
+    Telemetry::start(&settings.endpoint, headers, seen.clone(), clock).map_err(ServeError)
 }
 
 /// The secrets backend `loaded` names, when `needed`, with every value it
@@ -845,19 +859,10 @@ fn ring_problem(key: HostKey, text: &str) -> Option<String> {
     match crate::approvals::parse_key_ring(text) {
         Err(error) => Some(ring_message(key, &error)),
         Ok(ring) => ring
-            .check(now_ms())
+            .check(crate::clock::now_ms(crate::clock::from_env().as_ref()))
             .err()
             .map(|error| ring_message(key, &error)),
     }
-}
-
-/// Milliseconds since 1970, from the host's clock.
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 /// How to create the journal MAC key in `backend` (data.md, "Journal"):

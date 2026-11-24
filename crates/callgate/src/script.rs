@@ -213,11 +213,15 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
         let (stubs, names) = calls.script_tools().await;
-        let request = self
-            .limits
-            .apply(RunRequest::new(&run_id, Language::Python, code).tools(stubs, names));
+        let request = self.limits.apply(
+            RunRequest::new(&run_id, Language::Python, code)
+                .tools(stubs, names)
+                // The worker's clock is serve's (#266).
+                .clock_ms(calls.now_ms()),
+        );
         // What a resume needs to start the same run, when runs that ask can
-        // be stored (APP-006).
+        // be stored (APP-006): the clock included, so a replay reads the
+        // time the run started with.
         let snapshot = self
             .suspensions
             .as_ref()
@@ -293,7 +297,7 @@ impl Scripts {
         if row.taken {
             return claimed(suspensions, approver, &row).await;
         }
-        let now = crate::approvals::now_ms();
+        let now = calls.now_ms();
         match approver.engine().row(&row.approval_id).await {
             Ok(Some(request))
                 if request.state == ApprovalState::Pending && now < request.expires_at_ms =>
@@ -1503,7 +1507,7 @@ mod tests {
             gate,
             journal.clone(),
             Vec::new(),
-            crate::calls::RunIds::new().expect("run ids"),
+            crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
             Arc::new(crate::redaction::LoadedSecrets::default()),
             // No servers, so nothing to pin: a lock that does not exist.
             Arc::new(

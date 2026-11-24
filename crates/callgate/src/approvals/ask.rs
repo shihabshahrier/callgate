@@ -256,10 +256,12 @@ impl Approver {
             why: Vec::<Taint>::new(),
             sequence: Some(ask.seq),
         };
-        let pending = match self
-            .engine
-            .prepare(ask.run_id, Kind::Call, vec![asked], now_ms())
-        {
+        let pending = match self.engine.prepare(
+            ask.run_id,
+            Kind::Call,
+            vec![asked],
+            self.engine.now_ms(),
+        ) {
             Ok(pending) => pending,
             Err(error) => {
                 tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
@@ -403,7 +405,7 @@ impl Approver {
         seq: u64,
         suspend: Option<Suspend<'_>>,
     ) -> Waited {
-        let now = now_ms();
+        let now = self.engine.now_ms();
         let row = match self.engine.row(approval_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Waited::Answered(Answered::Unavailable),
@@ -447,7 +449,7 @@ impl Approver {
     /// an approval made a permit's proof only through the engine, which
     /// spends it.
     async fn act(&self, row: &ApprovalRow, call: &Called<'_>) -> Answered {
-        let now = now_ms();
+        let now = self.engine.now_ms();
         let id = row.approval_id.clone();
         match row.state {
             ApprovalState::Approved => {
@@ -484,7 +486,7 @@ impl Approver {
         short_wait: Option<Instant>,
     ) -> WaitEnd {
         loop {
-            let now = now_ms();
+            let now = self.engine.now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => return WaitEnd::Unavailable,
@@ -557,15 +559,6 @@ impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
         self.0.notify_one();
     }
-}
-
-/// Milliseconds since 1970, from the host's clock.
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
