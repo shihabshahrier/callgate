@@ -1985,6 +1985,113 @@ mod tests {
         );
     }
 
+    /// GAT-005 criterion 13 (#209): `conv.seen(label)` evaluates over the
+    /// conversation taint the call is decided with, in every form, as any
+    /// other condition does. Its Phase 1 fail-closed rule is gone, so a rule
+    /// on conversation taint needs nothing `check` warns about.
+    #[test]
+    fn gat_005_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("mail.send", serde_json::json!({})).sinks(["egress"]);
+        let tainted = clean.clone().conversation_taint(["untrusted", "finance"]);
+        let seen = r#"conv.seen("untrusted") && "egress" in tool.sinks"#;
+        assert_eq!(verdict_of(Verdict::Allow, seen, &tainted), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, seen, &clean), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &tainted), Verdict::Ask);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &clean), Verdict::Deny);
+        let unseen = r#"!conv.seen("untrusted")"#;
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &clean), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &tainted), Verdict::Deny);
+        // A declared custom source is a label like any other.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("finance")"#, &tainted),
+            Verdict::Ask
+        );
+        // A label the conversation has not seen.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("private")"#, &tainted),
+            Verdict::Deny
+        );
+        for when in [
+            r#"conv.seen("finance")"#,
+            r#""finance" in conv.seen"#,
+            "conv.seen.size() == 2",
+            "size(conv.seen) == 2",
+            r#""finance" in conv["seen"]"#,
+            "has(conv.seen)",
+        ] {
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &tainted),
+                Verdict::Allow,
+                "{when}, tainted"
+            );
+            assert_eq!(
+                verdict_of(
+                    Verdict::Allow,
+                    when,
+                    &clean.clone().conversation_taint(["x"])
+                ),
+                if when == "has(conv.seen)" {
+                    Verdict::Allow
+                } else {
+                    Verdict::Deny
+                },
+                "{when}, another label"
+            );
+            let policy = Policy::new(vec![Rule::new("r", Verdict::Deny).when(when)])
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(
+                !policy.needs("r").expect("the rule").taint,
+                "{when}: conversation taint is tracked, so nothing is fail-closed"
+            );
+        }
+        // The run's taint is not the conversation's: a label only the
+        // conversation has leaves `run.seen` false once run taint is
+        // tracked (GAT-004), and the reverse.
+        let conv_only = CallFacts::new("a.b", serde_json::json!({})).conversation_taint(["pii"]);
+        assert_eq!(
+            verdict_of(
+                Verdict::Allow,
+                r#"!("pii" in run.seen) && conv.seen("pii")"#,
+                &conv_only
+            ),
+            Verdict::Allow
+        );
+    }
+
+    /// GAT-005: `seen()` reads taint only on `run` and `conv`. Called on
+    /// anything else (`args`, `tool`, a literal map) it reads no taint, so a
+    /// condition with it stays fail-closed whatever the call holds: the
+    /// arguments are the model's, and `args.seen("x")` must never read a
+    /// list the model put there.
+    #[test]
+    fn gat_005_seen_on_anything_but_run_or_conv_stays_fail_closed() {
+        let empty = CallFacts::new("a.b", serde_json::json!({"seen": []}));
+        let full =
+            CallFacts::new("a.b", serde_json::json!({"seen": ["pii"]})).conversation_taint(["pii"]);
+        for when in [
+            r#"args.seen("pii")"#,
+            r#"tool.seen("pii")"#,
+            r#"{"seen": ["pii"]}.seen("pii")"#,
+        ] {
+            for call in [&empty, &full] {
+                assert_eq!(
+                    verdict_of(Verdict::Allow, when, call),
+                    Verdict::Deny,
+                    "{when}: an allow rule never matches"
+                );
+                assert_eq!(
+                    verdict_of(Verdict::Ask, when, call),
+                    Verdict::Ask,
+                    "{when}: an ask rule always applies"
+                );
+            }
+        }
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
+            Verdict::Deny
+        );
+    }
+
     /// GAT-003 criterion 7: a condition on labels evaluates normally. A call
     /// given no labels has the pessimistic default, all six built-in labels
     /// (R2.1 on #207), where Phase 1 evaluated it fail-closed.

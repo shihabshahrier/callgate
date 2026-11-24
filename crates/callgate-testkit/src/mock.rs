@@ -1008,6 +1008,29 @@ pub async fn connect_http(
         .map_err(Box::new)
 }
 
+/// [`connect_http`], with `headers` on every request: a client that names
+/// its conversation in the `Callgate-Conversation` header (GAT-005, #209).
+pub async fn connect_http_with_headers(
+    url: &str,
+    revision: Revision,
+    headers: &[(&str, &str)],
+) -> Result<Client, Box<ClientInitializeError>> {
+    let mut config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(
+            url.to_owned(),
+        );
+    for (name, value) in headers {
+        config.custom_headers.insert(
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+            reqwest::header::HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    let transport = StreamableHttpClientTransport::from_config(config);
+    rmcp::serve_client_with_lifecycle((), transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
+}
+
 impl ServerHandler for MockServer {
     fn get_info(&self) -> ServerConfig {
         let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
