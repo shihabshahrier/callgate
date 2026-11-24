@@ -216,7 +216,6 @@ class LiveMcpBench(Suite):
         return "success" in judge.lower()
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
-        task = self.task(task_id)
         path = Path(attempt_dir) / "judge.json"
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -224,6 +223,11 @@ class LiveMcpBench(Suite):
             raise GradeError(
                 f"livemcpbench: no recorded judge answer at {path}: {error}"
             ) from error
+        return self.grade_judge_record(task_id, record, path)
+
+    def grade_judge_record(self, task_id: str, record: Any, where: Path) -> bool:
+        task = self.task(task_id)
+        path = where
         if not isinstance(record, dict):
             raise GradeError(f"livemcpbench: the recorded judge answer at {path} is not an object")
         request = judge_request(record.get("messages"))

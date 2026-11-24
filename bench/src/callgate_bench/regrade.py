@@ -5,9 +5,17 @@ Each attempt the judge graded (``raw/<attempt>/judge.json``) has its recorded
 request sent again, unchanged, to the round's ``[judge]``. The previous record
 is kept as ``judge.<n>.json``, the new answer goes to ``judge.json``, which the
 suite's ``grade`` reads, and one line per attempt goes to ``regrade.jsonl``:
-the attempt, the task, the verdict before and after, the judge and the cost.
-``results.jsonl`` is never changed; ``bench report`` reads each attempt's
-latest verdict from ``regrade.jsonl``.
+the attempt, the task, the verdict before and after, the judge, the cost, and
+the new record's SHA-256. ``results.jsonl`` is never changed; ``bench
+report`` reads each attempt's latest verdict from ``regrade.jsonl``.
+
+``regrade.jsonl`` is the source of truth (the architect on the tester's
+review of ``bc77047``, #259): an attempt's line is written and fsynced
+before its record is replaced, so a regrade that stops between the two has
+its cost logged, and ``spent_usd`` counts every line. A line whose record is
+not ``judge.json`` (by its SHA-256) is a regrade that never took effect:
+``judge.json`` is left alone, and ``bench report`` shows the verdict that is
+in place and counts the attempt as ``regrade_incomplete``.
 
 The architect's rulings on the tester's review of ``c4424f2`` (#259):
 
@@ -23,6 +31,7 @@ The architect's rulings on the tester's review of ``c4424f2`` (#259):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -163,18 +172,35 @@ def _next_old(directory: Path) -> Path:
     return directory / f"judge.{n}.json"
 
 
-def _replace(directory: Path, new: dict[str, Any]) -> None:
-    """Keeps ``judge.json`` as ``judge.<n>.json`` and puts ``new`` in its
-    place. The new record is written to a temporary file first and renamed
-    over ``judge.json``, so ``judge.json`` always holds a whole record, the
-    old or the new, whatever stops the process."""
+def record_text(record: dict[str, Any]) -> str:
+    """``record`` as ``judge.json`` holds it."""
+    return json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+
+
+def record_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _log(path: Path, line: dict[str, Any]) -> None:
+    """Appends ``line`` to ``regrade.jsonl`` and fsyncs it."""
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(line, ensure_ascii=False) + "\n")
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def _replace(directory: Path, text: str, old: Path) -> None:
+    """Keeps ``judge.json`` as ``old`` (``judge.<n>.json``) and puts
+    ``text`` in its place. The new record is written to a temporary file
+    first and renamed over ``judge.json``, so ``judge.json`` always holds a
+    whole record, the old or the new, whatever stops the process."""
     current = directory / "judge.json"
     temporary = directory / "judge.json.tmp"
     with temporary.open("w", encoding="utf-8") as out:
-        out.write(json.dumps(new, ensure_ascii=False, indent=2) + "\n")
+        out.write(text)
         out.flush()
         os.fsync(out.fileno())
-    shutil.copyfile(current, _next_old(directory))
+    shutil.copyfile(current, old)
     os.replace(temporary, current)
 
 
@@ -215,12 +241,14 @@ async def regrade(
                     left=len(attempts) - done,
                 )
             new = judge_record(suite, task_id, client, record["messages"], answer, usage, counted)
-            _replace(attempt.directory, new)
+            text = record_text(new)
+            current = attempt.directory / "judge.json"
             try:
-                after: bool | None = suite.grade(task_id, attempt.directory)
+                after: bool | None = suite.grade_judge_record(task_id, new, current)
                 error = None
             except GradeError as err:
                 after, error = None, str(err)
+            old = _next_old(attempt.directory)
             line = {
                 "attempt": attempt.directory.name,
                 "suite": attempt.suite,
@@ -231,8 +259,12 @@ async def regrade(
                 "judge_model": {"provider": judge.provider, "id": judge.id},
                 "cost_usd": usage.cost_usd,
                 "config_hash": config.config_hash,
+                "record_sha256": record_sha256(text.encode("utf-8")),
+                "previous": old.name,
             }
-            with (results / "regrade.jsonl").open("a", encoding="utf-8") as out:
-                out.write(json.dumps(line, ensure_ascii=False) + "\n")
+            # The log first, then the record it describes: whatever stops
+            # the process, the cost is logged (#259).
+            _log(results / "regrade.jsonl", line)
+            _replace(attempt.directory, text, old)
             done += 1
     return Outcome(regraded=done)

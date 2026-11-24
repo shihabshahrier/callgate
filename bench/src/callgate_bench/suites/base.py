@@ -144,3 +144,11 @@ class Suite:
 
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         raise NotImplementedError
+
+    def grade_judge_record(self, task_id: str, record: Any, where: Path) -> bool:
+        """A judged suite's verdict on ``record``, a judge record not written
+        yet, as ``grade`` gives it once ``record`` is ``where``
+        (``judge.json``). ``bench regrade`` logs the verdict before it
+        writes the record (#259). Raises ``GradeError`` when ``record`` is
+        not this task's."""
+        raise GradeError(f"{self.name} is not judged")

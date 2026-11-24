@@ -42,10 +42,16 @@ verdict, the last ``passed_after`` for it in ``regrade.jsonl`` (ruling 3 on
 #259). A line names its attempt by the runner's attempt directory and its
 round by ``config_hash``. A cell holding such attempts says how many:
 ``regraded`` in JSON and "regraded (n)" in text; other cells are as before.
+A line is logged before its record is written (#259): when the latest line's
+record (its ``record_sha256``) is not the attempt's ``judge.json``, that
+regrade never took effect. The attempt counts with the verdict in place, the
+last earlier line whose record is ``judge.json`` or its run's verdict, and
+the cell counts it as ``regrade_incomplete`` ("regrade incomplete (n)").
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -123,18 +129,42 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
     return records
 
 
-def latest_regrades(directory: Path) -> dict[tuple[str, str], bool | None]:
-    """Each regraded attempt's latest verdict in ``directory/regrade.jsonl``,
-    by its round's ``config_hash`` and its attempt directory's name; empty
-    when the round was never regraded."""
+@dataclass
+class Regrades:
+    """What ``regrade.jsonl`` says of a round's attempts, by their round's
+    ``config_hash`` and attempt directory's name: each regraded attempt's
+    verdict in place, and the attempts whose latest regrade never took
+    effect."""
+
+    verdicts: dict[tuple[str, str], bool | None]
+    incomplete: set[tuple[str, str]]
+
+
+def _in_place(directory: Path, attempt: str) -> str | None:
+    """The SHA-256 of the attempt's ``judge.json``, or ``None``."""
+    try:
+        data = (directory / "raw" / attempt / "judge.json").read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def latest_regrades(directory: Path) -> Regrades:
+    """Each regraded attempt's verdict in ``directory/regrade.jsonl``: its
+    latest line whose record is the attempt's ``judge.json`` (by its
+    ``record_sha256``; a line without one, written before the log came
+    first, counts as in place). A later line whose record is not in place
+    is a regrade that stopped after its line and before its record (#259):
+    the attempt is ``incomplete``, with the verdict that is in place, if
+    any. Empty when the round was never regraded."""
     path = directory / "regrade.jsonl"
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        return Regrades({}, set())
     except (OSError, UnicodeDecodeError) as err:
         raise ReportError(f"cannot read {path}: {err}") from None
-    latest: dict[tuple[str, str], bool | None] = {}
+    lines: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
@@ -151,16 +181,27 @@ def latest_regrades(directory: Path) -> dict[tuple[str, str], bool | None]:
             raise ReportError(
                 f"{path}: line {number} is not a regrade line (attempt, config_hash, passed_after)"
             )
-        latest[(entry["config_hash"], entry["attempt"])] = entry["passed_after"]
-    return latest
+        lines[(entry["config_hash"], entry["attempt"])].append(entry)
+    regrades = Regrades({}, set())
+    for key, entries in lines.items():
+        in_place = _in_place(directory, key[1])
+        for entry in reversed(entries):
+            recorded = entry.get("record_sha256")
+            if recorded is None or recorded == in_place:
+                regrades.verdicts[key] = entry["passed_after"]
+                break
+        if entries[-1].get("record_sha256") not in (None, in_place):
+            regrades.incomplete.add(key)
+    return regrades
 
 
 def regraded_records(directory: Path) -> list[dict[str, Any]]:
     """The records of ``directory``, each judged attempt with its latest
     regrade's verdict and marked ``regraded`` (ruling 3 on #259)."""
     records = read_records(directory)
-    latest = latest_regrades(directory)
-    if not latest:
+    regrades = latest_regrades(directory)
+    latest = regrades.verdicts
+    if not latest and not regrades.incomplete:
         return records
     for record in records:
         model = record["model"]
@@ -176,6 +217,8 @@ def regraded_records(directory: Path) -> list[dict[str, Any]]:
         if key in latest:
             record["success"] = dict(record["success"], passed=latest[key])
             record["regraded"] = True
+        if key in regrades.incomplete:
+            record["regrade_incomplete"] = True
     return records
 
 
@@ -240,6 +283,9 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         regraded = sum(r.get("regraded") is True for r in finished)
         if regraded:
             cell["regraded"] = regraded
+        incomplete = sum(r.get("regrade_incomplete") is True for r in finished)
+        if incomplete:
+            cell["regrade_incomplete"] = incomplete
         out.append(cell)
     return out
 
@@ -321,6 +367,8 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
+        if cell.get("regrade_incomplete"):
+            line += f"; regrade incomplete ({cell['regrade_incomplete']})"
         out.append(line)
     return out
 

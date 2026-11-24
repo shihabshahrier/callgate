@@ -221,3 +221,86 @@ def test_ben_002_a_report_refuses_a_malformed_regrade_line(run_cli, tmp_path: Pa
     done = run_cli("report", results)
     assert done.code == 1, (done.code, done.err)
     assert "regrade.jsonl: line 1" in done.err, done.err
+
+
+class Killed(BaseException):
+    """The process dying, as far as the regrade can tell."""
+
+
+def test_ben_002_a_regrade_killed_between_its_log_and_its_record(
+    run_cli, tmp_path: Path, monkeypatch
+) -> None:
+    # The architect on the tester's review of bc77047 (#259): regrade.jsonl
+    # is written and fsynced first. A regrade killed after an attempt's line
+    # and before its record leaves judge.json as it was. `bench report`
+    # shows the verdict in place and counts the attempt as
+    # regrade_incomplete, and the line's cost is spent. A later regrade
+    # completes it.
+    from callgate_bench import regrade
+    from callgate_bench.runner import _raw_name
+
+    results = judged_results(tmp_path, attempts=1)
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
+        round_path = regrade_round(tmp_path, fake)
+        config = load_config(round_path)
+        # The run's record, and its attempt directory named as the runner
+        # names it, which is how the report finds a regrade's line.
+        task = SUITE.load_tasks()[0]
+        row = record("livemcpbench", task.id, "C2", FRONTIER, passed=False)
+        row["config_hash"] = config.config_hash
+        row["efficiency"] = dict(row["efficiency"], cost_usd=0.0)
+        (results / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+        name = _raw_name("livemcpbench", task.id, "C2", FRONTIER["provider"], FRONTIER["id"], "r0")
+        (results / "raw" / "livemcpbench-attempt-0").rename(results / "raw" / name)
+        attempt = results / "raw" / name
+        before = (attempt / "judge.json").read_bytes()
+
+        def killed(*_: object) -> None:
+            raise Killed
+
+        monkeypatch.setattr(regrade, "_replace", killed)
+        with pytest.raises(Killed):
+            run_cli("regrade", "--results", results, round_path)
+        monkeypatch.undo()
+        monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+
+        (line,) = [
+            json.loads(text)
+            for text in (results / "regrade.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        assert (line["passed_before"], line["passed_after"]) == (False, True), line
+        assert line["cost_usd"] > 0, line
+        # The record was never replaced, nor copied.
+        assert (attempt / "judge.json").read_bytes() == before
+        assert not (attempt / "judge.1.json").exists()
+        assert SUITE.grade(task.id, attempt) is False
+
+        # The report shows the verdict in place, and says the regrade did
+        # not take effect.
+        as_json = run_cli("report", "--json", results)
+        as_text = run_cli("report", results)
+        assert as_json.code == 0, as_json.err
+        (cell,) = [c for c in json.loads(as_json.out)["cells"] if c["suite"] == "livemcpbench"]
+        assert cell["success"]["rate"] == 0.0, cell
+        assert cell["regrade_incomplete"] == 1, cell
+        assert cell.get("regraded", 0) == 0, cell
+        assert "regrade incomplete (1)" in as_text.out, as_text.out
+        # Its cost is spent: the log counts, so a crash can only overcount.
+        assert regrade.spent_usd(config, results) == pytest.approx(line["cost_usd"])
+
+        # The next regrade names it, judges it again, and takes effect.
+        done = run_cli("regrade", "--results", results, round_path)
+        assert done.code == 0, done.err
+        assert "stopped before its record was written" in done.out, done.out
+        assert name in done.out, done.out
+    second = json.loads((results / "regrade.jsonl").read_text(encoding="utf-8").splitlines()[1])
+    assert SUITE.grade(task.id, attempt) is True
+    as_json = run_cli("report", "--json", results)
+    (cell,) = [c for c in json.loads(as_json.out)["cells"] if c["suite"] == "livemcpbench"]
+    assert cell["success"]["rate"] == 1.0, cell
+    assert cell["regraded"] == 1, cell
+    assert cell.get("regrade_incomplete", 0) == 0, cell
+    assert regrade.spent_usd(config, results) == pytest.approx(
+        line["cost_usd"] + second["cost_usd"]
+    )

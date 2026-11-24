@@ -130,6 +130,7 @@ def _regrade(args) -> int:
         regrade,
         spent_usd,
     )
+    from callgate_bench.report import ReportError, latest_regrades
 
     try:
         config = load_config(args.config)
@@ -137,9 +138,18 @@ def _regrade(args) -> int:
         spent = spent_usd(config, results)
         attempts = judged_attempts(results)
         cost = estimate_usd(config, attempts)
-    except (ConfigError, RegradeError) as err:
+        incomplete = latest_regrades(results).incomplete
+    except (ConfigError, RegradeError, ReportError) as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    if incomplete:
+        # Logged, never written (#259): judge.json is as it was, and the
+        # cost is in `spent`. This regrade judges them again.
+        names = ", ".join(sorted(attempt for _, attempt in incomplete))
+        print(
+            f"regrade: the last regrade of {len(incomplete)} attempts stopped before its record"
+            f" was written, so their judge.json is unchanged and its cost is counted: {names}"
+        )
     # Ruling 1 on #259: the round's budget, less what its run and earlier
     # regrades spent.
     left = max(config.budget_usd - spent, 0.0)
