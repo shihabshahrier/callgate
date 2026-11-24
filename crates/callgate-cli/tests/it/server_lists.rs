@@ -714,6 +714,61 @@ async fn con_006_a_redirect_after_the_start_fails_only_that_call() {
     );
 }
 
+/// RUSTSEC-2026-0592 (#282; ruling on #282): `url` before 2.5.9 overflowed
+/// the stack in `Url::origin()` on a nested `blob:` URL, and the HTTP
+/// client's redirect policy calls `origin()` on a redirect's target, which
+/// a downstream server chooses. A server that redirects a call to such a
+/// URL, nested once and 3,000 times, with and without server lists: the
+/// call fails cleanly with `server_unavailable`, nothing past the redirect
+/// is reached, and `serve` keeps answering.
+#[tokio::test(flavor = "multi_thread")]
+async fn con_006_a_redirect_to_a_nested_blob_url_fails_only_that_call() {
+    use std::sync::atomic::Ordering;
+    for depth in [1, 3000] {
+        for listed in [false, true] {
+            let web = mock("web");
+            let (_web_process, web_url) = http_server(&web).await;
+            let location = format!("{}http://127.0.0.1:9/mcp", "blob:".repeat(depth));
+            let (front_url, redirect) = switching_front(web_url, location).await;
+            let lists = if listed {
+                format!("allow = [{{ url = {front_url:?} }}]")
+            } else {
+                String::new()
+            };
+            let project = Project::new(
+                "passthrough",
+                &[Server::Http("web", front_url.clone(), Some(&web))],
+                &lists,
+            );
+            let (mut serve, client) = project.serve().await;
+            let case = format!("depth {depth}, lists {listed}");
+
+            redirect.store(true, Ordering::SeqCst);
+            let refused = call(&client, "web__ping", json!({})).await;
+            assert_eq!(refused.is_error, Some(true), "{case}: {refused:?}");
+            let structured = refused.structured_content.clone().unwrap_or_default();
+            assert_eq!(
+                structured["code"],
+                json!("server_unavailable"),
+                "{case}: {structured:#}"
+            );
+
+            // `serve` is alive and keeps answering.
+            redirect.store(false, Ordering::SeqCst);
+            let after = call(&client, "web__ping", json!({})).await;
+            assert_ne!(
+                after.is_error,
+                Some(true),
+                "{case}: the call after: {after:?}"
+            );
+            assert!(
+                serve.try_wait().expect("serve's status").is_none(),
+                "{case}: serve exited"
+            );
+        }
+    }
+}
+
 /// #245 review, R1: another spelling of a denied origin does not reach the
 /// server. An IPv4-mapped IPv6 address is its IPv4 address, and one
 /// trailing dot of a host name goes, so the server is excluded and never
