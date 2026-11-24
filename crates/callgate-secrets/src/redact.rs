@@ -312,6 +312,78 @@ mod tests {
         (original.into(), shown.into(), json!(value))
     }
 
+    /// #290: a redactor holding the numeric secret `pin` = 4111111111111111.
+    fn numeric() -> Redactor {
+        Redactor::new([(
+            SecretName::parse("pin").expect("name"),
+            SecretString::from("4111111111111111".to_owned()),
+        )])
+    }
+
+    /// `text` parsed as JSON, numbers kept exactly as written.
+    fn parsed(text: &str) -> Value {
+        serde_json::from_str(text).expect("JSON")
+    }
+
+    /// #290, criterion 1: a JSON number equal to a loaded secret becomes the
+    /// string `[REDACTED:<name>]`, wherever it is: a field, an array item,
+    /// nested, or the whole value. The string form is redacted as before.
+    #[test]
+    fn crd_003_a_number_equal_to_a_secret_is_redacted() {
+        let redactor = numeric();
+        for (case, input) in [
+            ("a field", r#"{"acct": 4111111111111111}"#),
+            ("an array item", r#"[1, 4111111111111111, 2]"#),
+            ("nested", r#"{"a": {"b": [{"c": 4111111111111111}]}}"#),
+            ("the whole value", "4111111111111111"),
+            ("negative", r#"{"acct": -4111111111111111}"#),
+            ("a string", r#"{"acct": "4111111111111111"}"#),
+        ] {
+            let redacted = redactor.redact_json(&parsed(input)).to_string();
+            assert!(!redacted.contains("4111"), "{case}: {redacted}");
+            assert!(redacted.contains("[REDACTED:pin]"), "{case}: {redacted}");
+        }
+        assert_eq!(
+            redactor.redact_json(&parsed(r#"{"acct": 4111111111111111}"#)),
+            json!({"acct": "[REDACTED:pin]"}),
+            "the number becomes the marker string"
+        );
+    }
+
+    /// #290, criterion 2: a number whose decimal text holds the secret's
+    /// digits is redacted too, whole (fail-safe): an integer around them, a
+    /// fraction, an exponent.
+    #[test]
+    fn crd_003_a_number_holding_a_secrets_digits_is_redacted_whole() {
+        let redactor = numeric();
+        for input in [
+            "14111111111111111",
+            "41111111111111119",
+            "4111111111111111.5",
+            "0.4111111111111111",
+            "4111111111111111e3",
+        ] {
+            let redacted = redactor.redact_json(&parsed(&format!(r#"{{"n": {input}}}"#)));
+            assert_eq!(redacted, json!({"n": "[REDACTED:pin]"}), "{input}");
+        }
+    }
+
+    /// #290, criterion 3: numbers that hold no secret are unchanged, byte for
+    /// byte: large integers, floats, exponents, negatives, zero, and digit
+    /// runs shorter than the secret.
+    #[test]
+    fn crd_003_a_number_without_a_secret_is_unchanged_byte_for_byte() {
+        let redactor = numeric();
+        let input = r#"{"big":123456789012345678901234567890,"f":1.5e300,"neg":-7,"zero":0,"frac":0.1,"near":411111111111111,"list":[3.141592653589793,1e-7,42]}"#;
+        let redacted = redactor.redact_json(&parsed(input));
+        assert_eq!(redacted.to_string(), parsed(input).to_string());
+        assert_eq!(
+            redacted["big"].to_string(),
+            "123456789012345678901234567890"
+        );
+        assert_eq!(redacted["near"].to_string(), "411111111111111");
+    }
+
     /// #43 follow-up: a value shown with `{:?}` (a panic's message, a quoted
     /// unknown key) is Debug-escaped, which differs from JSON for a control
     /// character other than `\n`, `\t` and `\r` (`\u{1b}`, not `\u001b`) and

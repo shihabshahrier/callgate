@@ -30,6 +30,7 @@ mod listing_caps;
 mod message_bound;
 mod meta_tools;
 mod model_errors;
+mod numeric_secrets;
 mod output;
 mod passthrough;
 mod pinning;
