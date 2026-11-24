@@ -15,6 +15,7 @@
 //! - **What a run starts with.** A script's own stubs keep the declared
 //!   types only. A run never depends on what earlier results looked like.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +23,7 @@ use callgate_catalog::observed::Salt;
 use callgate_catalog::{Normalized, Observed, ObservedType, normalize};
 use callgate_journal::ObservedTypes;
 use rmcp::model::CallToolResult;
+use serde_json::Value;
 use tokio::sync::{OnceCell, mpsc, watch};
 
 use crate::redaction::LoadedSecrets;
@@ -74,9 +76,14 @@ impl Observations {
         tokio::spawn(async move {
             // The store's salt, read once (or made, by the first process).
             let salt = OnceCell::new();
-            while let Some(sample) = samples.recv().await {
-                merge(store.as_ref(), &salt, &secrets, sample).await;
-                done.send_modify(|count| *count += 1);
+            let mut batch = Vec::with_capacity(QUEUE);
+            // Every sample waiting is taken at once, and each tool's merged
+            // in one transaction: a burst of calls costs a few store writes,
+            // not one each.
+            while samples.recv_many(&mut batch, QUEUE).await > 0 {
+                let taken = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                merge(store.as_ref(), &salt, &secrets, std::mem::take(&mut batch)).await;
+                done.send_modify(|count| *count += taken);
             }
         });
         observations
@@ -129,18 +136,27 @@ impl Observations {
     }
 }
 
-/// Merges `sample` into its tool's stored type: normalized and redacted as
-/// a script gets it. A tool error is no sample (criterion 6).
+/// Merges `samples` into their tools' stored types, in order, one
+/// transaction per tool: each normalized and redacted as a script gets it.
+/// A tool error is no sample (criterion 6).
 async fn merge(
     store: &dyn ObservedTypes,
     salt: &OnceCell<Option<Salt>>,
     secrets: &LoadedSecrets,
-    sample: Sample,
+    samples: Vec<Sample>,
 ) {
-    let Normalized::Value(value) = normalize(&sample.result, None) else {
+    let mut by_tool: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
+    for sample in samples {
+        if let Normalized::Value(value) = normalize(&sample.result, None) {
+            by_tool
+                .entry((sample.tool, sample.pin))
+                .or_default()
+                .push(secrets.redact(&value));
+        }
+    }
+    if by_tool.is_empty() {
         return;
-    };
-    let value = secrets.redact(&value);
+    }
     let salt = salt
         .get_or_init(|| async {
             let mut fresh = [0u8; 32];
@@ -160,16 +176,17 @@ async fn merge(
     let Some(salt) = salt else {
         return;
     };
-    let update = |stored: Option<&str>| {
-        let mut observed = stored.and_then(Observed::parse).unwrap_or_default();
-        observed.sample(&value, salt);
-        observed.text()
-    };
-    if let Err(error) = store
-        .update_observed(&sample.tool, &sample.pin, &update)
-        .await
-    {
-        tracing::warn!(tool = %sample.tool, error = %error, "an observed type cannot be stored");
+    for ((tool, pin), values) in by_tool {
+        let update = |stored: Option<&str>| {
+            let mut observed = stored.and_then(Observed::parse).unwrap_or_default();
+            for value in &values {
+                observed.sample(value, salt);
+            }
+            observed.text()
+        };
+        if let Err(error) = store.update_observed(&tool, &pin, &update).await {
+            tracing::warn!(tool = %tool, error = %error, "an observed type cannot be stored");
+        }
     }
 }
 
