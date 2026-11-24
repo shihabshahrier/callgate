@@ -899,7 +899,7 @@ impl Gen {
     }
 
     fn coin(&mut self) -> bool {
-        self.next() % 2 == 0
+        self.next().is_multiple_of(2)
     }
 }
 
@@ -983,7 +983,7 @@ fn app_004_a_grant_never_loosens_a_deny_or_another_tools_verdict() {
             let mut constraints = serde_json::Map::new();
             if aimed {
                 for (key, value) in &args {
-                    if key != "force" && rng.next() % 3 != 0 {
+                    if key != "force" && !rng.next().is_multiple_of(3) {
                         constraints.insert(key.clone(), value.clone());
                     }
                 }
@@ -1000,7 +1000,7 @@ fn app_004_a_grant_never_loosens_a_deny_or_another_tools_verdict() {
                 .copied()
                 .filter(|r| {
                     if aimed && asking.contains(r) {
-                        rng.next() % 4 != 0
+                        !rng.next().is_multiple_of(4)
                     } else {
                         rng.coin()
                     }
