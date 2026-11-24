@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use callgate_catalog::{
     Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
 };
+use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
@@ -303,8 +304,14 @@ fn normalized(
     secrets: &LoadedSecrets,
 ) -> CallToolResult {
     match normalize_redacted(result, output_schema, Some(secrets)) {
-        Normalized::Value(Value::String(text)) => text_result(text),
-        Normalized::Value(value) => text_result(value.to_string()),
+        // The value goes through the shared, number-aware redaction before
+        // it becomes text, as a script's does: the text pass after it finds
+        // a secret's digits only as written (B1 of the architect's review
+        // of #293).
+        Normalized::Value(value) => match SecretValues::redact(secrets, &value) {
+            Value::String(text) => text_result(text),
+            value => text_result(value.to_string()),
+        },
         Normalized::ToolError { message } => error_result(&ModelError::with_outside_reason(
             ErrorCode::ToolError,
             format!("`{name}` reported an error."),

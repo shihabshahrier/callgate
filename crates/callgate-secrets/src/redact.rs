@@ -12,11 +12,17 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 
-use crate::SecretName;
+use crate::{PlainNumber, SecretName};
 
 /// Encoded forms shorter than this are not matched: they would also match
 /// ordinary text. The raw value is always matched, whatever its length.
 const MIN_ENCODED_CHARS: usize = 4;
+
+/// An all-digit secret with at least this many significant digits is
+/// redacted from any number whose plain digits hold them; one with fewer,
+/// only from a number whose value it is (B2 of the architect's review of
+/// #293), or every number that starts with `42` would go.
+pub const MIN_SIGNIFICANT_DIGITS: usize = 4;
 
 /// Replaces known secret values in text and JSON.
 #[derive(Clone)]
@@ -33,6 +39,84 @@ struct Patterns {
     texts: Vec<String>,
     /// Bytes of the longest pattern, for streaming.
     longest: usize,
+    /// The all-digit secrets, matched against numbers' values.
+    numeric: Numeric,
+}
+
+/// The secrets that are all digits, by their significant digits (leading
+/// zeros dropped: JSON writes none, so `0004111111111` as a number is
+/// `4111111111`; B2 of the architect's review of #293).
+#[derive(Default)]
+struct Numeric {
+    /// Those with at least [`MIN_SIGNIFICANT_DIGITS`]: matched anywhere in
+    /// a number's plain digits (#290 criterion 2, fail-safe). `None` when
+    /// there are none.
+    automaton: Option<AhoCorasick>,
+    markers: Vec<String>,
+    /// Those with fewer, with their markers: matched when a number's value
+    /// is that whole number.
+    exact: Vec<(String, String)>,
+    /// Bytes of the longest significant digits: the zeros an exponent adds
+    /// are kept to this many (B5 of that review). Every pattern matched
+    /// against plain digits is at most this long, and so every exact one.
+    longest: usize,
+}
+
+impl Numeric {
+    fn new(secrets: &[(String, String)]) -> Numeric {
+        let mut patterns: BTreeMap<String, String> = BTreeMap::new();
+        let mut exact: Vec<(String, String)> = Vec::new();
+        let mut longest = 0;
+        for (value, marker) in secrets {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let significant = value.trim_start_matches('0');
+            longest = longest.max(significant.len());
+            if significant.len() >= MIN_SIGNIFICANT_DIGITS {
+                patterns
+                    .entry(significant.to_owned())
+                    .or_insert_with(|| marker.clone());
+            } else if !exact.iter().any(|(had, _)| had == significant) {
+                exact.push((significant.to_owned(), marker.clone()));
+            }
+        }
+        let (texts, markers): (Vec<String>, Vec<String>) = patterns.into_iter().unzip();
+        let automaton = (!texts.is_empty()).then(|| {
+            AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&texts)
+                .expect("literal patterns always build")
+        });
+        Numeric {
+            automaton,
+            markers,
+            exact,
+            longest,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.automaton.is_none() && self.exact.is_empty()
+    }
+
+    /// The marker of the first all-digit secret the number literal `text`
+    /// holds, by its value; `None` when `text` is no number literal.
+    fn marker(&self, text: &str) -> Option<&str> {
+        if self.is_empty() {
+            return None;
+        }
+        let number = PlainNumber::parse(text, self.longest)?;
+        if let Some(automaton) = &self.automaton
+            && let Some(found) = automaton.find(&number.digits())
+        {
+            return Some(&self.markers[found.pattern().as_usize()]);
+        }
+        self.exact
+            .iter()
+            .find(|(significant, _)| number.equals(significant))
+            .map(|(_, marker)| marker.as_str())
+    }
 }
 
 impl fmt::Debug for Redactor {
@@ -53,12 +137,15 @@ impl Redactor {
     pub fn new(secrets: impl IntoIterator<Item = (SecretName, SecretString)>) -> Redactor {
         // Pattern text to marker; for the same text, the first secret wins.
         let mut patterns: BTreeMap<String, String> = BTreeMap::new();
+        let mut values: Vec<(String, String)> = Vec::new();
         for (name, value) in secrets {
             let marker = format!("[REDACTED:{name}]");
             for form in forms(value.expose_secret()) {
                 patterns.entry(form).or_insert_with(|| marker.clone());
             }
+            values.push((value.expose_secret().to_owned(), marker));
         }
+        let numeric = Numeric::new(&values);
         let longest = patterns.keys().map(String::len).max().unwrap_or(0);
         let (texts, markers): (Vec<String>, Vec<String>) = patterns.into_iter().unzip();
         let automaton = (!texts.is_empty()).then(|| {
@@ -73,6 +160,7 @@ impl Redactor {
                 markers,
                 texts,
                 longest,
+                numeric,
             }),
         }
     }
@@ -122,21 +210,29 @@ impl Redactor {
     /// `value` with every string, every object key and every number that
     /// holds a secret redacted: the one function every path that shows or
     /// keeps JSON goes through (passthrough, `call_tool`, scripts, the
-    /// journal; #290). A number is matched on its decimal text, as written,
-    /// and on its value's plain digits ([`plain_digits`]), so a notation
-    /// cannot hide it: one that holds a secret, whole or as a run of its
-    /// digits, becomes the string of the first secret's marker, whatever
-    /// else it holds (#290 criteria 1 and 2: fail-safe, and the type
-    /// changes); any other number is unchanged, byte for byte. Booleans and `null` are left alone. Keys
-    /// that meet once redacted are all kept ([`distinct_keys`]).
+    /// journal; #290). A number is matched on its text as written (a secret
+    /// of any kind, even in the exponent), and, for an all-digit secret, on
+    /// its value ([`PlainNumber`]), so a notation cannot hide it: its
+    /// significant digits anywhere in the number's plain digits when there
+    /// are at least [`MIN_SIGNIFICANT_DIGITS`], else the number being that
+    /// whole number. A number that holds a secret becomes the string of the
+    /// first secret's marker, whatever else it holds (#290 criteria 1 and
+    /// 2: fail-safe, and the type changes); any other number is unchanged
+    /// in value. A string that is wholly a number literal is matched as a
+    /// number too, and becomes the marker (R1 of the review of #293).
+    /// Booleans and `null` are left alone. Keys that meet once redacted are
+    /// all kept ([`distinct_keys`]).
     pub fn redact_json(&self, value: &Value) -> Value {
         match value {
-            Value::String(text) => Value::String(self.redact(text)),
+            Value::String(text) => match self.inner.numeric.marker(text) {
+                Some(marker) => Value::String(marker.to_owned()),
+                None => Value::String(self.redact(text)),
+            },
             Value::Number(number) => {
                 let text = number.to_string();
                 let marker = self
                     .first_marker(&text)
-                    .or_else(|| self.first_marker(&plain_digits(&text, self.inner.longest)));
+                    .or_else(|| self.inner.numeric.marker(&text));
                 match marker {
                     Some(marker) => Value::String(marker.to_owned()),
                     None => value.clone(),
@@ -153,6 +249,17 @@ impl Redactor {
             )),
             other => other.clone(),
         }
+    }
+
+    /// Whether `number` holds a secret, as [`redact_json`](Self::redact_json)
+    /// finds one: for a number a protocol field types as a number, which
+    /// cannot become a marker string, such as a progress value (B4 of the
+    /// architect's review of #293).
+    pub fn number_holds_secret(&self, number: &serde_json::Number) -> bool {
+        let text = number.to_string();
+        self.first_marker(&text)
+            .or_else(|| self.inner.numeric.marker(&text))
+            .is_some()
     }
 
     /// The marker of the first secret in `text`, if it holds one.
@@ -223,51 +330,6 @@ impl RedactingStream {
     pub fn finish(self) -> String {
         self.redactor.redact(&self.pending)
     }
-}
-
-/// The value of the JSON number `text` as plain decimal digits: its sign,
-/// point and exponent gone, the exponent applied (#290, from the tester's
-/// review of #293). What `4.111111111111111e15`, `411111111111111.1e1` and
-/// `41111111111111110e-1` give all hold `4111111111111111`, and `4.11e6`
-/// gives `4110000`. The zeros the exponent adds on either side are
-/// kept to at most `zeros`, the longest secret's length: a run of zeros
-/// longer than any secret matches nothing more, so a secret is in the result
-/// exactly when it is in the full expansion, and `1e999999999` stays short.
-fn plain_digits(text: &str, zeros: usize) -> String {
-    let unsigned = text.strip_prefix('-').unwrap_or(text);
-    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
-        Some(at) => (&unsigned[..at], &unsigned[at + 1..]),
-        None => (unsigned, "0"),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    // An exponent too large for an i64 is as good as infinite: the zeros
-    // are capped anyway.
-    let magnitude = exponent
-        .trim_start_matches(['+', '-'])
-        .parse::<i64>()
-        .unwrap_or(i64::MAX);
-    let exponent = if exponent.starts_with('-') {
-        -magnitude
-    } else {
-        magnitude
-    };
-    let digits = whole.len() + fraction.len();
-    // Where the point falls among the digits once the exponent moves it.
-    let point = i64::try_from(whole.len())
-        .unwrap_or(i64::MAX)
-        .saturating_add(exponent);
-    let leading = usize::try_from(point.saturating_neg())
-        .unwrap_or(0)
-        .min(zeros);
-    let trailing = usize::try_from(point.saturating_sub(i64::try_from(digits).unwrap_or(i64::MAX)))
-        .unwrap_or(0)
-        .min(zeros);
-    let mut out = String::with_capacity(leading + digits + trailing);
-    out.extend(std::iter::repeat_n('0', leading));
-    out.push_str(whole);
-    out.push_str(fraction);
-    out.extend(std::iter::repeat_n('0', trailing));
-    out
 }
 
 /// The forms of `value` that are matched.
@@ -441,29 +503,6 @@ mod tests {
         }
     }
 
-    /// #290: a number's plain digits, in every notation JSON allows, with
-    /// the zeros an exponent adds kept to the longest secret's length.
-    #[test]
-    fn crd_003_plain_digits_apply_the_exponent() {
-        for (text, digits) in [
-            ("4111111111111111", "4111111111111111"),
-            ("-4.111111111111111e15", "4111111111111111"),
-            ("4.111111111111111E+15", "4111111111111111"),
-            ("411111111111111.1e1", "4111111111111111"),
-            ("0.4111111111111111e16", "04111111111111111"),
-            ("41111111111111110e-1", "41111111111111110"),
-            ("4.11e6", "4110000"),
-            ("1e-7", "000001"),
-            ("0.1", "01"),
-            ("-0", "0"),
-            ("1.5e300", "1500000"),
-            ("1e99999999999999999999999", "100000"),
-            ("1e-99999999999999999999", "000001"),
-        ] {
-            assert_eq!(plain_digits(text, 5), digits, "{text}");
-        }
-    }
-
     /// #290, criterion 2: a number whose decimal text holds the secret's
     /// digits is redacted too, whole (fail-safe): an integer around them, a
     /// fraction, an exponent.
@@ -554,6 +593,47 @@ mod tests {
         for input in ["1230", "9123", "1234", "12.3"] {
             assert_eq!(shown(&three, input), input, "{input}: only the value 123");
         }
+    }
+
+    /// R1 of the architect's review of #293: a string that is wholly a
+    /// number literal is matched as a number; prose is matched as text.
+    #[test]
+    fn crd_003_a_number_literal_string_is_matched_and_prose_as_text() {
+        let redactor = numeric();
+        for text in [
+            "4.111111111111111e15",
+            "-4111111111111111.0",
+            "411111111111111.1e1",
+        ] {
+            assert_eq!(
+                redactor.redact_json(&json!(text)),
+                json!("[REDACTED:pin]"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            redactor.redact_json(&json!("acct 4111111111111111.")),
+            json!("acct [REDACTED:pin].")
+        );
+        assert_eq!(
+            redactor.redact_json(&json!("acct 4.111111111111111e15")),
+            json!("acct 4.111111111111111e15"),
+            "prose is matched as text only (data.md)"
+        );
+    }
+
+    /// B4 of the architect's review of #293: the check a protocol number
+    /// gets, which leaves it a number.
+    #[test]
+    fn crd_003_a_protocol_number_is_checked_as_a_number_is_redacted() {
+        let redactor = numeric();
+        let holds = |n: f64| {
+            redactor.number_holds_secret(&serde_json::Number::from_f64(n).expect("finite"))
+        };
+        assert!(holds(4_111_111_111_111_111.0));
+        assert!(!holds(50.0));
+        let text = holding("word", "not-digits");
+        assert!(!text.number_holds_secret(&serde_json::Number::from(12)));
     }
 
     /// #290, criterion 3, as the architect ruled on #293 (B6): a number
