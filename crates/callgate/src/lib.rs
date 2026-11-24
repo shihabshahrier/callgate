@@ -47,6 +47,7 @@ pub use approvals::{
 pub use code::MetaToolCall;
 
 mod approvals;
+mod budgets;
 mod calls;
 pub mod clock;
 mod code;

@@ -43,12 +43,18 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// `svc` and callgate in front of it, on `runtime`, the journal as durable
 /// as `durability` (`process` or `fsync`).
 pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
-    fixture_with(runtime, durability, false)
+    fixture_with(runtime, durability, "", false)
 }
 
-/// [`fixture`], exporting spans to a collector of its own when `traced`
+/// [`fixture`], with `extra` appended to the config (a `[[budget]]`, say),
+/// and exporting spans to a collector of its own when `traced`
 /// (`[telemetry] otlp_endpoint`).
-pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, traced: bool) -> Fixture {
+pub fn fixture_with(
+    runtime: &tokio::runtime::Runtime,
+    durability: &str,
+    extra: &str,
+    traced: bool,
+) -> Fixture {
     let mock = MockServer::builder("svc")
         .tool(
             MockTool::new("ping")
@@ -71,14 +77,30 @@ pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, traced:
     let config = format!(
         "version = 1\n\n[journal]\nstore = {store:?}\ndurability = {durability:?}\n\n\
          [server.svc]\nurl = {url:?}\n\n\
-         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{telemetry}",
+         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{extra}{telemetry}",
         store = format!("sqlite:{}", journal.display()),
         url = http.url(),
     );
     let path = dir.path().join("callgate.toml");
     std::fs::write(&path, &config).expect("write the config");
-    let loaded = callgate::config::load(&path, config.as_bytes())
-        .unwrap_or_else(|problems| panic!("the bench config: {problems:?}"));
+    let load = || {
+        callgate::config::load(&path, config.as_bytes())
+            .unwrap_or_else(|problems| panic!("the bench config: {problems:?}"))
+    };
+    // `svc`'s tools, pinned as `callgate init` pins them (CON-004): with no
+    // lock, every tool is new, and quarantined until accepted.
+    let first = runtime.block_on(callgate::tools::first_lock(load()));
+    assert!(
+        first.failed.is_empty(),
+        "svc did not list: {:?}",
+        first.failed
+    );
+    std::fs::write(
+        dir.path().join(callgate::lock::LOCK_FILE),
+        first.lock.text(),
+    )
+    .expect("write the lock");
+    let loaded = load();
     let bench = runtime
         .block_on(Bench::open(loaded, worker()))
         .expect("callgate's calls");
