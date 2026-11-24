@@ -281,7 +281,14 @@ impl Scripts {
         }
         let row = match suspensions.peek(run_id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return refused(),
+            // A run that ended on its request's refusal has no row: its
+            // journal says so (A8 of the review of #280).
+            Ok(None) => {
+                return self
+                    .ended_answer(calls, run_id)
+                    .await
+                    .unwrap_or_else(refused);
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run cannot be read");
                 return error_result(&store_unavailable(run_id));
@@ -310,15 +317,20 @@ impl Scripts {
             {
                 return waiting(run_id, &row.approval_id, request.expires_at_ms);
             }
-            // Its request expired, and nobody answered: the run ends with
-            // `approval_expired`, unreplayed (A8 of the review of #280).
-            Ok(Some(request)) if expired(&request, now) => {
-                if let Some(answer) = end_expired(calls, suspensions, &row).await {
+            // A person denied its request, or it expired with nobody
+            // answering: the run ends with that refusal, unreplayed,
+            // whatever the policy says now (A3 and A8 of the review of #280).
+            Ok(Some(request)) if refusal_of(&request, now).is_some() => {
+                let refusal = refusal_of(&request, now).unwrap_or(Refusal::Expired);
+                if let Some(answer) = end_refused(calls, suspensions, &row, refusal).await {
                     return answer;
                 }
                 return match suspensions.peek(run_id).await {
                     Ok(Some(row)) if row.taken => claimed(suspensions, &row, suspensions.now_ms()),
-                    _ => refused(),
+                    _ => self
+                        .ended_answer(calls, run_id)
+                        .await
+                        .unwrap_or_else(refused),
                 };
             }
             Ok(_) => {}
@@ -351,12 +363,12 @@ impl Scripts {
         self.replay(calls, Claimed { row, pool }, from).await
     }
 
-    /// Ends every stored run whose request expired with nobody answering,
-    /// unreplayed, with `approval_expired`: `serve` does it as it starts,
-    /// and a `resume_run` of such a run does it too (A8 of the review of
-    /// #280). Criterion 8: a run that waits for a person has no deadline of
-    /// its own, but its request does.
-    pub(crate) async fn end_expired_runs(&self, calls: &Calls) {
+    /// Ends every stored run whose request refused its call (denied, or
+    /// expired with nobody answering), unreplayed, with that refusal:
+    /// `serve` does it as it starts, and a `resume_run` of such a run does
+    /// it too (A3 and A8 of the review of #280). Criterion 8: a run that
+    /// waits for a person has no deadline of its own, but its request does.
+    pub(crate) async fn end_refused_runs(&self, calls: &Calls) {
         let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
         else {
             return;
@@ -371,11 +383,39 @@ impl Scripts {
         let now = suspensions.now_ms();
         for row in rows {
             if let Ok(Some(request)) = approver.engine().row(&row.approval_id).await
-                && expired(&request, now)
+                && let Some(refusal) = refusal_of(&request, now)
             {
-                end_expired(calls, suspensions, &row).await;
+                end_refused(calls, suspensions, &row, refusal).await;
             }
         }
+    }
+
+    /// The answer of run `run_id` of the caller that ended on its request's
+    /// refusal, from its journal (A8 of the review of #280): its row is
+    /// gone. `None` for any other run.
+    async fn ended_answer(&self, calls: &Calls, run_id: &str) -> Option<CallToolResult> {
+        if !is_run_id(run_id) {
+            return None;
+        }
+        let entries = calls.journal().entries(run_id).await.ok()?;
+        let user = entries
+            .iter()
+            .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
+            .and_then(|entry| entry.data["user"].as_str().map(str::to_owned));
+        if user.as_deref() != Some(LOCAL_USER) {
+            return None;
+        }
+        let finished = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)?;
+        let refusal = match finished.data["cause"].as_str()? {
+            "approval_denied" => Refusal::Denied,
+            "approval_expired" => Refusal::Expired,
+            _ => return None,
+        };
+        let approval_id = finished.data["approval_id"].as_str().unwrap_or_default();
+        Some(error_result(&run_refused(run_id, approval_id, refusal)))
     }
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
@@ -384,9 +424,10 @@ impl Scripts {
     /// already; an error, and no claim, when it cannot run here.
     pub(crate) async fn claim(
         &self,
+        calls: &Calls,
         run_id: &str,
         approval_id: &str,
-    ) -> Option<Result<Claimed, ModelError>> {
+    ) -> Option<Result<Claimed, CallToolResult>> {
         let suspensions = self.suspensions.as_deref()?;
         if !is_run_id(run_id) {
             return None;
@@ -395,11 +436,21 @@ impl Scripts {
             Ok(row) => row?,
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run cannot be read");
-                return Some(Err(store_unavailable(run_id)));
+                return Some(Err(error_result(&store_unavailable(run_id))));
             }
         };
         if row.user != LOCAL_USER || row.approval_id != approval_id {
             return None;
+        }
+        // A refused request ends the run, unreplayed (A3 and A8).
+        if !row.taken
+            && let Some(approver) = calls.approver()
+            && let Ok(Some(request)) = approver.engine().row(approval_id).await
+            && let Some(refusal) = refusal_of(&request, suspensions.now_ms())
+        {
+            return end_refused(calls, suspensions, &row, refusal)
+                .await
+                .map(Err);
         }
         // Claimed and answered, or under a lease that holds: not here. Past
         // the lease with no answer, it is claimed again (A2 of the review
@@ -410,13 +461,13 @@ impl Scripts {
         // A run is claimed only where it can run.
         let pool = match self.pool().await {
             Ok(pool) => pool,
-            Err(error) => return Some(Err(error)),
+            Err(error) => return Some(Err(error_result(&error))),
         };
         match suspensions.take(run_id, approval_id).await {
             Ok(row) => row.map(|row| Ok(Claimed { row, pool })),
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
-                Some(Err(store_unavailable(run_id)))
+                Some(Err(error_result(&store_unavailable(run_id))))
             }
         }
     }
@@ -710,25 +761,51 @@ enum Stop {
 /// a `resume_run`, ends the rest.
 const EXPIRY_SWEEP: u32 = 1_000;
 
-/// Whether `request` expired with nobody answering by `now_ms`: expired, or
-/// pending past its expiry.
-fn expired(request: &callgate_journal::ApprovalRow, now_ms: u64) -> bool {
-    request.state == ApprovalState::Expired
-        || (request.state == ApprovalState::Pending && now_ms >= request.expires_at_ms)
+/// How a request refused its call: final for the call, whatever the policy
+/// says now (A3 of the review of #280).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// A person denied it.
+    Denied,
+    /// It expired with nobody answering.
+    Expired,
 }
 
-/// Ends stored run `row`, whose request expired with nobody answering
-/// (A8 of the review of #280): claims it, so one process ends it, expires
-/// the request (journaled as such), journals the run's end with
-/// `approval_expired`, and keeps that answer for every later `resume_run`.
-/// `None` when another process claimed it first.
-async fn end_expired(
+impl Refusal {
+    /// The code the run ends with.
+    fn code(self) -> ErrorCode {
+        match self {
+            Refusal::Denied => ErrorCode::ApprovalDenied,
+            Refusal::Expired => ErrorCode::ApprovalExpired,
+        }
+    }
+}
+
+/// `request`'s refusal by `now_ms`, if it refused: denied, expired, or
+/// pending past its expiry.
+fn refusal_of(request: &callgate_journal::ApprovalRow, now_ms: u64) -> Option<Refusal> {
+    match request.state {
+        ApprovalState::Denied => Some(Refusal::Denied),
+        ApprovalState::Expired => Some(Refusal::Expired),
+        ApprovalState::Pending if now_ms >= request.expires_at_ms => Some(Refusal::Expired),
+        ApprovalState::Pending | ApprovalState::Approved => None,
+    }
+}
+
+/// Ends stored run `row`, whose request refused its call (A3 and A8 of the
+/// review of #280), unreplayed: claims it, so one process ends it; expires
+/// a request still pending past its expiry, or journals how it was
+/// decided; journals `run_finished` with the refusal as its code and
+/// cause; and removes the row. The answer is what every later `resume_run`
+/// gets, from the journal. `None` when another process claimed it first.
+async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,
     row: &SuspendedRow,
+    refusal: Refusal,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
-    let taken = match suspensions.take(run_id, &row.approval_id).await {
+    match suspensions.take(run_id, &row.approval_id).await {
         Ok(taken) => taken?,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -736,35 +813,60 @@ async fn end_expired(
         }
     };
     if let Some(approver) = calls.approver() {
+        let engine = approver.engine();
         let now = suspensions.now_ms();
-        if let Err(error) = approver.engine().expire(&row.approval_id, now).await {
-            tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+        match engine.row(&row.approval_id).await {
+            Ok(Some(request)) if request.state == ApprovalState::Pending => {
+                if let Err(error) = engine.expire(&row.approval_id, now).await {
+                    tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+                }
+            }
+            Ok(Some(request)) => engine.journal_decided(&request, now).await,
+            _ => {}
         }
     }
-    let answer = error_result(&run_expired(run_id, &row.approval_id));
+    let answer = error_result(&run_refused(run_id, &row.approval_id, refusal));
+    let code = refusal.code().as_str();
     calls
         .journal()
         .run_finished(
-            RunFinished::new(run_id, RunEnd::Denied).code(ErrorCode::ApprovalExpired.as_str()),
+            RunFinished::new(run_id, RunEnd::Denied)
+                .code(code)
+                .cause(code)
+                .approval_id(&row.approval_id),
         )
         .await;
-    suspensions.keep_answer(run_id, &taken.user, &answer).await;
+    if let Err(error) = calls.journal().flush().await {
+        tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
+        return Some(answer);
+    }
+    suspensions.remove(run_id).await;
     Some(answer)
 }
 
-/// `approval_expired`, for a stored run whose request expired with nobody
-/// answering: the run ended there, and its call was not made.
-fn run_expired(run_id: &str, approval_id: &str) -> ModelError {
-    ModelError::new(
-        ErrorCode::ApprovalExpired,
-        format!(
-            "Run {run_id} waited for approval {approval_id}, which expired before anyone \
-             answered it, so the run ended."
+/// `approval_denied` or `approval_expired`, for a stored run whose request
+/// refused its call: the run ended there, unreplayed, and its call was not
+/// made.
+fn run_refused(run_id: &str, approval_id: &str, refusal: Refusal) -> ModelError {
+    let (how, reason, next) = match refusal {
+        Refusal::Denied => (
+            "which the person asked denied",
+            "The approver refused the call, so it was not made, and nothing after it ran.",
+            "Do not retry this call; ask the user.",
         ),
-        "Pending approvals fail closed: the call that asked was not made, and nothing after it \
-         ran.",
-        "Do not retry on your own; ask the user to approve the call or to make it, then run the \
-         script again.",
+        Refusal::Expired => (
+            "which expired before anyone answered it",
+            "Pending approvals fail closed: the call that asked was not made, and nothing after \
+             it ran.",
+            "Do not retry on your own; ask the user to approve the call or to make it, then run \
+             the script again.",
+        ),
+    };
+    ModelError::new(
+        refusal.code(),
+        format!("Run {run_id} waited for approval {approval_id}, {how}, so the run ended."),
+        reason,
+        next,
     )
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }

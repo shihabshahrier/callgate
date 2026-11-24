@@ -121,6 +121,10 @@ pub trait SuspendedStore: Send + Sync {
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
     /// later `resume_run` of the run gets. A run with no row keeps none.
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError>;
+
+    /// Removes run `run_id`'s row: a run that ended on its request's
+    /// refusal, which the journal records (A8 of the review of #280).
+    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
 }
 
 impl ResultKey {
@@ -266,6 +270,11 @@ impl SuspendedStore for MemoryStore {
         Ok(self.suspended_rows().get(run_id).cloned())
     }
 
+    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        self.suspended_rows().remove(run_id);
+        Ok(())
+    }
+
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         let mut rows: Vec<SuspendedRow> = self
             .suspended_rows()
@@ -408,6 +417,15 @@ impl SuspendedStore for SqliteStore {
         .await
         .map_err(sql)?;
         row.as_ref().map(row_of).transpose()
+    }
+
+    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .execute(self.pool())
+            .await
+            .map_err(sql)?;
+        Ok(())
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {

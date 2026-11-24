@@ -499,6 +499,7 @@ pub struct RunFinished {
     code: Option<String>,
     cause: Option<String>,
     sequence: Option<u64>,
+    approval_id: Option<String>,
 }
 
 impl RunFinished {
@@ -513,7 +514,16 @@ impl RunFinished {
             code: None,
             cause: None,
             sequence: None,
+            approval_id: None,
         }
+    }
+
+    /// The approval request whose refusal ended the run: a stored run whose
+    /// request was denied, or expired with nobody answering (APP-006; A3
+    /// and A8 of the review of #280).
+    pub fn approval_id(mut self, approval_id: impl Into<String>) -> Self {
+        self.approval_id = Some(approval_id.into());
+        self
     }
 
     /// Why, beside the code (data.md, "Phase 2 records"): `replay_diverged`
@@ -1899,6 +1909,9 @@ impl Writer {
                     }
                     if let Some(sequence) = finished.sequence {
                         fields.insert("sequence".into(), json!(sequence));
+                    }
+                    if let Some(approval_id) = &finished.approval_id {
+                        fields.insert("approval_id".into(), json!(approval_id));
                     }
                     if let Some(output) = &finished.output {
                         fields.insert("output".into(), json!(self.redact_text(output)));

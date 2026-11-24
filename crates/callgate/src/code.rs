@@ -271,13 +271,13 @@ impl Surface for CodeMode {
 #[async_trait]
 impl Resume for CodeMode {
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
-        let claimed = self.scripts.claim(run_id, approval_id).await?;
+        let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();
         Some(Box::new(move |from: CallContext| {
             Box::pin(async move {
                 let answer = match claimed {
                     Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
-                    Err(error) => error_result(&error),
+                    Err(answer) => answer,
                 };
                 mode.calls.secrets().result(answer)
             })

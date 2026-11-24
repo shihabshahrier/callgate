@@ -256,12 +256,11 @@ impl Service {
                 }
                 let scripts = Arc::new(scripts);
                 scripts.warm();
-                // Stored runs whose request expired meanwhile end now (A8 of
-                // the review of #280).
-                {
-                    let (scripts, calls) = (scripts.clone(), calls.clone());
-                    tokio::spawn(async move { scripts.end_expired_runs(&calls).await });
-                }
+                // Stored runs whose request was refused meanwhile (denied,
+                // or expired) end before `serve` answers anything, so no
+                // request finds one half-ended (A3 and A8 of the review of
+                // #280).
+                scripts.end_refused_runs(&calls).await;
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -425,7 +424,7 @@ pub(crate) async fn open(
         )
     })?;
     let store = Arc::new(open_store(path, loaded.journal.durability).await?);
-    let journal = Arc::new(Journal::new(store.clone(), config));
+    let journal = Arc::new(Journal::new(slowed(store.clone()), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
     let callback = match (&secrets, &loaded.approvals.callback, approvals) {
@@ -908,6 +907,68 @@ fn decode_key(key: HostKey, text: &str) -> Result<[u8; 32], ServeError> {
             key.secret, key.noun
         ))
     })
+}
+
+/// `CALLGATE_TEST_STORE=slow:journal` (test-hooks builds only; #206 ruling
+/// 2): the journal's store, each write held back 2 s, so a test sees that a
+/// run waits for its records before it is stored (M3 of the review of
+/// #280).
+#[cfg(feature = "test-hooks")]
+fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
+    if std::env::var("CALLGATE_TEST_STORE").as_deref() == Ok("slow:journal") {
+        return Arc::new(SlowJournal(store));
+    }
+    store
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
+    store
+}
+
+/// A journal store whose every write waits 2 s first (test-hooks builds
+/// only).
+#[cfg(feature = "test-hooks")]
+struct SlowJournal(Arc<SqliteStore>);
+
+#[cfg(feature = "test-hooks")]
+#[async_trait::async_trait]
+impl callgate_journal::Store for SlowJournal {
+    async fn append(
+        &self,
+        entries: &[callgate_journal::Entry],
+    ) -> Result<(), callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append(entries).await
+    }
+
+    async fn entries(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<callgate_journal::Entry>, callgate_journal::StoreError> {
+        self.0.entries(run_id).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+    ) -> Result<(), callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_with_results(entries, results).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, callgate_journal::StoreError> {
+        self.0.sealed_result(run_id, sequence).await
+    }
+
+    async fn close(&self) {
+        self.0.close().await;
+    }
 }
 
 #[cfg(test)]

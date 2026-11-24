@@ -156,6 +156,13 @@ impl Suspensions {
         self.store.suspended(run_id).await
     }
 
+    /// Removes run `run_id`'s row: it ended on its request's refusal (A8).
+    pub(crate) async fn remove(&self, run_id: &str) {
+        if let Err(error) = self.store.delete_suspended(run_id).await {
+            tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
+        }
+    }
+
     /// The rows not claimed yet, at most `limit`: runs that wait for a
     /// request.
     pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
@@ -473,6 +480,10 @@ impl SuspendedStore for FailingPut {
 
     async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
         self.0.unclaimed(limit).await
+    }
+
+    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+        self.0.delete_suspended(run_id).await
     }
 
     async fn take_suspended(
