@@ -367,6 +367,28 @@ mod tests {
         );
     }
 
+    /// #290, criterion 1, from the tester's review of #293: a number equal
+    /// to the secret is redacted in every notation JSON allows, not only as
+    /// the secret's own digits. A server that writes numbers in scientific
+    /// notation (`4.111111111111111e15`) splits the digits with a `.`, so
+    /// the secret is not a run of the number's text, yet the value is the
+    /// secret.
+    #[test]
+    fn crd_003_a_number_equal_to_a_secret_in_any_notation_is_redacted() {
+        let redactor = numeric();
+        for input in [
+            "4.111111111111111e15",
+            "4.111111111111111E+15",
+            "-4.111111111111111e15",
+            "411111111111111.1e1",
+            "0.4111111111111111e16",
+            "41111111111111110e-1",
+        ] {
+            let redacted = redactor.redact_json(&parsed(&format!(r#"{{"n": {input}}}"#)));
+            assert_eq!(redacted, json!({"n": "[REDACTED:pin]"}), "{input}");
+        }
+    }
+
     /// #290, criterion 2: a number whose decimal text holds the secret's
     /// digits is redacted too, whole (fail-safe): an integer around them, a
     /// fraction, an exponent.
