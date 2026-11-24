@@ -75,6 +75,7 @@ from callgate_bench.containers import (
     missing_images,
 )
 from callgate_bench.keys import Key
+from callgate_bench.plan import NOT_APPLICABLE
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
 from callgate_bench.suites import SUITES as UTILITY
@@ -111,7 +112,7 @@ def unrunnable(config: RoundConfig) -> list[str]:
     problems = []
     for suite in config.suites:
         for condition in config.conditions:
-            if (suite, condition) in RUNNABLE:
+            if (suite, condition) in RUNNABLE or (suite, condition) in NOT_APPLICABLE:
                 continue
             if suite in UTILITY and condition == "C3":
                 problems.append(
@@ -120,7 +121,7 @@ def unrunnable(config: RoundConfig) -> list[str]:
                 )
             else:
                 problems.append(f"{suite} x {condition}")
-    for suite in config.suites:
+    for suite in run_suites(config):
         if suite not in UTILITY:
             continue
         try:
@@ -132,6 +133,16 @@ def unrunnable(config: RoundConfig) -> list[str]:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
     return problems
+
+
+def run_suites(config: RoundConfig) -> list[str]:
+    """The round's suites with a cell that runs: not every condition of theirs
+    is one ``NOT_APPLICABLE`` rules out."""
+    return [
+        suite
+        for suite in config.suites
+        if any((suite, condition) not in NOT_APPLICABLE for condition in config.conditions)
+    ]
 
 
 def suite_tasks(config: RoundConfig, suite: str) -> list[SuiteTask]:
@@ -146,15 +157,16 @@ def suite_tasks(config: RoundConfig, suite: str) -> list[SuiteTask]:
 def unbuilt_images(config: Any) -> list[str]:
     """Each image the round's utility suites need that is not on this machine,
     or has no definition yet, one line each."""
+    suites = run_suites(config)
     wanted = [
         (suite, part, UTILITY[suite].image(part))
-        for suite in config.suites
+        for suite in suites
         if suite in UTILITY
         for part in UTILITY[suite].parts
     ]
     online = any(
         spec.network == "egress"
-        for suite in config.suites
+        for suite in suites
         if suite in UTILITY
         for task in suite_tasks(config, suite)
         for spec in UTILITY[suite].servers(task).values()
@@ -401,6 +413,7 @@ class Runner:
             for model in self.config.models
             for repetition in range(self.config.repetitions)
             for suite, task in work
+            if (suite, condition) not in NOT_APPLICABLE
         ]
         mismatches = 0
         written = 0

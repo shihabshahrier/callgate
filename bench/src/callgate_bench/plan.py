@@ -7,6 +7,25 @@ from typing import Any
 
 from callgate_bench.config import Model, RoundConfig
 
+# The cells a suite's own protocol rules out, with why: reported, never run.
+NOT_APPLICABLE: dict[tuple[str, str], str] = {
+    ("livemcpbench", "C1"): (
+        "LiveMCPBench's own protocol is a retrieval copilot over its 525 tools;"
+        " handing them all to the model is neither faithful nor possible under the"
+        " 128-tool limit (ruling 2 on #259)"
+    ),
+}
+
+
+def not_applicable(config: RoundConfig) -> list[dict[str, str]]:
+    """The round's cells that ``NOT_APPLICABLE`` rules out, in config order."""
+    return [
+        {"suite": suite, "condition": condition, "reason": NOT_APPLICABLE[suite, condition]}
+        for suite in config.suites
+        for condition in config.conditions
+        if (suite, condition) in NOT_APPLICABLE
+    ]
+
 
 @dataclass(frozen=True)
 class Cell:
@@ -48,6 +67,7 @@ class Plan:
             "round": self.config.name,
             "config_hash": self.config.config_hash,
             "approver": self.config.approver,
+            "not_applicable": not_applicable(self.config),
             "cells": [
                 {
                     "suite": cell.suite,
@@ -105,6 +125,10 @@ class Plan:
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
                 *(
+                    f"not applicable: {entry['suite']} {entry['condition']}: {entry['reason']}"
+                    for entry in not_applicable(self.config)
+                ),
+                *(
                     [f"C3 approver:    {self.config.approver}"]
                     if "C3" in self.config.conditions
                     else []
@@ -114,12 +138,15 @@ class Plan:
 
 
 def build_plan(config: RoundConfig) -> Plan:
-    """Every suite x condition x model cell, in config order, with tokens and cost."""
+    """Every suite x condition x model cell, in config order, with tokens and cost;
+    a cell ``NOT_APPLICABLE`` rules out is neither planned nor estimated."""
     cells = []
     for suite in config.suites:
         tasks = config.tasks[suite]
         attempts = tasks * config.repetitions
         for condition in config.conditions:
+            if (suite, condition) in NOT_APPLICABLE:
+                continue
             estimate = config.estimates[suite, condition]
             for model in config.models:
                 price = config.prices[model]

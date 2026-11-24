@@ -9,6 +9,8 @@ design"): what a reader needs to reproduce the round.
   external suite, or ``in-tree`` for one that lives in this repository
   (with its digest);
 - ``approver``: C3's approver, when the round has C3;
+- ``not_applicable``: the cells a suite's own protocol rules out, each with
+  its reason, when the round has any (never run);
 - ``started_at``.
 """
 
@@ -77,6 +79,11 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
     }
     if "C3" in config.conditions:
         out["approver"] = config.approver
+    from callgate_bench.plan import not_applicable
+
+    ruled_out = not_applicable(config)
+    if ruled_out:
+        out["not_applicable"] = ruled_out
     return out
 
 
