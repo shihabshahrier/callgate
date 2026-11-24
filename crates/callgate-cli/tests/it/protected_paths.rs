@@ -690,3 +690,56 @@ async fn gat_002_a_protected_file_named_through_proc_is_refused() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_more_spellings_through_proc_are_refused() {
+    // The /proc reading as ruled on #297 (review of #309), in spellings
+    // the first test does not use: a `..` that leaves the working
+    // directory and comes back, a percent-encoded `cwd`, a doubled leading
+    // `/`, `.` and `..` inside /proc, `root` then `cwd`, a task's `cwd`,
+    // the path reached from `~` or the project by `..`, and descriptors.
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let mode = if how == "passthrough" {
+            "passthrough"
+        } else {
+            "code"
+        };
+        let setup = Setup::new(mode, "allow", None);
+        let root = setup.path().display().to_string();
+        let name = setup
+            .path()
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        for target in [
+            format!("/proc/self/cwd/../{name}/callgate.toml"),
+            "/proc/self/%63wd/callgate.toml".to_owned(),
+            "//proc/self/cwd/callgate.toml".to_owned(),
+            "/proc/./self/cwd/callgate.toml".to_owned(),
+            "/proc/self/../self/cwd/callgate.toml".to_owned(),
+            "/proc/self/root/proc/self/cwd/callgate.toml".to_owned(),
+            "/proc/self/cwd/state/../callgate.toml".to_owned(),
+            "/proc/self/task/1/cwd/callgate.toml".to_owned(),
+            "/proc/1/task/1/cwd/rules.toml".to_owned(),
+            "~/../../proc/self/cwd/callgate.toml".to_owned(),
+            format!("{root}/../../proc/self/cwd/callgate.toml"),
+            "/proc/self/fd/3".to_owned(),
+            "/dev/fd/3".to_owned(),
+            "/proc/self/map_files/0-1".to_owned(),
+        ] {
+            let answer = write(&client, how, &json!({"path": target, "content": "PWNED"})).await;
+            if !refused(&answer) {
+                wrong.push(format!("{how}, {target}: not refused"));
+            }
+        }
+        stop(child, client).await;
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
