@@ -1846,41 +1846,70 @@ async fn app_006_a_finished_run_that_waited_returns_its_final_answer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_an_expired_request_ends_its_run() {
-    // A8 (criterion 8): a run whose request expired, never resumed, ends.
-    // The first command that sees it (here `runs list`) records
-    // `run_finished` with cause `approval_expired` and removes its row; the
-    // run is no longer `waiting`, and a later `resume_run` answers
-    // `approval_expired`.
-    let setup = Setup::new("0s", false, "");
-    let (_approval, run_id) = suspended(&setup).await;
-    setup.set_clock("2031-05-06T09:08:09Z");
-    let status = setup.listed(&run_id)["status"].clone();
-    assert!(
-        !["waiting", "running", "abandoned"].contains(&status.as_str().unwrap_or_default()),
-        "still {status}"
-    );
-    let finished = entries_of(
-        setup.path(),
-        &run_id,
-        callgate_journal::EntryKind::RunFinished,
-    )
-    .await;
-    assert!(
-        finished.iter().any(|f| f["cause"] == "approval_expired"),
-        "{finished:?}"
-    );
-    assert_eq!(
-        suspended_rows(setup.path(), &run_id).await,
-        0,
-        "the row is kept"
-    );
-    let (child, client) = setup.serve(&[]).await;
-    let resumed = resume(&client, &run_id).await;
-    stop(child, client).await;
-    assert_eq!(
-        resumed["structuredContent"]["code"], "approval_expired",
-        "{resumed}"
-    );
-    assert_eq!(setup.received("refund"), 0);
+async fn app_006_an_expired_or_refused_request_ends_its_run() {
+    // A8 (criterion 8) as Q6 on #280 rules it. `runs list` stays read-only
+    // (JRN-002): it derives `expired` for a request past its expiry, on its
+    // own clock, and `denied` for one a person refused; neither is
+    // `waiting`, and it writes nothing. A `serve` start ends the run:
+    // `run_finished` with cause `approval_expired` or `approval_denied`,
+    // and the row removed. A later `resume_run` answers with that code.
+    for (how, status, code) in [
+        ("expire", "expired", "approval_expired"),
+        ("deny", "denied", "approval_denied"),
+    ] {
+        let setup = Setup::new("0s", false, "");
+        let (approval, run_id) = suspended(&setup).await;
+        if how == "deny" {
+            let denied = setup.callgate(&["approvals", "deny", &approval]);
+            assert_eq!(denied.code, Some(0), "deny: {}", denied.stderr);
+        } else {
+            setup.set_clock("2031-05-06T09:08:09Z");
+        }
+
+        assert_eq!(setup.listed(&run_id)["status"], status, "{how}");
+        let finished = entries_of(
+            setup.path(),
+            &run_id,
+            callgate_journal::EntryKind::RunFinished,
+        )
+        .await;
+        assert!(finished.is_empty(), "{how}: runs list wrote: {finished:?}");
+        assert_eq!(
+            suspended_rows(setup.path(), &run_id).await,
+            1,
+            "{how}: runs list removed the row"
+        );
+
+        let (child, client) = setup.serve(&[]).await;
+        stop(child, client).await;
+        let finished = entries_of(
+            setup.path(),
+            &run_id,
+            callgate_journal::EntryKind::RunFinished,
+        )
+        .await;
+        assert!(
+            finished.iter().any(|f| f["cause"] == code),
+            "{how}: serve's start did not end the run: {finished:?}"
+        );
+        assert_eq!(
+            suspended_rows(setup.path(), &run_id).await,
+            0,
+            "{how}: the row is kept"
+        );
+        assert_eq!(
+            setup.listed(&run_id)["status"],
+            status,
+            "{how}: after serve"
+        );
+
+        let (child, client) = setup.serve(&[]).await;
+        let resumed = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_eq!(
+            resumed["structuredContent"]["code"], code,
+            "{how}: {resumed}"
+        );
+        assert_eq!(setup.received("refund"), 0, "{how}");
+    }
 }
