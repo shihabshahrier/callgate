@@ -66,8 +66,10 @@ const MAX_TOOL_NAME_CHARS: usize = 128;
 /// What [`Listings::lookup`] finds for a tool name.
 #[derive(Debug, Clone)]
 pub(crate) enum Lookup {
-    /// The server offers the tool.
-    Offered(Tool),
+    /// The server offers the tool, in its listing taken at this listing
+    /// epoch: a call made after the epoch moved is checked again before it
+    /// is sent (C2 of the review of #275).
+    Offered(Tool, u64),
     /// The server lists the tool, but it is quarantined: what changed
     /// ([`Pinning::summary`]), never the values.
     Quarantined(String),
@@ -84,11 +86,26 @@ struct Kept {
     quarantined: BTreeMap<String, Pinning>,
     /// What an operator would accept: the server's pending tools.
     pending: Vec<PendingTool>,
-    /// The server's listing epoch when the listing began (CON-005).
+    /// When and how it was taken, which decides whether it is fresh.
+    taken: Taken,
+}
+
+/// When a listing was taken and until when it may be served (CON-005).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Taken {
+    /// The server's listing epoch when the listing began.
     epoch: u64,
-    /// When it is out of date, in milliseconds since 1970 by `serve`'s
-    /// clock: its `ttlMs` after it was taken, cut to the cap.
+    /// When it was taken, in milliseconds since 1970 by `serve`'s clock: a
+    /// clock stepped back before it makes it stale (C6 of the review of
+    /// #275).
+    taken_at_ms: u64,
+    /// When it is out of date: its `ttlMs` after it was taken, cut to the
+    /// cap.
     expires_at_ms: u64,
+    /// Which keep of a listing it is, counted across servers: a run takes
+    /// a listing of its server kept after its own (C3 of the review of
+    /// #275).
+    generation: u64,
 }
 
 /// The listing a script's run started with, by server (Q2 on #275): what
@@ -152,6 +169,11 @@ pub(crate) struct Listings {
     cap: Duration,
     /// The servers whose `ttlMs` that is no integer was warned of, once.
     warned: Mutex<HashSet<String>>,
+    /// The servers whose `cacheScope` that is neither `public` nor
+    /// `private` was warned of, once (C4 of the review of #275).
+    warned_scope: Mutex<HashSet<String>>,
+    /// Listings kept so far, numbering each keep ([`Taken::generation`]).
+    keeps: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -185,6 +207,8 @@ impl Listings {
             clock: Arc::new(SystemClock),
             cap: DEFAULT_LISTING_TTL_MAX,
             warned: Mutex::new(HashSet::new()),
+            warned_scope: Mutex::new(HashSet::new()),
+            keeps: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -196,22 +220,29 @@ impl Listings {
         self
     }
 
-    /// Now, by the listings' clock, in milliseconds since 1970; 0 when it
-    /// cannot be read, so nothing kept passes for fresh.
-    fn now_ms(&self) -> u64 {
+    /// Now, by the listings' clock, in milliseconds since 1970; `None` when
+    /// it cannot be read, so nothing kept passes for fresh (C5 of the
+    /// review of #275).
+    fn now_ms(&self) -> Option<u64> {
         self.clock
             .now()
             .ok()
             .and_then(|at| at.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            })
+            .map(|since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
     }
 
     /// Whether `kept`, `server`'s listing, may still be served at `now_ms`:
-    /// not expired, and taken at the server's epoch now.
-    fn fresh(&self, server: &str, kept: &Kept, now_ms: u64) -> bool {
-        now_ms < kept.expires_at_ms && self.dispatcher.list_epoch(server).ok() == Some(kept.epoch)
+    /// a clock that could be read, no earlier than the listing was taken
+    /// (C6), before its expiry, and the server's epoch unchanged since.
+    fn fresh(&self, server: &str, kept: &Kept, now_ms: Option<u64>) -> bool {
+        let Taken {
+            epoch,
+            taken_at_ms,
+            expires_at_ms,
+            ..
+        } = kept.taken;
+        now_ms.is_some_and(|now| taken_at_ms <= now && now < expires_at_ms)
+            && self.dispatcher.list_epoch(server).ok() == Some(epoch)
     }
 
     /// Sets each tool's calling mode, which stubs and the catalog state.
@@ -239,21 +270,19 @@ impl Listings {
     /// Keeps `tools` as `server`'s listing, checked against the lock in
     /// force, and records what an operator would accept. Returns the
     /// quarantine it computed, which the listing is filtered by.
-    async fn keep(
-        &self,
-        principal: &str,
-        server: &str,
-        tools: Vec<Tool>,
-        epoch: u64,
-        expires_at_ms: u64,
-    ) -> Kept {
+    async fn keep(&self, principal: &str, server: &str, tools: Vec<Tool>, taken: Taken) -> Kept {
         let assessed = {
             let mut kept = lock(&self.kept);
             // Under the same lock as a reload's checks, with the pins in
             // force now: whichever runs last uses the newest pins.
             let mut assessed = self.assess(server, tools, &self.pins.lock());
-            assessed.epoch = epoch;
-            assessed.expires_at_ms = expires_at_ms;
+            assessed.taken = Taken {
+                generation: self
+                    .keeps
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
+                ..taken
+            };
             kept.insert((principal.to_owned(), server.to_owned()), assessed.clone());
             assessed
         };
@@ -281,10 +310,9 @@ impl Listings {
             let mut kept = lock(&self.kept);
             let pinned = self.pins.lock();
             for ((_, server), entry) in kept.iter_mut() {
-                let (epoch, expires_at_ms) = (entry.epoch, entry.expires_at_ms);
+                let taken = entry.taken;
                 *entry = self.assess(server, std::mem::take(&mut entry.tools), &pinned);
-                entry.epoch = epoch;
-                entry.expires_at_ms = expires_at_ms;
+                entry.taken = taken;
             }
             kept.keys().cloned().collect()
         };
@@ -328,8 +356,7 @@ impl Listings {
             tools,
             quarantined,
             pending,
-            epoch: 0,
-            expires_at_ms: 0,
+            taken: Taken::default(),
         }
     }
 
@@ -407,7 +434,7 @@ impl Listings {
             Some(one) => Some(one.lock().await),
             None => None,
         };
-        let started = self.now_ms();
+        let started = self.now_ms().unwrap_or(0);
         match self.dispatcher.listing(server).await {
             Ok(listed) => Ok(self.kept_listing(principal, server, listed, started).await),
             Err(error) => {
@@ -432,11 +459,22 @@ impl Listings {
                 "the server's `ttlMs` is not a whole number of milliseconds; its listing is kept as if it had none",
             );
         }
+        if listed.cache_scope_invalid && lock(&self.warned_scope).insert(server.to_owned()) {
+            tracing::warn!(
+                server,
+                "the server's `cacheScope` is neither `public` nor `private`; its listing is kept as private",
+            );
+        }
         let keep_ms = keep_for(listed.ttl, self.cap).as_millis();
         let expires_at_ms = started.saturating_add(u64::try_from(keep_ms).unwrap_or(u64::MAX));
         let tools = usable(server, listed.tools);
-        self.keep(principal, server, tools, listed.epoch, expires_at_ms)
-            .await
+        let taken = Taken {
+            epoch: listed.epoch,
+            taken_at_ms: started,
+            expires_at_ms,
+            generation: 0,
+        };
+        self.keep(principal, server, tools, taken).await
     }
 
     /// Every server's offered tools, listed now and at once, in config
@@ -521,54 +559,54 @@ impl Listings {
                 (server, tools, u64::try_from(started).unwrap_or(0), held)
             });
         }
-        let mut results = HashMap::new();
+        // Each listing is kept as it joins, under its own server's guard,
+        // which goes right after: a request never holds one server's guard
+        // while it waits for another's, so two requests listing the same
+        // servers cannot deadlock (C1 of the review of #275).
+        let mut outcomes: HashMap<String, Result<Kept, DispatchError>> = HashMap::new();
         while let Some(joined) = listing.join_next().await {
-            if let Ok((server, tools, started, held)) = joined {
-                results.insert(server, (tools, started, held));
-            }
-        }
-        let mut out = Vec::new();
-        for server in servers {
-            let kept = match results.remove(server) {
-                Some((Ok(listed), started, _held)) => {
-                    Ok(self.kept_listing(principal, server, listed, started).await)
-                }
-                Some((Err(error), _, _held)) => {
+            let Ok((server, tools, started, held)) = joined else {
+                continue;
+            };
+            let outcome = match tools {
+                Ok(listed) => Ok(self.kept_listing(principal, &server, listed, started).await),
+                Err(error) => {
                     tracing::warn!(
                         server = %server,
                         error = %error,
                         "the server's tools could not be listed; they are left out",
                     );
-                    self.forget(principal, server);
+                    self.forget(principal, &server);
                     Err(error)
                 }
+            };
+            drop(held);
+            outcomes.insert(server, outcome);
+        }
+        let mut out = Vec::new();
+        for server in servers {
+            match outcomes.remove(server) {
+                Some(kept) => out.push((server.clone(), kept)),
                 None => {
                     tracing::warn!(
                         server = %server,
                         "listing the server's tools stopped; they are left out",
                     );
                     self.forget(principal, server);
-                    continue;
                 }
-            };
-            out.push((server.clone(), kept));
+            }
         }
         out
     }
 
     /// `server`'s tool `tool` in `principal`'s listing of it, if that has
     /// it, with its quarantine as kept with that listing: only from a fresh
-    /// listing when `fresh_at` says when.
-    fn known(
-        &self,
-        principal: &str,
-        server: &str,
-        tool: &str,
-        fresh_at: Option<u64>,
-    ) -> Option<Lookup> {
+    /// listing when `fresh_only`.
+    fn known(&self, principal: &str, server: &str, tool: &str, fresh_only: bool) -> Option<Lookup> {
+        let now = self.now_ms();
         let kept = lock(&self.kept);
         let entry = kept.get(&(principal.to_owned(), server.to_owned()))?;
-        if fresh_at.is_some_and(|now| !self.fresh(server, entry, now)) {
+        if fresh_only && !self.fresh(server, entry, now) {
             return None;
         }
         found_in(entry, tool)
@@ -588,13 +626,13 @@ impl Listings {
         tool: &str,
     ) -> Result<Lookup, DispatchError> {
         self.refresh().await;
-        if let Some(found) = self.known(principal, server, tool, Some(self.now_ms())) {
+        if let Some(found) = self.known(principal, server, tool, true) {
             return Ok(found);
         }
         self.relist(principal, server).await?;
         // Just listed: this request uses it, whatever its `ttlMs`.
         Ok(self
-            .known(principal, server, tool, None)
+            .known(principal, server, tool, false)
             .unwrap_or(Lookup::NotListed))
     }
 
@@ -760,18 +798,46 @@ impl Listings {
         }
         let pinned = self.pins.lock();
         for (server, kept) in lock(&run.servers).iter_mut() {
-            let (epoch, expires_at_ms) = (kept.epoch, kept.expires_at_ms);
+            let taken = kept.taken;
             *kept = self.assess(server, std::mem::take(&mut kept.tools), &pinned);
-            kept.epoch = epoch;
-            kept.expires_at_ms = expires_at_ms;
+            kept.taken = taken;
         }
         *checked = hash;
     }
 
+    /// `server`'s tool `tool`, listed now, through the pin check: for a call
+    /// whose server's listing epoch moved since the tool was looked up (C2
+    /// of the review of #275).
+    pub(crate) async fn relisted(&self, server: &str, tool: &str) -> Result<Lookup, DispatchError> {
+        self.refresh().await;
+        let kept = self.relist(LOCAL_USER, server).await?;
+        Ok(found_in(&kept, tool).unwrap_or(Lookup::NotListed))
+    }
+
+    /// Gives `run` the listing of `server` kept since its own, if there is
+    /// one (C3 of the review of #275, ruling (a)): it passed the pin check,
+    /// so a quarantine found by any request applies to the run's next call.
+    /// No listing is made for it.
+    fn adopt_newer(&self, run: &RunListing, server: &str) {
+        let shared = lock(&self.kept);
+        let Some(newer) = shared.get(&(LOCAL_USER.to_owned(), server.to_owned())) else {
+            return;
+        };
+        let mut servers = lock(&run.servers);
+        let older = servers
+            .get(server)
+            .is_none_or(|held| held.taken.generation < newer.taken.generation);
+        if older {
+            servers.insert(server.to_owned(), newer.clone());
+        }
+    }
+
     /// `server`'s tool `tool` for a script's call, from `run`, the listing
-    /// its run started with (Q2 on #275). The server is listed again, and
-    /// `run` takes the new listing, when its epoch moved since `run`'s was
-    /// taken, or, once a run, when `run` lacks the tool or the server.
+    /// its run started with (Q2 on #275), or one kept since (C3). The
+    /// server is listed again, and `run` takes the new listing, when its
+    /// epoch moved since `run`'s was taken, or, once a run, when `run` lacks
+    /// the tool or the server. The run's listing is read under its lock,
+    /// never copied (C8).
     pub(crate) async fn lookup_in(
         &self,
         run: &RunListing,
@@ -780,18 +846,21 @@ impl Listings {
     ) -> Result<Lookup, DispatchError> {
         self.refresh().await;
         self.recheck(run);
+        self.adopt_newer(run, server);
         let epoch = self.dispatcher.list_epoch(server).ok();
-        let held = lock(&run.servers).get(server).cloned();
-        let current = held.filter(|kept| Some(kept.epoch) == epoch);
-        if let Some(kept) = &current
-            && let Some(found) = found_in(kept, tool)
-        {
-            return Ok(found);
-        }
-        // A miss lists the server again once a run; an epoch that moved
-        // lists it again whatever the run missed before.
-        if current.is_some() && !lock(&run.missed).insert(server.to_owned()) {
-            return Ok(Lookup::NotListed);
+        let held = match lock(&run.servers).get(server) {
+            Some(kept) if Some(kept.taken.epoch) == epoch => Some(found_in(kept, tool)),
+            // Its epoch moved, or the run has no listing of it.
+            _ => None,
+        };
+        match held {
+            Some(Some(found)) => return Ok(found),
+            // A miss lists the server again once a run; an epoch that moved
+            // lists it again whatever the run missed before.
+            Some(None) if !lock(&run.missed).insert(server.to_owned()) => {
+                return Ok(Lookup::NotListed);
+            }
+            Some(None) | None => {}
         }
         let kept = self.relist(LOCAL_USER, server).await?;
         let found = found_in(&kept, tool).unwrap_or(Lookup::NotListed);
@@ -805,7 +874,7 @@ fn found_in(kept: &Kept, tool: &str) -> Option<Lookup> {
     let found = kept.tools.iter().find(|t| t.name == tool)?;
     Some(match kept.quarantined.get(tool) {
         Some(pinning) => Lookup::Quarantined(pinning.summary().unwrap_or_default()),
-        None => Lookup::Offered(found.clone()),
+        None => Lookup::Offered(found.clone(), kept.taken.epoch),
     })
 }
 
@@ -885,7 +954,15 @@ mod tests {
                 let rugged = rugged.clone();
                 tokio::spawn(async move {
                     let kept = listings
-                        .keep(LOCAL_USER, "svc", vec![rugged.clone()], 0, u64::MAX)
+                        .keep(
+                            LOCAL_USER,
+                            "svc",
+                            vec![rugged.clone()],
+                            Taken {
+                                expires_at_ms: u64::MAX,
+                                ..Taken::default()
+                            },
+                        )
                         .await;
                     offered(vec![rugged], &kept.quarantined)
                 })
@@ -895,7 +972,15 @@ mod tests {
                 let clean = clean.clone();
                 tokio::spawn(async move {
                     let kept = listings
-                        .keep(LOCAL_USER, "svc", vec![clean.clone()], 0, u64::MAX)
+                        .keep(
+                            LOCAL_USER,
+                            "svc",
+                            vec![clean.clone()],
+                            Taken {
+                                expires_at_ms: u64::MAX,
+                                ..Taken::default()
+                            },
+                        )
                         .await;
                     offered(vec![clean], &kept.quarantined)
                 })
@@ -1041,5 +1126,187 @@ mod tests {
             .expect("nope");
         assert_eq!(listed(), 5, "a miss in another run lists again");
         dispatcher.shutdown().await;
+    }
+
+    // --- the review of #275: regression tests from the architect's probes ---------------
+
+    /// A clock a test sets: a time, or a failure.
+    #[derive(Debug)]
+    struct SetClock(Mutex<Result<std::time::SystemTime, String>>);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            lock(&self.0).clone()
+        }
+    }
+
+    fn at_secs(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    struct Probe {
+        mocks: Vec<callgate_testkit::stdio::StdioMock>,
+        dispatcher: Arc<Dispatcher>,
+        listings: Arc<Listings>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Probe {
+        fn new(names: &[&str], list_result: &str, clock: Arc<dyn Clock>, cap: Duration) -> Probe {
+            let mocks: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let scenario = callgate_testkit::stdio::Scenario::from_json(&format!(
+                        r#"{{"name": "{name}", "tools": [{{"name": "t", "inputSchema": {{"type": "object"}}}}],
+                            "list_result": {list_result}}}"#
+                    ))
+                    .expect("a scenario");
+                    callgate_testkit::stdio::StdioMock::new(&scenario)
+                })
+                .collect();
+            let configs = names
+                .iter()
+                .zip(&mocks)
+                .map(|(name, mock)| {
+                    callgate_mcp::ServerConfig::stdio(*name, mock.program()).args(mock.args())
+                })
+                .collect();
+            let dispatcher = Arc::new(Dispatcher::new(configs).expect("dispatcher"));
+            let dir = tempfile::tempdir().expect("dir");
+            let pins = Pins::load(
+                dir.path().join("callgate.lock"),
+                1 << 20,
+                Arc::new(PendingTools::memory()),
+            )
+            .expect("pins");
+            let listings = Arc::new(
+                Listings::new(
+                    dispatcher.clone(),
+                    names.iter().map(|n| (*n).to_owned()).collect(),
+                    Arc::new(LoadedSecrets::default()),
+                    Arc::new(pins),
+                )
+                .expiring(clock, cap),
+            );
+            Probe {
+                mocks,
+                dispatcher,
+                listings,
+                _dir: dir,
+            }
+        }
+
+        fn listed(&self, i: usize) -> usize {
+            self.mocks[i]
+                .requests()
+                .iter()
+                .filter(|request| request.method == "tools/list")
+                .count()
+        }
+    }
+
+    /// Two requests that each list the same stale servers at once (two
+    /// `tools/list`, or `search_tools` beside `execute_code`) must both end.
+    /// `listed` holds each server's one-listing guard until every server in
+    /// its set is listed, and takes them in no fixed order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn con_005_concurrent_snapshots_never_deadlock() {
+        let clock: Arc<dyn Clock> = Arc::new(SetClock(Mutex::new(Ok(at_secs(1_800_000_000)))));
+        let names = ["a", "b", "c", "d"];
+        let probe = Probe::new(&names, r#"{"ttlMs": 0}"#, clock, Duration::from_secs(3600));
+        for round in 0..100 {
+            let mut set = JoinSet::new();
+            for _ in 0..4 {
+                let listings = probe.listings.clone();
+                set.spawn(async move { listings.current().await.len() });
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(joined) = set.join_next().await {
+                    joined.expect("joined");
+                }
+            })
+            .await;
+            assert!(
+                ended.is_ok(),
+                "round {round}: concurrent snapshots of the same servers never ended (deadlock)"
+            );
+        }
+        probe.dispatcher.shutdown().await;
+    }
+
+    /// The doc of `now_ms` says an unreadable clock makes nothing kept pass
+    /// for fresh. A `ttlMs: 0` listing is never kept (ruling 5).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_an_unreadable_clock_serves_nothing_kept() {
+        let clock = Arc::new(SetClock(Mutex::new(Ok(at_secs(1_800_000_000)))));
+        let probe = Probe::new(
+            &["svc"],
+            r#"{"ttlMs": 0}"#,
+            clock.clone(),
+            Duration::from_secs(3600),
+        );
+        probe.listings.lookup("svc", "t").await.expect("t");
+        assert_eq!(probe.listed(0), 1);
+        *lock(&clock.0) = Err("the clock cannot be read".to_owned());
+        probe.listings.lookup("svc", "t").await.expect("t");
+        probe.listings.lookup("svc", "t").await.expect("t");
+        let listed = probe.listed(0);
+        probe.dispatcher.shutdown().await;
+        assert_eq!(
+            listed, 3,
+            "with the clock unreadable, a `ttlMs: 0` listing was served from the cache"
+        );
+    }
+
+    /// A listing is kept at most `listing_ttl_max`. When the wall clock
+    /// steps back, a listing taken "in the future" stays fresh for the step
+    /// plus its ttl.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_clock_stepped_back_does_not_extend_a_listing() {
+        let t0 = 1_800_000_000;
+        let clock = Arc::new(SetClock(Mutex::new(Ok(at_secs(t0)))));
+        let probe = Probe::new(
+            &["svc"],
+            r#"{"ttlMs": 60000}"#,
+            clock.clone(),
+            Duration::from_secs(3600),
+        );
+        probe.listings.lookup("svc", "t").await.expect("t");
+        assert_eq!(probe.listed(0), 1);
+        // The clock steps back a day (a VM resumed, a manual fix).
+        *lock(&clock.0) = Ok(at_secs(t0 - 86_400));
+        probe.listings.lookup("svc", "t").await.expect("t");
+        let listed = probe.listed(0);
+        probe.dispatcher.shutdown().await;
+        assert_eq!(
+            listed, 2,
+            "a listing taken after now (the clock stepped back) was served"
+        );
+    }
+
+    /// OQ1: `cacheScope: "public"` still never shares a listing across
+    /// principals.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_public_cache_scope_is_never_shared_across_principals() {
+        let clock: Arc<dyn Clock> = Arc::new(SetClock(Mutex::new(Ok(at_secs(1_800_000_000)))));
+        let probe = Probe::new(
+            &["svc"],
+            r#"{"ttlMs": 600000, "cacheScope": "public"}"#,
+            clock,
+            Duration::from_secs(3600),
+        );
+        for (principal, after) in [("alice", 1), ("alice", 1), ("bob", 2), ("bob", 2)] {
+            let found = probe
+                .listings
+                .lookup_as(principal, "svc", "t")
+                .await
+                .expect("a lookup");
+            assert!(
+                !matches!(found, Lookup::NotListed),
+                "{principal}: {found:?}"
+            );
+            assert_eq!(probe.listed(0), after, "{principal}'s lookup");
+        }
+        probe.dispatcher.shutdown().await;
     }
 }

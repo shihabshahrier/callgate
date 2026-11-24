@@ -9,3 +9,7 @@
   missing tool lists its server again once a run, and a `notifications/tools/list_changed` or a
   reconnection during the run lists the server again, through the pin check, before the next
   call to it.
+- A call whose server reconnected or said its tools changed since the tool was looked up lists
+  the server again, through the pin check, before it is decided: a server updated on restart
+  can no longer have one call reach a changed tool. A running script also takes any newer
+  listing another request kept, so a quarantine applies to its next call.

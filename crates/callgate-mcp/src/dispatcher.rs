@@ -206,6 +206,15 @@ impl Dispatcher {
         Ok(self.server(server)?.epoch())
     }
 
+    /// `server`'s listing epoch once it is connected: connecting, which
+    /// moves the epoch when a new connection is made (C2 of the review of
+    /// #275). Nothing is sent to the server but the connection's own.
+    pub async fn connected_epoch(&self, server: &str) -> Result<u64, DispatchError> {
+        let server = self.server(server)?;
+        let _lease = self.lease(server).await?;
+        Ok(server.epoch())
+    }
+
     /// [`list_tools`](Self::list_tools), with what the server said of how
     /// long the listing may be kept (`ttlMs`, SEP-2549; CON-005). rmcp's
     /// own cache stays off: every call lists the server.
@@ -227,6 +236,7 @@ impl Dispatcher {
         let mut tally = Tally::new(limits);
         let mut tools = Vec::new();
         let mut ttl = TtlHint::Absent;
+        let mut cache_scope_invalid = false;
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor
@@ -242,8 +252,13 @@ impl Dispatcher {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
             })?;
-            let (page, hint) = page;
+            let Page {
+                page,
+                ttl: hint,
+                cache_scope_invalid: bad_scope,
+            } = page;
             ttl = ttl.and(hint);
+            cache_scope_invalid |= bad_scope;
             tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
@@ -255,6 +270,7 @@ impl Dispatcher {
                         tools: listed_tools(revision(&lease.peer), tools),
                         ttl,
                         epoch,
+                        cache_scope_invalid,
                     });
                 }
             }
@@ -333,6 +349,18 @@ impl Dispatcher {
         };
 
         let lease = self.lease(server).await?;
+        // C2 of the review of #275: its tool was checked at a listing epoch.
+        // A reconnect in this lease, or a `list_changed` since, moved it,
+        // and the call is not sent on a listing that is out of date.
+        if let Some(expected) = call.listing_epoch()
+            && server.epoch() != expected
+        {
+            return Err(DispatchError::new(
+                "listing_changed",
+                Some(server_name),
+                "the server's tools changed since the call's tool was checked, so it was not sent",
+            ));
+        }
         let redactor = self.inner.redactor();
         let mut params = CallToolRequestParams::new(tool.to_owned());
         if let Some(arguments) = arguments {
@@ -706,11 +734,12 @@ async fn call_once(
 pub enum TtlHint {
     /// No `ttlMs`.
     Absent,
-    /// `ttlMs`, in milliseconds; 0 says not to keep it. rmcp reads a
-    /// negative one as 0, as SEP-2549 says a client should.
+    /// `ttlMs`, in milliseconds; 0 says not to keep it. A negative one is
+    /// 0, as SEP-2549 says a client should read it, and one past `i64` is
+    /// kept as it is, for the caller to cut to its cap.
     Ms(u64),
-    /// A `ttlMs` that is no integer (`1.5`, `"60s"`): it counts as absent,
-    /// and the caller warns of it.
+    /// A `ttlMs` that is no integer (`1.5`, `60000.0`, `"60s"`): it counts
+    /// as absent, and the caller warns of it.
     Invalid,
 }
 
@@ -739,23 +768,76 @@ pub struct Listed {
     /// The server's listing epoch ([`Dispatcher::list_epoch`]) as the
     /// listing began, once connected.
     pub epoch: u64,
+    /// Whether a page's `cacheScope` was neither `public` nor `private`:
+    /// it counts as absent, which is private, and the caller warns of it
+    /// (C4 of the review of #275).
+    pub cache_scope_invalid: bool,
+}
+
+/// One `tools/list` page as callgate takes it (CON-005): its tools, and its
+/// hints.
+#[derive(Debug, Clone)]
+pub struct Page {
+    /// The page, typed.
+    pub page: ListToolsResult,
+    /// Its `ttlMs`.
+    pub ttl: TtlHint,
+    /// Whether its `cacheScope` was neither `public` nor `private`.
+    pub cache_scope_invalid: bool,
+}
+
+/// `result`, a server's answer to `tools/list`, as callgate takes it: rmcp's
+/// typing, or, for a page whose hints rmcp cannot type, callgate's own
+/// ([`untyped_page`]). `None` when it is no listing. The fuzz target
+/// `tools_list_pages` reads pages through it (C7 of the review of #275).
+pub fn page_of(result: ServerResult) -> Option<Page> {
+    match result {
+        ServerResult::ListToolsResult(page) => {
+            let ttl = page.ttl_ms.map_or(TtlHint::Absent, TtlHint::Ms);
+            Some(Page {
+                page,
+                ttl,
+                cache_scope_invalid: false,
+            })
+        }
+        ServerResult::CustomResult(custom) => untyped_page(&custom.0),
+        _ => None,
+    }
 }
 
 /// A `tools/list` answer rmcp could not type, read from its JSON: a `ttlMs`
 /// or `cacheScope` that is not one makes rmcp give the whole result
-/// untyped (its results are untagged), so the hints are taken out, the page
-/// is typed without them, and the `ttlMs` counts as absent. `None` when it
-/// is no listing even so.
-fn untyped_page(value: &serde_json::Value) -> Option<(ListToolsResult, TtlHint)> {
+/// untyped (its results are untagged), so the hints are taken out and read
+/// here, and the page is typed without them. Each hint is read on its own
+/// (C4 of the review of #275): an integer `ttlMs` is kept beside a bad
+/// `cacheScope`, a negative one is 0, and only a `ttlMs` that is no integer
+/// is invalid; a `cacheScope` that is neither `public` nor `private` (`""`
+/// and `null` are absent, as rmcp reads them) counts as absent. `None` when
+/// it is no listing even so.
+fn untyped_page(value: &serde_json::Value) -> Option<Page> {
+    use serde_json::Value;
     let mut value = value.clone();
     let fields = value.as_object_mut()?;
     let ttl = match fields.remove("ttlMs") {
-        None => TtlHint::Absent,
+        None | Some(Value::Null) => TtlHint::Absent,
+        Some(Value::Number(n)) => match (n.as_i64(), n.as_u64()) {
+            (Some(ms), _) => TtlHint::Ms(u64::try_from(ms).unwrap_or(0)),
+            (None, Some(ms)) => TtlHint::Ms(ms),
+            (None, None) => TtlHint::Invalid,
+        },
         Some(_) => TtlHint::Invalid,
     };
-    fields.remove("cacheScope");
+    let cache_scope_invalid = match fields.remove("cacheScope") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(scope)) => !matches!(scope.as_str(), "" | "public" | "private"),
+        Some(_) => true,
+    };
     let page: ListToolsResult = serde_json::from_value(value).ok()?;
-    Some((page, ttl))
+    Some(Page {
+        page,
+        ttl,
+        cache_scope_invalid,
+    })
 }
 
 /// One `tools/list` page, with its `ttlMs`, or why the transport ended it:
@@ -765,7 +847,7 @@ async fn list_page(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: Option<PaginatedRequestParams>,
-) -> Result<Result<(ListToolsResult, TtlHint), Ended>, ServiceError> {
+) -> Result<Result<Page, Ended>, ServiceError> {
     let request = ListToolsRequest {
         method: Default::default(),
         params,
@@ -793,16 +875,9 @@ async fn list_page(
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
-    match answer? {
-        ServerResult::ListToolsResult(page) => {
-            let ttl = page.ttl_ms.map_or(TtlHint::Absent, TtlHint::Ms);
-            Ok(Ok((page, ttl)))
-        }
-        ServerResult::CustomResult(custom) => untyped_page(&custom.0)
-            .map(Ok)
-            .ok_or(ServiceError::UnexpectedResponse),
-        _ => Err(ServiceError::UnexpectedResponse),
-    }
+    page_of(answer?)
+        .map(Ok)
+        .ok_or(ServiceError::UnexpectedResponse)
 }
 
 /// A request given up before its answer: dropped with its `id` still set,
@@ -1446,5 +1521,78 @@ mod tests {
         let permit = allowed(&call).await;
         dispatcher.call(permit, call).await.expect("answered");
         dispatcher.shutdown().await;
+    }
+
+    /// C4 of the review of #275: a page's hints as callgate reads them,
+    /// through rmcp's typing and callgate's own fallback (`page_of`), each
+    /// on its own. An integer `ttlMs` is kept beside a `cacheScope` rmcp
+    /// refuses, a negative one is 0, one past `i64` is kept for the caller
+    /// to cut, and only one that is no integer is invalid; a bad
+    /// `cacheScope` counts as absent and is flagged.
+    #[test]
+    fn con_005_a_pages_hints_are_read_each_on_their_own() {
+        fn read(extra: serde_json::Value) -> (TtlHint, bool) {
+            let mut page =
+                serde_json::json!({"tools": [{"name": "t", "inputSchema": {"type": "object"}}]});
+            page.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            let result: ServerResult = serde_json::from_value(page).expect("a result");
+            let page = page_of(result).expect("a listing");
+            assert_eq!(page.page.tools.len(), 1);
+            (page.ttl, page.cache_scope_invalid)
+        }
+        for (extra, expected) in [
+            (
+                serde_json::json!({"ttlMs": 60000}),
+                (TtlHint::Ms(60_000), false),
+            ),
+            (serde_json::json!({"ttlMs": -5}), (TtlHint::Ms(0), false)),
+            (serde_json::json!({"ttlMs": null}), (TtlHint::Absent, false)),
+            (serde_json::json!({}), (TtlHint::Absent, false)),
+            (serde_json::json!({"ttlMs": 1.5}), (TtlHint::Invalid, false)),
+            (
+                serde_json::json!({"ttlMs": 60000.0}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": "60s"}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 1e30}),
+                (TtlHint::Invalid, false),
+            ),
+            (
+                serde_json::json!({"ttlMs": u64::MAX}),
+                (TtlHint::Ms(u64::MAX), false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 0, "cacheScope": "shared"}),
+                (TtlHint::Ms(0), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": -5, "cacheScope": "shared"}),
+                (TtlHint::Ms(0), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": 7}),
+                (TtlHint::Ms(60_000), true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 1.5, "cacheScope": "shared"}),
+                (TtlHint::Invalid, true),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": "public"}),
+                (TtlHint::Ms(60_000), false),
+            ),
+            (
+                serde_json::json!({"ttlMs": 60000, "cacheScope": ""}),
+                (TtlHint::Ms(60_000), false),
+            ),
+        ] {
+            assert_eq!(read(extra.clone()), expected, "{extra}");
+        }
     }
 }

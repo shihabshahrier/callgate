@@ -532,10 +532,10 @@ impl Host<'_> {
                 .map(|found| (server, found)),
             _ => Ok(("", Lookup::NotListed)),
         };
-        let (server, found) = match known {
+        let (server, found, listed_at) = match known {
             // EXP-004: `Calls::call` refuses a direct-only tool before the
             // gate; the script sees `PermissionError`.
-            Ok((server, Lookup::Offered(found))) => (server, found),
+            Ok((server, Lookup::Offered(found, epoch))) => (server, found, epoch),
             Ok((server, Lookup::Quarantined(changed))) => {
                 let name = tool.split_once('.').map_or(tool, |(_, name)| name);
                 let error = quarantined_tool(server, name, &changed);
@@ -572,6 +572,7 @@ impl Host<'_> {
             name: tool,
             server,
             tool: &found,
+            listed_at: Some(listed_at),
             caller: Caller::Code,
             // A script's calls are not the client's: no progress for them
             // (decision on #19).

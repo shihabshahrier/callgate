@@ -448,7 +448,7 @@ pub(crate) async fn open(
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
     // most `[limits] listing_ttl_max`.
-    .listing_cache(crate::clock::from_env(), listing_ttl_max)
+    .listing_cache(clock.clone(), listing_ttl_max)
     .excluding(excluded);
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),

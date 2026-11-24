@@ -169,6 +169,10 @@ pub struct Call {
     /// (JRN-006); none with telemetry off.
     traceparent: Option<String>,
     labels: Option<Vec<LabelUse>>,
+    /// The server's listing epoch the call's tool was checked at: the
+    /// dispatcher sends it only while it is still the epoch (C2 of the
+    /// review of #275). It plays no part in the decision.
+    listed_at: Option<u64>,
 }
 
 impl Call {
@@ -182,7 +186,21 @@ impl Call {
             idempotency_key: None,
             traceparent: None,
             labels: None,
+            listed_at: None,
         }
+    }
+
+    /// The call, sent only while its server's listing epoch is `epoch`, the
+    /// one its tool was checked at (C2 of the review of #275). It plays no
+    /// part in the decision.
+    pub fn listed_at(mut self, epoch: u64) -> Self {
+        self.listed_at = Some(epoch);
+        self
+    }
+
+    /// The listing epoch [`listed_at`](Self::listed_at) set, if any.
+    pub fn listing_epoch(&self) -> Option<u64> {
+        self.listed_at
     }
 
     /// The call's sequence in its run, which its decision carries, so the
