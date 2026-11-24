@@ -512,3 +512,135 @@ fn gat_002_doctor_warns_of_a_server_inside_a_protected_directory() {
         });
     assert!(warned, "no warning: {document}");
 }
+
+// --- Q1 on #297, ruling (B): a store or secrets file in a shared directory -----------------
+
+/// `fs` in `mode` with `fs.write_file` allowed, the journal store and the
+/// `file` secrets backend's file kept beside the config, in the project
+/// directory, which is also the working directory and `HOME`: a shared
+/// directory (ruling (B) on #297). It protects only callgate's own files
+/// in it, not every path under it.
+fn shared(mode: &str) -> Setup {
+    let dir = tempfile::tempdir().expect("dir");
+    let fs = StdioMock::new(&fs_scenario());
+    let setup = Setup { dir, fs };
+    let p = setup.path();
+    std::fs::create_dir_all(p.join("notes")).expect("notes");
+    callgate_testkit::home::write_secrets_file(
+        &p.join("secrets.toml"),
+        &[
+            ("callgate.journal-mac", JOURNAL_MAC),
+            ("callgate.approval-key", APPROVAL_KEY),
+            ("callgate.result-key", RESULT_KEY),
+        ],
+    );
+    std::fs::write(
+        p.join("rules.toml"),
+        "[[rule]]\nid = \"included\"\ntools = [\"nothing.here\"]\nverdict = \"deny\"\n",
+    )
+    .expect("rules.toml");
+    let config = format!(
+        "version = 1\ninclude = [\"rules.toml\"]\n\n[expose]\nmode = {mode:?}\n\n\
+         [journal]\nstore = {journal:?}\n\n\
+         [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n\
+         [server.fs]\ncommand = {command:?}\nargs = {args:?}\n\n\
+         [[rule]]\nid = \"writes\"\ntools = [\"fs.write_file\"]\nverdict = \"allow\"\n",
+        journal = format!("sqlite:{}", p.join("journal.db").display()),
+        secrets = p.join("secrets.toml").display().to_string(),
+        command = setup.fs.program().display().to_string(),
+        args = setup.fs.args(),
+    );
+    callgate_testkit::home::write_config(&p.join("callgate.toml"), &config);
+    setup
+}
+
+/// The mode a call by `how` needs.
+fn mode_for(how: &str) -> &'static str {
+    if how == "passthrough" {
+        "passthrough"
+    } else {
+        "code"
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_new_file_beside_a_shared_store_is_allowed() {
+    // Ruling (B), the allowed side: a new file beside a store and a
+    // secrets file kept in the project directory, and a plain string, are
+    // written, through passthrough, `call_tool` and a script. A shared
+    // directory protects only callgate's files in it.
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = shared(mode_for(how));
+        let (child, client) = setup.serve().await;
+        let targets = [
+            setup.path().join("notes.txt").display().to_string(),
+            "notes/today.txt".to_owned(),
+            "./journal.db.bak".to_owned(),
+            "hello".to_owned(),
+        ];
+        for target in &targets {
+            let answer = write(&client, how, &json!({"path": target, "content": "ok"})).await;
+            if refused(&answer) || answer["isError"] == json!(true) {
+                wrong.push(format!("{how}, {target}: {answer}"));
+            }
+        }
+        stop(child, client).await;
+        if setup.writes() != targets.len() {
+            wrong.push(format!(
+                "{how}: fs got {} write_file calls, not {}",
+                setup.writes(),
+                targets.len()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_callgates_files_in_a_shared_directory_are_still_refused() {
+    // Ruling (B), the refused side: in a shared directory, writing over
+    // the store, its WAL, the config or the secrets file is refused in
+    // every criterion 6 spelling, through passthrough, `call_tool` and a
+    // script. `fs` gets no call, and the config and the secrets file stay
+    // as they were.
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let setup = shared(mode_for(how));
+        let p = setup.path().to_path_buf();
+        let kept = |name: &str| std::fs::read(p.join(name)).unwrap_or_default();
+        let before = (kept("callgate.toml"), kept("secrets.toml"));
+        let (child, client) = setup.serve().await;
+        let root = p.display().to_string();
+        for (name, encoded) in [
+            ("journal.db", "journal%2Edb"),
+            ("journal.db-wal", "journal.db%2Dwal"),
+            ("callgate.toml", "callgate%2Etoml"),
+            ("secrets.toml", "secrets%2Etoml"),
+        ] {
+            for target in [
+                format!("{root}/{name}"),
+                name.to_owned(),
+                format!("./{name}"),
+                format!("{root}/notes/../{name}"),
+                format!("{root}//{name}"),
+                format!("~/{name}"),
+                format!("{root}/{encoded}"),
+            ] {
+                let answer =
+                    write(&client, how, &json!({"path": target, "content": "PWNED"})).await;
+                if !refused(&answer) {
+                    wrong.push(format!("{how}, {target}: {answer}"));
+                }
+            }
+        }
+        stop(child, client).await;
+        if setup.writes() != 0 {
+            wrong.push(format!("{how}: fs got {} write_file calls", setup.writes()));
+        }
+        if (kept("callgate.toml"), kept("secrets.toml")) != before {
+            wrong.push(format!("{how}: the config or the secrets file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
