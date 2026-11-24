@@ -368,20 +368,12 @@ impl Approver {
         let mut asking = true;
         loop {
             tokio::select! {
+                // The input request first: a stored run past a 0 s short
+                // wait ends its call while its request is still pending,
+                // and its client must still be asked (Q3 on #280). A
+                // request decided meanwhile is skipped below, and then the
+                // call's result comes.
                 biased;
-                joined = &mut waiting.task => return match joined {
-                    Ok(result) => result.map(Into::into),
-                    Err(error) => {
-                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
-                        Ok(error_result(&ModelError::new(
-                            ErrorCode::InternalError,
-                            "The call failed inside callgate.",
-                            "This is not caused by the call.",
-                            "Tell the user; callgate's log has the details.",
-                        ))
-                        .into())
-                    }
-                },
                 changed = waiting.input.changed(), if asking => {
                     if changed.is_err() {
                         // The call can ask no more; its result comes.
@@ -412,6 +404,19 @@ impl Approver {
                     mcp.sweep(now);
                     return Ok(CallToolResponse::InputRequired(asked));
                 }
+                joined = &mut waiting.task => return match joined {
+                    Ok(result) => result.map(Into::into),
+                    Err(error) => {
+                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
+                        Ok(error_result(&ModelError::new(
+                            ErrorCode::InternalError,
+                            "The call failed inside callgate.",
+                            "This is not caused by the call.",
+                            "Tell the user; callgate's log has the details.",
+                        ))
+                        .into())
+                    }
+                },
             }
         }
     }
