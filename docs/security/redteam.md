@@ -58,6 +58,9 @@ Every red-team test (TRU-002) with the threat-model entry it covers ([threat-mod
 | `tru_002_approval_a_grant_beyond_the_offer_is_refused` | Approval forgery | B4 (APP-004's offer): signed grants with a key never offered, another item, an unknown scope, an expiry past the cap, a grant naming another tool; each `invalid_answer`, the request pending, no call | Phase 2 (#206 H1) |
 | `tru_002_rug_pull_a_tool_changed_mid_script_is_refused_to_that_script` | Rug pull | A2 (a server changes an approved tool): the change comes during a script whose stubs were written from the pin; the script's next call is refused, the server gets one call | Phase 2 (#206 H1); passes with CON-005 (#275) |
 | `tru_002_rug_pull_no_path_reaches_a_changed_tool` | Rug pull | A2: after the change, with no `tools/list` in between, a passthrough call, `call_tool` and a new script are each `tool_quarantined`, the server gets nothing more | Phase 2 (#206 H1); passes with CON-005 (#275) |
+| `tru_002_budget_a_kill_mid_burst_gives_back_no_slot` | Resource exhaustion | A3 (a model that wants more calls than allowed; GAT-007): `serve` SIGKILLed while three calls of a 3-an-hour budget are at the server, and again right after three were answered; the restarted `serve` refuses the next call, and the server gets nothing more | Phase 2 (#206 H1) |
+| `tru_002_budget_every_path_at_once_takes_exactly_the_budget` | Resource exhaustion | A3 (GAT-007): fourteen tries at once on one store, at a 5-an-hour budget: direct calls and two scripts on a stdio `serve`, direct calls on an HTTP `serve`; exactly five run and reach the server, every other try is `budget_exceeded` | Phase 2 (#206 H1) |
+| `tru_002_budget_an_approval_cannot_spend_a_spent_budget` | Resource exhaustion, approvals | A3; B4 (GAT-007, APP-005): a refund asked about while the budget had room is approved after `ping` spent it; the refund is `budget_exceeded` and never reaches the server | Phase 2 (#206 H1) |
 
 ## Fuzz targets
 
