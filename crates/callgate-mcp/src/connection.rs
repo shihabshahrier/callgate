@@ -26,7 +26,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
-use crate::probe::Probe;
+use crate::probe::{Probe, patience};
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -488,11 +488,14 @@ async fn connect(
             }
             // #295: the server answers a `server/discover` of callgate's
             // before rmcp's 10 s probe starts, so a server slow to start is
-            // not lost to it. Half the server's timeout, which bounds the
-            // whole start, leaves one that ignores the probe its fallback.
+            // not lost to it. The patience leaves a server that ignores the
+            // probe its fallback within the timeout, which bounds the whole
+            // start (#300).
             let config_for_client = client_config();
             let mut probe = Probe::new(transport);
-            probe.warm(&config_for_client, config.timeout / 2).await;
+            probe
+                .warm(&config_for_client, patience(config.timeout))
+                .await;
             let transport = Watched {
                 inner: probe,
                 routes,
