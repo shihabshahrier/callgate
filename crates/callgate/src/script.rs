@@ -57,6 +57,7 @@ use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
+use crate::sizes::json_len;
 use crate::suspend::{
     Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
     waiting,
@@ -79,7 +80,9 @@ pub(crate) struct Scripts {
     /// Held while the pool starts, so a script that arrives meanwhile waits
     /// for that start instead of beginning another.
     state: tokio::sync::Mutex<PoolState>,
-    outputs: Outputs,
+    /// What scripts printed past `output_kb`, and what `call_tool` cut past
+    /// `result_kb` (DAT-002): the session's kept outputs.
+    outputs: Arc<Outputs>,
     /// What workers' stderr is redacted with before an error quotes it.
     redact: Option<Arc<dyn callgate_proto::text::Redact>>,
     /// Where runs that wait for a person are stored, when approvals are in
@@ -123,7 +126,7 @@ impl Scripts {
             size: size.max(1),
             limits,
             state: tokio::sync::Mutex::new(PoolState::Idle),
-            outputs,
+            outputs: Arc::new(outputs),
             redact: None,
             suspensions: None,
         }
@@ -150,6 +153,12 @@ impl Scripts {
     pub(crate) fn redacting(mut self, secrets: Arc<LoadedSecrets>) -> Self {
         self.redact = Some(secrets);
         self
+    }
+
+    /// The sessions' kept outputs, which `call_tool` keeps cut results in
+    /// too (DAT-002).
+    pub(crate) fn outputs(&self) -> &Arc<Outputs> {
+        &self.outputs
     }
 
     /// Starts the pool in the background (`serve`'s start-up).
@@ -243,6 +252,7 @@ impl Scripts {
             suspend: self.suspend(snapshot.as_ref(), &stored),
             replay: None,
             stop: Mutex::new(None),
+            results: Results::new(self.limits.run_results_mb),
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, &run_id, host, outcome).await
@@ -566,6 +576,7 @@ impl Scripts {
                 reached: std::sync::atomic::AtomicBool::new(false),
             }),
             stop: Mutex::new(None),
+            results: Results::new(self.limits.run_results_mb),
         };
         let outcome = pool.run(request, &host).await;
         self.conclude(calls, run_id, host, outcome).await
@@ -619,6 +630,9 @@ impl Scripts {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        // DAT-002: the host ended the run when its results passed
+        // `run_results_mb`.
+        let results_passed = host.results.passed();
         let mut summary = host
             .summary
             .into_inner()
@@ -733,15 +747,14 @@ impl Scripts {
                 );
                 let shown = partial.text.clone();
                 let answer = failed(&run_id, &failure, &self.limits, partial, &summary);
+                // A limit the host enforced itself has no `LimitKind`: the
+                // results' (DAT-002) is journaled as `results`.
+                let limit = limit
+                    .map(LimitKind::as_str)
+                    .or((kind == FailureKind::Limit && results_passed).then_some(RESULTS_LIMIT));
                 if let Some(limit) = limit {
                     calls
-                        .finish_script(
-                            &run_id,
-                            RunEnd::Failed,
-                            &answer,
-                            Some(&shown),
-                            Some(limit.as_str()),
-                        )
+                        .finish_script(&run_id, RunEnd::Failed, &answer, Some(&shown), Some(limit))
                         .await;
                     if let Some(suspend) = suspend {
                         suspend.answered(&answer).await;
@@ -1048,6 +1061,58 @@ struct Host<'a> {
     replay: Option<Replay>,
     /// Why the run stopped at a call, when it did.
     stop: Mutex<Option<Stop>>,
+    /// What the run's tool results add up to, against `run_results_mb`.
+    results: Results,
+}
+
+/// The journal's name for the limit on a run's results (DAT-002; data.md,
+/// "Phase 2 records").
+const RESULTS_LIMIT: &str = "results";
+
+/// What a run's tool results add up to (DAT-002, `[limits]
+/// run_results_mb`): each result the host receives counts as its JSON, as
+/// it came from the server. The result that passes the limit never reaches
+/// the script, and the run ends.
+struct Results {
+    /// `run_results_mb`.
+    mb: u64,
+    bytes: std::sync::atomic::AtomicU64,
+    passed: std::sync::atomic::AtomicBool,
+}
+
+impl Results {
+    fn new(mb: u64) -> Self {
+        Self {
+            mb,
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            passed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Counts a result of `bytes`; `Err` with what the run ends with once
+    /// the results pass the limit.
+    fn count(&self, bytes: usize, seq: u64, tool: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let total = self
+            .bytes
+            .fetch_add(bytes, Ordering::SeqCst)
+            .saturating_add(bytes);
+        if total <= self.mb.saturating_mul(1024 * 1024) {
+            return Ok(());
+        }
+        self.passed.store(true, Ordering::SeqCst);
+        Err(format!(
+            "its tool results passed {} MiB (`run_results_mb`) at call {seq} (`{tool}`), whose \
+             result did not reach the script; no later call was made.",
+            self.mb
+        ))
+    }
+
+    /// Whether the run's results passed the limit.
+    fn passed(&self) -> bool {
+        self.passed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl Host<'_> {
@@ -1057,7 +1122,7 @@ impl Host<'_> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get_or_insert(stop);
-        ToolOutcome::Stop
+        ToolOutcome::Halt
     }
 
     /// A call served from its recorded outcome, in the answer's calls:
@@ -1168,8 +1233,9 @@ impl ToolHost for Host<'_> {
         let outcome = self.answer(seq, tool, arguments).await;
         // Recorded before the call leaves `in_flight`: a call dropped while
         // its outcome is queued was never answered, so it is abandoned. A
-        // call that stopped the run has no outcome.
-        if !matches!(outcome, ToolOutcome::Stop) {
+        // call that stopped or halted the run has no outcome the script saw:
+        // the run ends with it.
+        if !matches!(outcome, ToolOutcome::Halt | ToolOutcome::Stop(_)) {
             self.calls.record_outcome(self.run_id, seq, &outcome).await;
         }
         self.in_flight
@@ -1256,7 +1322,7 @@ impl Host<'_> {
                          session that made them.",
                         self.outputs.budget() / (1024 * 1024)
                     ),
-                    "Run the script that printed it again.",
+                    "Run the script or the call that made it again.",
                 ))
             }
         }
@@ -1331,6 +1397,11 @@ impl Host<'_> {
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result) => {
+                // DAT-002: past `run_results_mb`, the script never gets it.
+                if let Err(stop) = self.results.count(json_len(&result), seq, tool) {
+                    self.record(seq, tool, "ok", None);
+                    return ToolOutcome::Stop(stop);
+                }
                 match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
                     Normalized::Value(value) => {
                         self.record(seq, tool, "ok", None);
@@ -1399,6 +1470,8 @@ pub(crate) struct ScriptLimits {
     pub(crate) output_kb: u64,
     pub(crate) recursion: u32,
     pub(crate) calls_per_run: u32,
+    /// `[limits] run_results_mb` (DAT-002).
+    pub(crate) run_results_mb: u64,
 }
 
 impl Default for ScriptLimits {
@@ -1410,18 +1483,19 @@ impl Default for ScriptLimits {
             output_kb: 64,
             recursion: 1000,
             calls_per_run: 100,
+            run_results_mb: crate::sizes::DEFAULT_RUN_RESULTS_MB,
         }
     }
 }
 
 /// What the model is shown of a run's output: all of it, or, past
 /// `output_kb`, its start, with the whole kept under a handle.
-struct Shown {
-    text: String,
+pub(crate) struct Shown {
+    pub(crate) text: String,
     /// `false`, or the handle, the whole output's size and the size shown.
-    truncated: Value,
+    pub(crate) truncated: Value,
     /// The line after the text when it was cut.
-    notice: Option<String>,
+    pub(crate) notice: Option<String>,
 }
 
 impl Shown {
@@ -1440,7 +1514,11 @@ impl Shown {
 /// `output` as the model is shown it. Past `max` bytes it is cut at a
 /// character boundary, and `keep` stores the whole of it and returns its
 /// handle (`None`: it could not be kept).
-fn show(output: String, max: usize, keep: impl FnOnce(String) -> Option<String>) -> Shown {
+pub(crate) fn show(
+    output: String,
+    max: usize,
+    keep: impl FnOnce(String) -> Option<String>,
+) -> Shown {
     if output.len() <= max {
         return Shown {
             text: output,
@@ -1469,7 +1547,7 @@ fn show(output: String, max: usize, keep: impl FnOnce(String) -> Option<String>)
 
 /// `bytes` for people: whole kilobytes as `64 KB`, else one decimal, in KB
 /// under a megabyte and MB from there (1 KB is 1,024 bytes, as `output_kb`).
-fn size(bytes: usize) -> String {
+pub(crate) fn size(bytes: usize) -> String {
     const KB: usize = 1024;
     #[allow(clippy::cast_precision_loss)]
     let float = bytes as f64;
@@ -1497,6 +1575,7 @@ impl ScriptLimits {
             calls_per_run: calls_per_run.map_or(defaults.calls_per_run, |n| {
                 u32::try_from(n).unwrap_or(u32::MAX)
             }),
+            run_results_mb: defaults.run_results_mb,
         }
     }
 
@@ -1806,6 +1885,23 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tester's review of #271: results that add up to exactly
+    /// `run_results_mb` go on; the one that passes it stops the run, and
+    /// says where (criterion 3).
+    #[test]
+    fn dat_002_results_up_to_the_run_limit_go_on_and_past_it_stop() {
+        let results = Results::new(1);
+        assert!(results.count(1024 * 1024 - 10, 1, "svc.a").is_ok());
+        assert!(results.count(10, 2, "svc.b").is_ok(), "exactly 1 MiB");
+        assert!(!results.passed());
+        let stop = results.count(1, 3, "svc.c").expect_err("one byte past");
+        assert!(results.passed());
+        assert!(
+            stop.contains("1 MiB") && stop.contains("call 3") && stop.contains("`svc.c`"),
+            "{stop}"
+        );
+    }
 
     /// #146: a script's failure message is redacted before it is cut, at
     /// the worker's 4,000-character cut and at the error's own.

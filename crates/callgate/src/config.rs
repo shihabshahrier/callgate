@@ -276,6 +276,8 @@ const LIMITS_KEYS: &[&str] = &[
     "listing_tools",
     "tool_description_kb",
     "tool_schema_kb",
+    "result_kb",
+    "run_results_mb",
 ];
 /// The listing limits in `[limits]` (#162) and their largest values; each
 /// is at least 1.
@@ -285,6 +287,9 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
     ("tool_description_kb", 1_024),
     ("tool_schema_kb", 1_024),
 ];
+/// The size limits on tool results in `[limits]` (DAT-002; rulings on
+/// #231) and their largest values; each is at least 1.
+const SIZE_LIMITS: [(&str, i64); 2] = [("result_kb", 16_384), ("run_results_mb", 1_024)];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
 const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "short_wait", "callback"];
@@ -787,6 +792,12 @@ pub struct Loaded {
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
     pub listing: callgate_mcp::ListingLimits,
+    /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
+    /// result the client gets (DAT-002); `None` keeps the default, 64.
+    pub result_kb: Option<u64>,
+    /// `run_results_mb` in `[limits]`: most MiB all of a script's tool
+    /// results may add up to (DAT-002); `None` keeps the default, 64.
+    pub run_results_mb: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting, or a `[telemetry]` header, refers to a
@@ -927,15 +938,18 @@ pub(crate) struct Resolved {
     pub(crate) queue_capacity: usize,
     /// `[journal] write_timeout`.
     pub(crate) write_timeout: Duration,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) sizes: crate::sizes::SizeLimits,
 }
 
 /// `loaded` with every default applied ([`Resolved`]).
 pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
+    let sizes = crate::sizes::SizeLimits::from_config(loaded.result_kb, loaded.run_results_mb);
     Resolved {
-        script: crate::script::ScriptLimits::from_config(
-            &loaded.execute_limits,
-            loaded.calls_per_run,
-        ),
+        script: crate::script::ScriptLimits {
+            run_results_mb: sizes.run_results_mb,
+            ..crate::script::ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
+        },
         output_store_mb: loaded
             .output_store_mb
             .unwrap_or(crate::outputs::DEFAULT_STORE_MB),
@@ -947,6 +961,7 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
             .journal
             .write_timeout
             .unwrap_or(callgate_journal::DEFAULT_WRITE_TIMEOUT),
+        sizes,
     }
 }
 
@@ -1003,6 +1018,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "limits.calls_per_run".into(),
         script.calls_per_run.to_string(),
+    );
+    map.insert(
+        "limits.result_kb".into(),
+        resolved.sizes.result_kb.to_string(),
+    );
+    map.insert(
+        "limits.run_results_mb".into(),
+        resolved.sizes.run_results_mb.to_string(),
     );
     let listing = &loaded.listing;
     for (key, value) in [
@@ -1341,6 +1364,11 @@ pub fn load_with(
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let size_limit = |key: &str| {
+        table(root, "limits")
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
     let listing_key = |key: &str, default: usize| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1372,6 +1400,8 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
+        result_kb: size_limit("result_kb"),
+        run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
         uses_secrets: uses_secrets
             || telemetry
@@ -1889,9 +1919,9 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [limits]"), min, max);
                 }
             }
-            for (key, max) in LISTING_LIMITS {
-                if let Some(v) = table.get(key) {
-                    self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
+            for (key, max) in LISTING_LIMITS.iter().chain(SIZE_LIMITS.iter()) {
+                if let Some(v) = table.get(*key) {
+                    self.bounded(v, &format!("`{key}` in [limits]"), 1, *max);
                 }
             }
         }
@@ -4402,13 +4432,17 @@ mod tests {
             }
         }
         // Every bound the checker enforces is the one the rows give.
-        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+        for (key, max) in EXECUTE_LIMITS
+            .iter()
+            .chain(LISTING_LIMITS.iter())
+            .chain(SIZE_LIMITS.iter())
+        {
             let row = text
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{key}` |")))
                 .unwrap_or_default();
             let max = max.to_string();
-            let grouped = if max.len() > 4 {
+            let grouped = if max.len() > 3 {
                 format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
             } else {
                 max.clone()
