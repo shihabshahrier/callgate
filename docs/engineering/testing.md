@@ -105,6 +105,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 | `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
 | `traceparent` | `callgate_proto::SpanContext` | What parses is exactly 55 characters of version `00`, with neither id all zeros, and writes back to text that parses to the same context (JRN-006) |
+| `plan_extract` | `callgate_catalog::Plan` | Any script text gives a plan or one of the extractor's errors, never a panic or a stack overflow; a plan has at most 10,000 sites, each inside the text, naming a tool the script can call, with each dynamic argument's text cut (APP-001) |
 
 ## Box nightly
 

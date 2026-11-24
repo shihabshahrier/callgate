@@ -1,0 +1,1175 @@
+//! Plan preview's extractor (APP-001; gate.md, "Plan preview"; ADR-013).
+//!
+//! Before a script runs, its tool call sites are read from its text with
+//! `ruff_python_parser`, the parser Monty runs it with: each site's tool,
+//! its arguments as literal values or `dynamic(<expression text>)`, where
+//! it is, and its context. Nothing here runs the script.
+//!
+//! - **What a site is.** A call whose callee names a tool through a name
+//!   the worker binds: `server.tool(...)`, `tools.server.tool(...)`, and
+//!   the same after `import server as s`, `import tools as t`, `from tools
+//!   import server` or `from server import tool`. Names are followed
+//!   wherever they are bound in the script (flow-insensitive), so a name
+//!   that is rebound later still counts: more sites, never fewer.
+//! - **Unresolved references.** A tool or a tool module used other than as
+//!   a call's callee (`f = shop.refund`, `getattr(shop, name)`) cannot be
+//!   followed. Each is counted; its calls ask when they run (ruling 3 of
+//!   the testability review of #213).
+//! - **Context** (ruling 2 of the testability review): `in loop` inside a
+//!   `for`, `while`, comprehension, generator, `def` or `lambda` body;
+//!   `conditional` inside `if`/`elif`/`else`, `try`, `match`, a conditional
+//!   expression or the right of `and`/`or`; `once` otherwise. A loop
+//!   anywhere around a site wins.
+//! - **Bounds, all deterministic** (ruling 8; the architect's change on
+//!   #288): bracket and block nesting over [`MAX_NESTING`], more than
+//!   [`MAX_SITES`] sites, more than [`MAX_NODES`] syntax nodes, or more
+//!   than [`MAX_CHAIN`] tokens in one statement that deepen an expression
+//!   without a bracket (`a + b + …`, `x.y.z…`, `--1`). Each is a
+//!   `script_error`, and so is a script the parser refuses. The chain bound
+//!   keeps every tree this module walks, or drops, shallow enough for its
+//!   own thread's stack ([`STACK_BYTES`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::{
+    self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
+    Stmt, UnaryOp,
+};
+use ruff_python_parser::{Mode, lexer};
+use ruff_text_size::{Ranged, TextRange};
+use serde_json::{Map, Value};
+
+/// Deepest bracket and block nesting a script may have (ruling 8).
+pub const MAX_NESTING: usize = 200;
+/// Most call sites a script may have (ruling 8).
+pub const MAX_SITES: usize = 10_000;
+/// Most syntax nodes a script may have: the corpus's largest script has a
+/// few thousand.
+pub const MAX_NODES: usize = 1_000_000;
+/// Most tokens in one statement that deepen an expression without a
+/// bracket.
+pub const MAX_CHAIN: usize = 10_000;
+/// The stack of the thread a script is parsed, walked and dropped on.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// Most characters of an expression a dynamic argument shows.
+pub const MAX_DYNAMIC_CHARS: usize = 256;
+
+/// The tools a script can call: each server's tool names.
+pub type Tools = BTreeMap<String, BTreeSet<String>>;
+
+/// What the extractor found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// The call sites, in the order they appear.
+    pub sites: Vec<Site>,
+    /// References to tools that could not be followed.
+    pub unresolved: usize,
+}
+
+/// A script's text is untrusted: a model wrote it (TRU-003).
+impl callgate_proto::UntrustedParser for Plan {}
+
+/// One call site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Site {
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// Its arguments, by keyword, in the order written. A positional
+    /// argument is keyed by its position (`#1`), and `**mapping` by `**`.
+    pub arguments: Vec<(String, Argument)>,
+    /// Whether every argument is a keyword with a literal value, so the
+    /// site's arguments are known before it runs.
+    pub literal: bool,
+    /// Where the call starts: a 1-based line, and a 1-based column in
+    /// characters.
+    pub line: usize,
+    pub column: usize,
+    pub context: Context,
+}
+
+impl Site {
+    /// The arguments as JSON: a literal as its value, a dynamic one as
+    /// `"dynamic(<expression text>)"`.
+    pub fn arguments_json(&self) -> Value {
+        Value::Object(
+            self.arguments
+                .iter()
+                .map(|(key, argument)| (key.clone(), argument.to_json()))
+                .collect::<Map<String, Value>>(),
+        )
+    }
+
+    /// The names of the arguments whose value is not known before the
+    /// call runs.
+    pub fn dynamic_keys(&self) -> Vec<String> {
+        self.arguments
+            .iter()
+            .filter(|(_, argument)| matches!(argument, Argument::Dynamic(_)))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+}
+
+/// An argument's value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Argument {
+    /// A literal: its value as the worker sends it.
+    Literal(Value),
+    /// Known only when the call runs: the expression's text, cut at
+    /// [`MAX_DYNAMIC_CHARS`] characters.
+    Dynamic(String),
+}
+
+impl Argument {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Literal(value) => value.clone(),
+            Self::Dynamic(text) => Value::String(format!("dynamic({text})")),
+        }
+    }
+}
+
+/// How often a site may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Context {
+    Once,
+    Conditional,
+    InLoop,
+}
+
+impl Context {
+    /// `once`, `conditional` or `in loop`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Conditional => "conditional",
+            Self::InLoop => "in loop",
+        }
+    }
+}
+
+/// Why a script has no plan: each is a `script_error` before any call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// The parser refused it, at this line and column.
+    Syntax {
+        line: usize,
+        column: usize,
+        message: String,
+    },
+    /// Its brackets and blocks nest deeper than [`MAX_NESTING`].
+    TooDeep,
+    /// One statement chains more than [`MAX_CHAIN`] operators.
+    TooLong,
+    /// It has more than [`MAX_SITES`] call sites.
+    TooManySites,
+    /// It has more than [`MAX_NODES`] syntax nodes.
+    TooLarge,
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax {
+                line,
+                column,
+                message,
+            } => write!(f, "line {line}, column {column}: {message}"),
+            Self::TooDeep => write!(
+                f,
+                "its brackets and blocks nest deeper than {MAX_NESTING} levels"
+            ),
+            Self::TooLong => write!(
+                f,
+                "one of its statements chains more than {MAX_CHAIN} operators"
+            ),
+            Self::TooManySites => write!(f, "it has more than {MAX_SITES} tool calls"),
+            Self::TooLarge => write!(f, "it has more than {MAX_NODES} syntax nodes"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// The plan of `source`, a script that can call `tools`. Parsed, walked and
+/// dropped on a thread of its own with a [`STACK_BYTES`] stack.
+pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+    prescan(source)?;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("callgate-plan".into())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || extract_here(source, tools))
+            .map_err(|error| PlanError::Syntax {
+                line: 1,
+                column: 1,
+                message: format!("cannot start the extractor: {error}"),
+            })?
+            .join()
+            .unwrap_or_else(|_| {
+                Err(PlanError::Syntax {
+                    line: 1,
+                    column: 1,
+                    message: "the extractor stopped".into(),
+                })
+            })
+    })
+}
+
+/// The bounds a token scan can check before anything is parsed: bracket
+/// and block nesting, and the operators that deepen one statement's
+/// expression without a bracket.
+fn prescan(source: &str) -> Result<(), PlanError> {
+    let mut lexer = lexer::lex(source, Mode::Module);
+    let (mut brackets, mut blocks, mut chain) = (0usize, 0usize, 0usize);
+    loop {
+        let kind = lexer.next_token();
+        match kind {
+            TokenKind::EndOfFile => return Ok(()),
+            TokenKind::Lpar | TokenKind::Lsqb => {
+                brackets += 1;
+                // A call or a subscript also deepens the tree in a chain
+                // (`f()()()`, `a[0][0]`), bracket nesting or not.
+                chain += 1;
+            }
+            TokenKind::Lbrace
+            | TokenKind::FStringStart
+            | TokenKind::TStringStart => brackets += 1,
+            TokenKind::Rpar
+            | TokenKind::Rsqb
+            | TokenKind::Rbrace
+            | TokenKind::FStringEnd
+            | TokenKind::TStringEnd => brackets = brackets.saturating_sub(1),
+            TokenKind::Indent => blocks += 1,
+            TokenKind::Dedent => blocks = blocks.saturating_sub(1),
+            TokenKind::Newline => chain = 0,
+            kind if deepens(kind) => chain += 1,
+            _ => {}
+        }
+        if brackets + blocks > MAX_NESTING {
+            return Err(PlanError::TooDeep);
+        }
+        if chain > MAX_CHAIN {
+            return Err(PlanError::TooLong);
+        }
+    }
+}
+
+/// Whether a token can make an expression one node deeper with no bracket:
+/// an operator, a unary keyword, an attribute's dot, a conditional
+/// expression, a lambda, an `await` or a `yield`.
+fn deepens(kind: TokenKind) -> bool {
+    use TokenKind as T;
+    matches!(
+        kind,
+        T::Plus
+            | T::Minus
+            | T::Star
+            | T::DoubleStar
+            | T::Slash
+            | T::DoubleSlash
+            | T::Percent
+            | T::At
+            | T::Vbar
+            | T::Amper
+            | T::CircumFlex
+            | T::Tilde
+            | T::LeftShift
+            | T::RightShift
+            | T::Dot
+            | T::Not
+            | T::If
+            | T::Lambda
+            | T::Await
+            | T::Yield
+            | T::ColonEqual
+    )
+}
+
+/// [`extract`]'s work, on its own thread.
+fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+    let parsed = ruff_python_parser::parse_module(source).map_err(|error| {
+        let (line, column) = Lines::new(source).at(error.location.start().to_usize());
+        PlanError::Syntax {
+            line,
+            column,
+            message: error.error.to_string(),
+        }
+    })?;
+    let module = parsed.syntax();
+    let mut walker = Walker {
+        source,
+        lines: Lines::new(source),
+        tools,
+        names: names(&module.body, tools),
+        plan: Plan {
+            sites: Vec::new(),
+            unresolved: 0,
+        },
+        nodes: 0,
+    };
+    walker.stmts(&module.body, Context::Once)?;
+    Ok(walker.plan)
+}
+
+/// What a name refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ref {
+    /// The `tools` module.
+    Tools,
+    /// A server's module.
+    Server(String),
+    /// A server's tool: `(server, tool)`.
+    Tool(String, String),
+}
+
+/// The names the worker binds before the script runs, and those its
+/// imports bind, wherever they are.
+fn names(body: &[Stmt], tools: &Tools) -> HashMap<String, Ref> {
+    let mut names: HashMap<String, Ref> = tools
+        .keys()
+        .map(|server| (server.clone(), Ref::Server(server.clone())))
+        .collect();
+    names.insert("tools".into(), Ref::Tools);
+    let mut stack: Vec<&[Stmt]> = vec![body];
+    while let Some(body) = stack.pop() {
+        for stmt in body {
+            match stmt {
+                Stmt::Import(import) => {
+                    for alias in &import.names {
+                        let full = alias.name.as_str();
+                        let target = match full.split_once('.') {
+                            None if full == "tools" => Some(Ref::Tools),
+                            None if tools.contains_key(full) => Some(Ref::Server(full.into())),
+                            Some(("tools", server)) if tools.contains_key(server) => {
+                                Some(Ref::Server(server.into()))
+                            }
+                            _ => None,
+                        };
+                        match (&alias.asname, target) {
+                            (Some(asname), Some(target)) => {
+                                names.insert(asname.as_str().to_owned(), target);
+                            }
+                            // `import tools.shop` binds `tools`.
+                            (None, Some(_)) => {
+                                let first = full.split('.').next().unwrap_or(full);
+                                let bound = if first == "tools" {
+                                    Ref::Tools
+                                } else {
+                                    Ref::Server(first.to_owned())
+                                };
+                                names.insert(first.to_owned(), bound);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::ImportFrom(from) if from.level == 0 => {
+                    let module = from.module.as_ref().map(|m| m.as_str()).unwrap_or("");
+                    for alias in &from.names {
+                        let name = alias.name.as_str();
+                        let target = match module.split_once('.') {
+                            None if module == "tools" && tools.contains_key(name) => {
+                                Some(Ref::Server(name.into()))
+                            }
+                            None if tools.get(module).is_some_and(|t| t.contains(name)) => {
+                                Some(Ref::Tool(module.into(), name.into()))
+                            }
+                            Some(("tools", server))
+                                if tools.get(server).is_some_and(|t| t.contains(name)) =>
+                            {
+                                Some(Ref::Tool(server.into(), name.into()))
+                            }
+                            _ => None,
+                        };
+                        if let Some(target) = target {
+                            let bound = alias.asname.as_ref().unwrap_or(&alias.name);
+                            names.insert(bound.as_str().to_owned(), target);
+                        }
+                    }
+                }
+                Stmt::FunctionDef(def) => stack.push(&def.body),
+                Stmt::ClassDef(class) => stack.push(&class.body),
+                Stmt::For(stmt) => {
+                    stack.push(&stmt.body);
+                    stack.push(&stmt.orelse);
+                }
+                Stmt::While(stmt) => {
+                    stack.push(&stmt.body);
+                    stack.push(&stmt.orelse);
+                }
+                Stmt::If(stmt) => {
+                    stack.push(&stmt.body);
+                    for clause in &stmt.elif_else_clauses {
+                        stack.push(&clause.body);
+                    }
+                }
+                Stmt::With(stmt) => stack.push(&stmt.body),
+                Stmt::Try(stmt) => {
+                    stack.push(&stmt.body);
+                    for ExceptHandler::ExceptHandler(handler) in &stmt.handlers {
+                        stack.push(&handler.body);
+                    }
+                    stack.push(&stmt.orelse);
+                    stack.push(&stmt.finalbody);
+                }
+                Stmt::Match(stmt) => {
+                    for case in &stmt.cases {
+                        stack.push(&case.body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+/// 1-based lines and columns of byte offsets in a source.
+struct Lines<'s> {
+    source: &'s str,
+    starts: Vec<usize>,
+}
+
+impl<'s> Lines<'s> {
+    fn new(source: &'s str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            source
+                .bytes()
+                .enumerate()
+                .filter(|(_, b)| *b == b'\n')
+                .map(|(at, _)| at + 1),
+        );
+        Self { source, starts }
+    }
+
+    /// The line and column of byte `offset`.
+    fn at(&self, offset: usize) -> (usize, usize) {
+        let offset = offset.min(self.source.len());
+        let line = self.starts.partition_point(|&start| start <= offset).max(1);
+        let start = self.starts[line - 1];
+        let column = self
+            .source
+            .get(start..offset)
+            .map_or(1, |text| text.chars().count() + 1);
+        (line, column)
+    }
+}
+
+struct Walker<'a> {
+    source: &'a str,
+    lines: Lines<'a>,
+    tools: &'a Tools,
+    names: HashMap<String, Ref>,
+    plan: Plan,
+    nodes: usize,
+}
+
+impl Walker<'_> {
+    /// Counts one syntax node against [`MAX_NODES`].
+    fn node(&mut self) -> Result<(), PlanError> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err(PlanError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn stmts(&mut self, body: &[Stmt], context: Context) -> Result<(), PlanError> {
+        for stmt in body {
+            self.stmt(stmt, context)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, stmt: &Stmt, context: Context) -> Result<(), PlanError> {
+        self.node()?;
+        let loop_ = context.max(Context::InLoop);
+        let maybe = context.max(Context::Conditional);
+        match stmt {
+            Stmt::FunctionDef(def) => {
+                for decorator in &def.decorator_list {
+                    self.expr(&decorator.expression, context)?;
+                }
+                self.parameters(&def.parameters, context)?;
+                if let Some(returns) = &def.returns {
+                    self.expr(returns, context)?;
+                }
+                // A function's body runs as often as it is called.
+                self.stmts(&def.body, loop_)
+            }
+            Stmt::ClassDef(class) => {
+                for decorator in &class.decorator_list {
+                    self.expr(&decorator.expression, context)?;
+                }
+                if let Some(arguments) = &class.arguments {
+                    self.arguments(arguments, context)?;
+                }
+                self.stmts(&class.body, context)
+            }
+            Stmt::Return(stmt) => self.option(stmt.value.as_deref(), context),
+            Stmt::Delete(stmt) => self.exprs(&stmt.targets, context),
+            Stmt::Assign(stmt) => {
+                self.exprs(&stmt.targets, context)?;
+                self.expr(&stmt.value, context)
+            }
+            Stmt::AugAssign(stmt) => {
+                self.expr(&stmt.target, context)?;
+                self.expr(&stmt.value, context)
+            }
+            Stmt::AnnAssign(stmt) => {
+                self.expr(&stmt.target, context)?;
+                self.expr(&stmt.annotation, context)?;
+                self.option(stmt.value.as_deref(), context)
+            }
+            Stmt::TypeAlias(stmt) => self.expr(&stmt.value, context),
+            Stmt::For(stmt) => {
+                self.expr(&stmt.target, context)?;
+                self.expr(&stmt.iter, context)?;
+                self.stmts(&stmt.body, loop_)?;
+                self.stmts(&stmt.orelse, maybe)
+            }
+            Stmt::While(stmt) => {
+                self.expr(&stmt.test, loop_)?;
+                self.stmts(&stmt.body, loop_)?;
+                self.stmts(&stmt.orelse, maybe)
+            }
+            Stmt::If(stmt) => {
+                self.expr(&stmt.test, context)?;
+                self.stmts(&stmt.body, maybe)?;
+                for ElifElseClause { test, body, .. } in &stmt.elif_else_clauses {
+                    self.option(test.as_ref(), maybe)?;
+                    self.stmts(body, maybe)?;
+                }
+                Ok(())
+            }
+            Stmt::With(stmt) => {
+                for item in &stmt.items {
+                    self.expr(&item.context_expr, context)?;
+                    self.option(item.optional_vars.as_deref(), context)?;
+                }
+                self.stmts(&stmt.body, context)
+            }
+            Stmt::Match(stmt) => {
+                self.expr(&stmt.subject, context)?;
+                for case in &stmt.cases {
+                    self.option(case.guard.as_deref(), maybe)?;
+                    self.stmts(&case.body, maybe)?;
+                }
+                Ok(())
+            }
+            Stmt::Raise(stmt) => {
+                self.option(stmt.exc.as_deref(), context)?;
+                self.option(stmt.cause.as_deref(), context)
+            }
+            Stmt::Try(stmt) => {
+                self.stmts(&stmt.body, maybe)?;
+                for ExceptHandler::ExceptHandler(handler) in &stmt.handlers {
+                    self.option(handler.type_.as_deref(), maybe)?;
+                    self.stmts(&handler.body, maybe)?;
+                }
+                self.stmts(&stmt.orelse, maybe)?;
+                self.stmts(&stmt.finalbody, maybe)
+            }
+            Stmt::Assert(stmt) => {
+                self.expr(&stmt.test, context)?;
+                self.option(stmt.msg.as_deref(), maybe)
+            }
+            Stmt::Expr(stmt) => self.expr(&stmt.value, context),
+            Stmt::Import(_)
+            | Stmt::ImportFrom(_)
+            | Stmt::Global(_)
+            | Stmt::Nonlocal(_)
+            | Stmt::Pass(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::IpyEscapeCommand(_) => Ok(()),
+        }
+    }
+
+    fn option(&mut self, expr: Option<&Expr>, context: Context) -> Result<(), PlanError> {
+        match expr {
+            Some(expr) => self.expr(expr, context),
+            None => Ok(()),
+        }
+    }
+
+    fn exprs<'e>(
+        &mut self,
+        exprs: impl IntoIterator<Item = &'e Expr>,
+        context: Context,
+    ) -> Result<(), PlanError> {
+        for expr in exprs {
+            self.expr(expr, context)?;
+        }
+        Ok(())
+    }
+
+    fn parameters(&mut self, parameters: &ast::Parameters, context: Context) -> Result<(), PlanError> {
+        for parameter in parameters.iter_non_variadic_params() {
+            self.option(parameter.default.as_deref(), context)?;
+            self.option(parameter.parameter.annotation.as_deref(), context)?;
+        }
+        Ok(())
+    }
+
+    fn arguments(&mut self, arguments: &ast::Arguments, context: Context) -> Result<(), PlanError> {
+        self.exprs(&arguments.args, context)?;
+        for keyword in &arguments.keywords {
+            self.expr(&keyword.value, context)?;
+        }
+        Ok(())
+    }
+
+    fn comprehension(
+        &mut self,
+        generators: &[ast::Comprehension],
+        context: Context,
+    ) -> Result<(), PlanError> {
+        let loop_ = context.max(Context::InLoop);
+        for (index, generator) in generators.iter().enumerate() {
+            // The first iterable is evaluated once, where the comprehension
+            // is; everything else, once per item.
+            self.expr(&generator.iter, if index == 0 { context } else { loop_ })?;
+            self.expr(&generator.target, loop_)?;
+            self.exprs(&generator.ifs, loop_)?;
+        }
+        Ok(())
+    }
+
+    /// What `expr` refers to, when it names the `tools` module, a server's
+    /// module or a tool.
+    fn resolve(&self, expr: &Expr) -> Option<Ref> {
+        match expr {
+            Expr::Name(name) => self.names.get(name.id.as_str()).cloned(),
+            Expr::Attribute(attribute) => match self.resolve(&attribute.value)? {
+                Ref::Tools if self.tools.contains_key(attribute.attr.as_str()) => {
+                    Some(Ref::Server(attribute.attr.as_str().to_owned()))
+                }
+                Ref::Server(server)
+                    if self
+                        .tools
+                        .get(&server)
+                        .is_some_and(|tools| tools.contains(attribute.attr.as_str())) =>
+                {
+                    Some(Ref::Tool(server, attribute.attr.as_str().to_owned()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
+        self.node()?;
+        // A reference to a tool or a tool module that is not a call's
+        // callee cannot be followed; it is not walked into, so each counts
+        // once.
+        if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) && self.resolve(expr).is_some() {
+            self.plan.unresolved += 1;
+            return Ok(());
+        }
+        let maybe = context.max(Context::Conditional);
+        let loop_ = context.max(Context::InLoop);
+        match expr {
+            Expr::Call(call) => {
+                match self.resolve(&call.func) {
+                    Some(Ref::Tool(server, tool)) => self.site(call, server, tool, context)?,
+                    Some(_) => self.plan.unresolved += 1,
+                    None => self.expr(&call.func, context)?,
+                }
+                self.arguments(&call.arguments, context)
+            }
+            Expr::BoolOp(bool_op) => {
+                let _: &BoolOp = &bool_op.op;
+                for (index, value) in bool_op.values.iter().enumerate() {
+                    self.expr(value, if index == 0 { context } else { maybe })?;
+                }
+                Ok(())
+            }
+            Expr::Named(named) => {
+                self.expr(&named.target, context)?;
+                self.expr(&named.value, context)
+            }
+            Expr::BinOp(bin_op) => {
+                self.expr(&bin_op.left, context)?;
+                self.expr(&bin_op.right, context)
+            }
+            Expr::UnaryOp(unary) => self.expr(&unary.operand, context),
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    self.parameters(parameters, context)?;
+                }
+                self.expr(&lambda.body, loop_)
+            }
+            Expr::If(if_exp) => {
+                self.expr(&if_exp.test, context)?;
+                self.expr(&if_exp.body, maybe)?;
+                self.expr(&if_exp.orelse, maybe)
+            }
+            Expr::Dict(dict) => {
+                for item in dict.iter() {
+                    self.option(item.key.as_ref(), context)?;
+                    self.expr(&item.value, context)?;
+                }
+                Ok(())
+            }
+            Expr::Set(set) => self.exprs(set.iter(), context),
+            Expr::List(list) => self.exprs(list.iter(), context),
+            Expr::Tuple(tuple) => self.exprs(tuple.iter(), context),
+            Expr::ListComp(comp) => {
+                self.comprehension(&comp.generators, context)?;
+                self.expr(&comp.elt, loop_)
+            }
+            Expr::SetComp(comp) => {
+                self.comprehension(&comp.generators, context)?;
+                self.expr(&comp.elt, loop_)
+            }
+            Expr::DictComp(comp) => {
+                self.comprehension(&comp.generators, context)?;
+                self.option(comp.key.as_deref(), loop_)?;
+                self.expr(&comp.value, loop_)
+            }
+            Expr::Generator(generator) => {
+                self.comprehension(&generator.generators, context)?;
+                self.expr(&generator.elt, loop_)
+            }
+            Expr::Await(await_) => self.expr(&await_.value, context),
+            Expr::Yield(yield_) => self.option(yield_.value.as_deref(), context),
+            Expr::YieldFrom(yield_from) => self.expr(&yield_from.value, context),
+            Expr::Compare(compare) => self.exprs(compare.operands.iter(), context),
+            Expr::FString(fstring) => {
+                for part in fstring.value.iter() {
+                    if let ast::FStringPartRef::FString(fstring) = part {
+                        self.interpolations(&fstring.elements, context)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::TString(tstring) => {
+                for part in tstring.value.iter() {
+                    self.interpolations(&part.elements, context)?;
+                }
+                Ok(())
+            }
+            Expr::Attribute(attribute) => self.expr(&attribute.value, context),
+            Expr::Subscript(subscript) => {
+                self.expr(&subscript.value, context)?;
+                self.expr(&subscript.slice, context)
+            }
+            Expr::Starred(starred) => self.expr(&starred.value, context),
+            Expr::Slice(slice) => {
+                self.option(slice.lower.as_deref(), context)?;
+                self.option(slice.upper.as_deref(), context)?;
+                self.option(slice.step.as_deref(), context)
+            }
+            Expr::Name(_)
+            | Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::IpyEscapeCommand(_) => Ok(()),
+        }
+    }
+
+    fn interpolations(
+        &mut self,
+        elements: &ast::InterpolatedStringElements,
+        context: Context,
+    ) -> Result<(), PlanError> {
+        for element in elements.iter() {
+            if let InterpolatedStringElement::Interpolation(interpolation) = element {
+                self.expr(&interpolation.expression, context)?;
+                if let Some(spec) = &interpolation.format_spec {
+                    self.interpolations(&spec.elements, context)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A call of `server`'s `tool`.
+    fn site(
+        &mut self,
+        call: &ast::ExprCall,
+        server: String,
+        tool: String,
+        context: Context,
+    ) -> Result<(), PlanError> {
+        if self.plan.sites.len() >= MAX_SITES {
+            return Err(PlanError::TooManySites);
+        }
+        let mut arguments = Vec::new();
+        let mut literal = true;
+        for (index, argument) in call.arguments.args.iter().enumerate() {
+            literal = false;
+            arguments.push((format!("#{}", index + 1), self.argument(argument)));
+        }
+        for keyword in &call.arguments.keywords {
+            let value = self.argument(&keyword.value);
+            match &keyword.arg {
+                Some(name) => {
+                    literal &= matches!(value, Argument::Literal(_));
+                    arguments.push((name.as_str().to_owned(), value));
+                }
+                None => {
+                    literal = false;
+                    arguments.push(("**".to_owned(), value));
+                }
+            }
+        }
+        let (line, column) = self.lines.at(call.start().to_usize());
+        self.plan.sites.push(Site {
+            tool: format!("{server}.{tool}"),
+            arguments,
+            literal,
+            line,
+            column,
+            context,
+        });
+        Ok(())
+    }
+
+    /// An argument's value: a literal, or the expression's text.
+    fn argument(&self, expr: &Expr) -> Argument {
+        match literal(expr) {
+            Some(value) => Argument::Literal(value),
+            None => Argument::Dynamic(self.text(expr.range())),
+        }
+    }
+
+    /// The source text of `range`, cut at [`MAX_DYNAMIC_CHARS`]
+    /// characters.
+    fn text(&self, range: TextRange) -> String {
+        let text = self
+            .source
+            .get(range.start().to_usize()..range.end().to_usize())
+            .unwrap_or("");
+        let mut chars = text.chars();
+        let mut shown: String = chars.by_ref().take(MAX_DYNAMIC_CHARS).collect();
+        if chars.next().is_some() {
+            shown.push('…');
+        }
+        shown
+    }
+}
+
+/// `expr` as the JSON value the worker sends for it, when it is a literal:
+/// a string (an f-string with no placeholder too), an integer that fits 64
+/// bits, a finite float, `True`, `False`, `None`, or a list, tuple or dict
+/// of those with string keys. Anything else is known only when it runs.
+fn literal(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::StringLiteral(string) => Some(Value::String(string.value.to_str().to_owned())),
+        Expr::FString(fstring) => {
+            let mut text = String::new();
+            for part in fstring.value.iter() {
+                match part {
+                    ast::FStringPartRef::Literal(literal) => text.push_str(&literal.value),
+                    ast::FStringPartRef::FString(fstring) => {
+                        for element in fstring.elements.iter() {
+                            match element {
+                                InterpolatedStringElement::Literal(literal) => {
+                                    text.push_str(&literal.value);
+                                }
+                                InterpolatedStringElement::Interpolation(_) => return None,
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Value::String(text))
+        }
+        Expr::NumberLiteral(number) => number_value(&number.value, false),
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => match unary.operand.as_ref() {
+            Expr::NumberLiteral(number) => number_value(&number.value, true),
+            _ => None,
+        },
+        Expr::BooleanLiteral(boolean) => Some(Value::Bool(boolean.value)),
+        Expr::NoneLiteral(_) => Some(Value::Null),
+        Expr::List(list) => list.iter().map(literal).collect::<Option<Vec<_>>>().map(Value::Array),
+        Expr::Tuple(tuple) => tuple
+            .iter()
+            .map(literal)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        Expr::Dict(dict) => {
+            let mut map = Map::new();
+            for item in dict.iter() {
+                let Some(Expr::StringLiteral(key)) = &item.key else {
+                    return None;
+                };
+                map.insert(key.value.to_str().to_owned(), literal(&item.value)?);
+            }
+            Some(Value::Object(map))
+        }
+        _ => None,
+    }
+}
+
+fn number_value(number: &Number, negative: bool) -> Option<Value> {
+    match number {
+        Number::Int(int) => {
+            let value = int.as_i64()?;
+            let value = if negative { value.checked_neg()? } else { value };
+            Some(Value::from(value))
+        }
+        Number::Float(float) => {
+            let value = if negative { -float } else { *float };
+            serde_json::Number::from_f64(value).map(Value::Number)
+        }
+        Number::Complex { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn shop() -> Tools {
+        let mut tools = Tools::new();
+        tools.insert(
+            "shop".into(),
+            ["refund", "email_customer", "list_orders", "get_order"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        tools
+    }
+
+    fn plan(code: &str) -> Plan {
+        extract(code, &shop()).unwrap_or_else(|error| panic!("{error}: {code}"))
+    }
+
+    fn site(plan: &Plan, line: usize) -> &Site {
+        plan.sites
+            .iter()
+            .find(|site| site.line == line)
+            .unwrap_or_else(|| panic!("no site on line {line}: {plan:?}"))
+    }
+
+    /// Ruling 2 of the testability review of #213: every row of the
+    /// context table, and literal and dynamic arguments.
+    #[test]
+    fn app_001_each_site_has_its_literals_dynamics_and_context() {
+        let code = "n = 7\n\
+                    order = 'o-' + str(n)\n\
+                    shop.refund(order=order, amount=5)\n\
+                    shop.refund(order=f'o-{n}', amount=5)\n\
+                    shop.refund(order=f'o-7', amount=-5)\n\
+                    for i in range(2):\n\
+                    \x20   shop.email_customer(to='a', body='loop')\n\
+                    if n > 3:\n\
+                    \x20   shop.email_customer(to='b', body='if')\n\
+                    try:\n\
+                    \x20   shop.email_customer(to='c', body='try')\n\
+                    except RuntimeError:\n\
+                    \x20   pass\n\
+                    def later():\n\
+                    \x20   return shop.email_customer(to='d', body='def')\n\
+                    x = n > 3 and shop.email_customer(to='e', body='and')\n\
+                    y = shop.email_customer(to='f', body='ternary') if n else None\n\
+                    z = [shop.email_customer(to='g', body='comp') for _ in range(1)]\n\
+                    for j in range(1):\n\
+                    \x20   if n:\n\
+                    \x20       shop.email_customer(to='h', body='if in for')\n\
+                    w = lambda: shop.email_customer(to='i', body='lambda')\n\
+                    while n:\n\
+                    \x20   shop.email_customer(to='j', body='while')\n\
+                    match n:\n\
+                    \x20   case 7:\n\
+                    \x20       shop.email_customer(to='k', body='match')\n";
+        let plan = plan(code);
+        assert_eq!(plan.sites.len(), 14);
+        let expect = [
+            (3, "once"),
+            (7, "in loop"),
+            (9, "conditional"),
+            (11, "conditional"),
+            (15, "in loop"),
+            (16, "conditional"),
+            (17, "conditional"),
+            (18, "in loop"),
+            (21, "in loop"),
+            (22, "in loop"),
+            (24, "in loop"),
+            (27, "conditional"),
+        ];
+        for (line, context) in expect {
+            assert_eq!(site(&plan, line).context.as_str(), context, "line {line}");
+        }
+        assert_eq!(
+            site(&plan, 3).arguments_json(),
+            json!({"order": "dynamic(order)", "amount": 5})
+        );
+        assert!(!site(&plan, 3).literal);
+        assert_eq!(
+            site(&plan, 4).arguments_json(),
+            json!({"order": "dynamic(f'o-{n}')", "amount": 5})
+        );
+        assert_eq!(
+            site(&plan, 5).arguments_json(),
+            json!({"order": "o-7", "amount": -5})
+        );
+        assert!(site(&plan, 5).literal);
+        assert_eq!((site(&plan, 5).line, site(&plan, 5).column), (5, 1));
+    }
+
+    /// Criterion 3: every name the worker binds, and imports of them.
+    #[test]
+    fn app_001_sites_are_found_under_every_bound_name() {
+        let plan = plan(
+            "shop.refund(order='o-1', amount=1)\n\
+             tools.shop.refund(order='o-2', amount=2)\n\
+             import shop as s\n\
+             s.refund(order='o-3', amount=3)\n\
+             import tools as t\n\
+             t.shop.email_customer(to='a', body='x')\n\
+             from tools import shop as s2\n\
+             s2.list_orders()\n\
+             from shop import get_order as g\n\
+             g(order='o-9')\n\
+             shop.not_a_tool()\n\
+             other.refund()\n",
+        );
+        let found: Vec<(usize, &str)> = plan
+            .sites
+            .iter()
+            .map(|site| (site.line, site.tool.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, "shop.refund"),
+                (2, "shop.refund"),
+                (4, "shop.refund"),
+                (6, "shop.email_customer"),
+                (8, "shop.list_orders"),
+                (10, "shop.get_order"),
+            ]
+        );
+        // `shop.not_a_tool` names no tool, but an attribute of a tool
+        // module may reach one (`shop.__dict__`): it is not followed, and
+        // counts. `other` is no tool module.
+        assert_eq!(plan.unresolved, 1, "{plan:?}");
+    }
+
+    /// Ruling 3 of the testability review: a reference that is not a call's
+    /// callee is counted, once, and is no site.
+    #[test]
+    fn app_001_unresolved_references_are_counted() {
+        let plan = plan(
+            "f = shop.refund\n\
+             f(order='o-1', amount=5)\n\
+             g = getattr(shop, 'refund')\n\
+             m = tools\n\
+             shop.refund.__doc__\n\
+             shop.email_customer(to='a', body='b')\n",
+        );
+        assert_eq!(plan.sites.len(), 1);
+        assert_eq!(plan.unresolved, 4, "{plan:?}");
+    }
+
+    /// Positional arguments and `**` make a site's arguments unknown.
+    #[test]
+    fn app_001_positional_and_spread_arguments_are_not_literal() {
+        let plan = plan(
+            "shop.refund('o-1', amount=5)\nshop.refund(**{'order': 'o-1'})\nshop.refund()\n",
+        );
+        assert!(!plan.sites[0].literal);
+        assert_eq!(plan.sites[0].arguments_json()["#1"], "o-1");
+        assert!(!plan.sites[1].literal);
+        assert!(plan.sites[2].literal, "no arguments are all literal");
+    }
+
+    /// Literals as the worker sends them; anything else is dynamic.
+    #[test]
+    fn app_001_literals_are_json_and_the_rest_is_dynamic() {
+        let plan = plan(
+            "shop.refund(a='x' 'y', b=1.5, c=True, d=None, e=[1, (2, 3)], f={'k': [False]}, \
+             g=b'x', h={1, 2}, i=10**3, j=99999999999999999999, k={1: 2})\n",
+        );
+        assert_eq!(
+            plan.sites[0].arguments_json(),
+            json!({"a": "xy", "b": 1.5, "c": true, "d": null, "e": [1, [2, 3]],
+                   "f": {"k": [false]}, "g": "dynamic(b'x')", "h": "dynamic({1, 2})",
+                   "i": "dynamic(10**3)", "j": "dynamic(99999999999999999999)",
+                   "k": "dynamic({1: 2})"})
+        );
+    }
+
+    /// A long dynamic expression is cut.
+    #[test]
+    fn app_001_a_dynamic_argument_is_cut() {
+        let long = format!("x + {}", "1 + ".repeat(300));
+        let plan = plan(&format!("shop.refund(order={long}1)\n"));
+        let shown = plan.sites[0].arguments_json()["order"]
+            .as_str()
+            .expect("text")
+            .to_owned();
+        assert!(shown.ends_with("…)"), "{shown}");
+        assert!(shown.chars().count() <= MAX_DYNAMIC_CHARS + "dynamic(…)".len());
+    }
+
+    /// Ruling 8: the parser's refusals and every bound are errors.
+    #[test]
+    fn app_001_bounds_and_refusals_are_errors() {
+        let tools = shop();
+        assert!(matches!(
+            extract("shop.refund(order='o-1'\nprint(\n", &tools),
+            Err(PlanError::Syntax { .. })
+        ));
+        let deep = format!("x = {}1{}\n", "(".repeat(201), ")".repeat(201));
+        assert_eq!(extract(&deep, &tools), Err(PlanError::TooDeep));
+        let fits = format!("x = {}1{}\n", "(".repeat(200), ")".repeat(200));
+        assert!(extract(&fits, &tools).is_ok());
+        let mut blocks = String::new();
+        for depth in 0..201 {
+            blocks.push_str(&" ".repeat(depth));
+            blocks.push_str("if x:\n");
+        }
+        blocks.push_str(&" ".repeat(201));
+        blocks.push_str("pass\n");
+        assert_eq!(extract(&blocks, &tools), Err(PlanError::TooDeep));
+        let many: String = (0..=MAX_SITES)
+            .map(|i| format!("shop.get_order(order='o-{i}')\n"))
+            .collect();
+        assert_eq!(extract(&many, &tools), Err(PlanError::TooManySites));
+        let enough: String = (0..MAX_SITES)
+            .map(|i| format!("shop.get_order(order='o-{i}')\n"))
+            .collect();
+        assert_eq!(extract(&enough, &tools).map(|p| p.sites.len()), Ok(MAX_SITES));
+    }
+
+    /// Hostile shapes that would overflow a walk's or a drop's stack
+    /// without the chain bound: each is refused, or extracted, and never
+    /// crashes.
+    #[test]
+    fn app_001_deep_trees_never_overflow_the_stack() {
+        let tools = shop();
+        let unary = format!("x = {}1\n", "-".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&unary, &tools), Err(PlanError::TooLong));
+        let sum = format!("x = 1{}\n", " + 1".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&sum, &tools), Err(PlanError::TooLong));
+        let dots = format!("x = a{}\n", ".b".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&dots, &tools), Err(PlanError::TooLong));
+        let calls = format!("x = f{}\n", "()".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&calls, &tools), Err(PlanError::TooLong));
+        // Just under the bound: walked and dropped on the extractor's stack.
+        for code in [
+            format!("x = {}1\n", "-".repeat(MAX_CHAIN)),
+            format!("x = 1{}\n", " + 1".repeat(MAX_CHAIN - 1)),
+            format!("x = a{}\n", ".b".repeat(MAX_CHAIN)),
+            format!("x = {}1\n", "lambda: ".repeat(MAX_CHAIN)),
+            format!("x = 1{}\n", " if c else 1".repeat(MAX_CHAIN)),
+        ] {
+            assert!(extract(&code, &tools).is_ok(), "{}", &code[..40]);
+        }
+    }
+}

@@ -13,10 +13,12 @@
 mod arguments;
 pub mod lock;
 mod normalize;
+pub mod plan;
 mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
+pub use plan::Plan;
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted};
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{

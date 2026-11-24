@@ -130,3 +130,10 @@ path = "fuzz_targets/traceparent.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "plan_extract"
+path = "fuzz_targets/plan_extract.rs"
+test = false
+doc = false
+bench = false
