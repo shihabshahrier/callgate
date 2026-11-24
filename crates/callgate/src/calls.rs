@@ -496,6 +496,17 @@ impl Calls {
     /// schema refuses, or a schema that does not compile, end it before the
     /// gate: a rejected call with reason `schema` (#113).
     pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
+        match self.begin(call, arguments).await {
+            Started::Ended(end) => end,
+            Started::Begun(begun) => self.complete(*begun, None).await,
+        }
+    }
+
+    /// The first half of [`call`](Self::call): the call's checks, its call
+    /// record and the gate's first decision, nothing sent. A batch decides
+    /// every call this way before it finishes any (EXE-006, ruling 1 on
+    /// #229). A call refused before the gate ends here.
+    pub(crate) async fn begin<'a>(&self, call: Dispatch<'a>, arguments: Value) -> Started<'a> {
         let Dispatch {
             run_id,
             seq,
@@ -511,7 +522,7 @@ impl Calls {
         let begun = Instant::now();
         // Ended by whatever the call ends with; dropped, as a call cut off
         // when its run ended, it ends with the run.
-        let mut span = self.telemetry.call_started(run_id, seq, &namespaced);
+        let span = self.telemetry.call_started(run_id, seq, &namespaced);
         // EXP-004: the calling mode, in the one place every call passes,
         // after the lookup and before the gate (ruling 3 of the review of
         // #248). A code-only tool is refused to any caller but a script,
@@ -543,7 +554,7 @@ impl Calls {
                 error_code: Some(error.code().as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Rejected(error);
+            return Started::Ended(CallEnd::Rejected(error));
         }
         // The error quotes the server's schema and the caller's value:
         // redacted before it is cut (#146).
@@ -569,7 +580,7 @@ impl Calls {
                 error_code: Some(error.code().as_str()),
                 ..SpanEnd::default()
             });
-            return CallEnd::Rejected(error);
+            return Started::Ended(CallEnd::Rejected(error));
         }
         let argument_bytes = serde_json::to_vec(&arguments).map_or(0, |bytes| bytes.len());
         // The call record goes first: it admits the gate's decision.
@@ -589,32 +600,53 @@ impl Calls {
             call = call.traceparent(traceparent);
         }
         let state = RunState::new(run_id).calls(seq.saturating_sub(1));
-        let permit = match self.gate.check(&call, &state).await {
+        let outcome = self.gate.check(&call, &state).await;
+        Started::Begun(Box::new(Begun {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            span,
+            begun,
+            argument_bytes,
+            progress,
+            pause,
+            client,
+            outcome,
+        }))
+    }
+
+    /// The second half of [`call`](Self::call): an ask answered, by `answered`
+    /// when the batch asked already, else by asking now; then, for an allowed
+    /// call, the journal's check, the call made with the gate's permit (the
+    /// only way to the dispatcher), and its result journaled.
+    pub(crate) async fn complete(&self, begun: Begun<'_>, answered: Option<Answered>) -> CallEnd {
+        let Begun {
+            run_id,
+            seq,
+            name,
+            namespaced,
+            call,
+            mut span,
+            begun,
+            argument_bytes,
+            progress,
+            pause,
+            client,
+            outcome,
+        } = begun;
+        let permit = match outcome {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
-                let verdict = decision.verdict.as_str();
-                log_call(
-                    run_id,
-                    &namespaced,
-                    verdict,
-                    &decision.rules,
-                    begun,
-                    "denied",
-                );
-                let error = denial(name, &decision);
-                span.end(SpanEnd {
-                    verdict: Some(verdict),
-                    rules: decision.rules.clone(),
-                    error_code: Some(error.code().as_str()),
-                    ..SpanEnd::default()
-                });
-                return CallEnd::Denied(error);
+                return denied_end(run_id, &namespaced, name, &decision, begun, span);
             }
             Outcome::NeedsApproval(ticket) => {
                 // APP-005: a person decides, and the gate decides again
                 // with the answer.
-                let answered = match &self.approver {
-                    Some(approver) => {
+                let answered = match (answered, &self.approver) {
+                    (Some(answered), _) => answered,
+                    (None, Some(approver)) => {
                         approver
                             .ask(Ask {
                                 run_id,
@@ -627,28 +659,12 @@ impl Calls {
                             })
                             .await
                     }
-                    None => Answered::Unavailable,
+                    (None, None) => Answered::Unavailable,
                 };
                 match self.gate.answer(ticket, answered).await {
                     Outcome::Allowed(permit) => permit,
                     Outcome::Denied(decision) => {
-                        let verdict = decision.verdict.as_str();
-                        log_call(
-                            run_id,
-                            &namespaced,
-                            verdict,
-                            &decision.rules,
-                            begun,
-                            "denied",
-                        );
-                        let error = denial(name, &decision);
-                        span.end(SpanEnd {
-                            verdict: Some(verdict),
-                            rules: decision.rules.clone(),
-                            error_code: Some(error.code().as_str()),
-                            ..SpanEnd::default()
-                        });
-                        return CallEnd::Denied(error);
+                        return denied_end(run_id, &namespaced, name, &decision, begun, span);
                     }
                     // `answer` decides once: it never asks again.
                     Outcome::NeedsApproval(ticket) => {
@@ -823,6 +839,78 @@ fn log_call(
         outcome = %outcome,
         "call",
     );
+}
+
+/// A call past its checks and the gate's first decision ([`Calls::begin`]),
+/// to finish with [`Calls::complete`].
+pub(crate) struct Begun<'a> {
+    run_id: &'a str,
+    seq: u64,
+    name: &'a str,
+    namespaced: String,
+    call: Call,
+    span: OpenCall,
+    begun: Instant,
+    argument_bytes: usize,
+    progress: Option<&'a dyn ProgressSink>,
+    pause: Option<&'a PauseClock>,
+    client: Option<&'a CallContext>,
+    outcome: Outcome,
+}
+
+impl Begun<'_> {
+    /// The approval request item this call needs, when the gate asked.
+    pub(crate) fn ask(&self) -> Option<Ask<'_>> {
+        match &self.outcome {
+            Outcome::NeedsApproval(ticket) => Some(Ask {
+                run_id: self.run_id,
+                seq: self.seq,
+                tool: &self.namespaced,
+                arguments: self.call.args(),
+                decision: ticket.decision(),
+                pause: self.pause,
+                client: self.client,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// How [`Calls::begin`] left a call.
+pub(crate) enum Started<'a> {
+    /// Refused before the gate: nothing to finish.
+    Ended(CallEnd),
+    /// Decided by the gate, to finish.
+    Begun(Box<Begun<'a>>),
+}
+
+/// The end of a call the gate denied: its log line, its span, and the error
+/// the caller gets.
+fn denied_end(
+    run_id: &str,
+    namespaced: &str,
+    name: &str,
+    decision: &Decision,
+    begun: Instant,
+    span: OpenCall,
+) -> CallEnd {
+    let verdict = decision.verdict.as_str();
+    log_call(
+        run_id,
+        namespaced,
+        verdict,
+        &decision.rules,
+        begun,
+        "denied",
+    );
+    let error = denial(name, decision);
+    span.end(SpanEnd {
+        verdict: Some(verdict),
+        rules: decision.rules.clone(),
+        error_code: Some(error.code().as_str()),
+        ..SpanEnd::default()
+    });
+    CallEnd::Denied(error)
 }
 
 /// A call to make: which run it belongs to and where, and to what.

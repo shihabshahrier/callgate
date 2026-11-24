@@ -163,40 +163,69 @@ impl Approver {
     /// decides with. A request that cannot be made or read is
     /// [`Answered::Unavailable`].
     pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Answered {
-        let mut labels: Vec<String> = ask
-            .decision
-            .labels
-            .iter()
-            .map(|used| used.label.clone())
-            .collect();
-        labels.sort();
-        labels.dedup();
-        let asked = Asked {
-            tool: ask.tool.to_owned(),
-            arguments: ask.arguments.clone(),
-            labels,
-            verdict: "ask".to_owned(),
-            rules: ask.decision.rules.clone(),
-            rule: ask.decision.rule.clone(),
-            reason: ask.decision.reason.clone(),
-            // Which call added each label of the run's taint comes with
-            // GAT-004's taint tracking; until then a request names none.
-            why: Vec::<Taint>::new(),
-            sequence: Some(ask.seq),
+        self.ask_many(vec![ask])
+            .await
+            .pop()
+            .unwrap_or(Answered::Unavailable)
+    }
+
+    /// The answers to `asks`, the asking calls of one run's batch (EXE-006,
+    /// ruling 6 on #229): one request lists them all, each item bound on its
+    /// own (APP-003), and the run waits for it once. Approving the request
+    /// permits each call by its own item, spent on its own; a denial or an
+    /// expiry answers every call alike. One answer per ask, in order. A
+    /// request that cannot be made or read is [`Answered::Unavailable`] for
+    /// each.
+    pub(crate) async fn ask_many(self: &Arc<Self>, asks: Vec<Ask<'_>>) -> Vec<Answered> {
+        let Some(first) = asks.first() else {
+            return Vec::new();
         };
+        let (run_id, pause, client) = (first.run_id, first.pause, first.client);
+        let unavailable = || {
+            asks.iter()
+                .map(|_| Answered::Unavailable)
+                .collect::<Vec<_>>()
+        };
+        let items = asks
+            .iter()
+            .map(|ask| {
+                let mut labels: Vec<String> = ask
+                    .decision
+                    .labels
+                    .iter()
+                    .map(|used| used.label.clone())
+                    .collect();
+                labels.sort();
+                labels.dedup();
+                Asked {
+                    tool: ask.tool.to_owned(),
+                    arguments: ask.arguments.clone(),
+                    labels,
+                    verdict: "ask".to_owned(),
+                    rules: ask.decision.rules.clone(),
+                    rule: ask.decision.rule.clone(),
+                    reason: ask.decision.reason.clone(),
+                    // Which call added each label of the run's taint comes
+                    // with GAT-004's taint tracking; until then a request
+                    // names none.
+                    why: Vec::<Taint>::new(),
+                    sequence: Some(ask.seq),
+                }
+            })
+            .collect();
         let pending = match self
             .engine
-            .request(ask.run_id, Kind::Call, vec![asked], now_ms())
+            .request(run_id, Kind::Call, items, now_ms())
             .await
         {
             Ok(pending) => pending,
             Err(error) => {
-                tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
-                return Answered::Unavailable;
+                tracing::warn!(run_id = %run_id, error = ?error, "an approval request could not be made");
+                return unavailable();
             }
         };
         let approval_id = pending.approval_id;
-        let _paused = ask.pause.map(PauseClock::start);
+        let _paused = pause.map(PauseClock::start);
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
         let row = pending.row;
@@ -205,7 +234,7 @@ impl Approver {
             AbortOnDrop(tokio::spawn(callback.clone().deliver(
                 self.clone(),
                 self.journal.clone(),
-                ask.run_id.to_owned(),
+                run_id.to_owned(),
                 approval_id.clone(),
                 request_body(&row),
             )))
@@ -213,7 +242,7 @@ impl Approver {
         // The client, when it can answer (the MCP channel): a 2025-era one
         // is sent an elicitation; a 2026-07-28 one gets `input_required`.
         let mut elicitation = None;
-        if let (Some(_), Some(client)) = (&self.mcp, ask.client) {
+        if let (Some(_), Some(client)) = (&self.mcp, client) {
             match client.ask() {
                 Some(ClientAsk::Elicit(peer)) => {
                     // The elicitation runs on its own, and is cancelled at
@@ -238,28 +267,33 @@ impl Approver {
         }
         let woken = Arc::new(Notify::new());
         lock(&self.waiting).insert(approval_id.clone(), woken.clone());
-        let call = Called {
-            run_id: ask.run_id,
-            tool: ask.tool,
-            arguments: ask.arguments,
-        };
-        let answered = self.wait(&approval_id, &call, &woken).await;
+        let calls: Vec<Called<'_>> = asks
+            .iter()
+            .map(|ask| Called {
+                run_id,
+                tool: ask.tool,
+                arguments: ask.arguments,
+            })
+            .collect();
+        let answered = self.wait(&approval_id, &calls, &woken).await;
         lock(&self.waiting).remove(&approval_id);
         drop(delivery);
         drop(elicitation);
         answered
     }
 
-    /// Waits for request `approval_id`'s answer, or its expiry.
-    async fn wait(&self, approval_id: &str, call: &Called<'_>, woken: &Notify) -> Answered {
+    /// Waits for request `approval_id`'s answer, or its expiry: one answer
+    /// per call of `calls`, the request's items in order.
+    async fn wait(&self, approval_id: &str, calls: &[Called<'_>], woken: &Notify) -> Vec<Answered> {
+        let all = |answered: &dyn Fn() -> Answered| calls.iter().map(|_| answered()).collect();
         loop {
             let now = now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return Answered::Unavailable,
+                Ok(None) => return all(&|| Answered::Unavailable),
                 Err(error) => {
                     tracing::warn!(approval_id, error = %error, "an approval request cannot be read");
-                    return Answered::Unavailable;
+                    return all(&|| Answered::Unavailable);
                 }
             };
             let id = approval_id.to_owned();
@@ -271,36 +305,52 @@ impl Approver {
                     }
                     match self.engine.expire(approval_id, now).await {
                         // Expired here, and journaled with it.
-                        Ok(true) => return Answered::Expired { approval_id: id },
+                        Ok(true) => {
+                            return all(&|| Answered::Expired {
+                                approval_id: id.clone(),
+                            });
+                        }
                         // Answered meanwhile: read it again.
                         Ok(false) => continue,
                         Err(error) => {
                             tracing::warn!(approval_id, error = %error, "an approval request could not be expired");
-                            return Answered::Unavailable;
+                            return all(&|| Answered::Unavailable);
                         }
                     }
                 }
                 ApprovalState::Pending => {}
                 ApprovalState::Approved => {
                     self.engine.journal_decided(&row, now).await;
-                    return match self.engine.permit(approval_id, 1, call, now).await {
-                        Ok(approval) => Answered::Approved(approval),
-                        Err(PermitError::Expired) => Answered::Expired { approval_id: id },
-                        Err(error) => {
-                            // Journaled as `approval_invalid` where the token
-                            // was refused; the call is not made.
-                            tracing::warn!(approval_id, error = ?error, "an approval permits nothing");
-                            Answered::Unavailable
-                        }
-                    };
+                    // Each call by its own item, spent on its own.
+                    let mut answers = Vec::with_capacity(calls.len());
+                    for (index, call) in calls.iter().enumerate() {
+                        let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                        answers.push(match self.engine.permit(approval_id, item, call, now).await {
+                            Ok(approval) => Answered::Approved(approval),
+                            Err(PermitError::Expired) => Answered::Expired {
+                                approval_id: id.clone(),
+                            },
+                            Err(error) => {
+                                // Journaled as `approval_invalid` where the
+                                // token was refused; the call is not made.
+                                tracing::warn!(approval_id, item, error = ?error, "an approval permits nothing");
+                                Answered::Unavailable
+                            }
+                        });
+                    }
+                    return answers;
                 }
                 ApprovalState::Denied => {
                     self.engine.journal_decided(&row, now).await;
-                    return Answered::Denied { approval_id: id };
+                    return all(&|| Answered::Denied {
+                        approval_id: id.clone(),
+                    });
                 }
                 ApprovalState::Expired => {
                     self.engine.journal_decided(&row, now).await;
-                    return Answered::Expired { approval_id: id };
+                    return all(&|| Answered::Expired {
+                        approval_id: id.clone(),
+                    });
                 }
             }
             let left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));

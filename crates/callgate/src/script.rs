@@ -25,26 +25,31 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use callgate_catalog::{Normalized, normalize_redacted};
 use callgate_exec::{
-    Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
-    Violation, WorkerPool,
+    BatchCall, Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost,
+    ToolOutcome, Violation, WorkerPool,
 };
+use callgate_gate::Answered;
 use callgate_journal::{OutputRead as ReadRecord, RunEnd, SecretValues as _};
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
 use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
 use crate::approvals::PauseClock;
-use crate::calls::{CallEnd, Calls, Dispatch, dispatch_error, quarantined_tool, unknown_tool};
+use crate::calls::{
+    Begun, CallEnd, Calls, Dispatch, Started, dispatch_error, quarantined_tool, unknown_tool,
+};
 use crate::config::ExecuteLimits;
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
@@ -198,6 +203,8 @@ impl Scripts {
             scope: &scope,
             pause: PauseClock::default(),
             client: from,
+            settled: Mutex::new(std::collections::BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
         };
         // The whole output, redacted, under a handle (EXE-004).
         let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
@@ -373,9 +380,45 @@ struct Host<'a> {
     pause: PauseClock,
     /// The `execute_code` call the run is, whose client an approval can ask.
     client: &'a CallContext,
+    /// The sequence numbers whose outcome the host has, and a wake for each
+    /// new one: a call waits for every earlier one before it is decided
+    /// (EXE-006, ruling 2 on #229).
+    settled: Mutex<std::collections::BTreeSet<u64>>,
+    settling: tokio::sync::Notify,
 }
 
 impl Host<'_> {
+    /// The host has the outcome of call `seq`.
+    fn settle(&self, seq: u64) {
+        self.settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(seq);
+        self.settling.notify_waiters();
+    }
+
+    /// Waits until the host has the outcome of every call before `first`:
+    /// a batch, or a call, is decided against every earlier result, never
+    /// against which of them the worker had read (ruling 2 on #229).
+    async fn earlier_settled(&self, first: u64) {
+        loop {
+            let notified = self.settling.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let all = {
+                let settled = self
+                    .settled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (1..first).all(|seq| settled.contains(&seq))
+            };
+            if all {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     fn record(&self, seq: u64, tool: &str, status: &'static str, error: Option<&ModelError>) {
         let summary = Summary {
             seq,
@@ -427,27 +470,111 @@ impl ToolHost for Host<'_> {
         );
     }
 
+    /// One call: a batch of one ([`calls`](ToolHost::calls)).
     async fn call(
         &self,
         seq: u64,
         tool: &str,
         arguments: Map<String, Value>,
-        _position: Position,
+        position: Position,
     ) -> ToolOutcome {
-        // Until it is answered; a call dropped mid-way stays in the map.
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(seq, tool.to_owned());
-        let outcome = self.answer(seq, tool, arguments).await;
-        // Recorded before the call leaves `in_flight`: a call dropped while
-        // its outcome is queued was never answered, so it is abandoned.
-        self.calls.record_outcome(self.run_id, seq, &outcome).await;
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&seq);
-        outcome
+        let (done, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        let call = BatchCall::new(seq, tool.to_owned(), arguments, position);
+        self.calls(vec![call], done).await;
+        match outcomes.recv().await {
+            Some((_, outcome)) => outcome,
+            // `calls` sends every call's outcome; this is never reached.
+            None => ToolOutcome::Error(unavailable()),
+        }
+    }
+
+    /// A batch (EXE-006), or a single call: every call waits for the
+    /// outcome of each earlier one (ruling 2), then the batch is decided as
+    /// a whole, each call's checks, call record and gate decision in `seq`
+    /// order, before any goes out (ruling 1). The allowed calls go out at
+    /// once; the asking ones share one approval request, each item bound on
+    /// its own, and wait for it (ruling 6).
+    async fn calls(
+        &self,
+        calls: Vec<BatchCall>,
+        done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    ) {
+        let Some(first) = calls.first().map(|call| call.seq) else {
+            return;
+        };
+        {
+            // Until it is answered; a call dropped mid-way stays in the map.
+            let mut in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for call in &calls {
+                in_flight.insert(call.seq, call.tool.clone());
+            }
+        }
+        self.earlier_settled(first).await;
+        // Each call's tool, looked up first: what a call is decided with
+        // lives as long as the batch.
+        let mut looked = Vec::with_capacity(calls.len());
+        for call in &calls {
+            let arguments = Value::Object(call.arguments.clone());
+            looked.push(self.lookup(call.seq, &call.tool, &arguments).await);
+        }
+        let mut begun = Vec::new();
+        for (call, looked) in calls.iter().zip(&looked) {
+            let prepared = match looked {
+                Ok((server, found)) => self.begin(call, server, found).await,
+                Err(outcome) => Prepared::Ended(outcome.clone()),
+            };
+            match prepared {
+                Prepared::Ended(outcome) => self.settled_outcome(call.seq, outcome, &done).await,
+                Prepared::Begun(started) => begun.push((call, started)),
+            }
+        }
+        let (asking, allowed): (Vec<_>, Vec<_>) = begun
+            .into_iter()
+            .partition(|(_, started)| started.begun.ask().is_some());
+        let allowed = allowed
+            .into_iter()
+            .map(
+                |(call, started)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                    let done = done.clone();
+                    Box::pin(async move {
+                        let outcome = self.complete(call, started, None).await;
+                        self.settled_outcome(call.seq, outcome, &done).await;
+                    })
+                },
+            )
+            .collect::<Vec<_>>();
+        let asked =
+            async {
+                if asking.is_empty() {
+                    return;
+                }
+                let answers = match self.calls.approver() {
+                    Some(approver) => {
+                        let asks = asking
+                            .iter()
+                            .filter_map(|(_, started)| started.begun.ask())
+                            .collect();
+                        approver.ask_many(asks).await
+                    }
+                    None => asking.iter().map(|_| Answered::Unavailable).collect(),
+                };
+                let finishing = asking
+                .into_iter()
+                .zip(answers)
+                .map(|((call, started), answer)| -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+                    let done = done.clone();
+                    Box::pin(async move {
+                        let outcome = self.complete(call, started, Some(answer)).await;
+                        self.settled_outcome(call.seq, outcome, &done).await;
+                    })
+                })
+                .collect();
+                join_all(finishing).await;
+            };
+        tokio::join!(join_all(allowed), asked);
     }
 
     fn output(&self, _stream: Stream, _chunk: &str) {
@@ -473,11 +600,13 @@ impl ToolHost for Host<'_> {
                     bytes,
                 );
                 self.calls.read_output(record).await;
+                self.settle(seq);
                 ToolOutcome::Result(Value::String(page.text))
             }
             None => {
                 let record = ReadRecord::unknown(self.run_id, seq, &read.handle);
                 self.calls.read_output(record).await;
+                self.settle(seq);
                 ToolOutcome::Error(ModelError::new(
                     ErrorCode::UnknownHandle,
                     "This output is no longer available.",
@@ -495,47 +624,34 @@ impl ToolHost for Host<'_> {
 }
 
 impl Host<'_> {
-    /// One tool call of the script, from its name to what the script gets.
-    async fn answer(&self, seq: u64, tool: &str, arguments: Map<String, Value>) -> ToolOutcome {
-        let arguments = Value::Object(arguments);
-        let calls = self.calls;
-        let known = match tool.split_once('.') {
-            Some((server, name)) if calls.servers().iter().any(|s| s == server) => calls
-                .lookup(server, name)
-                .await
-                .map(|found| (server, found)),
-            _ => Ok(("", Lookup::NotListed)),
-        };
-        let (server, found) = match known {
-            // EXP-004: `Calls::call` refuses a direct-only tool before the
-            // gate; the script sees `PermissionError`.
-            Ok((server, Lookup::Offered(found))) => (server, found),
-            Ok((server, Lookup::Quarantined(changed))) => {
-                let name = tool.split_once('.').map_or(tool, |(_, name)| name);
-                let error = quarantined_tool(server, name, &changed);
-                calls
-                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
-                    .await;
-                self.record(seq, tool, "rejected", Some(&error));
-                return ToolOutcome::Error(error);
-            }
-            Ok((_, Lookup::NotListed)) => {
-                let error = unknown_tool(tool, "No connected server offers it now.", NEXT_TOOL);
-                calls
-                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
-                    .await;
-                self.record(seq, tool, "rejected", Some(&error));
-                return ToolOutcome::Error(error);
-            }
-            Err(error) => {
-                let error = dispatch_error(tool, &error);
-                calls
-                    .reject_in(self.run_id, seq, tool, arguments, &error, Caller::Code)
-                    .await;
-                self.record(seq, tool, "rejected", Some(&error));
-                return ToolOutcome::Error(self.redacted(&error));
-            }
-        };
+    /// Call `seq`'s outcome: recorded (JRN-004) before it leaves
+    /// `in_flight`, so a call dropped while its outcome is queued was never
+    /// answered and is abandoned; then settled, and sent to the executor.
+    async fn settled_outcome(
+        &self,
+        seq: u64,
+        outcome: ToolOutcome,
+        done: &tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    ) {
+        self.calls.record_outcome(self.run_id, seq, &outcome).await;
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&seq);
+        self.settle(seq);
+        let _ = done.send((seq, outcome));
+    }
+
+    /// A batch's call, its tool `found` on `server`, up to the gate's first
+    /// decision: refused before the gate, or begun ([`Calls::begin`]).
+    async fn begin<'c>(
+        &'c self,
+        call: &'c BatchCall,
+        server: &'c str,
+        found: &'c Tool,
+    ) -> Prepared<'c> {
+        let (seq, tool) = (call.seq, call.tool.as_str());
+        let arguments = Value::Object(call.arguments.clone());
         let output_schema = found
             .output_schema
             .as_ref()
@@ -545,7 +661,7 @@ impl Host<'_> {
             seq,
             name: tool,
             server,
-            tool: &found,
+            tool: found,
             caller: Caller::Code,
             // A script's calls are not the client's: no progress for them
             // (decision on #19).
@@ -553,10 +669,87 @@ impl Host<'_> {
             pause: Some(&self.pause),
             client: Some(self.client),
         };
-        match calls.call(dispatch, arguments).await {
+        match self.calls.begin(dispatch, arguments).await {
+            Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end, None)),
+            Started::Begun(begun) => Prepared::Begun(Box::new(Begin {
+                begun: *begun,
+                output_schema,
+            })),
+        }
+    }
+
+    /// A begun call finished ([`Calls::complete`]), as the script gets it.
+    async fn complete(
+        &self,
+        call: &BatchCall,
+        started: Box<Begin<'_>>,
+        answered: Option<Answered>,
+    ) -> ToolOutcome {
+        let Begin {
+            begun,
+            output_schema,
+        } = *started;
+        let end = self.calls.complete(begun, answered).await;
+        self.outcome(call.seq, &call.tool, end, output_schema.as_ref())
+    }
+
+    /// The tool `tool` (`server.tool`), when a connected server offers it;
+    /// else its refusal, journaled, as the script gets it.
+    async fn lookup<'t>(
+        &self,
+        seq: u64,
+        tool: &'t str,
+        arguments: &Value,
+    ) -> Result<(&'t str, Tool), ToolOutcome> {
+        let calls = self.calls;
+        let known = match tool.split_once('.') {
+            Some((server, name)) if calls.servers().iter().any(|s| s == server) => calls
+                .lookup(server, name)
+                .await
+                .map(|found| (server, found)),
+            _ => Ok(("", Lookup::NotListed)),
+        };
+        let error = match known {
+            // EXP-004: `Calls::call` refuses a direct-only tool before the
+            // gate; the script sees `PermissionError`.
+            Ok((server, Lookup::Offered(found))) => return Ok((server, found)),
+            Ok((server, Lookup::Quarantined(changed))) => {
+                let name = tool.split_once('.').map_or(tool, |(_, name)| name);
+                quarantined_tool(server, name, &changed)
+            }
+            Ok((_, Lookup::NotListed)) => {
+                unknown_tool(tool, "No connected server offers it now.", NEXT_TOOL)
+            }
+            Err(error) => dispatch_error(tool, &error),
+        };
+        calls
+            .reject_in(
+                self.run_id,
+                seq,
+                tool,
+                arguments.clone(),
+                &error,
+                Caller::Code,
+            )
+            .await;
+        self.record(seq, tool, "rejected", Some(&error));
+        Err(ToolOutcome::Error(self.redacted(&error)))
+    }
+
+    /// What the script gets of call `seq`'s end: the tool's result
+    /// normalized and redacted, or an error, and the call's summary line.
+    fn outcome(
+        &self,
+        seq: u64,
+        tool: &str,
+        end: CallEnd,
+        output_schema: Option<&Value>,
+    ) -> ToolOutcome {
+        let calls = self.calls;
+        match end {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result) => {
-                match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
+                match normalize_redacted(&result, output_schema, Some(calls.secrets())) {
                     Normalized::Value(value) => {
                         self.record(seq, tool, "ok", None);
                         // The script never holds a loaded secret (CRD-003).
@@ -590,6 +783,33 @@ impl Host<'_> {
             }
         }
     }
+}
+
+/// A batch's call after [`Host::begin`].
+enum Prepared<'c> {
+    /// Refused before the gate, or by it at once: its outcome.
+    Ended(ToolOutcome),
+    /// Decided by the gate, to finish.
+    Begun(Box<Begin<'c>>),
+}
+
+/// A begun call, and the output schema its result is normalized with.
+struct Begin<'c> {
+    begun: Begun<'c>,
+    output_schema: Option<Value>,
+}
+
+/// Runs every future at once, until all are done.
+async fn join_all(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>>) {
+    std::future::poll_fn(|cx| {
+        futures.retain_mut(|future| future.as_mut().poll(cx).is_pending());
+        if futures.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// `executor_unavailable`.
