@@ -204,6 +204,14 @@ async fn sample(client: &Client, n: usize) -> String {
         .to_owned()
 }
 
+/// Calls `svc.shape` `n` times in one script that prints nothing, so no
+/// result's value reaches the journal through the run's output.
+async fn sample_quietly(client: &Client, n: usize) {
+    let code = format!("for i in range({n}):\n    svc.shape()\n");
+    let answer = call(client, "execute_code", json!({"code": code})).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+}
+
 /// `get_tool` of `svc.<name>`: the stub.
 async fn stub(client: &Client, name: &str) -> String {
     let answer = call(client, "get_tool", json!({"name": format!("svc.{name}")})).await;
@@ -233,7 +241,9 @@ async fn typ_004_three_results_give_an_observed_type() {
     // `search_tools` with `detail = "full"`. Criterion 5: no value is kept.
     let setup = Setup::new("code", &scenario(&three(), &[], json!({})));
     let (child, client) = setup.serve().await;
-    sample(&client, 3).await;
+    // The journal keeps a run's output as shown, so a printed canary would
+    // be in the store whatever the types keep: the script prints nothing.
+    sample_quietly(&client, 3).await;
     let stubbed = stub(&client, "shape").await;
     let class = observed_class(&stubbed);
     assert!(
@@ -535,16 +545,22 @@ async fn typ_004_a_change_of_pin_resets_the_observed_type() {
     let lock = std::fs::read(setup.path().join("callgate.lock")).expect("lock");
     setup.use_server("code", &changed);
     std::fs::write(setup.path().join("callgate.lock"), lock).expect("restore the lock");
+    let env = [
+        ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
+        (
+            "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+        ),
+    ];
+    // `tools accept` pins what a listing recorded as pending (CON-004), so
+    // the changed definition is listed first.
+    let listed =
+        crate::support::callgate_with_env(setup.path(), setup.path(), &env, &["tools", "list"]);
+    assert_eq!(listed.code, Some(0), "{}", listed.stderr);
     let accepted = crate::support::callgate_with_env(
         setup.path(),
         setup.path(),
-        &[
-            ("CALLGATE_SECRET_SVC_TOKEN", TOKEN),
-            (
-                "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
-                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
-            ),
-        ],
+        &env,
         &["tools", "accept", "svc.shape"],
     );
     assert_eq!(accepted.code, Some(0), "{}", accepted.stderr);
