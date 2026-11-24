@@ -30,10 +30,18 @@
 //! - **Neither.** The call is made as any call is.
 //!
 //! `resume_run` (APP-006) serves a resumed run's calls through it.
+//!
+//! **Taint.** A run's taint (GAT-004) is kept in memory while the run runs,
+//! and a served call is not decided, so a replay would start clean. The
+//! journal holds what each result and read added (`labels_added`), so
+//! [`Recorded::taint`] gives the run's taint back, from the chain that
+//! [`Recorded::read`] verified, and the replay starts with it: the pending
+//! call and every later one are decided with the taint the run had.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use callgate_exec::ToolOutcome;
+use callgate_gate::approvals::Taint;
 use callgate_journal::{
     Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, verify_chain,
 };
@@ -77,6 +85,10 @@ pub(crate) struct Recorded {
     /// Per sequence, its `read_output` entry (A5 of the review of #280).
     reads: BTreeMap<u64, Entry>,
     sent: BTreeSet<u64>,
+    /// What the run's results and reads added to its taint, in the order
+    /// they added it: each label once, a result's with its call's tool, a
+    /// read's with its source run (GAT-004).
+    taint: Vec<Taint>,
 }
 
 /// The function a script reads its kept outputs with.
@@ -122,22 +134,53 @@ impl Recorded {
                 return Err(unresumable(run_id));
             }
         };
-        let mut calls = BTreeMap::new();
+        let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
         let mut sent = BTreeSet::new();
+        let mut taint: Vec<Taint> = Vec::new();
+        let mut add = |label: &str, tool: &str, run_id: Option<&str>| {
+            if !taint.iter().any(|had| had.label == label) {
+                taint.push(Taint {
+                    label: label.to_owned(),
+                    tool: tool.to_owned(),
+                    run_id: run_id.map(str::to_owned),
+                });
+            }
+        };
         for entry in entries {
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
+            let added: Vec<String> = entry.data["labels_added"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             match entry.kind {
                 EntryKind::Call => {
                     calls.entry(seq).or_insert(entry);
                 }
                 EntryKind::ReadOutput => {
+                    let source = entry.data["source_run_id"].as_str().map(str::to_owned);
+                    for label in &added {
+                        add(label, READ_OUTPUT, source.as_deref());
+                    }
                     reads.entry(seq).or_insert(entry);
                 }
                 EntryKind::Decision if entry.data["verdict"] == "allow" => {
                     sent.insert(seq);
+                }
+                EntryKind::Result => {
+                    let tool = calls
+                        .get(&seq)
+                        .and_then(|call| call.data["tool"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    for label in &added {
+                        add(label, &tool, None);
+                    }
                 }
                 _ => {}
             }
@@ -147,7 +190,25 @@ impl Recorded {
             calls,
             reads,
             sent,
+            taint,
         })
+    }
+
+    /// The run's taint as its journal holds it, each label attributed as
+    /// `why` (the request the run waits on, sealed with it) names it when it
+    /// does: a read's label then names the call in the source run that
+    /// added it. A label the journal holds is never dropped, whatever `why`
+    /// says.
+    pub(crate) fn taint(&self, why: &[Taint]) -> Vec<Taint> {
+        self.taint
+            .iter()
+            .map(|taint| {
+                why.iter()
+                    .find(|named| named.label == taint.label)
+                    .cloned()
+                    .unwrap_or_else(|| taint.clone())
+            })
+            .collect()
     }
 
     /// The answer to read `seq` of the run, of `read`, from what the run
@@ -896,5 +957,66 @@ mod tests {
             recorded.serve_read(&journal, 4, &read("out_1", 0)).await,
             Served::Send
         ));
+    }
+
+    /// GAT-004 with APP-006 (#280): the taint a replay starts from is what
+    /// the run's results and reads added, in the journal's order, each
+    /// label once. The request's `why` names a label's call where it names
+    /// the label; a label it leaves out is kept all the same.
+    #[tokio::test]
+    async fn app_006_a_resumed_runs_taint_is_its_journals() {
+        use callgate_journal::OutputRead;
+
+        let (journal, gate) = journal();
+        let args = json!({"repo": "acme"});
+        sent(&journal, &gate, 1, "repo.get_issue", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})).labels_added(["untrusted"]),
+            )
+            .await;
+        journal
+            .read_output(
+                OutputRead::read(RUN, 2, "out_1", "run_source", 0, 10)
+                    .labels_added(["private", "untrusted"]),
+            )
+            .await;
+        sent(&journal, &gate, 3, "repo.get_file", &args, None).await;
+        journal
+            .result(
+                ResultRecord::new(RUN, 3, CallStatus::Ok, json!({}))
+                    .labels_added(["private", "finance"]),
+            )
+            .await;
+        let recorded = recorded(&journal).await;
+
+        let taint = |label: &str, tool: &str, run_id: Option<&str>| Taint {
+            label: label.to_owned(),
+            tool: tool.to_owned(),
+            run_id: run_id.map(str::to_owned),
+        };
+        // No `why`: a read's label names the function and its source run.
+        assert_eq!(
+            recorded.taint(&[]),
+            [
+                taint("untrusted", "repo.get_issue", None),
+                taint("private", READ_OUTPUT, Some("run_source")),
+                taint("finance", "repo.get_file", None),
+            ]
+        );
+        // The request names the call in the source run that added `private`,
+        // and leaves `finance` out: it is kept.
+        let why = [
+            taint("untrusted", "repo.get_issue", None),
+            taint("private", "repo.read_file", Some("run_source")),
+        ];
+        assert_eq!(
+            recorded.taint(&why),
+            [
+                taint("untrusted", "repo.get_issue", None),
+                taint("private", "repo.read_file", Some("run_source")),
+                taint("finance", "repo.get_file", None),
+            ]
+        );
     }
 }

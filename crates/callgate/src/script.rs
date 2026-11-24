@@ -512,6 +512,22 @@ impl Scripts {
             }
         };
         calls.resume_script(run_id, from).await;
+        // The run's taint, as it was when it asked (GAT-004): from its
+        // journal, each label named as the request it waits on names it.
+        // Served calls are not decided, so this is what the pending call and
+        // every later one are decided with.
+        let why = match calls.approver() {
+            Some(approver) => match approver.engine().row(&stored.approval_id).await {
+                Ok(Some(request)) => request
+                    .items
+                    .first()
+                    .map(|item| crate::approvals::why_of(&item.detail))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        calls.taint(run_id, recorded.taint(&why));
         let snapshot = stored.snapshot;
         let request = snapshot.request();
         let resumed = AtomicBool::new(true);
@@ -697,6 +713,9 @@ impl Scripts {
                         .journal()
                         .run_state(&run_id, RunStateKind::Suspended)
                         .await;
+                    // Its taint is in its journal, and a resume rebuilds it
+                    // from there, on whichever `serve` resumes it.
+                    calls.forget_taint(&run_id);
                     return waiting(&run_id, &approval_id, expires_at_ms);
                 }
                 Some(Stop::Failed(error)) => {

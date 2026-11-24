@@ -1913,3 +1913,56 @@ async fn app_006_an_expired_or_refused_request_ends_its_run() {
         assert_eq!(setup.received("refund"), 0, "{how}");
     }
 }
+
+// --- GAT-004 with APP-006: the run's taint survives the suspension (builder) -------------------
+
+/// GAT-004 on resume (#274, #280): a run's taint lives in memory while it
+/// runs, and a replay serves its recorded calls without deciding them. So
+/// the replay starts from the taint its journal holds. Here `ping` is
+/// untrusted, `refund` asks, and a rule denies `fetch` once the run has
+/// seen untrusted content. The run reads `ping`, is suspended at `refund`,
+/// and is resumed on a second `serve` after its approval: `refund` is
+/// decided again with `untrusted` in its run taint, and `fetch` is denied
+/// and never sent. Without the taint from the journal, the second `serve`
+/// would decide both on a clean run and send `fetch`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_keeps_the_taint_it_had_when_it_asked() {
+    let more = "[[label]]\ntools = [\"svc.ping\"]\nadd = [\"untrusted\"]\n\n\
+                [[rule]]\nid = \"no-fetch-after-untrusted\"\ntools = [\"svc.fetch\"]\n\
+                when = 'run.seen(\"untrusted\")'\nverdict = \"deny\"\n";
+    let setup = Setup::new("0s", false, more);
+    let (child, client) = setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    setup.approve(&approval);
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert_eq!(setup.received("refund"), 1, "{resumed}");
+    assert_eq!(setup.received("fetch"), 0, "fetch was sent: {resumed}");
+    assert!(resumed.to_string().contains("denied"), "{resumed}");
+
+    let decisions: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::Decision)
+        .map(|e| e.data)
+        .collect();
+    let on =
+        |tool: &str| -> Vec<&Value> { decisions.iter().filter(|d| d["tool"] == tool).collect() };
+    let refund = on("svc.refund");
+    let last = refund.last().expect("the refund decided again");
+    assert_eq!(last["run_taint"], json!(["untrusted"]), "{last}");
+    let fetch = on("svc.fetch");
+    let fetch = fetch.last().expect("fetch decided");
+    assert_eq!(fetch["verdict"], "deny", "{fetch}");
+    // With `refund`'s result too: unlabelled, it adds the default sources.
+    assert_eq!(
+        fetch["run_taint"],
+        json!(["private", "untrusted"]),
+        "{fetch}"
+    );
+}

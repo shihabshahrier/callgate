@@ -659,6 +659,26 @@ impl Approvals {
 /// at `now_ms`: "it expired" for an expired request, and for a pending one
 /// past its expiry that no process has marked yet (finding 8 of the
 /// architect's review of #273); otherwise how, and through which channel.
+/// The `why` an item's `detail` holds: each label of the asking run's
+/// taint with the call that first added it, in the order the run read them
+/// (ruling 5 on #215).
+pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
+    detail["why"]
+        .as_array()
+        .map(|why| {
+            why.iter()
+                .filter_map(|taint| {
+                    Some(Taint {
+                        label: taint["label"].as_str()?.to_owned(),
+                        tool: taint["tool"].as_str()?.to_owned(),
+                        run_id: taint["run_id"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
@@ -751,20 +771,7 @@ fn record(row: &ApprovalRow, bindings: &[Binding], now_ms: u64) -> ApprovalRecor
                 args: bound.args,
                 verdict: item.detail["verdict"].as_str().unwrap_or("ask").to_owned(),
                 rules: strings(&item.detail["rules"]),
-                why: item.detail["why"]
-                    .as_array()
-                    .map(|why| {
-                        why.iter()
-                            .filter_map(|taint| {
-                                Some(Taint {
-                                    label: taint["label"].as_str()?.to_owned(),
-                                    tool: taint["tool"].as_str()?.to_owned(),
-                                    run_id: taint["run_id"].as_str().map(str::to_owned),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                why: why_of(&item.detail),
                 sequence: item.detail["sequence"].as_u64(),
             })
             .collect(),

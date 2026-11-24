@@ -547,8 +547,9 @@ impl Calls {
         }
     }
 
-    /// Forgets run `run_id`'s taint: the run has ended.
-    fn forget_taint(&self, run_id: &str) {
+    /// Forgets run `run_id`'s taint: the run has ended, or is suspended and
+    /// its taint is rebuilt from its journal when it resumes (APP-006).
+    pub(crate) fn forget_taint(&self, run_id: &str) {
         lock(&self.taints).remove(run_id);
     }
 
