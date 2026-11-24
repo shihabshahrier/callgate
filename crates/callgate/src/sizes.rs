@@ -39,6 +39,9 @@ pub(crate) const DEFAULT_RUN_RESULTS_MB: u64 = 64;
 /// the ruling on `call_tool`).
 pub(crate) const TRUNCATED_META: &str = "io.callgate/truncated";
 
+/// `structuredContent`'s key in a result's JSON, quoted, with its colon.
+const STRUCTURED_KEY: &str = "\"structuredContent\":";
+
 /// Keeps a cut result's whole text for a later script and returns its
 /// handle (`None`: it could not be kept).
 pub(crate) type Keep<'a> = Box<dyn FnOnce(String) -> Option<String> + Send + 'a>;
@@ -127,20 +130,33 @@ pub(crate) fn text_answer(text: String, max: usize, keep: Keep<'_>) -> Shaped {
     }
 }
 
+/// [`cut_blocks`] of the result of a tool with no output schema.
+#[cfg(test)]
+pub(crate) fn blocks_answer(result: CallToolResult, max: usize, keep: Option<Keep<'_>>) -> Shaped {
+    cut_blocks(result, max, keep, false)
+}
+
 /// A passthrough `result`, redacted, as the client gets it (item 3 of the
 /// testability review on #231). Within `max` bytes of JSON it is unchanged.
-/// Past them, its content blocks are kept in order while they fit; the text
-/// block that crosses the limit is cut to fit, and nothing after it is
+/// Past them, the result's own framing is set aside first (N1 of the review
+/// of #271), then its content blocks are kept in order while they fit; the
+/// text block that crosses the limit is cut to fit, and nothing after it is
 /// kept; a non-text block that does not fit becomes a short notice naming
 /// its type and size, which counts against the limit too. Its
-/// `structuredContent` is dropped, and so is its `_meta` when it no longer
+/// `structuredContent` is dropped, unless the tool has an output schema
+/// (`typed`), which requires it (D1 of that review): then it is kept whole
+/// and set aside before the blocks, or, when it alone does not fit, dropped
+/// and the answer made an error. Its `_meta` is dropped when it no longer
 /// fits. A final text block says what was left out and where the rest can
 /// be read: in a script, when `keep` keeps the whole result as JSON
-/// (`hybrid`), or nowhere (passthrough, `keep` `None`).
-pub(crate) fn blocks_answer(
+/// (`hybrid`), or nowhere (passthrough, `keep` `None`). `returned_bytes`
+/// counts the JSON of the content blocks shown, whole or cut, and nothing
+/// else.
+pub(crate) fn cut_blocks(
     mut result: CallToolResult,
     max: usize,
     keep: Option<Keep<'_>>,
+    typed: bool,
 ) -> Shaped {
     // The mark is callgate's: a server cannot set it.
     if let Some(meta) = &mut result.meta {
@@ -154,9 +170,32 @@ pub(crate) fn blocks_answer(
         return Shaped::whole(result);
     }
     let whole = keep.map(|keep| (keep, serde_json::to_string(&result)));
-    let mut room = max;
+    // The result's own framing (`isError`, `resultType`, the keys) is shown
+    // whatever is cut, so it comes out of the room first.
+    let framing = {
+        let content = std::mem::take(&mut result.content);
+        let structured = result.structured_content.take();
+        let meta = result.meta.take();
+        let bytes = json_len(&result);
+        (result.content, result.structured_content, result.meta) = (content, structured, meta);
+        bytes
+    };
+    let mut room = max.saturating_sub(framing);
     let mut returned = 0;
     let mut left_out = LeftOut::default();
+    // D1: the `structuredContent` an output schema requires is kept whole
+    // when it fits, before any block; when it alone does not, the answer is
+    // an error, so the client shows the model one it can act on.
+    let mut over_schema = None;
+    if typed && let Some(structured) = &result.structured_content {
+        // Its JSON, its key and the comma before it.
+        let bytes = json_len(structured) + STRUCTURED_KEY.len() + 1;
+        if bytes <= room {
+            room -= bytes;
+        } else {
+            over_schema = Some(bytes);
+        }
+    }
     let mut full = false;
     let mut content = Vec::new();
     for block in std::mem::take(&mut result.content) {
@@ -205,8 +244,11 @@ pub(crate) fn blocks_answer(
         }
     }
     result.content = content;
-    if result.structured_content.take().is_some() {
+    if (!typed || over_schema.is_some()) && result.structured_content.take().is_some() {
         left_out.structured = true;
+    }
+    if over_schema.is_some() {
+        result.is_error = Some(true);
     }
     if let Some(meta) = &result.meta
         && json_len(meta) > room
@@ -231,8 +273,15 @@ pub(crate) fn blocks_answer(
         },
         Some((_, Err(_))) => (None, "The rest could not be kept.".to_owned()),
     };
+    let error = over_schema.map_or_else(String::new, |bytes| {
+        format!(
+            " The structured content the tool's output schema requires is {} alone, over the \
+             limit, so this answer is an error.",
+            size(bytes)
+        )
+    });
     result.content.push(ContentBlock::text(format!(
-        "[result truncated at the {} limit: {} of {} shown. Left out: {}. {rest}]",
+        "[result truncated at the {} limit: {} of {} shown. Left out: {}.{error} {rest}]",
         size(max),
         size(returned),
         size(total),
@@ -528,6 +577,45 @@ mod tests {
         kept.meta = None;
         let blocks: usize = kept.content.iter().map(json_len).sum();
         assert!(blocks <= 600, "{blocks}");
+    }
+
+    #[test]
+    fn dat_002_the_results_framing_comes_out_of_the_room() {
+        // N1 of the review of #271: a block that fits the limit alone, in a
+        // result its framing puts over it, is cut, so what is shown before
+        // the final notice, framing included, stays within the limit.
+        let block = ContentBlock::text("w".repeat(1000));
+        let max = json_len(&block) + 5;
+        let result = CallToolResult::success(vec![block]);
+        assert!(json_len(&result) > max);
+        let shaped = blocks_answer(result, max, None);
+        let mut shown = shaped.result.clone();
+        shown.content.pop();
+        shown.meta = None;
+        assert!(json_len(&shown) <= max, "{} > {max}", json_len(&shown));
+        assert!(texts(&shown)[0].len() < 1000);
+    }
+
+    #[test]
+    fn dat_002_typed_structured_content_is_kept_or_the_cut_is_an_error() {
+        // D1 of the review of #271.
+        let mut result = CallToolResult::success(vec![ContentBlock::text("t".repeat(3000))]);
+        result.structured_content = Some(json!({"kind": "report"}));
+        let kept = cut_blocks(result.clone(), 1024, None, true);
+        assert_eq!(
+            kept.result.structured_content,
+            Some(json!({"kind": "report"}))
+        );
+        assert_ne!(kept.result.is_error, Some(true));
+        let untyped = cut_blocks(result, 1024, None, false);
+        assert_eq!(untyped.result.structured_content, None);
+        let mut over = CallToolResult::success(vec![ContentBlock::text("short")]);
+        over.structured_content = Some(json!({"kind": "k".repeat(2000)}));
+        let error = cut_blocks(over, 1024, None, true);
+        assert_eq!(error.result.is_error, Some(true));
+        assert_eq!(error.result.structured_content, None);
+        let notice = texts(&error.result).pop().expect("notice");
+        assert!(notice.contains("output schema requires"), "{notice}");
     }
 
     #[test]

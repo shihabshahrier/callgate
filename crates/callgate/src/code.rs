@@ -319,7 +319,12 @@ fn normalized(
 ) -> Shaped {
     match normalize_redacted(result, output_schema, Some(secrets)) {
         Normalized::Value(Value::String(text)) => text_answer(secrets.text(&text), max, keep),
-        Normalized::Value(value) => text_answer(secrets.redact(&value).to_string(), max, keep),
+        // The JSON pass redacts strings and keys, never numbers (#290): the
+        // text pass after it catches a numeric secret before the cut (B1 of
+        // the review of #271).
+        Normalized::Value(value) => {
+            text_answer(secrets.text(&secrets.redact(&value).to_string()), max, keep)
+        }
         Normalized::ToolError { message } => {
             Shaped::whole(error_result(&ModelError::with_outside_reason(
                 ErrorCode::ToolError,

@@ -17,7 +17,7 @@ use crate::calls::{
 };
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
-use crate::sizes::{Keep, blocks_answer};
+use crate::sizes::{Keep, cut_blocks};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -202,6 +202,9 @@ impl Passthrough {
         let max = calls.size_limits().result_bytes();
         let outputs = self.outputs.as_deref();
         let scope = Scope::of(from);
+        // D1 of the review of #271: a tool with an output schema must get its
+        // structured content.
+        let typed = found.output_schema.is_some();
         calls
             .run(
                 MODE,
@@ -215,7 +218,7 @@ impl Passthrough {
                     let keep = outputs.map(|outputs| -> Keep<'_> {
                         Box::new(move |text| outputs.store(scope, run_id, text))
                     });
-                    blocks_answer(secrets.result(result), max, keep)
+                    cut_blocks(secrets.result(result), max, keep, typed)
                 },
             )
             .await
