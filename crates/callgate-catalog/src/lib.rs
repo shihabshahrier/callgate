@@ -13,14 +13,16 @@
 mod arguments;
 pub mod lock;
 mod normalize;
+pub mod observed;
 mod search;
 mod stubs;
 
 pub use arguments::{ArgumentsError, InputSchemas, MAX_VALUE_CHARS};
 pub use normalize::{MAX_ERROR_CHARS, Normalized, normalize, normalize_redacted};
+pub use observed::Observed;
 pub use search::{Catalog, Detail, Hit, MAX_RESULTS};
 pub use stubs::{
-    MAX_DEPTH, Note, python_functions, python_noted_stub, python_noted_tool_stub, python_stub,
-    python_stub_pinned, python_stub_with, python_tool_stub, python_tool_stub_pinned,
+    MAX_DEPTH, Note, ObservedType, python_functions, python_noted_stub, python_noted_tool_stub,
+    python_stub, python_stub_pinned, python_stub_with, python_tool_stub, python_tool_stub_pinned,
     python_tool_stub_with,
 };

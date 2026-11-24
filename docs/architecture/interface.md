@@ -112,7 +112,7 @@ Tools are addressed as `server.tool`. In scripts, server and tool names are turn
 
 ### Script stubs (Python)
 
-Generated from `inputSchema` and, when present, `outputSchema` (TYP-001, TYP-002). Observed types (TYP-004) are marked as such.
+Generated from `inputSchema` and, when present, `outputSchema` (TYP-001, TYP-002). Observed types (TYP-004) are marked as such. `get_tool` and `search_tools` (`signature` and `full`) show a tool's observed type, as the results sampled before the request left it (data.md, "Observed types"). The stubs a run starts with keep the declared types only, so a run never depends on what earlier results looked like.
 
 ```python
 # server: github · 14 tools · callgate.lock 9c1e…(64 hex)
@@ -151,7 +151,8 @@ The generator is `callgate_catalog::python_stub(server, tools)` for a server's m
 | `$ref` to `#/$defs/X` (or `#/definitions/X`) | the class `X` (a recursive reference is a quoted forward reference); any other `$ref` is `Any` and is never fetched (ADR-012) |
 | `not`, anything else, nesting deeper than 16 | `Any` |
 | names | parameter, tool and server names become identifiers: ASCII letters, digits and `_`, keywords get `_` (`from` → `from_`, `pull-request` → `pull_request`); a name that already is one keeps it, the others get `_2`, `_3`, … on a collision; the docstring shows each renaming. Class names are generated from `title` or the hint, never copied |
-| return type (TYP-002) | the `outputSchema` mapped like any schema, its root class named from `title`, else `<Tool>Result` (a nullable object gives `<Tool>Result \| None`, an array `list[<Tool>ResultItem]`); without one, `Any` |
+| return type (TYP-002) | the `outputSchema` mapped like any schema, its root class named from `title`, else `<Tool>Result` (a nullable object gives `<Tool>Result \| None`, an array `list[<Tool>ResultItem]`); without one, the observed type (TYP-004), else `Any` |
+| observed type (TYP-004) | for a tool without an `outputSchema`, the type its results have had, mapped like a schema. A field in every sample of its object is required, one in 2 or more samples is `NotRequired[...]`, and one in a single sample is left out. Several types are a union sorted by name (`int \| str`), `None` last. A level with more than 50 keys, a key over 64 characters, or a key with a character the fail-safe rule escapes is `dict[str, T]`. At most 500 fields, keys seen once counted, and nesting to 16, past which `Any`. The root class's line ends with `# observed from N results; may be incomplete` (and `; past the 500-field bound, the rest are Any` when a result had more fields); a root that is no class says so in the docstring |
 
 Descriptions and titles are untrusted (tool poisoning): they appear only inside docstrings, after control, bidi, zero-width and other format characters are removed, and with every backslash and quote escaped, so nothing in them can close the docstring. String literals and defaults are escaped Python strings, at most 100 characters.
 

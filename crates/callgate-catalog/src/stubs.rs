@@ -51,12 +51,48 @@ const IMPORTS: &[&str] = &["Any", "Literal", "NotRequired", "TypedDict"];
 /// calling mode (EXP-004). The stub writer adds it after the description,
 /// so the description, and the text search indexes, stay as the server
 /// wrote them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Note {
-    /// A paragraph of the tool's docstring, after the line naming the tool.
+    /// A paragraph of the tool's docstring, after the line naming the tool;
+    /// none when empty.
     pub sentence: String,
-    /// A few words in parentheses at the end of its `signature` line.
+    /// A few words in parentheses at the end of its `signature` line; none
+    /// when empty.
     pub tag: String,
+    /// The tool's return type as observed from its results (TYP-004), for a
+    /// tool without an `outputSchema`: a declared one always wins.
+    pub observed: Option<ObservedType>,
+}
+
+/// A return type observed from a tool's results (TYP-004): what the stub
+/// writer maps like an `outputSchema`, and marks as observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedType {
+    /// The type as a JSON Schema ([`Observed::schema`](crate::Observed::schema)).
+    pub schema: Value,
+    /// The results it was observed from.
+    pub results: u64,
+    /// Whether a result had keys past the field bound, which it leaves out.
+    pub past_bound: bool,
+}
+
+impl ObservedType {
+    /// What the stub says of it: `observed from N results; may be
+    /// incomplete`, and the field bound when a result went past it.
+    fn mark(&self) -> String {
+        let mut mark = format!(
+            "observed from {} result{}; may be incomplete",
+            self.results,
+            if self.results == 1 { "" } else { "s" }
+        );
+        if self.past_bound {
+            mark.push_str(&format!(
+                "; past the {}-field bound, the rest are Any",
+                crate::observed::MAX_FIELDS
+            ));
+        }
+        mark
+    }
 }
 
 /// The stub of `server`'s module: every tool in `tools`, in order.
@@ -142,7 +178,7 @@ pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -
         module.taken.insert((*name).to_owned());
     }
     let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
-    let function = module.function(server, tool, &name, None);
+    let function = module.function(server, tool, &name, note);
     let mut line = format!(
         "{}: ...  # {}.{}",
         function.head(),
@@ -158,7 +194,7 @@ pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -
         line.push_str(" — ");
         line.push_str(&comment_text(&cut(&sentence, MAX_SENTENCE_CHARS)));
     }
-    if let Some(note) = note {
+    if let Some(note) = note.filter(|note| !note.tag.is_empty()) {
         line.push_str(&format!(" ({})", comment_text(&note.tag)));
     }
     line
@@ -322,6 +358,9 @@ struct Class {
     doc: Option<String>,
     /// Each key, its type and whether it is required, by key.
     fields: Vec<(String, Ty, bool)>,
+    /// A comment at the end of its first line: an observed type's mark
+    /// (TYP-004). Written by callgate, never from a schema.
+    comment: Option<String>,
 }
 
 impl Class {
@@ -335,8 +374,13 @@ impl Class {
                 format!("NotRequired[{}]", ty.render())
             }
         };
+        let comment = self
+            .comment
+            .as_ref()
+            .map(|comment| format!("  # {comment}"))
+            .unwrap_or_default();
         if self.fields.iter().all(|(key, _, _)| is_identifier(key)) {
-            let mut out = format!("class {}(TypedDict):\n", self.name);
+            let mut out = format!("class {}(TypedDict):{comment}\n", self.name);
             if let Some(doc) = &self.doc {
                 out.push_str(&format!(
                     "    \"\"\"{}\"\"\"\n",
@@ -356,7 +400,7 @@ impl Class {
                 })
                 .collect();
             format!(
-                "{} = TypedDict(\"{}\", {{{}}})\n",
+                "{} = TypedDict(\"{}\", {{{}}}){comment}\n",
                 self.name,
                 self.name,
                 fields.join(", ")
@@ -470,14 +514,39 @@ impl Module {
             }
         }
 
-        let returns = match &tool.output_schema {
-            None => Ty::Any,
-            Some(output) => {
+        let observed = note
+            .and_then(|note| note.observed.as_ref())
+            .filter(|_| tool.output_schema.is_none());
+        let classes_before = self.classes.len();
+        let returns = match (&tool.output_schema, observed) {
+            (Some(output), _) => {
                 let output = Value::Object((**output).clone());
                 let mut root = Root::of(&output);
                 self.ty(&output, &mut root, &format!("{tool_class}Result"), 0)
             }
+            (None, Some(observed)) => {
+                let mut root = Root::of(&observed.schema);
+                self.ty(
+                    &observed.schema,
+                    &mut root,
+                    &format!("{tool_class}Result"),
+                    0,
+                )
+            }
+            (None, None) => Ty::Any,
         };
+        // An observed type is marked on the class it names, when this tool
+        // made that class (TYP-004), else in the docstring.
+        let mut observed_sentence = None;
+        if let Some(observed) = observed {
+            let made = &mut self.classes[classes_before..];
+            match first_class(&returns).and_then(|name| made.iter_mut().find(|c| c.name == name)) {
+                Some(class) => class.comment = Some(observed.mark()),
+                None => {
+                    observed_sentence = Some(format!("Its return type is {}.", observed.mark()))
+                }
+            }
+        }
 
         let mut doc = tool
             .description
@@ -493,9 +562,13 @@ impl Module {
         if name != tool.name.as_ref() {
             doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
         }
-        if let Some(note) = note {
+        if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
             doc.push_str("\n\n");
             doc.push_str(&clean(&note.sentence));
+        }
+        if let Some(sentence) = observed_sentence {
+            doc.push_str("\n\n");
+            doc.push_str(&sentence);
         }
         if !param_docs.is_empty() {
             doc.push_str("\n\nParameters:");
@@ -746,6 +819,7 @@ impl Module {
                 name: name.clone(),
                 doc,
                 fields,
+                comment: None,
             });
         }
         Ty::Name(name)
@@ -831,6 +905,7 @@ impl Module {
                 name: name.clone(),
                 doc: class_doc(&schema),
                 fields,
+                comment: None,
             });
             Ty::Name(name)
         };
@@ -861,6 +936,16 @@ fn class_doc(schema: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
         .filter(|text| !text.is_empty())
+}
+
+/// The first class `ty` names: itself, or in a list, a dict or a union.
+fn first_class(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Name(name) => Some(name),
+        Ty::List(inner) | Ty::Dict(inner) => first_class(inner),
+        Ty::Union(members) => members.iter().find_map(first_class),
+        _ => None,
+    }
 }
 
 /// The `$defs` key a `$ref` names, when it is local (`#/$defs/<key>` or
@@ -1208,6 +1293,7 @@ mod tests {
         let note = Note {
             sentence: "Calling mode: code only.".to_owned(),
             tag: "code only".to_owned(),
+            observed: None,
         };
 
         let stub = python_noted_tool_stub("svc", &tool, Some(&note));

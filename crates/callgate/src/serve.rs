@@ -24,6 +24,7 @@ use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::observed::Observations;
 use crate::outputs::Outputs;
 use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
@@ -35,6 +36,10 @@ use crate::tool_labels::ToolLabels;
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// How long `stop` waits for observed types' queued samples to be stored
+/// (TYP-004).
+const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -135,6 +140,9 @@ pub(crate) struct Parts {
     pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
+    /// Observed types (TYP-004): every sample queued is stored before the
+    /// journal closes.
+    pub(crate) observations: Arc<Observations>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -238,6 +246,9 @@ impl Service {
         parts.dispatcher.shutdown().await;
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
+        // Samples queued before the stop are kept for the next start; a
+        // store that hangs never holds the exit past the bound.
+        let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
         parts
             .journal
             .close()
@@ -339,6 +350,7 @@ pub(crate) async fn open(
         )
     })?;
     let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let observations = Observations::start(store.clone(), secrets_loaded.clone());
     let journal = Arc::new(Journal::new(store.clone(), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
@@ -435,7 +447,10 @@ pub(crate) async fn open(
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
-    .excluding(excluded);
+    .excluding(excluded)
+    // TYP-004: results teach the types of tools without an
+    // `outputSchema`, kept in the journal's store by pin.
+    .observing(observations.clone());
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),
         None => calls,
@@ -447,6 +462,7 @@ pub(crate) async fn open(
             journal,
             listener,
             telemetry,
+            observations,
         },
     ))
 }

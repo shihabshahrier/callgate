@@ -186,6 +186,7 @@ pub struct MemoryStore {
     counters: Mutex<HashMap<String, CounterRow>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
+    observed: Mutex<crate::observed::MemoryObserved>,
 }
 
 #[async_trait]
@@ -217,6 +218,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn observed_rows(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::observed::MemoryObserved> {
+        self.observed.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -383,6 +390,7 @@ impl SqliteStore {
             .iter()
             .chain(crate::approvals::SCHEMA)
             .chain(crate::results::SCHEMA)
+            .chain(crate::observed::SCHEMA)
         {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note};
+use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use crate::approvals::{Approver, Ask, PauseClock};
 use crate::calling::{CallingMode, CallingModes};
 use crate::listing::{Listings, Lookup};
+use crate::observed::{MAX_SAMPLE_BYTES, Observations};
 use crate::pins::Pins;
 use crate::redaction::LoadedSecrets;
 use crate::telemetry::{CallEnd as SpanEnd, OpenCall, Telemetry};
@@ -74,6 +75,9 @@ pub(crate) struct Calls {
     approver: Option<Arc<Approver>>,
     /// Whether scripts' outcomes are recorded, sealed (JRN-004).
     recording: bool,
+    /// Where results of tools without an `outputSchema` are learned from
+    /// (TYP-004); none, and no type is observed.
+    observations: Option<Arc<Observations>>,
 }
 
 impl fmt::Debug for Calls {
@@ -109,7 +113,31 @@ impl Calls {
             labels: ToolLabels::default(),
             approver: None,
             recording: false,
+            observations: None,
         }
+    }
+
+    /// Calls whose successful results of tools without an `outputSchema`
+    /// are samples for `observations` (TYP-004).
+    pub(crate) fn observing(mut self, observations: Arc<Observations>) -> Self {
+        self.observations = Some(observations);
+        self
+    }
+
+    /// `tool`'s (`server.tool`) observed return type, when it has no
+    /// `outputSchema` and its results have been sampled (TYP-004).
+    pub(crate) async fn observed(&self, tool: &Tool, full: &str) -> Option<ObservedType> {
+        if tool.output_schema.is_some() {
+            return None;
+        }
+        let observations = self.observations.as_ref()?;
+        let pin = self.listings.pins().lock().get(full)?.pin.clone();
+        let mut observed = observations.observed(full, &pin).await?;
+        // Its keys were redacted when sampled; a secret loaded since is
+        // redacted too (CRD-003).
+        observed.schema =
+            callgate_journal::SecretValues::redact(self.secrets.as_ref(), &observed.schema);
+        Some(observed)
     }
 
     /// The calls, their runs and calls exported as spans by `telemetry`
@@ -728,6 +756,16 @@ impl Calls {
             record = record.canonical(canonical);
         }
         self.journal.result(record).await;
+        // TYP-004: a successful result of a tool without an `outputSchema`
+        // is a sample; queued, never waited for.
+        if let (Some(observations), CallEnd::Answered(result)) = (&self.observations, &end)
+            && status == CallStatus::Ok
+            && tool.output_schema.is_none()
+            && result_bytes <= MAX_SAMPLE_BYTES
+            && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
+        {
+            observations.sample(&namespaced, &pinned.pin, result);
+        }
         log_call(run_id, &namespaced, "allow", &rules, begun, status.as_str());
         // Sizes only, never values (data.md, "Telemetry").
         tracing::debug!(

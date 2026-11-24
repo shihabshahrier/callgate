@@ -271,6 +271,14 @@ Beside the journal, the store's `pending_tools` table holds what an operator wou
 
 Each listing of a server (`serve`, or `callgate tools`) replaces that server's rows, and writes only when they differ from what it wrote last. `callgate tools diff` reads the rows, and `callgate tools accept` removes those it pins. The rows are not journal entries: they hold no call, are not chained, and are replaced, not appended. A definition that held a secret's value is kept redacted, and cannot be accepted, since the lock would keep the secret.
 
+### Observed types (TYP-004)
+
+The store's `observed_types` table holds, for each tool without an `outputSchema`, the type its results have had (interface.md, "Script stubs"; rulings on #230). One row per tool, keyed by `server.tool`:
+- the pin of the definition it was learned under, so a change of pin starts it again (criterion 8);
+- the type: for each place in a result, the kinds of value it held, and for an object, its keys with the number of samples each was in. No value is kept.
+
+A key in only one sample is stored as the first 16 bytes of `SHA-256(salt ‖ key)`, never as text, and enters the type, by name, at its second sample. The salt is 32 random bytes, made by the first process to sample and kept in the table `observed_salt`. Each successful result of such a tool, normalized and redacted as a script gets it, is one sample, from a script, `call_tool` or passthrough; a tool error is none. `serve` queues each sample (at most 32 waiting, and none over 1 MiB) and merges it into the row in one `BEGIN IMMEDIATE` transaction, so processes sharing the store merge each other's samples in any order. A sample that does not fit the queue is dropped, and no call waits for it. The rows are not journal entries: they are replaced, not appended.
+
 ## Storage
 
 ```rust
