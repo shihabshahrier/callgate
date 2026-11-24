@@ -1,9 +1,10 @@
 ### Fixed
 
-- A stdio or HTTP server that answers the `server/discover` probe after
-  callgate fell back to `initialize` (no answer within rmcp's 10 s, as on a
-  loaded machine) no longer fails its session with "conflict initialized
-  response id": the late answer to the given-up probe is dropped.
+- A stdio server slow to start, as on a loaded machine, is no longer lost to
+  rmcp's 10 s `server/discover` probe ("conflict initialized response id",
+  or a 2026-07-28 server refusing the fallback `initialize`): callgate first
+  waits for the server to answer the same probe, for at most half its
+  `timeout`, and drops the answer to any probe given up.
 - `callgate runs list` and `runs show` on a journal store that only
   `callgate tools` has opened (pending tools, no journal yet) find no runs,
   rather than failing with "no such table: journal_entries".

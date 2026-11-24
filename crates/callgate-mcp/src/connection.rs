@@ -486,13 +486,18 @@ async fn connect(
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
-            // A slow server's late answer to the `server/discover` probe
-            // is dropped once rmcp falls back to `initialize` (#295).
+            // #295: the server answers a `server/discover` of callgate's
+            // before rmcp's 10 s probe starts, so a server slow to start is
+            // not lost to it. Half the server's timeout, which bounds the
+            // whole start, leaves one that ignores the probe its fallback.
+            let config_for_client = client_config();
+            let mut probe = Probe::new(transport);
+            probe.warm(&config_for_client, config.timeout / 2).await;
             let transport = Watched {
-                inner: Probe::new(transport),
+                inner: probe,
                 routes,
             };
-            client_config()
+            config_for_client
                 .serve_with_lifecycle(transport, lifecycle())
                 .await
         }
@@ -530,6 +535,7 @@ async fn connect(
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
             // A slow server's late answer to the `server/discover` probe
             // is dropped once rmcp falls back to `initialize` (#295).
+            // A late answer to a given-up probe is dropped (#295).
             let transport = Watched {
                 inner: Probe::new(transport),
                 routes,
