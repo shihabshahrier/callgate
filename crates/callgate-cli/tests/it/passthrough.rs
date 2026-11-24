@@ -173,7 +173,9 @@ async fn exp_003_tools_list_shows_every_downstream_tool_namespaced() {
     let names: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
     let expected: BTreeSet<String> = [
         "repo__list_issues",
+        "repo__get_issue",
         "repo__read_file",
+        "repo__get_file",
         "repo__create_pull_request",
         "crm__get_customer",
         "crm__update_customer",
