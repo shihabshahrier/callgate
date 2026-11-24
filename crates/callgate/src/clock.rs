@@ -8,21 +8,19 @@
 //! "now" is that file's content, as RFC 3339, on every reading, so a test
 //! moves time by rewriting the file. Release builds have no such hook.
 
-use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// A source of the time of day.
-pub trait Clock: Send + Sync + fmt::Debug {
-    /// Now, or why it cannot be read.
-    fn now(&self) -> Result<SystemTime, String>;
-}
+pub use callgate_proto::clock::{Clock, now_ms};
 
 /// The operating system's clock.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
+    // The one reader of the system time in callgate, callgate-journal and
+    // callgate-exec; their clippy.toml refuses it everywhere else (#266).
+    #[allow(clippy::disallowed_methods)]
     fn now(&self) -> Result<SystemTime, String> {
         Ok(SystemTime::now())
     }
@@ -36,18 +34,6 @@ pub fn from_env() -> Arc<dyn Clock> {
         return Arc::new(test_clock::FileClock::new(path.into()));
     }
     Arc::new(SystemClock)
-}
-
-/// Now on `clock`, in milliseconds since the Unix epoch; 0 when it cannot be
-/// read or is before 1970.
-pub fn now_ms(clock: &dyn Clock) -> u64 {
-    clock
-        .now()
-        .ok()
-        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 /// Milliseconds since the Unix epoch.
@@ -107,7 +93,7 @@ mod tests {
     #[test]
     fn gat_007_milliseconds_print_as_rfc_3339() {
         assert_eq!(rfc3339_ms(1_762_776_060_000), "2025-11-10T12:01:00.000Z");
-        let now = SystemTime::now();
+        let now = SystemClock.now().expect("the system clock");
         assert!(unix_ms(now) > 1_700_000_000_000);
     }
 }

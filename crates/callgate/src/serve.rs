@@ -327,7 +327,8 @@ pub(crate) async fn open(
     let mut config = JournalConfig::default()
         .redact(loaded.journal.redact.iter().cloned())
         .queue_capacity(resolved.queue_capacity)
-        .write_timeout(resolved.write_timeout);
+        .write_timeout(resolved.write_timeout)
+        .clock(clock.clone());
     if let (Some(store), true) = (&secrets, redaction) {
         config = config
             .mac_key(journal_mac_key(store.as_ref()).await?)

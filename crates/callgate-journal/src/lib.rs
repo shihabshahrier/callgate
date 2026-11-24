@@ -36,7 +36,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use callgate_gate::approvals::{BoundArgs, Taint};
@@ -45,6 +45,7 @@ use callgate_gate::{
 };
 use callgate_policy::Caller;
 use callgate_policy::labels::LabelUse;
+use callgate_proto::clock::{Clock, now_ms};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -793,6 +794,7 @@ pub struct JournalConfig {
     result_key: Option<Arc<ResultKey>>,
     queue_capacity: Option<usize>,
     write_timeout: Option<Duration>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl fmt::Debug for JournalConfig {
@@ -805,6 +807,7 @@ impl fmt::Debug for JournalConfig {
             .field("result_key", &self.result_key.as_ref().map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
             .field("write_timeout", &self.write_timeout)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -864,6 +867,20 @@ impl JournalConfig {
         let (min, max) = WRITE_TIMEOUT_RANGE;
         self.write_timeout = Some(timeout.clamp(min, max));
         self
+    }
+
+    /// The host's clock (#266), which dates each record's `at_ms`. `serve`
+    /// gives the one clock it dates everything with, so under the test clock
+    /// a run's records, its id and its worker read the same time. The
+    /// journal reads no other clock: without one, `at_ms` is 0.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Now on the clock, in ms since the Unix epoch; 0 without a clock.
+    fn now_ms(&self) -> u64 {
+        self.clock.as_deref().map_or(0, now_ms)
     }
 }
 
@@ -980,13 +997,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 impl Journal {
@@ -1298,7 +1308,7 @@ impl Journal {
         self.take_slot().await;
         let item = Item::Record {
             run_id,
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body,
         };
         self.push(item, true);
@@ -1365,7 +1375,7 @@ impl DecisionLog for Journal {
         let (done, stored) = oneshot::channel();
         let item = Item::Record {
             run_id: decision.run_id.clone(),
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body: Body::Decision(Box::new(decision.clone()), done),
         };
         self.push(item, false);
