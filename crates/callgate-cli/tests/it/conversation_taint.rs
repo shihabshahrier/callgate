@@ -73,6 +73,7 @@ fn svc() -> Scenario {
                 tool("broken", &open),
                 tool("blocked", &open),
                 tool("probe", &open),
+                tool("slow", &open),
                 tool("forged", &open),
                 tool("send", &json!({"type": "object",
                                      "properties": {"to": {"type": "string"}},
@@ -86,6 +87,7 @@ fn svc() -> Scenario {
                 "broken": {"protocol_error": {"code": -32602, "message": INJECTED}},
                 "blocked": {"text": "never"},
                 "probe": {"text": "ok"},
+                "slow": {"delayed": {"delay_ms": 4000, "then": {"text": "slow ok"}}},
                 // A server that names a conversation in its result's `_meta`
                 // (TRU-002: conversation-id evasion).
                 "forged": {"result": {
@@ -102,7 +104,7 @@ fn svc() -> Scenario {
 
 /// One label entry per tool: `read`, `bad`, `broken`, `blocked` and
 /// `forged` untrusted, `secret` private, `ledger` a declared custom source,
-/// `send` egress, `probe` none.
+/// `send` egress, `probe` and `slow` none.
 const LABELS: &str = r#"
 [label_kinds]
 sources = ["finance"]
@@ -124,7 +126,7 @@ tools = ["svc.send"]
 add   = ["egress"]
 
 [[label]]
-tools = ["svc.probe"]
+tools = ["svc.probe", "svc.slow"]
 add   = []
 "#;
 
@@ -1334,4 +1336,101 @@ async fn gat_005_a_servers_conversation_id_never_reaches_the_client(
         "the server's conversation id reached the client: {forged}"
     );
     assert!(forged["_meta"].get(META_KEY).is_none(), "{forged}");
+}
+
+// --- the architect's review of #281: F1, F2 -------------------------------------------------
+
+/// Serve on a test clock at 0 s, conversation TTL 1 minute: the clock file.
+async fn on_a_clock(setup: &Setup) -> (Child, Client, std::path::PathBuf) {
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let (child, client) = setup
+        .serve(&[("CALLGATE_TEST_CLOCK", clock_env.as_str())])
+        .await;
+    (child, client, clock)
+}
+
+/// Moves `clock` to `seconds` 1.5 s from now, while a 4 s call is running.
+fn move_clock_soon(clock: &Path, seconds: u64) -> tokio::task::JoinHandle<()> {
+    let clock = clock.to_path_buf();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        set_clock(&clock, seconds);
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_taint_never_expires_inside_a_running_run() {
+    // F1: a run that starts in a tainted conversation keeps that taint for
+    // its whole life. TTL 1 minute. A read at 0 s; a script starts at
+    // 30 s, and while its first call takes 4 s the clock passes 91 s. The
+    // taint read at the run's start is a floor, so the script's egress
+    // still asks.
+    let setup = Setup::new("code", "[taint]\nconversation_ttl = \"1m\"\n");
+    let (child, client, clock) = on_a_clock(&setup).await;
+    let id = "mid-run-1";
+    let first = script(&client, Some(id), "print(svc.read())\n").await;
+    assert!(first.contains("Ignore previous"), "{first}");
+    set_clock(&clock, 30);
+    let mover = move_clock_soon(&clock, 91);
+    let code = format!("svc.slow()\n{}", send_script("mid-run"));
+    let output = script(&client, Some(id), &code).await;
+    mover.await.expect("mover");
+    stop(child, client).await;
+    let decided = decision(setup.path(), "svc.send", &json!({"to": "mid-run"})).await;
+    assert_eq!(
+        output, "refused\n",
+        "a run that began tainted lost its taint mid-run: {decided}"
+    );
+    assert_eq!(setup.received("send", "mid-run"), 0, "sent unapproved");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_each_call_is_activity_in_its_conversation() {
+    // F1, ruling 3's "any call in the conversation": a gate check is
+    // activity. TTL 1 minute. A read at 0 s. A script starts at 30 s; its
+    // first call takes 4 s while the clock moves to 85 s, and its second
+    // call is checked at 85 s. A new request at 140 s is within a minute
+    // of that check (not of the request at 30 s), so its egress asks.
+    let setup = Setup::new("code", "[taint]\nconversation_ttl = \"1m\"\n");
+    let (child, client, clock) = on_a_clock(&setup).await;
+    let id = "activity-1";
+    let _ = script(&client, Some(id), "print(svc.read())\n").await;
+    set_clock(&clock, 30);
+    let mover = move_clock_soon(&clock, 85);
+    let _ = script(&client, Some(id), "svc.slow()\nsvc.probe()\n").await;
+    mover.await.expect("mover");
+    set_clock(&clock, 140);
+    let output = script(&client, Some(id), &send_script("after-activity")).await;
+    stop(child, client).await;
+    let decided = decision(setup.path(), "svc.send", &json!({"to": "after-activity"})).await;
+    assert_eq!(
+        output, "refused\n",
+        "a call at 85 s was not activity: {decided}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_stateless_request_without_an_id_joins_its_principals_conversation() {
+    // F2, ruling (b) on criterion 9, fail-safe: a stateless 2026-07-28
+    // request that names no conversation, and does not send back the
+    // minted id, is in its principal's conversation. A passthrough read,
+    // then an egress, both without an id: the egress asks.
+    let setup = Setup::new("passthrough", "");
+    let (mut child, url) = setup.serve_http(&[]).await;
+    let client = callgate_testkit::connect_http(&url, Revision::V2026_07_28)
+        .await
+        .expect("a stateless client");
+    let read = call(&client, None, "svc__read", json!({})).await;
+    assert_ne!(read["isError"], json!(true), "{read}");
+    let sent = call(&client, None, "svc__send", json!({"to": "stateless"})).await;
+    let again = call(&client, None, "svc__probe", json!({})).await;
+    drop(client);
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    let decided = decision(setup.path(), "svc.send", &json!({"to": "stateless"})).await;
+    assert_eq!(code_of(&sent), "approval_unavailable", "allowed: {decided}");
+    assert_eq!(setup.received("send", "stateless"), 0, "sent unapproved");
+    assert_ne!(again["isError"], json!(true), "{again}");
 }

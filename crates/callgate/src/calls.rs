@@ -2058,4 +2058,65 @@ mod tests {
             "{shown}"
         );
     }
+
+    /// A conversation store whose reads of taint fail.
+    struct Unreadable(MemoryStore);
+
+    #[async_trait::async_trait]
+    impl Conversations for Unreadable {
+        async fn touch_conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.touch_conversation(key, now_ms, ttl_ms).await
+        }
+        async fn conversation_taint(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<Vec<String>, callgate_journal::StoreError> {
+            Err(callgate_journal::StoreError::new(
+                "the store cannot be read",
+            ))
+        }
+        async fn add_conversation_taint(
+            &self,
+            key: &str,
+            labels: &[String],
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0
+                .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+    }
+
+    /// F4 of the architect's review of #281: a run started with a context
+    /// that names no conversation (the bench, a future binding) gets one
+    /// minted for it, which still reads the store. So a store that cannot
+    /// be read fails it closed, as it does a named conversation's run.
+    #[tokio::test]
+    async fn gat_005_a_run_without_a_conversation_still_reads_the_store() {
+        let calls = calls_over(Arc::new(Unreadable(MemoryStore::new())));
+        let bare = calls.start("direct", &CallContext::new(), None).await;
+        let named = calls
+            .start(
+                "direct",
+                &CallContext::new().with_conversation(Conversation::named("chat-9").expect("id")),
+                None,
+            )
+            .await;
+        assert!(
+            calls.conversation_taint(&named).await.is_err(),
+            "a named conversation's unreadable store"
+        );
+        assert!(
+            calls.conversation_taint(&bare).await.is_err(),
+            "a run with no conversation read nothing and failed open"
+        );
+    }
 }
