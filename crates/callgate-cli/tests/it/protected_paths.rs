@@ -409,7 +409,7 @@ async fn gat_002_no_approval_turns_a_protected_path_into_an_allow() {
         json!([]),
         "an approval request for a protected path"
     );
-    let decided: Vec<Value> = journal_entries(setup.path())
+    let decided: Vec<Value> = journal_entries(&setup.path().join("state"))
         .await
         .into_iter()
         .filter(|e| e.kind == callgate_journal::EntryKind::Decision)
@@ -469,6 +469,7 @@ fn gat_002_check_reports_the_protected_paths() {
     let setup = Setup::new("code", "allow", None);
     let run = setup.callgate(&["check"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
+    // `callgate_with_env` shows the setup's directory as `[DIR]`.
     let said = format!("{}{}", run.stdout, run.stderr);
     for protected in [
         "callgate.toml",
@@ -476,19 +477,11 @@ fn gat_002_check_reports_the_protected_paths() {
         "callgate.lock",
         "state",
         "secrets",
+        ".local/share/callgate",
     ] {
-        let full = setup.path().join(protected).display().to_string();
-        assert!(said.contains(&full), "{protected} not reported: {said}");
+        let shown = format!("[DIR]/{protected}");
+        assert!(said.contains(&shown), "{protected} not reported: {said}");
     }
-    let state = setup
-        .path()
-        .join(".local/share/callgate")
-        .display()
-        .to_string();
-    assert!(
-        said.contains(&state),
-        "the state directory not reported: {said}"
-    );
 }
 
 #[test]
