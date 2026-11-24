@@ -1819,11 +1819,14 @@ mod tests {
         assert_eq!(structured["details"]["line"], 2);
         assert_eq!(structured["details"]["run_id"], "run_1");
         let blocks = texts(&answer);
-        assert_eq!(blocks.len(), 2);
+        // The partial-failure report is a block of its own (JRN-003, G2 of
+        // the architect's review of #292).
+        assert_eq!(blocks.len(), 3);
         assert!(blocks[0].starts_with(
             "script_error: The script failed at line 2: ZeroDivisionError: division by zero."
         ));
         assert!(blocks[1].starts_with("What it printed before it failed:\npartial\n"));
+        assert!(blocks[2].starts_with("run run_1: 1 tool call\n"));
 
         // A message that ends a sentence gets no second stop.
         let message = "PermissionError: `open` is not available. Call tools instead.";
