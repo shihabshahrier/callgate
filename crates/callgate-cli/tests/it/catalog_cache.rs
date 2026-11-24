@@ -435,28 +435,53 @@ async fn con_005_a_ttl_ms_of_zero_is_not_cached() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_ttl_ms_that_is_not_one_counts_as_absent_and_is_warned_of_once() {
-    // A negative and a non-integer `ttlMs` count as absent: the listing is
-    // kept (here, within the default cap) and still offered, and each server
-    // is warned of once, by name, however often it is listed.
-    for (bad, ttl_ms) in [("negative", json!(-5)), ("fraction", json!(1.5))] {
-        let setup = Setup::new("code", hinted("alpha", ttl_ms.clone()), plain("beta"), "");
-        let (child, client) = setup.serve().await;
-        get_tool(&client, "alpha.echo").await;
-        get_tool(&client, "alpha.echo").await;
-        assert_eq!(setup.listings().0, 1, "{bad}: not kept as absent");
-        // A miss lists alpha again, with the same bad hint.
-        let missing = call(&client, "get_tool", json!({"name": "alpha.nothing"})).await;
-        assert_eq!(missing["isError"], json!(true), "{bad}: {missing}");
-        assert_eq!(setup.listings().0, 2, "{bad}");
-        stop(child, client).await;
-        let stderr = setup.stderr();
-        let warned: Vec<&str> = stderr
-            .lines()
-            .filter(|line| line.contains("WARN") && line.contains("ttlMs"))
-            .collect();
-        assert_eq!(warned.len(), 1, "{bad}: {stderr}");
-        assert!(warned[0].contains("alpha"), "{bad}: {}", warned[0]);
-    }
+    // A non-integer `ttlMs` counts as absent: the listing is kept (here,
+    // within the default cap) and still offered, and the server is warned
+    // of once, by name, however often it is listed. A negative one is 0
+    // (Q1 on #275, SEP-2549), in the next test.
+    let setup = Setup::new("code", hinted("alpha", json!(1.5)), plain("beta"), "");
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    get_tool(&client, "alpha.echo").await;
+    assert_eq!(setup.listings().0, 1, "not kept as absent");
+    // A miss lists alpha again, with the same bad hint.
+    let missing = call(&client, "get_tool", json!({"name": "alpha.nothing"})).await;
+    assert_eq!(missing["isError"], json!(true), "{missing}");
+    assert_eq!(setup.listings().0, 2);
+    stop(child, client).await;
+    assert_warned_once(&setup.stderr());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_negative_ttl_ms_is_zero_and_is_warned_of_once() {
+    // Q1 on #275 (SEP-2549): a negative `ttlMs` is treated as 0, so it is
+    // not cached: every request lists alpha again, once. The server is
+    // warned of once, by name, however often it is listed.
+    let setup = Setup::new("code", hinted("alpha", json!(-5)), plain("beta"), "");
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    get_tool(&client, "alpha.echo").await;
+    let called = call(
+        &client,
+        "call_tool",
+        json!({"tool": "alpha.echo", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(called["isError"], json!(true), "{called}");
+    assert_eq!(setup.listings().0, 3, "one listing per request");
+    stop(child, client).await;
+    assert_warned_once(&setup.stderr());
+}
+
+/// One `WARN` line about `ttlMs` in `stderr`, naming `alpha`.
+#[track_caller]
+fn assert_warned_once(stderr: &str) {
+    let warned: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("ttlMs"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{stderr}");
+    assert!(warned[0].contains("alpha"), "{}", warned[0]);
 }
 
 // --- criteria 5 and 7: a re-list goes through the limits; an expired listing is never served --
