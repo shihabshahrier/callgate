@@ -52,6 +52,13 @@ impl Bench {
         let (calls, parts) = open(loaded, Redaction::default())
             .await
             .map_err(|error| error.to_string())?;
+        // Each call reads a conversation with a row in the store, so the
+        // lookup is part of what is timed (criterion 14 of #209; F4 of the
+        // review of #281). The label is one no rule reads.
+        calls
+            .seed_conversation(&bench_conversation(), &["bench-seed".to_owned()])
+            .await
+            .map_err(|error| format!("cannot seed the bench's conversation: {error}"))?;
         Ok(Self {
             passthrough: Passthrough::new(calls.clone()),
             code: CodeMode::new(
@@ -87,7 +94,8 @@ impl Bench {
         tool: &Tool,
         arguments: Value,
     ) -> Result<Duration, String> {
-        let run_id = self.calls.start("direct", &CallContext::new(), None).await;
+        let from = CallContext::new().with_conversation(bench_conversation());
+        let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {
             run_id: &run_id,
@@ -179,6 +187,11 @@ fn answered(name: &str, answer: &CallToolResult) -> Result<(), String> {
         return Err(format!("`{name}` failed: {}", text.join("\n")));
     }
     Ok(())
+}
+
+/// The conversation every bench call is made in.
+fn bench_conversation() -> callgate_mcp::Conversation {
+    callgate_mcp::Conversation::named("bench").expect("a conversation id")
 }
 
 #[cfg(test)]

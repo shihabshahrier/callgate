@@ -97,17 +97,35 @@ pub(crate) struct Calls {
     conversation_mac_key: [u8; 32],
     /// Each running run's conversation, from its start until it ends.
     run_conversations: Mutex<HashMap<String, RunConversation>>,
+    /// Whether `serve` has said once that a stateless client sends no
+    /// conversation id, so it shares its principal's conversation (F2 of
+    /// the review of #281).
+    principal_logged: std::sync::atomic::AtomicBool,
 }
 
 /// The conversation a run belongs to (GAT-005).
 #[derive(Debug, Clone)]
 struct RunConversation {
-    /// The conversation as the store keys it: the client's id, `mac:<hex>`
-    /// when redaction changes it, or a minted `conv_…`.
-    key: String,
+    /// Every conversation the run belongs to, as the store keys them: its
+    /// own (the client's id, `mac:<hex>` when redaction changes it, or a
+    /// minted `conv_…`), and, for a stateless request that named none, its
+    /// principal's too (F2 of the review of #281). Each call reads them
+    /// all, and the run's taint joins each.
+    keys: Vec<String>,
     /// The id minted for the stateless request that started the run, which
     /// the run's answer returns in its `_meta`; `None` otherwise.
     returned: Option<String>,
+    /// Every label read for the run so far, from its start on: a floor, so
+    /// the conversation's taint never shrinks within a run, even when
+    /// `conversation_ttl` passes while it runs (F1 of the review of #281).
+    floor: Vec<String>,
+}
+
+/// The conversation of a principal's stateless requests that name none
+/// (F2 of the review of #281): `/` is in no client's id, so no client can
+/// name it.
+fn principal_conversation(user: &str) -> String {
+    format!("principal/{user}")
 }
 
 impl fmt::Debug for Calls {
@@ -149,6 +167,7 @@ impl Calls {
                 .unwrap_or(i64::MAX),
             conversation_mac_key: random_key(),
             run_conversations: Mutex::default(),
+            principal_logged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -194,27 +213,72 @@ impl Calls {
     }
 
     /// Activity in `from`'s conversation (GAT-005; the decision on #134):
-    /// an alive conversation's taint lasts `conversation_ttl` from now.
-    /// A conversation minted for this one request has no taint to keep.
+    /// an alive conversation's taint lasts `conversation_ttl` from now. A
+    /// stateless request that names none is activity in its principal's
+    /// conversation; the id minted for it has no taint yet.
     pub(crate) async fn conversation_activity(&self, from: &CallContext) {
         let Some(conversation) = from.conversation() else {
             return;
         };
-        if conversation.source() == ConversationSource::Request {
-            return;
-        }
-        let key = self.conversation_key(conversation);
+        let keys = match conversation.source() {
+            ConversationSource::Request => vec![principal_conversation(LOCAL_USER)],
+            _ => vec![self.conversation_key(conversation)],
+        };
+        self.touch(&keys).await;
+    }
+
+    /// Activity in each of `keys` now. A failure is logged: the taint then
+    /// expires a TTL after the last activity stored, as for a conversation
+    /// idle that long, and a read fails closed when the store fails.
+    async fn touch(&self, keys: &[String]) {
         let now = self.conversation_now();
-        if let Err(error) = self
-            .conversations
-            .touch_conversation(&key, now, self.conversation_ttl_ms)
-            .await
-        {
-            // The taint then expires a TTL after the last activity stored:
-            // a read after that finds none, as for a conversation idle that
-            // long. The read itself fails closed when the store fails.
-            tracing::warn!(error = %error, "a conversation's activity could not be stored");
+        for key in keys {
+            if let Err(error) = self
+                .conversations
+                .touch_conversation(key, now, self.conversation_ttl_ms)
+                .await
+            {
+                tracing::warn!(error = %error, "a conversation's activity could not be stored");
+            }
         }
+    }
+
+    /// The taint of `keys` now, each touched first, since a read is a call
+    /// in the conversation (F1 of the review of #281), sorted and one of
+    /// each.
+    async fn read_taint(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<String>, callgate_journal::StoreError> {
+        self.touch(keys).await;
+        let now = self.conversation_now();
+        let mut labels = std::collections::BTreeSet::new();
+        for key in keys {
+            labels.extend(
+                self.conversations
+                    .conversation_taint(key, now, self.conversation_ttl_ms)
+                    .await?,
+            );
+        }
+        Ok(labels.into_iter().collect())
+    }
+
+    /// Adds `labels` to conversation `conversation`'s taint now, as a run's
+    /// answer would: for the bench, which times a call whose conversation
+    /// has a row to read (F4 of the review of #281).
+    pub(crate) async fn seed_conversation(
+        &self,
+        conversation: &Conversation,
+        labels: &[String],
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.conversations
+            .add_conversation_taint(
+                &self.conversation_key(conversation),
+                labels,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await
     }
 
     /// Now on `serve`'s clock, for the conversation store.
@@ -222,48 +286,95 @@ impl Calls {
         i64::try_from(self.now_ms()).unwrap_or(i64::MAX)
     }
 
-    /// Records that run `run_id` belongs to `from`'s conversation, and
+    /// Records that run `run_id` belongs to `from`'s conversation, reads
+    /// the taint it starts with (the floor, F1 of the review of #281), and
     /// gives the conversation's key for its `run_started` record.
-    fn join_conversation(&self, run_id: &str, from: &CallContext) -> Option<String> {
-        let conversation = from.conversation()?;
-        let key = self.conversation_key(conversation);
-        let returned = (conversation.source() == ConversationSource::Request)
-            .then(|| conversation.id().to_owned());
+    ///
+    /// - A stateless request that names no conversation joins its
+    ///   principal's as well as the one minted for it (F2): it over-taints
+    ///   by design, never under-taints. A client that sends the minted id
+    ///   back gets its own conversation alone.
+    /// - A context the front end gave no conversation (the bench, a later
+    ///   binding) gets one minted for its run, which reads and writes the
+    ///   store like any other (F4); without randomness, the principal's.
+    async fn join_conversation(&self, run_id: &str, from: &CallContext) -> String {
+        let (keys, returned) = match from.conversation() {
+            Some(conversation) if conversation.source() == ConversationSource::Request => {
+                if !self
+                    .principal_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(
+                        "a stateless client sent no conversation id: its requests share the \
+                         conversation taint of every request of this principal that names none, \
+                         until it sends back the id callgate returns in \
+                         `_meta[\"io.callgate/conversation\"]`",
+                    );
+                }
+                (
+                    vec![
+                        self.conversation_key(conversation),
+                        principal_conversation(LOCAL_USER),
+                    ],
+                    Some(conversation.id().to_owned()),
+                )
+            }
+            Some(conversation) => (vec![self.conversation_key(conversation)], None),
+            None => {
+                let key = callgate_mcp::Conversation::for_request()
+                    .map_or_else(|| principal_conversation(LOCAL_USER), |c| c.id().to_owned());
+                (vec![key], None)
+            }
+        };
+        // The floor: a store that cannot be read now leaves it empty, and
+        // every call reads again, failing closed while it cannot.
+        let floor = match self.read_taint(&keys).await {
+            Ok(labels) => labels,
+            Err(error) => {
+                tracing::warn!(run_id = %run_id, error = %error, "a conversation's taint could not be read at the run's start");
+                Vec::new()
+            }
+        };
+        let key = keys[0].clone();
         lock(&self.run_conversations).insert(
             run_id.to_owned(),
             RunConversation {
-                key: key.clone(),
+                keys,
                 returned,
+                floor,
             },
         );
-        Some(key)
+        key
     }
 
-    /// The taint of run `run_id`'s conversation now (GAT-005), for the
-    /// gate: `Err` when the store cannot return it, which fails the call
-    /// closed (`taint_unavailable`). A run in no conversation, or in one
-    /// minted for its own request, has none.
+    /// The taint of run `run_id`'s conversations now (GAT-005), for the
+    /// gate: read again at each call, which is activity in them, and joined
+    /// to everything read for the run before, so it never shrinks within a
+    /// run (F1 of the review of #281). `Err` when the store cannot return
+    /// it, which fails the call closed (`taint_unavailable`). A run that
+    /// joined no conversation (one this process did not start) has none.
     async fn conversation_taint(&self, run_id: &str) -> Result<Vec<String>, ()> {
-        let Some(conversation) = lock(&self.run_conversations).get(run_id).cloned() else {
+        let Some(keys) = lock(&self.run_conversations)
+            .get(run_id)
+            .map(|conversation| conversation.keys.clone())
+        else {
             return Ok(Vec::new());
         };
-        if conversation.returned.is_some() {
-            return Ok(Vec::new());
-        }
-        self.conversations
-            .conversation_taint(
-                &conversation.key,
-                self.conversation_now(),
-                self.conversation_ttl_ms,
-            )
-            .await
-            .map_err(|error| {
-                tracing::warn!(
-                    run_id = %run_id,
-                    error = %error,
-                    "a conversation's taint could not be read; the call is refused",
-                );
-            })
+        let read = self.read_taint(&keys).await.map_err(|error| {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's taint could not be read; the call is refused",
+            );
+        })?;
+        let mut runs = lock(&self.run_conversations);
+        let Some(conversation) = runs.get_mut(run_id) else {
+            return Ok(read);
+        };
+        let mut floor: std::collections::BTreeSet<String> = conversation.floor.drain(..).collect();
+        floor.extend(read);
+        conversation.floor = floor.into_iter().collect();
+        Ok(conversation.floor.clone())
     }
 
     /// What the model receives when run `run_id` ends with `answer`
@@ -279,22 +390,28 @@ impl Calls {
         let mut answer = answer.clone();
         if let Some(conversation) = &conversation
             && !taint.is_empty()
-            && let Err(error) = self
-                .conversations
-                .add_conversation_taint(
-                    &conversation.key,
-                    &taint,
-                    self.conversation_now(),
-                    self.conversation_ttl_ms,
-                )
-                .await
         {
-            tracing::error!(
-                run_id = %run_id,
-                error = %error,
-                "what a run read could not be added to its conversation; its answer is withheld",
-            );
-            answer = error_result(&taint_unavailable_answer());
+            for key in &conversation.keys {
+                if let Err(error) = self
+                    .conversations
+                    .add_conversation_taint(
+                        key,
+                        &taint,
+                        self.conversation_now(),
+                        self.conversation_ttl_ms,
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        run_id = %run_id,
+                        error = %error,
+                        "what a run read could not be added to its conversation; its answer \
+                         is withheld",
+                    );
+                    answer = error_result(&taint_unavailable_answer());
+                    break;
+                }
+            }
         }
         if let Some(meta) = answer.meta.as_mut() {
             meta.0.remove(CONVERSATION_META_KEY);
@@ -469,9 +586,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        if let Some(conversation) = self.join_conversation(&run_id, from) {
-            run = run.conversation(conversation);
-        }
+        run = run.conversation(self.join_conversation(&run_id, from).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, mode, None, from.trace());
@@ -497,9 +612,7 @@ impl Calls {
         if let Some(client) = from.client() {
             run = run.client(client_name(client, from.client_was_cut(), &self.secrets));
         }
-        if let Some(conversation) = self.join_conversation(&run_id, from) {
-            run = run.conversation(conversation);
-        }
+        run = run.conversation(self.join_conversation(&run_id, from).await);
         self.journal.run_started(run).await;
         self.telemetry
             .run_started(&run_id, "code", Some(0), from.trace());
@@ -1792,6 +1905,140 @@ mod tests {
         let run_id = calls.start("direct", &named, None).await;
         let answer = calls.finish(&run_id, RunEnd::Done, &forged()).await;
         assert_ne!(answer.is_error, Some(true), "{answer:?}");
+    }
+
+    /// A store whose taint reads fail, or that forgets every conversation's
+    /// taint after its first read: as if `conversation_ttl` passed.
+    struct Odd {
+        inner: MemoryStore,
+        unreadable: bool,
+        fading: std::sync::atomic::AtomicBool,
+    }
+
+    impl Odd {
+        fn unreadable() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                unreadable: true,
+                fading: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn fading() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                unreadable: false,
+                fading: std::sync::atomic::AtomicBool::new(true),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Conversations for Odd {
+        async fn touch_conversation(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.touch_conversation(key, now_ms, ttl_ms).await
+        }
+        async fn conversation_taint(
+            &self,
+            key: &str,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<Vec<String>, callgate_journal::StoreError> {
+            if self.unreadable {
+                return Err(callgate_journal::StoreError::new("unreadable"));
+            }
+            let read = self.inner.conversation_taint(key, now_ms, ttl_ms).await?;
+            if self
+                .fading
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(read);
+            }
+            Ok(Vec::new())
+        }
+        async fn add_conversation_taint(
+            &self,
+            key: &str,
+            labels: &[String],
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner
+                .add_conversation_taint(key, labels, now_ms, ttl_ms)
+                .await
+        }
+    }
+
+    /// F1 of the review of #281: the taint a run starts with is a floor.
+    /// When the conversation's taint expires while the run runs, each call
+    /// is still decided with it.
+    #[tokio::test]
+    async fn gat_005_a_runs_conversation_taint_never_shrinks_while_it_runs() {
+        let calls = calls_over(Arc::new(Odd::fading()));
+        let conversation = Conversation::named("chat-f1").expect("an id");
+        calls
+            .seed_conversation(&conversation, &["untrusted".to_owned()])
+            .await
+            .expect("seeded");
+        let named = CallContext::new().with_conversation(conversation);
+        let run_id = calls.start("code", &named, None).await;
+        // The store has forgotten it since the run's start.
+        for _ in 0..3 {
+            assert_eq!(
+                calls.conversation_taint(&run_id).await,
+                Ok(vec!["untrusted".to_owned()])
+            );
+        }
+    }
+
+    /// F2 of the review of #281: a stateless request that names no
+    /// conversation joins its principal's too. Its taint reaches the next
+    /// such request, under another minted id; a client that names its own
+    /// conversation does not share it.
+    #[tokio::test]
+    async fn gat_005_stateless_requests_without_an_id_share_their_principals_taint() {
+        let store = Arc::new(MemoryStore::new());
+        let calls = calls_over(store.clone());
+        let stateless = || {
+            CallContext::new().with_conversation(Conversation::for_request().expect("randomness"))
+        };
+        let first = calls.start("passthrough", &stateless(), None).await;
+        calls.taint(&first, [untrusted("svc.read")]);
+        let _ = calls.finish(&first, RunEnd::Done, &forged()).await;
+
+        let second = calls.start("passthrough", &stateless(), None).await;
+        assert_eq!(
+            calls.conversation_taint(&second).await,
+            Ok(vec!["untrusted".to_owned()]),
+            "the principal's conversation"
+        );
+        let named =
+            CallContext::new().with_conversation(Conversation::named("chat-f2").expect("an id"));
+        let own = calls.start("passthrough", &named, None).await;
+        assert_eq!(calls.conversation_taint(&own).await, Ok(Vec::new()));
+    }
+
+    /// F4 of the review of #281: a run whose context names no conversation
+    /// gets one minted for it, which reads the store: a store that cannot
+    /// be read fails its calls closed.
+    #[tokio::test]
+    async fn gat_005_a_context_without_a_conversation_still_reads_the_store() {
+        let calls = calls_over(Arc::new(Odd::unreadable()));
+        let bare = calls.start("direct", &CallContext::new(), None).await;
+        assert_eq!(calls.conversation_taint(&bare).await, Err(()));
+        let key = lock(&calls.run_conversations)
+            .get(&bare)
+            .map(|conversation| conversation.keys.clone())
+            .expect("the run's conversation");
+        assert!(
+            key.len() == 1 && key[0].starts_with("conv_"),
+            "a minted conversation: {key:?}"
+        );
     }
 
     /// Ruling 3 on the testability review of #209: a client's id is keyed

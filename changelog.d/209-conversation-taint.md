@@ -9,11 +9,15 @@
 - The conversation is, in order: `_meta["io.callgate/conversation"]`, the
   `Callgate-Conversation` HTTP header, the transport session (the stdio process, or a
   2025-era HTTP session), or an id minted for a stateless request, which its answer returns
-  under the same `_meta` key so later requests can send it back. An id is 1 to 256 characters
-  of `A–Z a–z 0–9 . _ : -`; any other is refused before any work, with JSON-RPC `-32602` or,
-  for the header, HTTP 400. An id that holds a loaded secret is stored as its MAC.
+  under the same `_meta` key so later requests can send it back. Until a stateless client
+  sends it back, its requests also share their principal's conversation, and `serve` logs that
+  once. An id is 1 to 256 characters of `A–Z a–z 0–9 . _ : -`; any other is refused before any
+  work, with JSON-RPC `-32602` or, for the header, HTTP 400. An id that holds a loaded secret is
+  stored as its MAC. A transport session's conversation lives in memory: a restart of `serve`
+  starts it clean.
 - `[taint] conversation_ttl` (default `24h`) is in effect: a conversation's taint expires
-  after that long with no MCP request or notification in it.
+  after that long with no MCP request, notification or gate check in it. A run is decided with
+  at least the taint its conversation had when it started.
 - Each decision records the conversation taint it read (`conversation_taint`, also in
   `runs show --json`), and each run its conversation (`conversation_id`).
 - A new error code, `taint_unavailable`: a call whose conversation's taint the store cannot
