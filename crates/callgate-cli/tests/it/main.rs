@@ -19,6 +19,7 @@ mod doctor;
 mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
+mod failure_report;
 mod headers;
 mod idempotency;
 mod init;
