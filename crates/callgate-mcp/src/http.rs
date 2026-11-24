@@ -709,6 +709,61 @@ mod tests {
         );
     }
 
+    /// C4 (d) of the review of #275: a JSON answer whose `result` has
+    /// `cacheScope: ""`, which rmcp reads as none, is recorded by its id
+    /// before the answer is handed to rmcp; one with another scope is not.
+    #[tokio::test]
+    async fn con_005_a_json_answer_with_an_empty_cache_scope_is_recorded() {
+        for (scope, recorded) in [("", true), ("private", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            let url = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 4,
+                                          "result": {"tools": [], "cacheScope": scope}})
+            .to_string();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut chunk).await.expect("read");
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+            let oversized = Arc::new(Oversized::default());
+            let client =
+                BoundedHttp::new("web", oversized.clone(), None, Arc::new(Refused::default()))
+                    .expect("client");
+            let request: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!(
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+            ))
+            .expect("a request");
+            let answer = client
+                .post_message(url.into(), request, None, None, HashMap::new())
+                .await
+                .expect("answered");
+            assert!(
+                matches!(answer, StreamableHttpPostResponse::Json(..)),
+                "{scope:?}"
+            );
+            assert_eq!(
+                oversized.take_empty_cache_scope(&rmcp::model::RequestId::Number(4)),
+                recorded,
+                "cacheScope {scope:?}"
+            );
+        }
+    }
+
     #[test]
     fn con_001_the_scope_of_a_challenge() {
         assert_eq!(
