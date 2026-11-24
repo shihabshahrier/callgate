@@ -25,6 +25,7 @@ Some keys are accepted so that configs written for later phases load today, but 
 | `label_kinds` | table | | | `[label_kinds]`, below. |
 | `policy` | table | | | `[policy]`, below. |
 | `rule` | array of tables | none | | `[[rule]]`, below. With no rule, every tool call is denied. |
+| `budget` | array of tables | none | | `[[budget]]`, below. Main file only. |
 | `taint` | table | | | `[taint]`, below. |
 | `limits` | table | | | `[limits]`, below. |
 | `approvals` | table | | | `[approvals]`, below. |
@@ -147,6 +148,36 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
+## `[[budget]]`
+
+A budget or rate limit (GAT-007; gate.md, "How a decision is made", step 5). It applies after the rules: a call the rules allow, or would ask about, is refused with `budget_exceeded` when a budget that counts it is spent, before anyone is asked, and no approval or grant lifts it. Only main-file entries count; an included file holds no budgets.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `id` | string | required | non-empty, unique among budgets | Names the budget in decisions and in the `budget_exceeded` error. |
+| `scope` | string | required | `run`, `user`, `tool` | What one counter counts. `run`: one run's matching calls; a direct or passthrough call is a run of its own, so a `run` budget never limits direct calls. `user`: the user's matching calls across runs and direct calls (in Phase 2, the one local user). `tool`: one counter for each matching tool, across runs and users. For `run` and `user`, every matching tool shares one counter. |
+| `tools` | array of tool patterns | none | non-empty | The calls the budget counts; without it, every tool's. |
+| `max_calls` | integer | none | 1 to 1,000,000 | `run` budgets only: the calls one run may make. |
+| `per` | string | none | `"<N>/<unit>"`: N from 1 to 1,000,000 with no leading zero, the unit `s`, `min`, `h` or `d` | `user` and `tool` budgets only: a rate, such as `"100/h"`. The window is fixed: it starts at the first counted call, and resets `<unit>` later. |
+
+A `run` budget takes `max_calls` and a `user` or `tool` budget takes `per`; `check` refuses any other pairing, both keys, or neither. A call counts when the gate permits it, whether allowed or an approved ask, even if it then fails downstream; a denied call, a call refused before the gate, and the `budget_exceeded` refusal itself take nothing. Counters live in the journal's store, so a restart keeps them, and the check and the take are one transaction, so concurrent calls, in one `serve` or several on one store, take exactly the limit. That is one more store write for each budgeted call, and one more disk sync under `durability = "fsync"` (data.md). A clock that ran ahead and was set back locks a counter for one window at most. `check` warns when a budget's tool pattern names no `[server.*]`: a typo in a rule fails closed, but one in a budget lets every call through. Each decision records every budget that applied as `budgets`: `[{"id", "limit", "count", "resets_at"}]`, with the count before the call and, for a rate, when its window resets.
+
+`calls_per_run` in `[limits]` is a different limit: the executor's hard cap on one script, which ends the run with `limit_exceeded`. A budget is a gate denial a script can catch (`PermissionError`).
+
+```toml
+[[budget]]
+id = "writes-per-run"
+scope = "run"
+tools = ["github.create_*"]
+max_calls = 10
+
+[[budget]]
+id = "mail-rate"
+scope = "user"
+tools = ["gmail.send"]
+per = "20/h"
+```
+
 ## `[taint]`
 
 | Key | Type | Default | Values | Notes |
@@ -170,18 +201,27 @@ A server over a listing limit is left out: its tools are not offered, and a call
 **Planned**, each refused by `check` until its feature lands with its row:
 - `listing_ttl_max`, a duration from `1m` to `7d`, default `"24h"`: the longest a server's listing is cached (CON-005, Phase 2; #225).
 - `result_kb` and `run_results_mb` (DAT-002, Phase 2; #231). `result_kb` is the most of one direct or passthrough result the client gets; where `execute_code` is offered, the rest is kept behind a handle. `run_results_mb` is the most all of a script's results may add up to; past it, the run ends with `limit_exceeded`.
-- `[[budget]]`, budgets and rate limits per run, per user or per tool, separate from `calls_per_run` (GAT-007, Phase 2; gate.md, "How a decision is made"; #211).
 
 ## `[approvals]`
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
-| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
+| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask. `callgate init` writes `["mcp", "terminal"]`. |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer. A run waits live meanwhile, its wall time paused; then the call is denied with `approval_expired`. |
+| `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 
 **Planned**, each refused by `check` until its feature lands with its row:
 - `short_wait`, a duration from `0s` to `5m`, default `"30s"`: how long a run waiting for approval keeps its worker (APP-006, Phase 2; #214).
-- `[approvals.callback]`, the local signed HTTP callback: `url`, `listen` and `secret` (APP-005, Phase 2; gate.md, "Channels"; interface.md, "Approval callback"; #217).
+
+## `[approvals.callback]`
+
+The local signed HTTP callback (APP-005; interface.md, "Approval callback"): callgate POSTs each request to `url`, and the approver POSTs its answer to `listen`. Every key is required when the table is set, and the table is required when `channels` lists `callback`.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `url` | string | none | `http://` or `https://` to `127.0.0.0/8` or `[::1]` | Where requests go. A literal loopback address only: a host name is refused, `localhost` included (write `127.0.0.1`), and so are a user name or password and a fragment. Redirects are not followed. A URL on another host is Phase 4's webhook. |
+| `listen` | string | none | `<loopback address>:<port>` | Where answers come: `127.0.0.1:8091` or `[::1]:8091`. A listener of its own, apart from `/mcp`, in every transport. |
+| `secret` | string | none | `secret:<name>` | The secret both directions are signed with: `Callgate-Signature`, an HMAC-SHA256 whose key is the secret's value. A reference only; a value written here is refused and never repeated. |
 
 ## `[journal]`
 
@@ -205,9 +245,8 @@ When results are recorded (`[expose] mode` is `code` or `hybrid`, and `record_re
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
-
-**Planned:** `headers`, a table of headers sent with each export, each value literal or `secret:<name>` (JRN-006, Phase 2; #223). `check` refuses it until then.
+| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused, and so is an address written another way (`http://2130706433`, `http://127.1`). The endpoint has no user info, query or fragment, and `check` parses it as the exporter does, so what passes is what loads. Spans go to the endpoint directly: no proxy from the environment (`HTTP_PROXY`, `ALL_PROXY` and the like) is used, so the headers never pass through one. A build without the `telemetry` feature refuses a set endpoint. |
+| `headers` | table of strings | `{}` | names are HTTP tokens, case-insensitive, once; each value literal, with no control character, or `secret:<name>` | Sent with every export, such as a collector's API key. `Content-Type`, `Host`, `Content-Length` and `Connection` are refused: the exporter sets them. A secret is resolved when `serve` starts, redacted from logs and never exported. |
 
 
 ## `[secrets]`

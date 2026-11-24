@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use callgate_mcp::{CallContext, Surface};
 use rmcp::ErrorData;
-use rmcp::model::{CallToolRequestParams, CallToolResult, Tool};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool};
 use serde_json::Value;
 
 use crate::calling::CallingMode;
@@ -32,6 +32,7 @@ const NEXT_HYBRID: &str = "Call it with `call_tool` as `<server>.<tool>`, or fro
                            with `execute_code`; tools/list shows the direct tools.";
 
 /// The passthrough surface.
+#[derive(Clone)]
 pub(crate) struct Passthrough {
     calls: Arc<Calls>,
     /// Whether it serves `hybrid`'s direct tools: only those `[expose]
@@ -94,10 +95,24 @@ impl Surface for Passthrough {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
-        // Whatever the answer, a loaded secret in it does not reach the model.
-        let answer = self.answer(request, from).await;
-        Ok(self.calls.secrets().result(answer))
+    ) -> Result<CallToolResponse, ErrorData> {
+        // Whatever the answer, a loaded secret in it does not reach the
+        // model; a call can wait for its client's approval (APP-005).
+        match self.calls.approver() {
+            Some(approver) => {
+                let direct = self.clone();
+                approver
+                    .respond(from, move |from| async move {
+                        let answer = direct.answer(request, &from).await;
+                        Ok(direct.calls.secrets().result(answer))
+                    })
+                    .await
+            }
+            None => {
+                let answer = self.answer(request, from).await;
+                Ok(self.calls.secrets().result(answer).into())
+            }
+        }
     }
 }
 
@@ -222,7 +237,7 @@ impl Surface for Hybrid {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
         if crate::code::is_meta_tool(request.name.as_ref()) {
             self.code.call_tool(request, from).await
         } else {

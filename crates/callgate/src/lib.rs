@@ -41,10 +41,15 @@ pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
+pub use approvals::{
+    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, MAX_ANSWER_BYTES, terminal,
+};
 pub use code::MetaToolCall;
 
 mod approvals;
+mod budgets;
 mod calls;
+pub mod clock;
 mod code;
 mod listing;
 mod outputs;
@@ -53,6 +58,7 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod telemetry;
 mod tool_labels;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).

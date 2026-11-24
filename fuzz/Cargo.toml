@@ -116,3 +116,17 @@ path = "fuzz_targets/lock_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "approval_answer"
+path = "fuzz_targets/approval_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "traceparent"
+path = "fuzz_targets/traceparent.rs"
+test = false
+doc = false
+bench = false

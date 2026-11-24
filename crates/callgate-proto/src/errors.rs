@@ -40,12 +40,28 @@ pub enum ErrorCode {
     /// The policy asked for a person's approval, and the request expired
     /// before anyone answered it, so the call is refused (APP-003).
     ApprovalExpired,
+    /// The policy asked for a person's approval, and the person refused
+    /// the call (APP-005).
+    ApprovalDenied,
+    /// A budget or rate limit refused the call (GAT-007): the message names
+    /// the first refusing budget and, for a rate, when its window resets.
+    BudgetExceeded,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
     /// The journal could not store a record of the run, so no further call
     /// of the run is made.
     JournalError,
+    /// An answer to an approval request was refused: its `requestState`
+    /// does not verify, or it is not in the answer's form. The request
+    /// stays pending (APP-005; an answer code, the same in every channel).
+    InvalidAnswer,
+    /// An answer came for an approval request that is decided already, or
+    /// expired (APP-005; an answer code).
+    ApprovalDecided,
+    /// An answer named an approval request there is none of (APP-005; an
+    /// answer code).
+    UnknownApproval,
     /// A resumed run's call was sent before callgate stopped, and its
     /// result was never recorded: it is never sent again, and the run stops
     /// (JRN-004).
@@ -102,9 +118,14 @@ impl ErrorCode {
         ErrorCode::Denied,
         ErrorCode::ApprovalUnavailable,
         ErrorCode::ApprovalExpired,
+        ErrorCode::ApprovalDenied,
+        ErrorCode::BudgetExceeded,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
+        ErrorCode::InvalidAnswer,
+        ErrorCode::ApprovalDecided,
+        ErrorCode::UnknownApproval,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
@@ -130,6 +151,11 @@ impl ErrorCode {
             ErrorCode::Denied => "denied",
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::ApprovalExpired => "approval_expired",
+            ErrorCode::ApprovalDenied => "approval_denied",
+            ErrorCode::BudgetExceeded => "budget_exceeded",
+            ErrorCode::InvalidAnswer => "invalid_answer",
+            ErrorCode::ApprovalDecided => "approval_decided",
+            ErrorCode::UnknownApproval => "unknown_approval",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::UnknownOutcome => "unknown_outcome",

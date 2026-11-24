@@ -19,8 +19,11 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{
+    LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
+};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -48,6 +51,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "label_kinds",
     "policy",
     "rule",
+    "budget",
     "taint",
     "limits",
     "approvals",
@@ -56,6 +60,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secrets",
 ];
 const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[[budget]]` keys (GAT-007, rulings on #211).
+const BUDGET_KEYS: &[&str] = &["id", "scope", "tools", "max_calls", "per"];
 /// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
 pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &[
@@ -81,6 +87,10 @@ const RESERVED_HEADERS: &[&str] = &[
     "mcp-protocol-version",
     "origin",
 ];
+/// Headers the telemetry exporter sets itself (JRN-006, #252), in lower
+/// case: the protobuf's `content-type`, and the HTTP client's framing.
+const TELEMETRY_RESERVED_HEADERS: &[&str] =
+    &["content-type", "host", "content-length", "connection"];
 const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
@@ -196,9 +206,6 @@ pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
-    later("approvals", "channels", &[], "APP-005", 2),
-    later("approvals", "timeout", &[], "APP-005", 2),
-    later("telemetry", "otlp_endpoint", &[], "JRN-006", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -268,7 +275,15 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
 ];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+/// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
+/// "Approval callback").
+const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
+/// The channels of later phases, which `check` refuses until then (ruling
+/// 3 on #217).
+const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
+/// `[approvals] timeout` when it is not set (gate.md, "Channels").
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -279,7 +294,7 @@ const JOURNAL_KEYS: &[&str] = &[
 ];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
-const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
+const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint", "headers"];
 /// `[servers]`: the allow and deny lists (CON-006).
 const SERVERS_KEYS: &[&str] = &["allow", "deny"];
 /// The kinds of a `[servers]` entry; each entry has exactly one.
@@ -634,6 +649,8 @@ fn analyze(
         summary.rules += checker.included_file(table.get_ref());
     }
     checker.policy();
+    checker.budget_server_warnings();
+    checker.ask_without_channel();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
@@ -710,6 +727,15 @@ pub struct JournalSettings {
     pub record_results: bool,
 }
 
+/// `[telemetry]` with an endpoint (JRN-006; data.md, "Telemetry").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySettings {
+    /// `otlp_endpoint`: spans go to `<endpoint>/v1/traces`.
+    pub endpoint: String,
+    /// `headers`: each name, and its literal value or `secret:<name>`.
+    pub headers: Vec<(String, String)>,
+}
+
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
 /// `check` is exactly what loads.
 #[derive(Debug)]
@@ -746,14 +772,17 @@ pub struct Loaded {
     pub listing: callgate_mcp::ListingLimits,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
-    /// Whether a server setting refers to a `secret:<name>`.
+    /// Whether a server setting, or a `[telemetry]` header, refers to a
+    /// `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[telemetry]`, when `otlp_endpoint` is set (JRN-006).
+    pub telemetry: Option<TelemetrySettings>,
     /// `[servers]`: which servers may start (CON-006).
     pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
     /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
     pub calling_modes: crate::calling::CallingModes,
-    /// `[approvals] channels`, as written.
-    pub approval_channels: Vec<String>,
+    /// `[approvals]` (APP-005).
+    pub approvals: ApprovalSettings,
     /// `callgate.lock`, next to the main config file: the pins of the
     /// servers' tools (CON-004).
     pub lock_path: PathBuf,
@@ -766,7 +795,7 @@ impl Loaded {
     /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
     /// `doctor` and `check` agree without a listing (ruling 3 on #221).
     pub fn approvals_in_use(&self) -> bool {
-        self.policy.can_ask() && !self.approval_channels.is_empty()
+        self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
     /// Whether `serve` needs the approval binding key,
@@ -815,6 +844,31 @@ impl Loaded {
     pub fn needs_journal_mac(&self) -> bool {
         !self.journal.redact.is_empty() || self.uses_secrets
     }
+}
+
+/// `[approvals]`, as `check` accepted it (APP-005; gate.md, "Channels").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    /// `channels`: `terminal`, `mcp` and `callback`, in the order written;
+    /// none means every ask is `approval_unavailable` at once.
+    pub channels: Vec<String>,
+    /// `timeout`: how long a request waits for an answer, 10 minutes by
+    /// default.
+    pub timeout: Duration,
+    /// `[approvals.callback]`, when set.
+    pub callback: Option<CallbackSettings>,
+}
+
+/// `[approvals.callback]` (interface.md, "Approval callback"): where
+/// requests go, where answers come, and the secret both are signed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSettings {
+    /// `url`: `http` or `https` to a literal loopback address.
+    pub url: String,
+    /// `listen`: the loopback address and port answers come to.
+    pub listen: std::net::SocketAddr,
+    /// `secret`: the secret the HMAC key is read from.
+    pub secret: SecretName,
 }
 
 /// The values `serve` applies for the settings that have a default in
@@ -918,6 +972,22 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
     }
+    let approvals = &loaded.approvals;
+    map.insert("approvals.channels".into(), toml_array(&approvals.channels));
+    map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    if let Some(callback) = &approvals.callback {
+        // The URL is the operator's own, to loopback, with no credential:
+        // `check` refuses one with a user name or password.
+        map.insert("approvals.callback.url".into(), toml_text(&callback.url));
+        map.insert(
+            "approvals.callback.listen".into(),
+            toml_text(&callback.listen.to_string()),
+        );
+        map.insert(
+            "approvals.callback.secret".into(),
+            toml_text(&format!("secret:{}", callback.secret)),
+        );
+    }
     if let Some(path) = &loaded.journal.path {
         map.insert(
             "journal.store".into(),
@@ -941,6 +1011,18 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     map.insert(
         "journal.record_results".into(),
         loaded.journal.record_results.to_string(),
+    );
+    // `[telemetry]` (JRN-006): the endpoint when set; header names, and a
+    // secret's reference, never a literal value.
+    if let Some(telemetry) = &loaded.telemetry {
+        map.insert(
+            "telemetry.otlp_endpoint".into(),
+            toml_text(&telemetry.endpoint),
+        );
+    }
+    map.insert(
+        "telemetry.headers".into(),
+        toml_names(loaded.telemetry.as_ref().map_or(&[][..], |t| &t.headers)),
     );
     // `[servers]` (CON-006): each entry as an inline table.
     let entries = |list: &[callgate_mcp::ServerEntry]| {
@@ -1174,6 +1256,24 @@ pub fn load_with(
             )
         }),
     };
+    // `[telemetry]` (JRN-006): on only with an endpoint.
+    let telemetry = table(root, "telemetry").and_then(|t| {
+        let endpoint = text(t, "otlp_endpoint").filter(|e| !e.is_empty())?;
+        let headers = table(t, "headers")
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Some((
+                            name.get_ref().to_string(),
+                            value.get_ref().as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(TelemetrySettings { endpoint, headers })
+    });
     let limits = table(root, "execute").and_then(|t| table(t, "limits"));
     let limit = |key: &str| {
         limits
@@ -1224,11 +1324,32 @@ pub fn load_with(
         calls_per_run,
         listing,
         secrets: secrets_settings(bytes),
-        uses_secrets,
+        uses_secrets: uses_secrets
+            || telemetry
+                .as_ref()
+                .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
+        telemetry,
         calling_modes,
-        approval_channels: table(root, "approvals")
-            .map(|t| strings(t, "channels"))
-            .unwrap_or_default(),
+        approvals: ApprovalSettings {
+            channels: table(root, "approvals")
+                .map(|t| strings(t, "channels"))
+                .unwrap_or_default(),
+            timeout: table(root, "approvals")
+                .and_then(|t| duration(t, "timeout"))
+                .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            callback: table(root, "approvals")
+                .and_then(|t| table(t, "callback"))
+                .and_then(|t| {
+                    let listen = crate::approvals::listen_address(&text(t, "listen")?).ok()?;
+                    let secret = text(t, "secret")?;
+                    let secret = SecretName::parse(secret.strip_prefix("secret:")?).ok()?;
+                    Some(CallbackSettings {
+                        url: text(t, "url")?,
+                        listen,
+                        secret,
+                    })
+                }),
+        },
         lock_path: main
             .parent()
             .unwrap_or(Path::new(""))
@@ -1236,6 +1357,71 @@ pub fn load_with(
         server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
     })
+}
+
+/// Whether `endpoint` may receive spans (ruling 1 on #223): `https://` to
+/// any host, `http://` only to a loopback address; why not when it may not.
+///
+/// It is parsed with the exporter's own `Url` (finding 6 of the review of
+/// #252), so what passes is exactly what loads: a URL the exporter cannot
+/// parse, user info, a query or a fragment (where `/v1/traces` would land)
+/// are refused, and the loopback rule applies to the host the exporter
+/// would connect to. That host must also be written as itself, a literal
+/// address, not as a decimal or short form that `Url` reads as one.
+#[cfg(feature = "telemetry")]
+pub(crate) fn otlp_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    use reqwest::Url;
+
+    let not_a_url = "must be an `https://` URL, or `http://` to a loopback address";
+    // Lower case only, as written; `Url` would also take `HTTP://`, and
+    // drop surrounding spaces and inner tabs and newlines.
+    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(not_a_url);
+    };
+    if endpoint
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("must be a URL with a host and no user info");
+    }
+    let url = Url::parse(endpoint).map_err(|_| not_a_url)?;
+    if !url.username().is_empty() || url.password().is_some() || url.host().is_none() {
+        return Err("must be a URL with a host and no user info");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "must have no query (`?`) or fragment (`#`): spans go to `<endpoint>/v1/traces`",
+        );
+    }
+    if secure {
+        return Ok(());
+    }
+    // The host the exporter connects to: an IPv6 address in brackets.
+    let host = url.host_str().unwrap_or_default();
+    let written = rest.starts_with(host);
+    let address = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let loopback = address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback());
+    if written && loopback {
+        Ok(())
+    } else {
+        Err("sends spans in the clear: `http://` is only for a loopback address")
+    }
+}
+
+/// Without the `telemetry` feature a set endpoint is refused before this
+/// is asked.
+#[cfg(not(feature = "telemetry"))]
+pub(crate) fn otlp_endpoint(_endpoint: &str) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// `[servers]`' lists in `root`, which `check` accepted (CON-006): an
@@ -1349,12 +1535,33 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
+    budgets: Vec<Budget>,
+    /// Every valid `[server.*]` name, for the budget-pattern warning.
+    server_names: Vec<String>,
+    /// Each budget tool pattern, checked against the servers once every file
+    /// is read: its file order, file, position, budget and text.
+    budget_patterns: Vec<(usize, Option<PathBuf>, Position, String, String)>,
+    /// Where each budget id is first defined.
+    budget_ids: HashMap<String, String>,
     /// The compiled policy, once [`Checker::policy`] has built it.
     compiled: Option<Policy>,
     /// The compiled labels, once [`Checker::policy`] has built them.
     compiled_labels: Option<Labels>,
     /// Warnings, by file order like the errors.
     warnings: Vec<(usize, Diagnostic)>,
+    /// The first rule whose verdict is `ask`, in file order.
+    first_ask: Option<FirstAsk>,
+    /// Whether `[approvals] channels` names a channel.
+    channels_listed: bool,
+}
+
+/// Where the first `ask` rule is, for the warning when no channel is listed.
+struct FirstAsk {
+    order: usize,
+    file: Option<PathBuf>,
+    position: Position,
+    ctx: String,
 }
 
 impl Checker {
@@ -1371,9 +1578,15 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            budgets: Vec::new(),
+            server_names: Vec::new(),
+            budget_patterns: Vec::new(),
+            budget_ids: HashMap::new(),
             compiled: None,
             compiled_labels: None,
             warnings: Vec::new(),
+            first_ask: None,
+            channels_listed: false,
         }
     }
 
@@ -1599,6 +1812,9 @@ impl Checker {
         if let Some(value) = root.get("rule") {
             summary.rules = self.rules(value);
         }
+        if let Some(value) = root.get("budget") {
+            self.budgets(value);
+        }
         if let Some(value) = root.get("taint")
             && let Some(table) = self.table(value, "`taint`")
         {
@@ -1630,11 +1846,28 @@ impl Checker {
             && let Some(table) = self.table(value, "`approvals`")
         {
             self.unknown_keys(table, "in [approvals]", APPROVALS_KEYS);
-            if let Some(channels) = table.get("channels") {
-                self.strings(channels, "`channels` in [approvals]");
-            }
+            let channels = table
+                .get("channels")
+                .map(|channels| self.channels(channels))
+                .unwrap_or_default();
+            self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            match table.get("callback") {
+                Some(callback) => self.callback(callback),
+                None if channels.iter().any(|c| c == "callback") => self.error(
+                    table.get("channels").map(Value::span),
+                    "`channels` in [approvals] lists `callback`, and there is no \
+                     [approvals.callback] table"
+                        .into(),
+                    Some(
+                        "add [approvals.callback] with `url`, `listen` and `secret` \
+                         (interface.md, \"Approval callback\")"
+                            .into(),
+                    ),
+                ),
+                None => {}
             }
         }
         if let Some(value) = root.get("journal")
@@ -1729,7 +1962,39 @@ impl Checker {
             && let Some(table) = self.table(value, "`telemetry`")
         {
             self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
-            self.optional_string(table, "otlp_endpoint", "[telemetry]");
+            // Ruling 1 on #223: `https` to any host, `http` only to a
+            // loopback address, since spans carry tool names and run ids.
+            if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = self.string(endpoint, "`otlp_endpoint` in [telemetry]")
+                && !text.is_empty()
+                && !cfg!(feature = "telemetry")
+            {
+                // A key that would do nothing (OQ1 on #223).
+                self.error(
+                    Some(endpoint.span()),
+                    "`otlp_endpoint` in [telemetry] is set, but this callgate was built without \
+                     the `telemetry` feature"
+                        .into(),
+                    Some("leave it empty, or use a build with the `telemetry` feature".into()),
+                );
+            } else if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = endpoint.get_ref().as_str()
+                && !text.is_empty()
+                && let Err(why) = otlp_endpoint(text)
+            {
+                self.error(
+                    Some(endpoint.span()),
+                    format!("`otlp_endpoint` in [telemetry] {why}, not `{text}`"),
+                    Some(
+                        "use `https://<host>[:<port>]`, or `http://` to a loopback address such \
+                         as `http://127.0.0.1:4318`"
+                            .into(),
+                    ),
+                );
+            }
+            if let Some(headers) = table.get("headers") {
+                self.telemetry_headers(headers);
+            }
         }
         if let Some(value) = root.get("secrets")
             && let Some(table) = self.table(value, "`secrets`")
@@ -1834,6 +2099,9 @@ impl Checker {
         };
         self.script_names(servers);
         for (name, server) in servers.iter() {
+            if is_name(name.get_ref()) {
+                self.server_names.push(name.get_ref().to_string());
+            }
             let ctx = format!("[server.{}]", name.get_ref());
             if !is_name(name.get_ref()) {
                 self.error(
@@ -2147,6 +2415,188 @@ impl Checker {
                 );
             }
         }
+    }
+
+    /// `[approvals] channels`: each a channel of Phase 2, once (ruling 3 on
+    /// #217). The valid names, in order.
+    fn channels(&mut self, value: &Value<'_>) -> Vec<String> {
+        let Some(items) = self.array_of(value, "`channels` in [approvals]", "an array of strings")
+        else {
+            return Vec::new();
+        };
+        let mut channels: Vec<String> = Vec::new();
+        for item in items {
+            let Some(name) = self.string(item, "each entry of `channels` in [approvals]") else {
+                continue;
+            };
+            if let Some((_, phase)) = LATER_CHANNELS.iter().find(|(later, _)| *later == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("the `{name}` approval channel comes in {phase}"),
+                    Some(format!(
+                        "use one of {} until then",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if !crate::approvals::CHANNELS.contains(&name) {
+                self.error(
+                    Some(item.span()),
+                    format!("unknown approval channel `{name}` in [approvals]"),
+                    Some(format!(
+                        "`channels` lists {}",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if channels.iter().any(|seen| seen == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("`{name}` is listed twice in `channels` in [approvals]"),
+                    None,
+                );
+            } else {
+                channels.push(name.to_owned());
+            }
+        }
+        channels
+    }
+
+    /// `[approvals.callback]`: `url`, a loopback literal; `listen`, a
+    /// loopback address and port; `secret`, a `secret:<name>` reference
+    /// (interface.md, "Approval callback"; gate.md, "Channels").
+    fn callback(&mut self, value: &Value<'_>) {
+        let Some(table) = self.table(value, "`callback` in [approvals]") else {
+            return;
+        };
+        self.unknown_keys(table, "in [approvals.callback]", CALLBACK_KEYS);
+        for key in CALLBACK_KEYS {
+            if !table.contains_key(*key) {
+                self.error(
+                    Some(value.span()),
+                    format!("[approvals.callback] has no `{key}`"),
+                    Some(
+                        "[approvals.callback] needs `url`, `listen` and `secret` (interface.md, \
+                         \"Approval callback\")"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        if let Some((url, span)) = self.optional_string(table, "url", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::callback_url(&url)
+        {
+            // Never repeated: a query may carry a token.
+            self.error(
+                Some(span),
+                format!("`url` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((listen, span)) = self.optional_string(table, "listen", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::listen_address(&listen)
+        {
+            self.error(
+                Some(span),
+                format!("`listen` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((secret, span)) = self.optional_string(table, "secret", "[approvals.callback]")
+        {
+            if secret.starts_with("secret:") {
+                self.secret_reference(&secret, span, "`secret` in [approvals.callback]");
+            } else {
+                // The value itself is never repeated: it may be the secret.
+                self.error(
+                    Some(span),
+                    "`secret` in [approvals.callback] must be a `secret:<name>` reference, \
+                     not a value"
+                        .into(),
+                    Some(
+                        "store the value with `callgate secrets set <name>` and write \
+                         `secret = \"secret:<name>\"`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `headers` in `[telemetry]` (ruling 4 on #223): HTTP-token names,
+    /// none the exporter sets itself and none twice, each value a literal
+    /// with no line break, or `secret:<name>`.
+    fn telemetry_headers(&mut self, value: &Value<'_>) {
+        let what = "`headers` in [telemetry]";
+        let Some(headers) = self.table(value, what) else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in headers.iter() {
+            let header = name.get_ref();
+            let lower = header.to_ascii_lowercase();
+            if !is_http_token(header) {
+                self.error(
+                    Some(name.span()),
+                    format!("`{header}` in {what} is not an HTTP header name"),
+                    Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            if TELEMETRY_RESERVED_HEADERS.contains(&lower.as_str()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} cannot set `{header}`: the exporter sets it"),
+                    None,
+                );
+                continue;
+            }
+            if !seen.insert(lower.clone()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{lower}` twice (header names are compared without case)"),
+                    None,
+                );
+                continue;
+            }
+            let item = format!("`headers.{header}` in [telemetry]");
+            let Some(text) = self.string(value, &item) else {
+                continue;
+            };
+            if text.starts_with("secret:") {
+                self.secret_reference(text, value.span(), &item);
+            } else if text.chars().any(char::is_control) {
+                self.error(
+                    Some(value.span()),
+                    format!("{item} holds a control character, such as a line break"),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// The warning when the policy can ask and `[approvals] channels`
+    /// names no channel (gate.md, "Channels"): every ask is then
+    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    fn ask_without_channel(&mut self) {
+        if self.channels_listed {
+            return;
+        }
+        let Some(ask) = self.first_ask.take() else {
+            return;
+        };
+        let diagnostic = Diagnostic {
+            file: ask.file,
+            position: Some(ask.position),
+            message: format!(
+                "{} asks for approval, and `channels` in [approvals] names no channel: every \
+                 ask is refused at once with `approval_unavailable`",
+                ask.ctx
+            ),
+            hint: Some(
+                "list a channel in [approvals], for example `channels = [\"mcp\", \"terminal\"]`"
+                    .into(),
+            ),
+        };
+        self.warnings.push((ask.order, diagnostic));
     }
 
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
@@ -2609,6 +3059,14 @@ impl Checker {
                     let what = format!("`verdict` in {ctx}");
                     if let Some(text) = self.string(value, &what) {
                         verdict = parse_verdict(text);
+                        if verdict == Some(Verdict::Ask) && self.first_ask.is_none() {
+                            self.first_ask = Some(FirstAsk {
+                                order: self.order,
+                                file: self.file.clone(),
+                                position: position(self.source.as_bytes(), value.span().start),
+                                ctx: ctx.clone(),
+                            });
+                        }
                         if verdict.is_none() {
                             self.error(
                                 Some(value.span()),
@@ -2708,6 +3166,34 @@ impl Checker {
             hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
         };
         self.warnings.push((self.order, diagnostic));
+    }
+
+    /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
+    /// budget's fails open (the budget counts nothing), so `check` warns when
+    /// the server part of a budget's tool pattern names no `[server.*]`.
+    fn budget_server_warnings(&mut self) {
+        for (order, file, at, ctx, pattern) in std::mem::take(&mut self.budget_patterns) {
+            if check_tool_pattern(&pattern).is_err()
+                || self
+                    .server_names
+                    .iter()
+                    .any(|server| pattern_names_server(&pattern, server))
+            {
+                continue;
+            }
+            let diagnostic = Diagnostic {
+                file,
+                position: Some(at),
+                message: format!(
+                    "`{pattern}` in {ctx} names no [server.*] in this config, so the budget \
+                     counts no call through it: a typo in a budget lets every call through"
+                ),
+                hint: Some(
+                    "use a server name from your [server.*] tables, or `*` for every tool".into(),
+                ),
+            };
+            self.warnings.push((order, diagnostic));
+        }
     }
 
     /// Warns that rule `ctx`, whose condition is at `span`, has `matches()`
@@ -2961,11 +3447,204 @@ impl Checker {
     /// Compiles every rule together with the gate's `Policy::new`, so a
     /// config `check` accepts is one the gate loads (#31). Each rule already
     /// compiled on its own; this catches anything only the whole set shows.
+    /// `[[budget]]` (GAT-007, rulings on #211): a required, unique `id`; a
+    /// `scope` of `run`, `user` or `tool`; optional `tools` patterns (none:
+    /// every tool); and one limit of the scope's shape: `max_calls` for
+    /// `run`, `per` (`"<N>/<unit>"`) for `user` and `tool`.
+    fn budgets(&mut self, value: &Value<'_>) {
+        let Some(entries) = self.array(value, "`budget`") else {
+            return;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let number = index + 1;
+            let Some(table) = self.table(entry, &format!("[[budget]] number {number}")) else {
+                continue;
+            };
+            let ctx = match table.get("id").and_then(|v| v.get_ref().as_str()) {
+                Some(id) => format!("[[budget]] `{id}`"),
+                None => format!("[[budget]] number {number}"),
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), BUDGET_KEYS);
+            let errors_before = self.diagnostics.len();
+            let id = self.optional_string(table, "id", &ctx);
+            match &id {
+                None if !table.contains_key("id") => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `id`"),
+                    Some("give every budget a unique `id`; a refusal names it".into()),
+                ),
+                Some((id, span)) => match self.budget_ids.get(id).cloned() {
+                    Some(first) => self.error(
+                        Some(span.clone()),
+                        format!("duplicate budget id `{id}`; it is first defined at {first}"),
+                        Some("budget ids must be unique".into()),
+                    ),
+                    None => {
+                        let at = self.location(span);
+                        self.budget_ids.insert(id.clone(), at);
+                    }
+                },
+                _ => {}
+            }
+            let scope = match table.get("scope") {
+                None => {
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `scope`"),
+                        Some("`scope` is one of `run`, `user` or `tool`".into()),
+                    );
+                    None
+                }
+                Some(value) => match self.string(value, &format!("`scope` in {ctx}")) {
+                    None => None,
+                    Some(text) => {
+                        let scope = BudgetScope::parse(text);
+                        if scope.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown `scope` {text:?} in {ctx}"),
+                                Some("`scope` is one of `run`, `user` or `tool`".into()),
+                            );
+                        }
+                        scope
+                    }
+                },
+            };
+            let mut tools = Vec::new();
+            if let Some(value) = table.get("tools") {
+                let what = format!("`tools` in {ctx}");
+                if let Some(items) = self.array(value, &what) {
+                    if items.is_empty() {
+                        self.error(
+                            Some(value.span()),
+                            format!("{what} is empty, so the budget counts no call"),
+                            Some("leave `tools` out to count every tool".into()),
+                        );
+                    }
+                    tools = items
+                        .iter()
+                        .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                        .collect();
+                    for item in items.iter() {
+                        if let Some(text) = item.get_ref().as_str() {
+                            self.budget_patterns.push((
+                                self.order,
+                                self.file.clone(),
+                                position(self.source.as_bytes(), item.span().start),
+                                ctx.clone(),
+                                text.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                self.tool_patterns(value, &what);
+            }
+            let limit = self.budget_limit(entry, table, &ctx, scope);
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(scope), Some(limit)) = (id, scope, limit)
+            {
+                match Budget::new(id, scope, tools, limit) {
+                    Ok(budget) => self.budgets.push(budget),
+                    Err(why) => self.error(Some(entry.span()), format!("{ctx}: {why}"), None),
+                }
+            }
+        }
+    }
+
+    /// The limit of a `[[budget]]`: `max_calls` for a `run` budget, `per`
+    /// for a `user` or `tool` one, and never both (rulings 2 and 3 on #211).
+    fn budget_limit(
+        &mut self,
+        entry: &Value<'_>,
+        table: &DeTable<'_>,
+        ctx: &str,
+        scope: Option<BudgetScope>,
+    ) -> Option<BudgetLimit> {
+        let max_calls = table.get("max_calls");
+        let per = table.get("per");
+        let wants_per = matches!(scope, Some(BudgetScope::User | BudgetScope::Tool));
+        let wants_max = matches!(scope, Some(BudgetScope::Run));
+        let shape = |scope: BudgetScope| {
+            if scope == BudgetScope::Run {
+                "a `run` budget takes `max_calls`, the calls one run may make".to_owned()
+            } else {
+                format!(
+                    "a `{}` budget takes `per`, a rate such as \"100/h\"",
+                    scope.as_str()
+                )
+            }
+        };
+        match (max_calls, per) {
+            (None, None) => {
+                if let Some(scope) = scope {
+                    let key = if wants_per { "per" } else { "max_calls" };
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `{key}`"),
+                        Some(shape(scope)),
+                    );
+                }
+                None
+            }
+            (Some(_), Some(per)) => {
+                self.error(
+                    Some(per.span()),
+                    format!("{ctx} has both `max_calls` and `per`; one budget is one limit"),
+                    Some("write two budgets for two limits".into()),
+                );
+                None
+            }
+            (Some(max), None) => {
+                if wants_per {
+                    self.error(
+                        Some(max.span()),
+                        format!("`max_calls` in {ctx} is for `run` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let what = format!("`max_calls` in {ctx}");
+                let before = self.diagnostics.len();
+                self.bounded(max, &what, 1, budgets::MAX_CALLS as i64);
+                if self.diagnostics.len() != before {
+                    return None;
+                }
+                match max.get_ref() {
+                    DeValue::Integer(i) => integer(i)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .map(BudgetLimit::MaxCalls),
+                    _ => None,
+                }
+            }
+            (None, Some(per)) => {
+                if wants_max {
+                    self.error(
+                        Some(per.span()),
+                        format!("`per` in {ctx} is for `user` and `tool` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let text = self.string(per, &format!("`per` in {ctx}"))?;
+                match budgets::parse_rate(text) {
+                    Ok((calls, seconds)) => Some(BudgetLimit::Per { calls, seconds }),
+                    Err(why) => {
+                        self.error(Some(per.span()), format!("`per` in {ctx}: {why}"), None);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn policy(&mut self) {
         if !self.diagnostics.is_empty() {
             return;
         }
-        match Policy::new(std::mem::take(&mut self.policy_rules)) {
+        let budgets = std::mem::take(&mut self.budgets);
+        match Policy::new(std::mem::take(&mut self.policy_rules))
+            .and_then(|policy| policy.with_budgets(budgets))
+        {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }
@@ -3454,6 +4133,41 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// Finding 6 of the review of #252: `check` parses the endpoint as the
+    /// exporter does, so what passes is exactly what loads.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn jrn_006_check_parses_the_endpoint_as_the_exporter_does() {
+        for good in [
+            "http://127.0.0.1:4318",
+            "http://127.0.0.1:4318/otel/",
+            "http://[::1]:4318",
+            "https://collector.example:4318/v1",
+        ] {
+            assert_eq!(otlp_endpoint(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "http://[::1]evil.com",
+            "http://127.0.0.1:4318/v1?x#y",
+            "http://127.0.0.1:4318/v1#y",
+            "https://collector.example/v1?token=x",
+            "http://user@127.0.0.1:4318",
+            "http://127.0.0.1:4318@evil.com",
+            "https://user:pass@collector.example",
+            "http://2130706433:4318",
+            "http://127.1:4318",
+            "http://[::ffff:127.0.0.1]:4318",
+            "HTTP://127.0.0.1:4318",
+            "http://localhost:4318",
+            "http://10.0.0.5:4318",
+            "http:// 127.0.0.1:4318",
+            "http://127.0.0.1:4318\t",
+            "http://",
+        ] {
+            assert!(otlp_endpoint(bad).is_err(), "{bad} passed");
+        }
+    }
+
     /// The ruling on #199: `effective` shows an `env` or header value by
     /// name only: a `secret:<name>` reference as it is, any other value as
     /// `set`, never the value itself, which may be a credential written in
@@ -3562,7 +4276,7 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 16] = [
+        let tables: [(&str, &[&str]); 17] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
             ("`[servers]`", SERVERS_KEYS),
@@ -3576,6 +4290,7 @@ mod tests {
             ("`[taint]`", TAINT_KEYS),
             ("`[limits]`", LIMITS_KEYS),
             ("`[approvals]`", APPROVALS_KEYS),
+            ("`[approvals.callback]`", CALLBACK_KEYS),
             ("`[journal]`", JOURNAL_KEYS),
             ("`[telemetry]`", TELEMETRY_KEYS),
             ("`[secrets]`", SECRETS_KEYS),
@@ -3819,7 +4534,19 @@ mod tests {
             for verdict in ["deny", "ask"] {
                 let text = config(verdict, pattern);
                 let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
-                assert_eq!(summary.warnings.len(), 1, "{verdict} {pattern}");
+                // An ask with no approval channel also warns (APP-005).
+                let flagged = summary
+                    .warnings
+                    .iter()
+                    .filter(|w| w.message.contains("`i` flag"))
+                    .count();
+                assert_eq!(flagged, 1, "{verdict} {pattern}");
+                assert_eq!(
+                    summary.warnings.len(),
+                    1 + usize::from(verdict == "ask"),
+                    "{verdict} {pattern}: {:?}",
+                    summary.warnings
+                );
             }
         }
         for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
@@ -3918,6 +4645,36 @@ mod tests {
                 "{when}: {:?}",
                 summary.warnings
             );
+        }
+    }
+
+    /// GAT-007, ruling 8 on #260: a typo in a rule fails closed, but a typo in
+    /// a budget fails open, so `check` warns when the server part of a
+    /// budget's tool pattern names no `[server.*]`. `*`, and a server part
+    /// whose `*` matches a server, give no warning.
+    #[test]
+    fn gat_007_check_warns_for_a_budget_that_names_no_server() {
+        let warnings = |tools: &str| {
+            let text = format!(
+                "version = 1\n\n[server.github]\ncommand = \"gh-mcp\"\n\n\
+                 [[budget]]\nid = \"b\"\nscope = \"run\"\ntools = [{tools}]\nmax_calls = 3\n"
+            );
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for tools in [r#""gihtub.*""#, r#""github.*", "gitlab.create_issue""#] {
+            let found = warnings(tools);
+            assert_eq!(found.len(), 1, "{tools}: {found:?}");
+            assert!(
+                found[0].message.contains("no [server.") && found[0].message.contains("[[budget]]"),
+                "{tools}: {found:?}"
+            );
+            assert_eq!(found[0].position.map(|p| p.line), Some(9), "{tools}");
+        }
+        for tools in [r#""*""#, r#""github.*""#, r#""git*.list_issues""#] {
+            let found = warnings(tools);
+            assert!(found.is_empty(), "{tools}: {found:?}");
         }
     }
 
