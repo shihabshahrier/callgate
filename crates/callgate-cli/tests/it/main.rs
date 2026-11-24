@@ -33,6 +33,7 @@ mod meta_tools;
 mod model_errors;
 mod output;
 mod passthrough;
+mod phase2_matrix;
 mod pinning;
 mod progress;
 mod protocol_version;
