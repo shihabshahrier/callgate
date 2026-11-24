@@ -462,4 +462,48 @@ mod tests {
             .expect("store");
         claims_once(&store).await;
     }
+
+    /// Q4 on #280: `doctor` counts the runs a `resume_run` could still
+    /// continue, read-only: stored and not claimed.
+    #[tokio::test]
+    async fn app_006_a_reader_counts_the_runs_still_suspended() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = SqliteStore::open(&path).await.expect("store");
+        let reader = crate::JournalReader::open(&path).await.expect("reader");
+        assert_eq!(reader.suspended_runs().await.expect("count"), 0);
+        for run_id in ["run_1", "run_2", "run_3"] {
+            store
+                .put_suspended(&row(run_id, "apr_1"))
+                .await
+                .expect("put");
+        }
+        assert!(
+            store
+                .take_suspended("run_2", "apr_1")
+                .await
+                .expect("take")
+                .is_some()
+        );
+        assert_eq!(reader.suspended_runs().await.expect("count"), 2);
+    }
+
+    /// A journal written before the store of suspended runs has no such
+    /// table, and so no suspended run.
+    #[tokio::test]
+    async fn app_006_a_journal_without_the_table_has_no_suspended_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("old.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.expect("db");
+        sqlx::query("CREATE TABLE journal_entries (run_id TEXT)")
+            .execute(&pool)
+            .await
+            .expect("table");
+        pool.close().await;
+        let reader = crate::JournalReader::open(&path).await.expect("reader");
+        assert_eq!(reader.suspended_runs().await.expect("count"), 0);
+    }
 }

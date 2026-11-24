@@ -763,6 +763,26 @@ impl JournalReader {
         .await
         .map_err(sql)
     }
+
+    /// How many runs are suspended for approval and not claimed yet
+    /// (APP-006): stored runs a `resume_run` could still continue. A
+    /// journal from before the store of suspended runs has none.
+    pub async fn suspended_runs(&self) -> Result<u64, StoreError> {
+        let table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'suspended'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(sql)?;
+        if table == 0 {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM suspended WHERE taken = 0")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(sql)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
 }
 
 #[async_trait]

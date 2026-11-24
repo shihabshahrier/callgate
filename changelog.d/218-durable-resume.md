@@ -13,3 +13,7 @@
   lists its changes of state.
 - The model-facing codes `approval_pending`, for a run waiting past the short wait, and
   `unknown_run`, for a `resume_run` of no run of yours that waits.
+- In code mode, an `[approvals] channels` entry is enough for `serve` to keep suspended runs and
+  offer `resume_run`, so it then needs `callgate.approval-key` and `callgate.result-key` even
+  when no rule can ask: a run stored before a policy change that stops it asking is resumed and
+  gets the new verdict. `callgate doctor` warns of suspended runs that nothing can resume.

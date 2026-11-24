@@ -86,8 +86,8 @@ impl fmt::Debug for CodeMode {
 impl CodeMode {
     pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>) -> Self {
         let mut tools = meta_tools();
-        // With approvals in use, a script can wait for a person, and
-        // `resume_run` continues it (APP-006).
+        // With an approval channel configured, a script can wait for a
+        // person, and `resume_run` continues it (APP-006; Q4 on #280).
         if scripts.resumes() {
             tools.push(resume_run_tool());
         }
@@ -292,7 +292,7 @@ impl CodeMode {
             // Offered only where runs can wait for a person (APP-006).
             Ok(MetaToolCall::ResumeRun { .. }) if !self.scripts.resumes() => Err(unknown_tool(
                 RESUME_RUN,
-                "Runs here never wait for a person: approvals are not in use.",
+                "Runs here never wait for a person: no approval channel is configured.",
                 NEXT,
             )),
             Ok(MetaToolCall::ResumeRun { run_id }) => {
@@ -549,7 +549,8 @@ impl<'a> Args<'a> {
 /// The four meta-tools, with their closed input schemas and the descriptions
 /// that tell the model when to use each (EXP-008).
 /// `resume_run` (APP-006; APP-005's criterion 5), listed with the four
-/// meta-tools when approvals are in use. Its input is closed.
+/// meta-tools when runs can wait for a person: in code mode with an
+/// approval channel configured. Its input is closed.
 pub(crate) fn resume_run_tool() -> Tool {
     serde_json::from_value(json!({
         "name": RESUME_RUN,

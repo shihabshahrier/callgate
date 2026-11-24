@@ -815,12 +815,24 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
+    /// Whether `serve` keeps the store of runs suspended for approval and
+    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
+    /// channels` names a channel, whether or not the policy can ask now. A
+    /// run stored while the policy asked is then resumed after a change
+    /// that stops it asking, and gets the new verdict (Q4 on #280, which
+    /// amends ruling 2 on #215 for this case). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn keeps_suspended_runs(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+    }
+
     /// Whether `serve` needs the approval binding key,
-    /// `callgate.approval-key`: exactly when approvals are in use, so a
-    /// config without them starts with the secrets it has today (#206
-    /// ruling 4). `doctor` checks the key by the same rule.
+    /// `callgate.approval-key`: when approvals are in use, or it keeps
+    /// suspended runs, whose requests it reads; so a config without either
+    /// starts with the secrets it has today (#206 ruling 4). `doctor` checks
+    /// the key by the same rule.
     pub fn needs_approval_key(&self) -> bool {
-        self.approvals_in_use()
+        self.approvals_in_use() || self.keeps_suspended_runs()
     }
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
@@ -833,12 +845,13 @@ impl Loaded {
             && (self.approvals_in_use() || self.journal.record_results)
     }
 
-    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
-    /// when results are recorded, so a config that records none starts with
+    /// Whether `serve` needs the result key, `callgate.result-key`: when
+    /// results are recorded, or it keeps suspended runs, which are sealed
+    /// under it with their results; so a config with neither starts with
     /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
     /// the same rule.
     pub fn needs_result_key(&self) -> bool {
-        self.records_results()
+        self.records_results() || self.keeps_suspended_runs()
     }
 
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every

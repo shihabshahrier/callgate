@@ -75,7 +75,7 @@ No meta-tool takes a conversation id: the conversation comes from the client, ne
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 
 In Phase 1, code mode (EXP-002) works like this:
-- `tools/list` shows exactly these four meta-tools. From Phase 2, with approvals in use, it shows `resume_run` beside them (APP-006).
+- `tools/list` shows exactly these four meta-tools. From Phase 2, when runs can wait for a person (an `[approvals] channels` entry, whether or not the policy can ask now; Q4 on #280), it shows `resume_run` beside them (APP-006).
 - Each input schema is closed (`additionalProperties: false`). callgate checks the arguments itself, so a mistake comes back as an `invalid_arguments` result, not a protocol error.
 - `search_tools` lists every server the first time it is used.
 - `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.

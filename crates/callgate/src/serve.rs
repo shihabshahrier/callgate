@@ -136,8 +136,8 @@ pub(crate) struct Parts {
     pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
-    /// Where scripts that wait for a person are stored (APP-006), when
-    /// approvals are in use in code mode.
+    /// Where scripts that wait for a person are stored (APP-006): in code
+    /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
 }
 
@@ -308,17 +308,14 @@ pub(crate) async fn open(
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
-    // when results are recorded (#206 ruling 4).
+    // when results are recorded (#206 ruling 4); both of the last two also
+    // when suspended runs are kept (Q4 on #280).
     let redaction = loaded.needs_journal_mac();
     let approvals = loaded.needs_approval_key();
-    let recording = loaded.needs_result_key();
+    let sealing = loaded.needs_result_key();
+    let recording = loaded.records_results();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(
-        &loaded,
-        &secrets_loaded,
-        redaction || approvals || recording,
-    )
-    .await?;
+    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing).await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     let ring = match (&secrets, approvals) {
@@ -340,7 +337,7 @@ pub(crate) async fn open(
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
     let mut result_key = None;
-    if let (Some(store), true) = (&secrets, recording) {
+    if let (Some(store), true) = (&secrets, sealing) {
         let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
@@ -378,17 +375,17 @@ pub(crate) async fn open(
         _ => None,
     };
     // A script that asks is stored before its request goes out, and gives
-    // its worker back after the short wait (APP-006): when it can ask
-    // (approvals in use) and its results are recorded and sealed.
+    // its worker back after the short wait (APP-006). In code mode, a
+    // configured channel is enough to keep the store and offer
+    // `resume_run`, so a run stored before a policy change that stops it
+    // asking is resumed, and gets the new verdict (Q4 on #280).
     let suspensions = match (&ring, &result_key) {
-        (Some(_), Some(key)) if loaded.expose != ExposeMode::Passthrough => {
-            Some(Arc::new(Suspensions::new(
-                store.clone(),
-                key.clone(),
-                journal.clone(),
-                loaded.approvals.short_wait,
-            )))
-        }
+        (Some(_), Some(key)) if loaded.keeps_suspended_runs() => Some(Arc::new(Suspensions::new(
+            store.clone(),
+            key.clone(),
+            journal.clone(),
+            loaded.approvals.short_wait,
+        ))),
         _ => None,
     };
     let approver = ring.map(|ring| {

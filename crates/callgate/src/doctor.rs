@@ -157,6 +157,10 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
         Config::Loaded { loaded, bytes } => {
+            // Runs left suspended with nothing to resume them (Q4 on #280).
+            if let Some(stranded) = stranded_runs(&loaded).await {
+                warn_stranded(&mut checks[0], stranded);
+            }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -276,6 +280,53 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 )),
             )
         }
+    }
+}
+
+/// Runs suspended for approval that the config leaves no way to resume
+/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
+/// `serve` would not offer `resume_run`, because `[approvals] channels`
+/// names no channel or `[expose] mode` is passthrough. Their count and
+/// why; `None` when there are none, or when the journal does not exist yet
+/// or cannot be read, which `serve` reports itself.
+async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
+    if loaded.keeps_suspended_runs() {
+        return None;
+    }
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let count = reader.suspended_runs().await.ok()?;
+    let why = if loaded.approvals.channels.is_empty() {
+        "no approval channel configured"
+    } else {
+        "`[expose] mode` is passthrough, which offers no `resume_run`"
+    };
+    (count > 0).then_some((count, why))
+}
+
+/// `check`, the config check, with `stranded` runs: a warning (a failure
+/// stays one), the fix, and their count in `details.suspended_runs`.
+fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
+    let runs = if count == 1 {
+        "1 suspended run".to_owned()
+    } else {
+        format!("{count} suspended runs")
+    };
+    let _ = write!(check.message, "; {runs}, and {why}");
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "configure an approval channel in `[approvals] channels`, in code mode, to \
+               resume them with `resume_run`; `callgate runs list --status waiting` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("suspended_runs".into(), json!(count));
     }
 }
 
@@ -1154,7 +1205,104 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
 
 #[cfg(test)]
 mod tests {
+    use callgate_journal::{SqliteStore, SuspendedRow, SuspendedStore};
+
     use super::*;
+
+    /// A config at `dir` whose journal is `dir/journal.db`, with `more`
+    /// appended.
+    fn stranded_config(dir: &Path, more: &str) -> Loaded {
+        let text = format!(
+            "version = 1\n\n[journal]\nstore = {store:?}\n\n[[rule]]\nid      = \"all\"\n\
+             verdict = \"allow\"\n\n{more}",
+            store = format!("sqlite:{}", dir.join("journal.db").display()),
+        );
+        let path = dir.join("callgate.toml");
+        std::fs::write(&path, &text).expect("config");
+        config::load(&path, text.as_bytes()).unwrap_or_else(|problems| panic!("{problems:?}"))
+    }
+
+    async fn suspend(dir: &Path, run_id: &str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let row = SuspendedRow {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 1,
+            taken: false,
+            sealed: vec![1],
+            answer: None,
+        };
+        store.put_suspended(&row).await.expect("stored");
+    }
+
+    /// Q4 on #280: runs suspended while a channel was configured, and a
+    /// config that no longer has one, are named by the config check, with
+    /// the fix; a config that keeps them resumable is not warned.
+    #[tokio::test]
+    async fn app_006_doctor_warns_of_suspended_runs_nothing_can_resume() {
+        let dir = tempfile::tempdir().expect("dir");
+        // No journal yet: nothing to say.
+        let none = stranded_config(dir.path(), "");
+        assert_eq!(stranded_runs(&none).await, None);
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+
+        let stranded = stranded_runs(&none).await;
+        assert_eq!(stranded, Some((2, "no approval channel configured")));
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 2 suspended runs, and no approval channel \
+             configured"
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        for part in [
+            "[approvals] channels",
+            "callgate runs list --status waiting",
+        ] {
+            assert!(fix.contains(part), "{part}: {fix}");
+        }
+        assert_eq!(check.details["suspended_runs"], 2);
+
+        // A failure stays one, and keeps its fix.
+        let mut failed = Check::new("config", Status::Fail, "lock").fix("restore the lock");
+        warn_stranded(&mut failed, (1, "no approval channel configured"));
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .message
+                .ends_with("; 1 suspended run, and no approval channel configured")
+        );
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("restore the lock; ")
+        );
+
+        // A channel in code mode resumes them: no warning.
+        let channel = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        assert_eq!(stranded_runs(&channel).await, None);
+        // Passthrough offers no `resume_run`, channel or not.
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        assert_eq!(
+            stranded_runs(&passthrough).await,
+            Some((
+                2,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+    }
 
     #[test]
     fn dx_005_paths_are_shown_relative_to_the_current_directory() {
