@@ -4690,13 +4690,13 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
+        // Conversation taint, until GAT-005. Run taint is tracked since
+        // GAT-004, so its conditions give no warning (#208 criterion 8).
         for when in [
-            r#""pii" in run.seen"#,
-            "run.seen.size() > 0",
-            "has(run.seen)",
-            r#"run.seen("pii")"#,
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -4712,6 +4712,10 @@ mod tests {
             r#"tool.name == "x""#,
             r#""write" in tool.sinks"#,
             "has(tool.sources)",
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");

@@ -35,6 +35,7 @@ use callgate_exec::{
     Executor, LimitKind, OutputRead, RunOutcome, RunRequest, Sandbox, ToolHost, ToolOutcome,
     Violation, WorkerPool,
 };
+use callgate_gate::approvals::Taint;
 use callgate_journal::{
     ApprovalState, OutputRead as ReadRecord, RunEnd, RunFinished, RunStateKind, SecretValues as _,
     SuspendedRow,
@@ -550,7 +551,11 @@ impl Scripts {
         let scope = host.scope.clone();
         let suspend = host.suspend;
         // The whole output, redacted, under a handle (EXE-004).
-        let keep = |output: String| self.outputs.store(scope.clone(), &run_id, output);
+        // With the run's taint at its end, which a read adds (GAT-004).
+        let keep = |output: String| {
+            let taint = calls.run_why(&run_id);
+            self.outputs.store(scope.clone(), &run_id, output, &taint)
+        };
         let stop = host
             .stop
             .lock()
@@ -1121,6 +1126,19 @@ impl Host<'_> {
         {
             Some(page) => {
                 let bytes = u64::try_from(page.text.len()).unwrap_or(u64::MAX);
+                // The source run's taint enters this run's (ruling 4 on #208),
+                // each label naming the source run and its call, in the order
+                // the source run read them. The record lists them sorted, as
+                // a result's `labels_added` is.
+                let mut labels: Vec<String> = page.taint.iter().map(|t| t.label.clone()).collect();
+                labels.sort();
+                self.calls.taint(
+                    self.run_id,
+                    page.taint.into_iter().map(|taint| Taint {
+                        run_id: Some(taint.run_id.unwrap_or_else(|| page.run_id.clone())),
+                        ..taint
+                    }),
+                );
                 let record = ReadRecord::read(
                     self.run_id,
                     seq,
@@ -1128,7 +1146,8 @@ impl Host<'_> {
                     &page.run_id,
                     page.offset,
                     bytes,
-                );
+                )
+                .labels_added(labels);
                 self.calls.read_output(record).await;
                 ToolOutcome::Result(Value::String(page.text))
             }

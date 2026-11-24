@@ -742,8 +742,9 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 /// (github.get_file)"; a label another run of the conversation added is
 /// "run r_7 in this conversation read private content (github.get_file)"
 /// (finding 13 on #241). This run's labels come first, then each other
-/// run's in the order they appear, joined by "; ".
-fn why_text(why: &[Taint], run_id: &str) -> String {
+/// run's in the order they appear, joined by "; ". The channels that show a
+/// request's items say it the same way (APP-005).
+pub fn why_text(why: &[Taint], run_id: &str) -> String {
     let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     for taint in why {
         let run = taint.run_id.as_deref().filter(|run| *run != run_id);

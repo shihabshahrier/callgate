@@ -97,6 +97,9 @@ pub(crate) struct Ask<'a> {
     pub(crate) arguments: &'a Value,
     /// The gate's decision to ask.
     pub(crate) decision: &'a Decision,
+    /// For each label of the run's taint, the call that first added it
+    /// (GAT-004; ruling 5 on #215).
+    pub(crate) why: Vec<Taint>,
     /// The run's clock, paused while it waits; `None` for a call that is a
     /// run of its own, which has no wall time.
     pub(crate) pause: Option<&'a PauseClock>,
@@ -251,9 +254,7 @@ impl Approver {
             rules: ask.decision.rules.clone(),
             rule: ask.decision.rule.clone(),
             reason: ask.decision.reason.clone(),
-            // Which call added each label of the run's taint comes with
-            // GAT-004's taint tracking; until then a request names none.
-            why: Vec::<Taint>::new(),
+            why: ask.why,
             sequence: Some(ask.seq),
         };
         let pending = match self.engine.prepare(
