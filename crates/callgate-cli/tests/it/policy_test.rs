@@ -607,6 +607,269 @@ verdict = "deny"
     }
 }
 
+// --- ruling 4 and the ruling of 2026-11-24 on #212: `over_budget` and `approved` ------------
+
+/// A policy over `svc` with an ask and two budgets.
+const BUDGETED: &str = r#"version = 1
+
+[[rule]]
+id      = "reads"
+tools   = ["svc.read"]
+verdict = "allow"
+
+[[rule]]
+id      = "sends"
+tools   = ["svc.send"]
+verdict = "ask"
+reason  = "Sends need a person."
+
+[[rule]]
+id      = "never"
+tools   = ["svc.delete"]
+verdict = "deny"
+reason  = "Never."
+
+[[budget]]
+id    = "hourly"
+scope = "user"
+tools = ["svc.read", "svc.send"]
+per   = "20/h"
+
+[[budget]]
+id        = "sends-per-run"
+scope     = "run"
+tools     = ["svc.send"]
+max_calls = 3
+"#;
+
+/// A project with [`BUDGETED`] and `fixtures`.
+fn budgeted(fixtures: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("callgate.toml"), BUDGETED).expect("config");
+    std::fs::write(dir.path().join("fixtures.toml"), fixtures).expect("fixtures");
+    dir
+}
+
+/// `policy explain` of `call` under [`BUDGETED`]: text and JSON.
+fn explain_budgeted(call: &Value) -> (String, Value) {
+    let dir = budgeted("");
+    std::fs::write(dir.path().join("call.json"), call.to_string()).expect("call");
+    let text = run(dir.path(), &["policy", "explain", "call.json"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    let json = run(dir.path(), &["policy", "explain", "call.json", "--json"]);
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    (squeezed(&text.stdout), json_of(&json))
+}
+
+/// `text` with each run of spaces as one, so a label's alignment padding
+/// (`approved:      used`) reads as `approved: used`.
+fn squeezed(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            line.split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` holds a date such as `2026-11-24`.
+fn has_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .windows(5)
+        .any(|w| w[..4].iter().all(u8::is_ascii_digit) && w[4] == b'-')
+}
+
+/// `policy test` of `fixtures` under [`BUDGETED`]: it must pass.
+#[track_caller]
+fn assert_fixtures_pass(fixtures: &str) {
+    let dir = budgeted(fixtures);
+    let result = run(dir.path(), &["policy", "test", "fixtures.toml"]);
+    assert_eq!(result.code, Some(0), "{}\n{}", result.stdout, result.stderr);
+}
+
+#[test]
+fn gat_008_over_budget_refuses_the_calls_its_budget_applies_to() {
+    // A listed budget that applies counts as spent: an allow or an ask
+    // becomes `budget_exceeded`. A listed budget that does not apply to the
+    // tool changes nothing.
+    assert_fixtures_pass(
+        r#"
+[[fixture]]
+name        = "a read past the hourly budget"
+tool        = "svc.read"
+arguments   = {}
+labels      = []
+over_budget = ["hourly"]
+[fixture.expect]
+verdict = "deny"
+code    = "budget_exceeded"
+
+[[fixture]]
+name        = "a send past its run budget, before anyone is asked"
+tool        = "svc.send"
+arguments   = {}
+labels      = []
+over_budget = ["sends-per-run"]
+[fixture.expect]
+verdict = "deny"
+code    = "budget_exceeded"
+
+[[fixture]]
+name        = "a read is not a send: that budget does not apply"
+tool        = "svc.read"
+arguments   = {}
+labels      = []
+over_budget = ["sends-per-run"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["reads"]
+"#,
+    );
+}
+
+#[test]
+fn gat_008_a_spent_rate_budget_is_explained_without_a_reset_time() {
+    // A fixture has no clock (criterion 8): the reason names the budget and
+    // leaves out when its window resets, and `explain` says that reset times
+    // are not shown in fixtures.
+    let (text, document) = explain_budgeted(
+        &json!({"tool": "svc.read", "arguments": {}, "labels": [], "over_budget": ["hourly"]}),
+    );
+    assert_eq!(document["verdict"], "deny", "{document}");
+    assert_eq!(document["code"], "budget_exceeded", "{document}");
+    let reason = document["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("hourly"), "{reason}");
+    assert!(
+        !reason.contains("reset") && !has_date(reason),
+        "a reset time in the reason: {reason}"
+    );
+    assert!(
+        !document.to_string().contains("resets_at"),
+        "a reset time: {document}"
+    );
+    assert!(text.contains("not shown in fixtures"), "{text}");
+}
+
+#[test]
+fn gat_008_over_budget_naming_no_budget_is_invalid() {
+    let dir = budgeted(
+        r#"
+[[fixture]]
+name        = "a budget the policy does not have"
+tool        = "svc.read"
+arguments   = {}
+labels      = []
+over_budget = ["nonexistent-budget"]
+[fixture.expect]
+verdict = "allow"
+"#,
+    );
+    let result = run(dir.path(), &["policy", "test", "fixtures.toml", "--json"]);
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    let document = json_of(&result);
+    assert_eq!(document["error"]["code"], "fixture_invalid", "{document}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("fixtures.toml:"), "no place: {message}");
+    assert!(message.contains("nonexistent-budget"), "{message}");
+}
+
+#[test]
+fn gat_008_approved_turns_an_ask_into_an_allow_as_an_approval_does() {
+    // As `Gate::answer` does with an approval: the ask becomes an allow,
+    // allowed by the approval, and the matching rules stay the ask's.
+    assert_fixtures_pass(
+        r#"
+[[fixture]]
+name      = "an approved send"
+tool      = "svc.send"
+arguments = {}
+labels    = []
+approved  = true
+[fixture.expect]
+verdict = "allow"
+rules   = ["sends"]
+"#,
+    );
+    let (text, document) = explain_budgeted(
+        &json!({"tool": "svc.send", "arguments": {}, "labels": [], "approved": true}),
+    );
+    assert_eq!(document["verdict"], "allow", "{document}");
+    assert_eq!(document["allowed_by"], "approval", "{document}");
+    assert_eq!(document["rules"], json!(["sends"]), "{document}");
+    assert!(text.contains("approved: used"), "{text}");
+}
+
+#[test]
+fn gat_008_approved_changes_nothing_but_an_ask() {
+    // On an allow or a deny, `approved` changes nothing and is no error,
+    // and `explain` says it was not used, with the verdict.
+    assert_fixtures_pass(
+        r#"
+[[fixture]]
+name      = "an approved read is just a read"
+tool      = "svc.read"
+arguments = {}
+labels    = []
+approved  = true
+[fixture.expect]
+verdict = "allow"
+rules   = ["reads"]
+
+[[fixture]]
+name      = "an approved delete is still denied"
+tool      = "svc.delete"
+arguments = {}
+labels    = []
+approved  = true
+[fixture.expect]
+verdict = "deny"
+rule    = "never"
+"#,
+    );
+    for (tool, verdict) in [("svc.read", "allow"), ("svc.delete", "deny")] {
+        let (text, document) = explain_budgeted(
+            &json!({"tool": tool, "arguments": {}, "labels": [], "approved": true}),
+        );
+        assert_eq!(document["verdict"], verdict, "{document}");
+        assert_ne!(document["allowed_by"], "approval", "{document}");
+        assert!(
+            text.contains(&format!("approved: not used (verdict was {verdict})")),
+            "{tool}: {text}"
+        );
+    }
+}
+
+#[test]
+fn gat_008_a_spent_budget_refuses_an_approved_call_before_the_approval_counts() {
+    // Both keys: the budget is checked before anyone is asked, so the call
+    // is `budget_exceeded` and the approval is not used.
+    assert_fixtures_pass(
+        r#"
+[[fixture]]
+name        = "an approved send past its run budget"
+tool        = "svc.send"
+arguments   = {}
+labels      = []
+approved    = true
+over_budget = ["sends-per-run"]
+[fixture.expect]
+verdict = "deny"
+code    = "budget_exceeded"
+"#,
+    );
+    let (text, document) = explain_budgeted(&json!({
+        "tool": "svc.send", "arguments": {}, "labels": [],
+        "approved": true, "over_budget": ["sends-per-run"]
+    }));
+    assert_eq!(document["code"], "budget_exceeded", "{document}");
+    assert_ne!(document["allowed_by"], "approval", "{document}");
+    assert!(text.contains("approved: not used"), "{text}");
+}
+
 // --- criterion 5: no surprises ------------------------------------------------------------
 
 #[test]
