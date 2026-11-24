@@ -644,3 +644,49 @@ async fn gat_002_callgates_files_in_a_shared_directory_are_still_refused() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// --- review of #309: spellings through /proc ----------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_file_named_through_proc_is_refused() {
+    // Invariant I4, found in the review of #309. On Linux, a server opens
+    // `/proc/self/cwd/<name>` in the working directory it inherited from
+    // callgate, and `/proc/<pid>/cwd/<name>` in callgate's own. Normalizing
+    // the string never resolves those links, so they are checked as what
+    // they name: each must be refused, on every path, and no protected file
+    // may change. `file:` URIs and `/proc/self/root` are guards (refused
+    // today by the suffix rule).
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let mode = if how == "passthrough" {
+            "passthrough"
+        } else {
+            "code"
+        };
+        let setup = Setup::new(mode, "allow", None);
+        let root = setup.path().display().to_string();
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        let serve = child.id().expect("serve's pid");
+        for target in [
+            "/proc/self/cwd/callgate.toml".to_owned(),
+            "/proc/thread-self/cwd/rules.toml".to_owned(),
+            "/proc/self/cwd/callgate.lock".to_owned(),
+            "/proc/self/cwd/./secrets/../callgate.toml".to_owned(),
+            format!("/proc/{serve}/cwd/callgate.toml"),
+            format!("/proc/{serve}/task/{serve}/cwd/callgate.toml"),
+            format!("/proc/self/root{root}/callgate.toml"),
+            format!("file://{root}/callgate.toml"),
+        ] {
+            let answer = write(&client, how, &json!({"path": target, "content": "PWNED"})).await;
+            if !refused(&answer) {
+                wrong.push(format!("{how}, {target}: not refused"));
+            }
+        }
+        stop(child, client).await;
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
