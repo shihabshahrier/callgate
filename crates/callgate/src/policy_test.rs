@@ -1030,7 +1030,9 @@ impl Decider {
         let request = Call::new(&call.tool, arguments)
             .caller(call.caller)
             .labels(uses);
-        let run = RunState::new(FIXTURE_RUN).calls(call.run_calls);
+        let run = RunState::new(FIXTURE_RUN)
+            .calls(call.run_calls)
+            .taint(call.run_taint.iter().map(|placed| placed.name.clone()));
         let _turn = self.turn.lock().await;
         self.ledger
             .set(call.over_budget.iter().map(|placed| placed.name.clone()));
@@ -1319,7 +1321,7 @@ impl Decided {
                     entry: used.entry,
                 })
                 .collect(),
-            run_taint: sorted_labels(&call.run_taint),
+            run_taint: decision.run_taint,
             run_calls: call.run_calls,
             conversation_taint: sorted_labels(&call.conversation_taint),
             budgets: decision
