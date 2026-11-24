@@ -119,12 +119,22 @@ impl Redactor {
         self.redact_until(text, text.len()).0
     }
 
-    /// `value` with every string, and every object key, redacted. Numbers,
-    /// booleans and `null` are left alone. Keys that meet once redacted are
-    /// all kept ([`distinct_keys`]).
+    /// `value` with every string, every object key and every number that
+    /// holds a secret redacted: the one function every path that shows or
+    /// keeps JSON goes through (passthrough, `call_tool`, scripts, the
+    /// journal; #290). A number is matched on its decimal text, as written:
+    /// one that holds a secret, whole or as a run of its digits, becomes the
+    /// string of the first secret's marker, whatever else it holds (#290
+    /// criteria 1 and 2: fail-safe, and the type changes); any other number
+    /// is unchanged, byte for byte. Booleans and `null` are left alone. Keys
+    /// that meet once redacted are all kept ([`distinct_keys`]).
     pub fn redact_json(&self, value: &Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.redact(text)),
+            Value::Number(number) => match self.first_marker(&number.to_string()) {
+                Some(marker) => Value::String(marker.to_owned()),
+                None => value.clone(),
+            },
             Value::Array(items) => {
                 Value::Array(items.iter().map(|v| self.redact_json(v)).collect())
             }
@@ -136,6 +146,13 @@ impl Redactor {
             )),
             other => other.clone(),
         }
+    }
+
+    /// The marker of the first secret in `text`, if it holds one.
+    fn first_marker(&self, text: &str) -> Option<&str> {
+        let automaton = self.inner.automaton.as_ref()?;
+        let found = automaton.find(text)?;
+        Some(&self.inner.markers[found.pattern().as_usize()])
     }
 
     /// A redactor for text that arrives in pieces (worker output, a streamed
