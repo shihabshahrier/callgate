@@ -324,6 +324,12 @@ pub struct Detail {
     pub rejected: Option<String>,
     /// Its calls, by sequence.
     pub calls: Vec<CallView>,
+    /// Its approval requests, decided or expired, in the order recorded
+    /// (APP-003): each `approval` record, its times as RFC 3339.
+    pub approvals: Vec<Value>,
+    /// Its answers whose token authorized nothing: each `approval_invalid`
+    /// record, its time as RFC 3339.
+    pub approvals_invalid: Vec<Value>,
 }
 
 /// One call of a run.
@@ -380,7 +386,8 @@ pub struct LabelView {
 /// How a call ended.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultView {
-    /// `ok`, `tool_error`, `failed`, `abandoned` or `rejected`.
+    /// `ok`, `tool_error`, `failed`, `abandoned`, `rejected`, or `unknown`
+    /// for a call a resume found sent with no recorded result (JRN-004).
     pub status: String,
     /// Bytes of the result.
     pub size: Option<u64>,
@@ -390,6 +397,9 @@ pub struct ResultView {
     pub duration_ms: Option<u64>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
+    /// How many times a resume served it from the recorded results
+    /// (`replayed` records; JRN-004).
+    pub replayed: u64,
 }
 
 impl Detail {
@@ -419,6 +429,12 @@ impl Detail {
         });
         if self.unknown_entries > 0 {
             document["skipped_entries"] = json!(self.unknown_entries);
+        }
+        if !self.approvals.is_empty() {
+            document["approvals"] = json!(self.approvals);
+        }
+        if !self.approvals_invalid.is_empty() {
+            document["approvals_invalid"] = json!(self.approvals_invalid);
         }
         document
     }
@@ -460,6 +476,7 @@ impl CallView {
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
                 result.insert("error_code".into(), json!(r.error_code));
+                result.insert("replayed".into(), json!(r.replayed));
                 Value::Object(result)
             }),
         );
@@ -528,6 +545,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let started = of(EntryKind::RunStarted);
     let finished = of(EntryKind::RunFinished);
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
+    let mut approvals = Vec::new();
+    let mut approvals_invalid = Vec::new();
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -568,7 +587,21 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 };
                 call.result = Some(result_view(data));
             }
-            EntryKind::RunStarted | EntryKind::RunFinished | EntryKind::ReadOutput => {}
+            EntryKind::Replayed => {
+                let result = data["sequence"]
+                    .as_u64()
+                    .and_then(|seq| calls.get_mut(&seq))
+                    .and_then(|call| call.result.as_mut());
+                if let Some(result) = result {
+                    result.replayed += 1;
+                }
+            }
+            EntryKind::Approval => approvals.push(with_times(data)),
+            EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::RunStarted
+            | EntryKind::RunFinished
+            | EntryKind::ReadOutput
+            | EntryKind::ApprovalDeliveryFailed => {}
         }
     }
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
@@ -594,7 +627,30 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
         calls: calls.into_values().collect(),
+        approvals,
+        approvals_invalid,
     }
+}
+
+/// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
+/// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
+/// `expires_at`.
+fn with_times(data: &Value) -> Value {
+    let Value::Object(fields) = data else {
+        return data.clone();
+    };
+    let mut shown = Map::new();
+    for (key, value) in fields {
+        match (key.strip_suffix("_ms"), value.as_u64()) {
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+                shown.insert(name.to_owned(), json!(rfc3339(ms)));
+            }
+            _ => {
+                shown.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(shown)
 }
 
 /// A call entry as a call. One refused before the gate (`status:
@@ -622,6 +678,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
             error_code: text(&data["code"]),
+            replayed: 0,
         }),
     }
 }
@@ -639,6 +696,7 @@ fn result_view(data: &Value) -> ResultView {
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
         error_code: text(&data["error_code"]),
+        replayed: 0,
     }
 }
 
@@ -724,6 +782,55 @@ mod tests {
         }
     }
 
+    /// JRN-004: `replayed` records count on their call's result, and a call
+    /// a resume found sent with no recorded result shows status `unknown`
+    /// with `unknown_outcome` (cli.md, "Phase 2 adds").
+    #[test]
+    fn jrn_004_a_run_shows_served_calls_and_unknown_outcomes() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1001}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1000}),
+            ),
+            call(1, 1),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "ok", "size": 2,
+                "result_hash": "rh", "duration_ms": 4, "at_ms": 1002}),
+            ),
+            call(3, 2),
+            entry(
+                4,
+                EntryKind::Replayed,
+                json!({"sequence": 1, "idempotency_key": "k", "result_hash": "rh",
+                "at_ms": 2000}),
+            ),
+            entry(
+                5,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "unknown", "error_code": "unknown_outcome",
+                "at_ms": 2001}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls[0]["result"]["replayed"], 1);
+        assert_eq!(calls[1]["result"]["status"], "unknown");
+        assert_eq!(calls[1]["result"]["error_code"], "unknown_outcome");
+        assert_eq!(calls[1]["result"]["replayed"], 0);
+        assert_eq!(calls[1]["result"]["size"], Value::Null);
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
@@ -799,6 +906,42 @@ mod tests {
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");
         assert!(json["run"].get("reason").is_none(), "not rejected");
+
+        assert!(json.get("approvals").is_none(), "no approval, no field");
+
+        // APP-003: a run's approval records, its times as RFC 3339.
+        let asked = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1000}),
+            ),
+            entry(
+                1,
+                EntryKind::Approval,
+                json!({"approval_id": "apr_1", "kind": "call", "items": [{"item": 1}],
+                "response": "approved", "approver": "local", "channel": "terminal",
+                "latency_ms": 900, "expires_at_ms": 601_000, "at_ms": 1900}),
+            ),
+            entry(
+                2,
+                EntryKind::ApprovalInvalid,
+                json!({"approval_id": "apr_1", "reason": "already_used", "at_ms": 2000}),
+            ),
+        ];
+        let json = super::detail(summary(Status::Ok), &asked, 0).json();
+        assert_eq!(json["approvals"][0]["response"], "approved");
+        assert_eq!(json["approvals"][0]["at"], "1970-01-01T00:00:01.900Z");
+        assert_eq!(
+            json["approvals"][0]["expires_at"],
+            "1970-01-01T00:10:01.000Z"
+        );
+        assert!(json["approvals"][0].get("at_ms").is_none());
+        assert_eq!(json["approvals_invalid"][0]["reason"], "already_used");
+        assert_eq!(
+            json["approvals_invalid"][0]["at"],
+            "1970-01-01T00:00:02.000Z"
+        );
 
         // A rejected run says why it is an error.
         let rejected = [

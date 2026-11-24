@@ -754,3 +754,51 @@ async fn a_notify_response_sends_progress_under_the_calls_token(#[case] revision
     drop(client);
     http.shutdown().await;
 }
+
+/// #269 (CON-001): a mock of one 2025-era revision answers `initialize` with
+/// it, over the pipe and over Streamable HTTP, whatever the client asked
+/// for, and still lists and answers tools.
+#[rstest]
+#[case::r2025_03_26("2025-03-26")]
+#[case::r2025_06_18("2025-06-18")]
+#[case::r2025_11_25("2025-11-25")]
+#[tokio::test]
+async fn con_001_a_mock_of_one_revision_answers_initialize_with_it(#[case] version: &str) {
+    let revision: rmcp::model::ProtocolVersion =
+        serde_json::from_value(json!(version)).expect("a protocol version");
+    let server = || {
+        MockServer::builder("github")
+            .tools_from_file(Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE))
+            .expect("load the tools fixture")
+            .revision(revision.clone())
+            .build()
+    };
+
+    let pipe = server();
+    let client = pipe.connect(Revision::V2025_11_25).await.expect("connect");
+    let http_server = server();
+    let http = http_server.serve_http().await.expect("serve");
+    let over_http = connect_http(http.url(), Revision::V2025_11_25)
+        .await
+        .expect("connect over HTTP");
+    for (how, client) in [("pipe", &client), ("http", &over_http)] {
+        let negotiated = client
+            .peer_info()
+            .expect("server info")
+            .protocol_version
+            .clone();
+        assert_eq!(negotiated.as_str(), version, "{how}");
+        let tools = client.list_all_tools().await.expect("tools/list");
+        assert_eq!(tools.len(), 2, "{how}");
+        let result = call(
+            client,
+            "get_issue",
+            json!({"owner": "acme", "repo": "api", "issue_number": 7}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "{how}: {result:?}");
+    }
+    drop(client);
+    drop(over_http);
+    http.shutdown().await;
+}

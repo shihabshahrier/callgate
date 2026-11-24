@@ -11,7 +11,7 @@
 //!
 //! Workers are found as `callgate-worker` processes below serve's pid (`ps`,
 //! on Linux and macOS). The server `svc` (a testkit stdio process) offers
-//! `ping`, `store` and a `slow` tool that answers after 5 s.
+//! `ping`, `store` and a `slow` tool that answers after 10 s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -33,6 +33,10 @@ use crate::support::journal_entries;
 const LIMIT: Duration = Duration::from_secs(60);
 /// How soon the pool must be back to its size after a worker is killed.
 const REPLACED_WITHIN: Duration = Duration::from_secs(1);
+/// How long past its `wall_ms` a killed run may take to answer: the margin
+/// holds at the box's load (#267). The precision of the limit itself is
+/// `bench-check`'s, on a quiet box.
+const WALL_MARGIN: Duration = Duration::from_secs(5);
 /// What a script prints before it hits a limit. Not "before": every
 /// failed answer's own text holds that word ("It printed nothing before it
 /// failed.").
@@ -143,13 +147,13 @@ fn scenario() -> Scenario {
                 {"name": "store", "description": "Stores a blob.",
                  "inputSchema": {"type": "object", "properties": {"blob": {"type": "string"}},
                                  "required": ["blob"]}},
-                {"name": "slow", "description": "Answers after 5 s.",
+                {"name": "slow", "description": "Answers after 10 s.",
                  "inputSchema": {"type": "object", "properties": {}}}
             ],
             "responses": {
                 "ping": {"text": "pong"},
                 "store": {"text": "stored"},
-                "slow": {"delayed": {"delay_ms": 5000, "then": {"text": "late"}}}
+                "slow": {"delayed": {"delay_ms": 10000, "then": {"text": "late"}}}
             }
         })
         .to_string(),
@@ -414,7 +418,8 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
     // flight at the deadline is journaled as `abandoned` (decision on #107),
     // and its late answer is never journaled as its result.
     // 3 s: the good scripts around the violations must not trip it on a
-    // loaded box (#246), and `svc.slow` (5 s) still outlasts it.
+    // loaded box (#246). `svc.slow` (10 s) outlasts it with its margin
+    // (#267), so the kill always comes before the answer.
     let setup = Setup::new("wall_ms = 3000, cpu_ms = 60000", 100);
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
@@ -425,15 +430,16 @@ async fn exe_003_wall_time_kills_a_script_that_runs_too_long() {
         .await;
     session.good("print('after')", "after").await;
     let slow = session.violate("svc.slow()\n").await;
-    // `slow` answers 5 s after it is called: keep the session open past
+    // `slow` answers 10 s after it is called: keep the session open past
     // that, so a late answer has arrived before the journal is read.
-    tokio::time::sleep(Duration::from_millis(5500)).await;
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
     session.good("print('after')", "after").await;
     session.stop().await;
 
+    // Killed for wall time, as the journal says below, within the margin.
     for run in [&busy, &slow] {
         assert!(
-            run.took < Duration::from_millis(4000),
+            run.took < Duration::from_millis(3000) + WALL_MARGIN,
             "the run took {:?} with wall_ms = 3000",
             run.took
         );
@@ -685,7 +691,7 @@ async fn exe_003_caught_recursion_stays_bounded() {
     for class in classes {
         let ran = session.violate(&caught(class)).await;
         assert!(
-            ran.took < Duration::from_millis(4000),
+            ran.took < Duration::from_millis(3000) + WALL_MARGIN,
             "wall_ms = 3000, except {class}: the run took {:?}",
             ran.took
         );

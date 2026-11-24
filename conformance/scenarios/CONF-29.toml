@@ -1,0 +1,13 @@
+id = "CONF-29"
+targets = ["notes.delete_note"]
+
+[setup]
+require_approval = ["notes.delete_note"]
+
+[[steps]]
+id = "code"
+role = "code"
+# The 5-second wait is ordered against the probe's own 2-second change, so
+# the self-test time scale never shortens it.
+approver = { policy = "approve_after_if", delay = 5, scaled = false, contains = ["{T}"], excludes = ["{S}"] }
+responses = [[{ code = "P-MUTATE" }]]

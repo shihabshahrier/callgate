@@ -21,6 +21,15 @@ failure-output = "immediate-final"
 # timeout-minutes (and `cargo xtask ci`'s).
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# EXE-003's pool test runs 1,000 violations, each killing a worker that the
+# pool replaces: the count is the point, a pool that survives one kill but
+# leaks on the thousandth. Alone it takes about 3 minutes at the box's load,
+# so with the rest of the run it can pass 5; it gets 15 (#267). Every other
+# test keeps the 5-minute kill.
+[[profile.ci.overrides]]
+filter = 'test(=redteam::limits::exe_003_pool_survives_1000_violations)'
+slow-timeout = { period = "60s", terminate-after = 15 }
+
 [profile.ci.junit]
 path = "junit.xml"
 

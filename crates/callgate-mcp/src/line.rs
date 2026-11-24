@@ -27,11 +27,22 @@ use crate::listing::MAX_MESSAGE_BYTES;
 /// Most ids of oversized answers kept for requests still to look for them.
 const KEPT: usize = 64;
 
-/// The ids of answers over the bound, on one connection, and the requests
-/// waiting for theirs.
+/// Why the transport ended a request without the server's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The answer was over the bound on one message, and was dropped.
+    TooLarge,
+    /// The request's POST was redirected to this URL, which `[servers]` does
+    /// not admit (CON-006): nothing was sent there.
+    NotAllowed(String),
+}
+
+/// The ids of requests the transport ended on one connection (answers over
+/// the bound, and POSTs whose redirect `[servers]` refused), each with why,
+/// and the requests waiting for theirs.
 #[derive(Debug, Default)]
 pub(crate) struct Oversized {
-    ids: Mutex<VecDeque<RequestId>>,
+    ids: Mutex<VecDeque<(RequestId, Ended)>>,
     /// How many waits there are for each id.
     waiting: Mutex<HashMap<RequestId, usize>>,
     seen: Notify,
@@ -41,6 +52,17 @@ impl Oversized {
     /// Records that the answer to `id` was over the bound. Returns whether a
     /// request is waiting for it: one that is not was given up already.
     pub(crate) fn record(&self, id: RequestId) -> bool {
+        self.end(id, Ended::TooLarge)
+    }
+
+    /// Records that request `id`'s POST was redirected to `url`, which
+    /// `[servers]` does not admit. Returns whether a request is waiting for
+    /// it.
+    pub(crate) fn refuse(&self, id: RequestId, url: &str) -> bool {
+        self.end(id, Ended::NotAllowed(url.to_owned()))
+    }
+
+    fn end(&self, id: RequestId, why: Ended) -> bool {
         let waited = self
             .waiting
             .lock()
@@ -51,7 +73,7 @@ impl Oversized {
             if ids.len() == KEPT {
                 ids.pop_front();
             }
-            ids.push_back(id);
+            ids.push_back((id, why));
         }
         self.seen.notify_waiters();
         waited
@@ -60,32 +82,28 @@ impl Oversized {
     /// The ids recorded and not taken yet, oldest first.
     pub(crate) fn recorded(&self) -> Vec<RequestId> {
         let ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
-        ids.iter().cloned().collect()
+        ids.iter().map(|(id, _)| id.clone()).collect()
     }
 
-    /// Takes `id` out, when its answer was over the bound.
-    fn take(&self, id: &RequestId) -> bool {
+    /// Takes `id` out, when the transport ended it, with why.
+    fn take(&self, id: &RequestId) -> Option<Ended> {
         let mut ids = self.ids.lock().unwrap_or_else(|p| p.into_inner());
-        match ids.iter().position(|seen| seen == id) {
-            Some(at) => {
-                ids.remove(at);
-                true
-            }
-            None => false,
-        }
+        let at = ids.iter().position(|(seen, _)| seen == id)?;
+        ids.remove(at).map(|(_, why)| why)
     }
 
-    /// Returns once the answer to request `id` is seen over the bound; never
-    /// for an answer within it.
-    pub(crate) async fn answered(&self, id: &RequestId) {
+    /// Returns, with why, once the transport ends request `id` (its answer
+    /// seen over the bound, or its redirect refused); never for a request
+    /// that gets its answer.
+    pub(crate) async fn answered(&self, id: &RequestId) -> Ended {
         let _waiting = Waiting::new(self, id);
         loop {
             let notified = self.seen.notified();
             tokio::pin!(notified);
             // Registered before the check, so a record in between wakes it.
             notified.as_mut().enable();
-            if self.take(id) {
-                return;
+            if let Some(why) = self.take(id) {
+                return why;
             }
             notified.await;
         }
@@ -182,6 +200,9 @@ pub(crate) struct LineScan {
     /// Whether this line's answer was reported.
     reported: bool,
 }
+
+/// What a stdio server writes: every line is scanned before rmcp reads it.
+impl callgate_proto::UntrustedParser for LineScan {}
 
 impl LineScan {
     pub(crate) fn new(bound: usize) -> Self {

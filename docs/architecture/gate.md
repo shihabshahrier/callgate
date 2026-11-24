@@ -147,7 +147,7 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
 - **Until taint is tracked (GAT-004, GAT-005),** a condition that reads it evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask with no approval channel is enforced as a deny). Taint is `run.seen()` and `conv.seen()`, and any other read of `conv`, or of `run` other than `run.calls` (`"pii" in run.seen`, `has(run.seen)`).
   - An index by a string literal reads as its field: `run["calls"]` is `run.calls`, and `tool["name"]` is `tool.name`. An index by anything else (`run[key]`) counts as another read.
   - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each rule whose condition reads taint.
-- **Comparisons are typed (R1 on #207).** `==`, `!=`, `in` and the orderings between operands of different types are an evaluation error, not `false`: `args.repo == "secrets"` with `repo` set to `1`, `null`, a list or a map is an error, and so is `args.repo in ["internal", "secrets"]` with a list for `repo`. The check is recursive (R1.1): lists compare element types position by position, and maps compare their keys (all of one type across both maps) and the values under the keys both have, at every depth. So `args.tags == ["a"]` with `[1]`, `args.meta == {"repo": "secrets"}` with `{"repo": ["secrets"]}`, and `["secrets"] in args.lists` with `[[1]]` are errors; lists of different lengths are unequal, not an error. Numbers (`int`, `uint`, `double`) compare with each other, as CEL defines. The one exception is a comparison with the literal `null`, a presence test: `args.x == null`, `args.x != null` (`has()` stays the idiom). A rule condition that errors is handled as any evaluation error (false for an `allow` rule, true for an `ask` or `deny` rule), and a label's `when` that errors adds its labels.
+- **Comparisons are typed (R1 on #207).** `==`, `!=`, `in` and the orderings between operands of different types are an evaluation error, not `false`: `args.repo == "secrets"` with `repo` set to `1`, `null`, a list or a map is an error, and so is `args.repo in ["internal", "secrets"]` with a list for `repo`. The check is recursive (R1.1): lists compare element types position by position, and maps compare their keys (all of one type across both maps) and the values under the keys both have, at every depth. So `args.tags == ["a"]` with `[1]`, `args.meta == {"repo": "secrets"}` with `{"repo": ["secrets"]}`, and `["secrets"] in args.lists` with `[[1]]` are errors. Lists of different lengths are unequal, not an error, and the types of the extra elements are not checked: `[1, "a"] == [1]` is `false`. Numbers (`int`, `uint`, `double`) compare with each other, and exactly (#261): a double equals an int or uint only when it is finite and integral, lies in that type's range, and is the same integer, so `args.id == 1234567890123456789` is false for `1.2345678901234568e18`, which is 1234567890123456768. The orderings (`<`, `<=`, `>`, `>=`) compare exact values too, and NaN orders against nothing (an error). This holds for `==`, `!=`, `in` and the orderings, at every depth. The one exception to typing is a comparison with the literal `null`, a null test: `args.x == null` holds when `x` is present and `null`, and a missing key is still an error; use `has()` for presence (`has(args.x)`). A rule condition that errors is handled as any evaluation error (false for an `allow` rule, true for an `ask` or `deny` rule), and a label's `when` that errors adds its labels.
 - **Labels evaluate normally (GAT-003):** `tool.sources` and `tool.sinks` are the call's labels, resolved as "Where labels come from" says, and the decision record lists them with where each came from.
 
 `callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
@@ -311,15 +311,24 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
 ```
 
+Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
+
+- **Characters (R7.3 on #241).** A character is shown raw only when it draws as itself, by the rule the CLI follows too (`callgate_proto::text::raw_chars`). That is a letter, mark, number, punctuation mark, symbol or U+0020, that is not a default-ignorable code point, and a mark only up to the third in a row. Every other character is shown as `\u{…}`, and `\\`, `\"`, `\n`, `\r` and `\t` are escaped too.
+- **Arguments (R7.4 on #241).**
+  - An item's line shows at most 50 arguments, in sorted key order, then `… N more arguments not shown`.
+  - Each key and each value is cut at 200 escaped characters, with `… (N more characters; callgate approvals show <id>)`.
+  - A string is bare only when it is a plain ASCII word (`A-Z`, `a-z`, `0-9` and `_-./:@`) that does not read as `true`, `false`, `null` or a number. Otherwise it is quoted.
+  - An object or array is shown as compact JSON, quoted like a string. A number, `true`, `false` or `null` is shown bare.
+
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
 
 ### Channels
 
 | Channel | When | How |
 |---|---|---|
-| MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
+| MCP elicitation | Client declared elicitation (2026-07-28 `input_required`, or 2025-era elicitation) | The call (`execute_code`, `call_tool` or a passthrough call) returns `input_required` with the request and an authenticated `requestState`, and waits on; the client retries with the answer and gets the call's result. A 2025-era client is sent the elicitation during the call. The answer is a flat form of the callback's (interface.md, "Approval callback") |
 | Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <approval id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
 | Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url`: `http` or `https` to a literal loopback address (`127.0.0.0/8` or `[::1]`). A host name is refused, `localhost` included, with a hint to write `127.0.0.1`, so nothing is resolved; redirects are not followed. The approver answers with a POST to `/approvals/<id>` on `[approvals.callback] listen`, a loopback listener of its own, or with `callgate approvals approve <id>`. Both directions are signed with `Callgate-Signature` under `[approvals.callback] secret`, bounded and parsed strictly (interface.md, "Approval callback"; decisions on #217). A URL on another host is Phase 4's webhook |
@@ -332,6 +341,8 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
 
 ### Suspension
+
+In Phase 2 a run waits live until an answer or `[approvals] timeout`: it keeps its worker, and its wall time does not count the wait (ruling 1 on #217; APP-005). Every answer is taken by compare-and-set in the store, so the first valid one, from any channel, decides; the answer is journaled once, by the process the run is in. An approval becomes a permit only through the approval engine, which verifies the item's token against the call and spends it (invariant I3), and the gate's second decision allows it with `allowed_by: "approval"`. Suspension and `resume_run` are APP-006's.
 
 Waiting for a person must not hold resources or break on restarts (APP-006). The run's state and its results so far are in the store before any approval request goes out. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read, and an answer within it continues the live run. A longer wait releases the worker (see [runtime.md](runtime.md#suspend-and-resume)); resuming replays the run on any replica (decisions on #214 and #218).
 
@@ -365,6 +376,8 @@ pub struct Gate { /* compiled policy, label resolver, approvals, limits */ }
 impl Gate {
     /// Decide on a call. Writes the decision record before returning.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome;
+    /// Decide an ask again with its answer (APP-005). Writes the decision record before returning.
+    pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome;
 }
 
 pub enum Outcome {
@@ -373,8 +386,22 @@ pub enum Outcome {
     NeedsApproval(ApprovalTicket),   // resolved later into Allowed or Denied
 }
 
+pub enum Answered {
+    Approved(approvals::Approval),   // the only answer that allows
+    Denied { approval_id: String },
+    Expired { approval_id: String },
+    Unavailable,
+}
+
 /// Proof that the gate allowed this exact call. Not Clone; cannot be built outside this crate.
 pub struct Permit { decision: DecisionId, run: RunId, tool: ToolName, args_hash: ArgsHash, _private: () }
+
+/// Proof that a person's approval of this exact call was verified and spent: only
+/// `approvals::approve` makes one, after the item's token verified for its binding,
+/// the binding matched the call, and the host spent the item. Not Clone; cannot be built
+/// outside this crate. `Gate::answer` allows an ask with it only for the call it proves
+/// (finding 11 of the review of #273).
+pub struct Approval { approval_id: String, tool: String, args_hash: ArgsHash, run_id: String }
 ```
 
 The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.

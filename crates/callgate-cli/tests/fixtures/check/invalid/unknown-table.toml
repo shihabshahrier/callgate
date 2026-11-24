@@ -1,4 +1,4 @@
-# Invalid: unknown table `servers` (meant `server`).
+# Invalid: `[servers.linear]`, a server written under [servers] (meant `[server.linear]`).
 version = 1
 
 [server.github]

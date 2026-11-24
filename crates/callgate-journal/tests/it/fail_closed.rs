@@ -64,7 +64,10 @@ async fn jrn_001_no_permit_when_the_decision_cannot_be_stored() {
         .await;
 
     let outcome = gate
-        .check(&Call::new("a.b", json!({})), &RunState::new("run_1"))
+        .check(
+            &Call::new("a.b", json!({})).sequence(1),
+            &RunState::new("run_1"),
+        )
         .await;
 
     assert!(
@@ -133,7 +136,10 @@ async fn jrn_001_no_permit_when_the_decision_write_times_out() {
 
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        gate.check(&Call::new("a.b", json!({})), &RunState::new("run_1")),
+        gate.check(
+            &Call::new("a.b", json!({})).sequence(1),
+            &RunState::new("run_1"),
+        ),
     )
     .await
     .expect("the gate does not wait past write_timeout");
@@ -163,10 +169,16 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
 
     // A call record exists in run_1, but for other arguments; run_2 has none.
     let other_args = gate
-        .check(&Call::new("a.b", json!({"n": 2})), &RunState::new("run_1"))
+        .check(
+            &Call::new("a.b", json!({"n": 2})).sequence(1),
+            &RunState::new("run_1"),
+        )
         .await;
     let other_run = gate
-        .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_2"))
+        .check(
+            &Call::new("a.b", json!({"n": 1})).sequence(1),
+            &RunState::new("run_2"),
+        )
         .await;
 
     assert!(
@@ -176,6 +188,51 @@ async fn jrn_001_a_decision_without_its_call_record_fails_closed() {
     assert!(
         !matches!(other_run, Outcome::Allowed(_)),
         "allowed without its call record"
+    );
+    for run in ["run_1", "run_2"] {
+        let error = journal
+            .ensure_writable(run)
+            .expect_err("the run fails closed");
+        assert_eq!(error.code(), "journal_error");
+    }
+}
+
+/// Finding 1 of the review of #242: a decision is about the call record at
+/// its own sequence, never another that looks the same. A decision with no
+/// sequence names no call, and one at a sequence where no call waits names
+/// none either, even when a call with its tool and arguments waits at
+/// another sequence. Both are refused, and the run fails closed.
+#[tokio::test]
+async fn jrn_001_a_decision_with_no_sequence_or_another_fails_closed() {
+    let journal = Arc::new(Journal::new(
+        Arc::new(MemoryStore::new()),
+        JournalConfig::default(),
+    ));
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    let gate = Gate::new(policy, journal.clone());
+    for run in ["run_1", "run_2"] {
+        journal
+            .call(CallRecord::new(run, 1, "a.b", json!({"n": 1})))
+            .await;
+    }
+
+    let no_sequence = gate
+        .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_1"))
+        .await;
+    let another = gate
+        .check(
+            &Call::new("a.b", json!({"n": 1})).sequence(2),
+            &RunState::new("run_2"),
+        )
+        .await;
+
+    assert!(
+        !matches!(no_sequence, Outcome::Allowed(_)),
+        "a decision with no sequence was allowed"
+    );
+    assert!(
+        !matches!(another, Outcome::Allowed(_)),
+        "a decision at #2 took the call at #1"
     );
     for run in ["run_1", "run_2"] {
         let error = journal
@@ -201,7 +258,10 @@ async fn jrn_001_a_decision_after_its_call_record_is_allowed() {
             .call(CallRecord::new("run_1", seq, "a.b", json!({"n": 1})))
             .await;
         let outcome = gate
-            .check(&Call::new("a.b", json!({"n": 1})), &RunState::new("run_1"))
+            .check(
+                &Call::new("a.b", json!({"n": 1})).sequence(seq),
+                &RunState::new("run_1"),
+            )
             .await;
         allowed += usize::from(matches!(outcome, Outcome::Allowed(_)));
     }
