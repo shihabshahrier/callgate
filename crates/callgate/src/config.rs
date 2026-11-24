@@ -4120,7 +4120,7 @@ mod tests {
                 .find(|line| line.starts_with(&format!("| `{key}` |")))
                 .unwrap_or_default();
             let max = max.to_string();
-            let grouped = if max.len() > 4 {
+            let grouped = if max.len() > 3 {
                 format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
             } else {
                 max.clone()
