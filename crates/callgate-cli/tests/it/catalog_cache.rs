@@ -207,6 +207,15 @@ fn plain(name: &str) -> Scenario {
     scenario(name, json!({}))
 }
 
+/// A 2025-era server, whose listings carry no `ttlMs`. A server on
+/// 2026-07-28 always sends one: rmcp fills a missing `ttlMs` with 0 there
+/// (`fill_missing_cache_hints`, as 2026-07-28 requires cache hints), which
+/// ruling 5 reads as "not cached". So a listing without `ttlMs` needs an
+/// older revision.
+fn legacy(name: &str) -> Scenario {
+    scenario(name, json!({"revision": "2025-11-25"}))
+}
+
 // --- criterion 1: `ttlMs` ------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -285,7 +294,7 @@ async fn con_005_list_changed_relists_that_server_only() {
     let setup = Setup::new(
         "code",
         scenario("alpha", json!({"revision": "2025-11-25"})),
-        plain("beta"),
+        legacy("beta"),
         "",
     );
     let (child, client) = setup.serve().await;
@@ -374,7 +383,7 @@ async fn con_005_a_rug_pull_after_list_changed_is_quarantined_before_it_is_offer
 async fn con_005_a_listing_without_ttl_ms_is_kept_until_the_cap() {
     let setup = Setup::new(
         "code",
-        plain("alpha"),
+        legacy("alpha"),
         plain("beta"),
         "listing_ttl_max = \"1h\"",
     );
