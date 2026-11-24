@@ -207,7 +207,7 @@ The script did not run to its end: it does not parse, uses a feature callgate's 
 
 The answer has a second text block: what the script printed before it failed, then the report. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer (a `timeout`, a `server_unavailable` for a call that was sent), then the line the script failed at. When a call completed, it ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.
 
-```text
+```
 run run_01M6F82WVH4357MM8TFSW2CWXV: 3 tool calls
 2 calls completed.
 #1 repo.list_issues ok, 2311 bytes
