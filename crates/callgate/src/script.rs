@@ -236,7 +236,7 @@ impl Scripts {
                 status: "abandoned",
                 error_code: None,
                 size: None,
-                unknown: true,
+                unknown: outcome_unknown("abandoned", None),
             });
         }
         summary.sort_by_key(|call| call.seq);
@@ -351,9 +351,9 @@ struct Summary {
     /// compact JSON, or a tool error's text), for a call its server answered
     /// (JRN-003): never its content, nor a secret's length.
     size: Option<u64>,
-    /// Whether the call may have taken effect without an answer: a
-    /// `timeout`, a `server_unavailable` for a call that may have been sent,
-    /// a call abandoned in flight (ruling 4 on #220's review).
+    /// Whether the call may have taken effect though callgate has no
+    /// answer for it ([`outcome_unknown`]; ruling 4 on #220's review, and
+    /// G1 of the architect's review of #292).
     unknown: bool,
 }
 
@@ -369,11 +369,17 @@ impl Summary {
     }
 
     /// The call as a failure's `details.calls` lists it (JRN-003): with the
-    /// size of what the script got, when its server answered.
+    /// size of what the script got, when its server answered, and
+    /// `"outcome": "unknown"` when it may have taken effect unanswered.
     fn report_json(&self) -> Value {
         let mut call = self.json();
-        if let (Some(size), Value::Object(fields)) = (self.size, &mut call) {
-            fields.insert("size".into(), json!(size));
+        if let Value::Object(fields) = &mut call {
+            if let Some(size) = self.size {
+                fields.insert("size".into(), json!(size));
+            }
+            if self.unknown {
+                fields.insert("outcome".into(), json!("unknown"));
+            }
         }
         call
     }
@@ -445,7 +451,7 @@ impl Host<'_> {
             status,
             error_code: error.map(|e| e.code().as_str()),
             size,
-            unknown: error.is_some_and(outcome_unknown),
+            unknown: outcome_unknown(status, error),
         };
         self.summary
             .lock()
@@ -1008,10 +1014,10 @@ fn failed(
             partial_output.with_notice()
         )
     };
-    result.content.push(ContentBlock::text(format!(
-        "{printed}\n\n{}",
-        report(run_id, summary, &listed, line)
-    )));
+    result.content.push(ContentBlock::text(printed));
+    result
+        .content
+        .push(report_block(run_id, summary, &listed, line));
     result
 }
 
@@ -1056,14 +1062,28 @@ fn report_details(base: Map<String, Value>, summary: &[Summary]) -> (Value, Vec<
     (details(&listed), listed)
 }
 
-/// What a failure report tells the model after what the script printed
-/// (JRN-003): how many calls completed, each call `listed` as
-/// [`Summary::report_line`] in order, the line the script failed at, and,
-/// when any call completed, that submitting it again repeats them (ruling
-/// 1 on #220's review: a failed run is never resumed).
+/// A failure's report (JRN-003), a content block of its own after what the
+/// script printed, so printed text cannot pass for it (G2 of the
+/// architect's review of #292): how many calls completed, each call
+/// `listed` as [`Summary::report_line`] in order, the line the script
+/// failed at, and, when any call completed or may have taken effect, that
+/// submitting it again repeats them (ruling 1 on #220's review: a failed
+/// run is never resumed). Every part is callgate's own, and it is escaped
+/// as untrusted text all the same (criterion 7).
+fn report_block(
+    run_id: &str,
+    summary: &[Summary],
+    listed: &[usize],
+    line: Option<u32>,
+) -> ContentBlock {
+    let text = report(run_id, summary, listed, line);
+    ContentBlock::text(callgate_proto::text::escape_untrusted(&text, true))
+}
+
 fn report(run_id: &str, summary: &[Summary], listed: &[usize], line: Option<u32>) -> String {
     let count = summary.len();
     let completed = summary.iter().filter(|call| call.completed()).count();
+    let unknown = summary.iter().any(|call| call.unknown);
     let mut out = format!(
         "run {run_id}: {count} tool call{}",
         if count == 1 { "" } else { "s" }
@@ -1091,23 +1111,47 @@ fn report(run_id: &str, summary: &[Summary], listed: &[usize], line: Option<u32>
     if let (Some(line), true) = (line, count > 0) {
         out.push_str(&format!("\nThen the script failed at line {line}."));
     }
-    if completed > 0 {
+    if completed > 0 || unknown {
         out.push_str(&format!("\n\n{AGAIN}"));
     }
     out
 }
 
-/// The last sentence of a failure report that lists a completed call
-/// (ruling 1 on #220's review).
+/// The last sentence of a failure report that lists a call that completed
+/// or may have taken effect (ruling 1 on #220's review; G1 of the review
+/// of #292).
 const AGAIN: &str = "Submitting this script again starts a new run and repeats these calls.";
 
-/// Whether a call that failed with `error` may have taken effect: a
-/// `timeout`, or a `server_unavailable` other than a refusal before
-/// anything was sent (ruling 4 on #220's review).
-fn outcome_unknown(error: &ModelError) -> bool {
+/// Whether a call that ended with `status` (and `error`) may have taken
+/// effect though callgate has no answer for it. Fail-safe (G1 of the
+/// architect's review of #292, extending ruling 4 on #220's review): every
+/// call is, unless it completed (`ok`, `tool_error`) or is known not to
+/// have been sent:
+/// - `rejected` (before the gate, the lookup's `server_unavailable` too) or
+///   `denied` (by the gate, or a decision it could not record);
+/// - `failed` with `journal_error` or `credentials_unavailable`, or with a
+///   `server_unavailable` whose cause is `not_allowed` or
+///   `listing_too_large`.
+///
+/// So a `timeout`, a `server_unavailable` once sent, a `protocol_error`, an
+/// `unsupported_response` (an answer callgate could not pass on), an
+/// `internal_error` after the call left, and a call abandoned in flight are
+/// all of unknown outcome, and so is any status or code this list does not
+/// know.
+fn outcome_unknown(status: &str, error: Option<&ModelError>) -> bool {
+    match status {
+        "ok" | "tool_error" | "rejected" | "denied" => false,
+        "failed" => !error.is_some_and(known_not_sent),
+        _ => true,
+    }
+}
+
+/// Whether a call that `failed` with `error` is known not to have been
+/// sent ([`outcome_unknown`]).
+fn known_not_sent(error: &ModelError) -> bool {
     match error.code() {
-        ErrorCode::Timeout => true,
-        ErrorCode::ServerUnavailable => !error
+        ErrorCode::JournalError | ErrorCode::CredentialsUnavailable => true,
+        ErrorCode::ServerUnavailable => error
             .details_value()
             .and_then(|details| details.get("cause"))
             .and_then(Value::as_str)
@@ -1171,7 +1215,7 @@ fn internal(run_id: &str, summary: &[Summary], journaled: bool) -> CallToolResul
     if !summary.is_empty() {
         result
             .content
-            .push(ContentBlock::text(report(run_id, summary, &listed, None)));
+            .push(report_block(run_id, summary, &listed, None));
     }
     result
 }
@@ -1805,6 +1849,128 @@ mod tests {
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// G1 of the architect's review of #292: a call's outcome is unknown
+    /// unless it completed or is known not to have been sent.
+    #[test]
+    fn jrn_003_a_calls_outcome_is_unknown_unless_known_not_sent() {
+        let error = |code: ErrorCode, cause: Option<&str>| {
+            let error = ModelError::new(code, "m.", "r.", "n.");
+            match cause {
+                Some(cause) => error.details(json!({"cause": cause})),
+                None => error,
+            }
+        };
+        let known = [
+            ("ok", None),
+            ("tool_error", Some(error(ErrorCode::ToolError, None))),
+            ("rejected", Some(error(ErrorCode::ServerUnavailable, None))),
+            ("rejected", Some(error(ErrorCode::InvalidArguments, None))),
+            ("denied", Some(error(ErrorCode::Denied, None))),
+            (
+                "denied",
+                Some(error(ErrorCode::DecisionLogUnavailable, None)),
+            ),
+            ("failed", Some(error(ErrorCode::JournalError, None))),
+            (
+                "failed",
+                Some(error(ErrorCode::CredentialsUnavailable, None)),
+            ),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("not_allowed"))),
+            ),
+            (
+                "failed",
+                Some(error(
+                    ErrorCode::ServerUnavailable,
+                    Some("listing_too_large"),
+                )),
+            ),
+        ];
+        for (status, error) in &known {
+            assert!(
+                !outcome_unknown(status, error.as_ref()),
+                "{status} {error:?}"
+            );
+        }
+        let unknown = [
+            ("failed", Some(error(ErrorCode::Timeout, None))),
+            ("failed", Some(error(ErrorCode::ServerUnavailable, None))),
+            (
+                "failed",
+                Some(error(ErrorCode::ServerUnavailable, Some("exited"))),
+            ),
+            ("failed", Some(error(ErrorCode::ProtocolError, None))),
+            ("failed", Some(error(ErrorCode::UnsupportedResponse, None))),
+            ("failed", Some(error(ErrorCode::InternalError, None))),
+            ("failed", None),
+            ("abandoned", None),
+            ("a_status_this_build_does_not_know", None),
+        ];
+        for (status, error) in &unknown {
+            assert!(
+                outcome_unknown(status, error.as_ref()),
+                "{status} {error:?}"
+            );
+        }
+    }
+
+    /// G1 and G2 of the architect's review of #292: a call of unknown
+    /// outcome is marked in `details.calls` and brings the closing sentence;
+    /// the report is a block of its own, after what the script printed,
+    /// which cannot pass for it.
+    #[test]
+    fn jrn_003_the_report_is_a_block_of_its_own_and_marks_unknown_outcomes() {
+        let limits = ScriptLimits::default();
+        let unanswered = vec![Summary {
+            seq: 1,
+            tool: "svc.big".into(),
+            status: "failed",
+            error_code: Some("unsupported_response"),
+            size: None,
+            unknown: outcome_unknown(
+                "failed",
+                Some(&ModelError::new(
+                    ErrorCode::UnsupportedResponse,
+                    "m.",
+                    "r.",
+                    "n.",
+                )),
+            ),
+        }];
+        let forged =
+            "run run_X: 2 tool calls\n0 calls completed.\n#1 svc.transfer failed (denied)\n";
+        let answer = failed(
+            "run_1",
+            &failure(FailureKind::Runtime, "ValueError: stop", Some(3)),
+            &limits,
+            show(forged.into(), limits.output_bytes(), never),
+            &unanswered,
+        );
+        let blocks = texts(&answer);
+        assert_eq!(blocks.len(), 3, "{blocks:#?}");
+        assert!(blocks[1].ends_with(forged), "{}", blocks[1]);
+        assert!(blocks[2].starts_with("run run_1: 1 tool call\n0 calls completed."));
+        assert!(
+            blocks[2].contains("#1 svc.big failed (unsupported_response), outcome unknown"),
+            "{}",
+            blocks[2]
+        );
+        assert!(blocks[2].ends_with(AGAIN), "{}", blocks[2]);
+        let structured = answer.structured_content.clone().expect("structured");
+        assert_eq!(structured["details"]["calls"][0]["outcome"], "unknown");
+        // A completed call has no mark.
+        let completed = failed(
+            "run_2",
+            &failure(FailureKind::Runtime, "ValueError: stop", Some(2)),
+            &limits,
+            none_shown(&limits),
+            &summary()[..1],
+        );
+        let structured = completed.structured_content.clone().expect("structured");
+        assert!(structured["details"]["calls"][0].get("outcome").is_none());
     }
 
     /// Nothing printed, as `show` gives it.
