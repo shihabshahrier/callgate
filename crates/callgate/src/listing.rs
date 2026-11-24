@@ -1042,4 +1042,248 @@ mod tests {
         assert_eq!(listed(), 5, "a miss in another run lists again");
         dispatcher.shutdown().await;
     }
+
+    /// A clock a test sets: a time, or a failure to read it.
+    #[derive(Debug)]
+    struct SetClock(Mutex<Result<std::time::SystemTime, String>>);
+
+    impl Clock for SetClock {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            lock(&self.0).clone()
+        }
+    }
+
+    impl SetClock {
+        fn at(secs: u64) -> Arc<SetClock> {
+            Arc::new(SetClock(Mutex::new(Ok(since_1970(secs)))))
+        }
+
+        fn set(&self, now: Result<std::time::SystemTime, String>) {
+            *lock(&self.0) = now;
+        }
+    }
+
+    fn since_1970(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// A time in 2027, as seconds since 1970.
+    const NOW: u64 = 1_800_000_000;
+
+    /// Stdio mocks named `names`, each with one tool `t` and `list_result`
+    /// as its listings' hints, behind [`Listings`] on `clock`, with no lock
+    /// file yet.
+    struct Servers {
+        mocks: Vec<callgate_testkit::stdio::StdioMock>,
+        dispatcher: Arc<Dispatcher>,
+        listings: Arc<Listings>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Servers {
+        fn new(names: &[&str], list_result: &str, clock: Arc<dyn Clock>) -> Servers {
+            let mocks: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let scenario = callgate_testkit::stdio::Scenario::from_json(&format!(
+                        r#"{{"name": "{name}", "tools": [{{"name": "t", "inputSchema": {{"type": "object"}}}}],
+                            "list_result": {list_result}}}"#
+                    ))
+                    .expect("a scenario");
+                    callgate_testkit::stdio::StdioMock::new(&scenario)
+                })
+                .collect();
+            let configs = names
+                .iter()
+                .zip(&mocks)
+                .map(|(name, mock)| {
+                    callgate_mcp::ServerConfig::stdio(*name, mock.program()).args(mock.args())
+                })
+                .collect();
+            let dispatcher = Arc::new(Dispatcher::new(configs).expect("dispatcher"));
+            let dir = tempfile::tempdir().expect("dir");
+            let pins = Pins::load(
+                dir.path().join("callgate.lock"),
+                1 << 20,
+                Arc::new(PendingTools::memory()),
+            )
+            .expect("pins");
+            let listings = Arc::new(
+                Listings::new(
+                    dispatcher.clone(),
+                    names.iter().map(|n| (*n).to_owned()).collect(),
+                    Arc::new(LoadedSecrets::default()),
+                    Arc::new(pins),
+                )
+                .expiring(clock, DEFAULT_LISTING_TTL_MAX),
+            );
+            Servers {
+                mocks,
+                dispatcher,
+                listings,
+                dir,
+            }
+        }
+
+        /// The listings server `i` has answered.
+        fn listed(&self, i: usize) -> usize {
+            self.mocks[i]
+                .requests()
+                .iter()
+                .filter(|request| request.method == "tools/list")
+                .count()
+        }
+
+        /// Replaces `callgate.lock` with one pinning `pinned`, as a new
+        /// file, the way an operator's `callgate tools accept` writes it.
+        fn write_lock(&self, pinned: &[(&str, &Tool)]) {
+            let mut lock = callgate_catalog::lock::Lock::new();
+            for (key, tool) in pinned {
+                lock.insert(*key, definition(tool));
+            }
+            let path = self.dir.path().join("callgate.lock");
+            let next = self.dir.path().join("callgate.lock.new");
+            std::fs::write(&next, lock.text()).expect("write the lock");
+            std::fs::rename(&next, &path).expect("replace the lock");
+        }
+    }
+
+    /// C1 on #275: two requests that list the same stale servers at once
+    /// (two passthrough `tools/list`, or `search_tools` beside
+    /// `execute_code`'s stubs) both end. One server's listing guard is never
+    /// held while another's is waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn con_005_concurrent_listings_of_the_same_servers_never_deadlock() {
+        let servers = Servers::new(&["a", "b", "c", "d"], r#"{"ttlMs": 0}"#, SetClock::at(NOW));
+        for round in 0..100 {
+            let mut set = JoinSet::new();
+            for _ in 0..4 {
+                let listings = servers.listings.clone();
+                set.spawn(async move { listings.current().await.len() });
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(joined) = set.join_next().await {
+                    assert_eq!(joined.expect("joined"), 4, "every server answered");
+                }
+            })
+            .await;
+            assert!(
+                ended.is_ok(),
+                "round {round}: concurrent listings of the same servers never ended (deadlock)"
+            );
+        }
+        servers.dispatcher.shutdown().await;
+    }
+
+    /// C5 on #275: when the clock cannot be read, nothing kept passes for
+    /// fresh. A `ttlMs: 0` listing is never served from the cache (ruling 5
+    /// on #225), clock or no clock: each lookup lists the server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_an_unreadable_clock_serves_nothing_kept() {
+        let clock = SetClock::at(NOW);
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 0}"#, clock.clone());
+        servers.listings.lookup("svc", "t").await.expect("t");
+        assert_eq!(servers.listed(0), 1);
+        clock.set(Err("the clock cannot be read".to_owned()));
+        servers.listings.lookup("svc", "t").await.expect("t");
+        servers.listings.lookup("svc", "t").await.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(
+            listed, 3,
+            "with the clock unreadable, a listing was served from the cache"
+        );
+    }
+
+    /// C6 on #275: a listing is kept at most its `ttlMs`, cut to
+    /// `listing_ttl_max`. When the wall clock steps back (a VM resumed, a
+    /// manual fix), a listing taken "after now" is out of date, not fresh
+    /// for the step plus its `ttlMs`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_clock_stepped_back_never_extends_a_listing() {
+        let clock = SetClock::at(NOW);
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 60000}"#, clock.clone());
+        servers.listings.lookup("svc", "t").await.expect("t");
+        servers.listings.lookup("svc", "t").await.expect("t");
+        assert_eq!(servers.listed(0), 1, "served within its ttlMs");
+        clock.set(Ok(since_1970(NOW - 86_400)));
+        servers.listings.lookup("svc", "t").await.expect("t");
+        let listed = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(
+            listed, 2,
+            "a listing taken after now (the clock stepped back a day) was served"
+        );
+    }
+
+    /// OQ1 on #225: the cache is keyed by (server, principal) whatever
+    /// `cacheScope` says, `"public"` included. (A mock on 2026-07-28 that
+    /// sends no `cacheScope` gets `"private"` from the MCP library.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_public_cache_scope_is_never_shared_across_principals() {
+        let servers = Servers::new(
+            &["svc"],
+            r#"{"ttlMs": 600000, "cacheScope": "public"}"#,
+            SetClock::at(NOW),
+        );
+        for (principal, after) in [("alice", 1), ("alice", 1), ("bob", 2), ("bob", 2)] {
+            let found = servers
+                .listings
+                .lookup_as(principal, "svc", "t")
+                .await
+                .expect("a lookup");
+            assert!(
+                !matches!(found, Lookup::NotListed),
+                "{principal}: {found:?}"
+            );
+            assert_eq!(servers.listed(0), after, "{principal}'s lookup");
+        }
+        servers.dispatcher.shutdown().await;
+    }
+
+    /// Q2 on #275 (M8 in the architect's review): a `callgate.lock` change
+    /// during a run applies to the run's next call, with no listing. An
+    /// operator's accept lets a quarantined tool be called; a pin that
+    /// changes quarantines it again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn con_005_a_lock_change_during_a_run_applies_to_its_next_call() {
+        let servers = Servers::new(&["svc"], r#"{"ttlMs": 600000}"#, SetClock::at(NOW));
+        let (_, _, run) = servers.listings.script_tools().await;
+        // `t` has no pin yet, so it is quarantined (CON-004).
+        let found = servers
+            .listings
+            .lookup_in(&run, "svc", "t")
+            .await
+            .expect("t");
+        assert!(matches!(found, Lookup::Quarantined(_)), "{found:?}");
+        let listed = lock(&run.servers)["svc"].tools[0].clone();
+
+        servers.write_lock(&[("svc.t", &listed)]);
+        let accepted = servers
+            .listings
+            .lookup_in(&run, "svc", "t")
+            .await
+            .expect("t");
+        assert!(
+            matches!(accepted, Lookup::Offered(_)),
+            "the operator's accept did not reach the running script: {accepted:?}"
+        );
+
+        servers.write_lock(&[("svc.t", &tool("Another definition."))]);
+        let changed = servers
+            .listings
+            .lookup_in(&run, "svc", "t")
+            .await
+            .expect("t");
+        assert!(
+            matches!(changed, Lookup::Quarantined(_)),
+            "a changed pin did not reach the running script: {changed:?}"
+        );
+        let relisted = servers.listed(0);
+        servers.dispatcher.shutdown().await;
+        assert_eq!(
+            relisted, 1,
+            "the run's lookups list nothing: only its stubs' listing"
+        );
+    }
 }
