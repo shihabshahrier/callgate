@@ -438,7 +438,7 @@ async fn con_005_a_ttl_ms_that_is_not_one_counts_as_absent_and_is_warned_of_once
     // A non-integer `ttlMs` counts as absent: the listing is kept (here,
     // within the default cap) and still offered, and the server is warned
     // of once, by name, however often it is listed. A negative one is 0
-    // (Q1 on #275, SEP-2549), in the next test.
+    // with no warning (Q1 on #275, SEP-2549), in the next test.
     let setup = Setup::new("code", hinted("alpha", json!(1.5)), plain("beta"), "");
     let (child, client) = setup.serve().await;
     get_tool(&client, "alpha.echo").await;
@@ -453,10 +453,11 @@ async fn con_005_a_ttl_ms_that_is_not_one_counts_as_absent_and_is_warned_of_once
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn con_005_a_negative_ttl_ms_is_zero_and_is_warned_of_once() {
-    // Q1 on #275 (SEP-2549): a negative `ttlMs` is treated as 0, so it is
-    // not cached: every request lists alpha again, once. The server is
-    // warned of once, by name, however often it is listed.
+async fn con_005_a_negative_ttl_ms_is_zero() {
+    // Q1 on #275 (SEP-2549) and the ruling on its warning: a negative
+    // `ttlMs` is treated as 0, so it is not cached: every request lists
+    // alpha again, once. The MCP library applies this before callgate sees
+    // the value, so there is no warning (criterion 4 as amended).
     let setup = Setup::new("code", hinted("alpha", json!(-5)), plain("beta"), "");
     let (child, client) = setup.serve().await;
     get_tool(&client, "alpha.echo").await;
@@ -470,7 +471,13 @@ async fn con_005_a_negative_ttl_ms_is_zero_and_is_warned_of_once() {
     assert_ne!(called["isError"], json!(true), "{called}");
     assert_eq!(setup.listings().0, 3, "one listing per request");
     stop(child, client).await;
-    assert_warned_once(&setup.stderr());
+    let stderr = setup.stderr();
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.contains("WARN") && line.contains("ttlMs")),
+        "a warning about a ttlMs callgate never saw: {stderr}"
+    );
 }
 
 /// One `WARN` line about `ttlMs` in `stderr`, naming `alpha`.
