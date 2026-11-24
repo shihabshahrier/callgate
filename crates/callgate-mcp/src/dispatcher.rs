@@ -195,8 +195,26 @@ impl Dispatcher {
     /// bound on one message, fails the listing (`listing_too_large`) and no
     /// further page is requested.
     pub async fn list_tools(&self, server: &str) -> Result<Vec<Tool>, DispatchError> {
+        Ok(self.listing(server).await?.tools)
+    }
+
+    /// The server's listing epoch now (CON-005): it moves on with each new
+    /// connection and each `notifications/tools/list_changed` the server
+    /// sends, so a listing taken at an older epoch ([`Listed::epoch`]) is
+    /// out of date.
+    pub fn list_epoch(&self, server: &str) -> Result<u64, DispatchError> {
+        Ok(self.server(server)?.epoch())
+    }
+
+    /// [`list_tools`](Self::list_tools), with what the server said of how
+    /// long the listing may be kept (`ttlMs`, SEP-2549; CON-005). rmcp's
+    /// own cache stays off: every call lists the server.
+    pub async fn listing(&self, server: &str) -> Result<Listed, DispatchError> {
         let server = self.server(server)?;
         let lease = self.lease(server).await?;
+        // Once connected, before the first page is asked for: a change
+        // while the listing runs makes it out of date at once.
+        let epoch = server.epoch();
         let redactor = self.inner.redactor();
         let limits = *self
             .inner
@@ -208,6 +226,7 @@ impl Dispatcher {
         };
         let mut tally = Tally::new(limits);
         let mut tools = Vec::new();
+        let mut ttl = TtlHint::Absent;
         let mut cursor = None;
         for _ in 0..MAX_TOOL_PAGES {
             let params = cursor
@@ -223,13 +242,21 @@ impl Dispatcher {
                 Ended::TooLarge => too_large(Over::Message),
                 Ended::NotAllowed(url) => DispatchError::not_allowed(server.name(), &url),
             })?;
+            let (page, hint) = page;
+            ttl = ttl.and(hint);
             tally.page(&page.tools).map_err(too_large)?;
             tools.extend(page.tools);
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
                 // #269: before 2025-06-18 a tool has no `outputSchema`,
                 // whatever the server sends.
-                None => return Ok(listed_tools(revision(&lease.peer), tools)),
+                None => {
+                    return Ok(Listed {
+                        tools: listed_tools(revision(&lease.peer), tools),
+                        ttl,
+                        epoch,
+                    });
+                }
             }
         }
         Err(DispatchError::new(
@@ -673,14 +700,72 @@ async fn call_once(
     Ok(Ok(call_response(answer?)?))
 }
 
-/// One `tools/list` page, or why the transport ended it: its answer over
-/// the bound on one message, which rmcp drops (#162), or its redirect
-/// refused (CON-006).
+/// What a server said of how long its listing may be kept: a page's
+/// `ttlMs` (SEP-2549; CON-005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TtlHint {
+    /// No `ttlMs`.
+    Absent,
+    /// `ttlMs`, in milliseconds; 0 says not to keep it. rmcp reads a
+    /// negative one as 0, as SEP-2549 says a client should.
+    Ms(u64),
+    /// A `ttlMs` that is no integer (`1.5`, `"60s"`): it counts as absent,
+    /// and the caller warns of it.
+    Invalid,
+}
+
+impl TtlHint {
+    /// The hint of a listing whose pages said `self` and then `next`: one
+    /// that is not a hint wins, so it is warned of, then the shortest.
+    fn and(self, next: TtlHint) -> TtlHint {
+        match (self, next) {
+            (TtlHint::Invalid, _) | (_, TtlHint::Invalid) => TtlHint::Invalid,
+            (TtlHint::Ms(a), TtlHint::Ms(b)) => TtlHint::Ms(a.min(b)),
+            (TtlHint::Ms(ms), TtlHint::Absent) | (TtlHint::Absent, TtlHint::Ms(ms)) => {
+                TtlHint::Ms(ms)
+            }
+            (TtlHint::Absent, TtlHint::Absent) => TtlHint::Absent,
+        }
+    }
+}
+
+/// One listing of a server: every tool it offers, and its `ttlMs`.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    /// The tools, as [`Dispatcher::list_tools`] gives them.
+    pub tools: Vec<Tool>,
+    /// What the server said of how long the listing may be kept.
+    pub ttl: TtlHint,
+    /// The server's listing epoch ([`Dispatcher::list_epoch`]) as the
+    /// listing began, once connected.
+    pub epoch: u64,
+}
+
+/// A `tools/list` answer rmcp could not type, read from its JSON: a `ttlMs`
+/// or `cacheScope` that is not one makes rmcp give the whole result
+/// untyped (its results are untagged), so the hints are taken out, the page
+/// is typed without them, and the `ttlMs` counts as absent. `None` when it
+/// is no listing even so.
+fn untyped_page(value: &serde_json::Value) -> Option<(ListToolsResult, TtlHint)> {
+    let mut value = value.clone();
+    let fields = value.as_object_mut()?;
+    let ttl = match fields.remove("ttlMs") {
+        None => TtlHint::Absent,
+        Some(_) => TtlHint::Invalid,
+    };
+    fields.remove("cacheScope");
+    let page: ListToolsResult = serde_json::from_value(value).ok()?;
+    Some((page, ttl))
+}
+
+/// One `tools/list` page, with its `ttlMs`, or why the transport ended it:
+/// its answer over the bound on one message, which rmcp drops (#162), or
+/// its redirect refused (CON-006).
 async fn list_page(
     peer: &Peer<RoleClient>,
     oversized: &Oversized,
     params: Option<PaginatedRequestParams>,
-) -> Result<Result<ListToolsResult, Ended>, ServiceError> {
+) -> Result<Result<(ListToolsResult, TtlHint), Ended>, ServiceError> {
     let request = ListToolsRequest {
         method: Default::default(),
         params,
@@ -709,7 +794,13 @@ async fn list_page(
     };
     abandoned.id = None;
     match answer? {
-        ServerResult::ListToolsResult(page) => Ok(Ok(page)),
+        ServerResult::ListToolsResult(page) => {
+            let ttl = page.ttl_ms.map_or(TtlHint::Absent, TtlHint::Ms);
+            Ok(Ok((page, ttl)))
+        }
+        ServerResult::CustomResult(custom) => untyped_page(&custom.0)
+            .map(Ok)
+            .ok_or(ServiceError::UnexpectedResponse),
         _ => Err(ServiceError::UnexpectedResponse),
     }
 }

@@ -221,6 +221,19 @@ const APPROVAL_TIMEOUT: DurationRule = DurationRule {
     example: "timeout = \"10m\"",
 };
 
+/// `[limits] listing_ttl_max`: 1 minute to 7 days, no `ms` (CON-005; ruling
+/// 1 on #225): the longest a server's listing is kept.
+const LISTING_TTL_MAX: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 60 * 1000,
+    max_ms: 7 * 24 * 60 * 60 * 1000,
+    range: "1m to 7d",
+    example: "listing_ttl_max = \"24h\"",
+};
+
+/// `[limits] listing_ttl_max` when it is not set.
+pub const DEFAULT_LISTING_TTL_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
 const WRITE_TIMEOUT: DurationRule = DurationRule {
     millis: true,
@@ -258,6 +271,7 @@ const LIMITS_KEYS: &[&str] = &[
     "listing_tools",
     "tool_description_kb",
     "tool_schema_kb",
+    "listing_ttl_max",
 ];
 /// The listing limits in `[limits]` (#162) and their largest values; each
 /// is at least 1.
@@ -763,6 +777,9 @@ pub struct Loaded {
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
     pub listing: callgate_mcp::ListingLimits,
+    /// `listing_ttl_max` in `[limits]`: the longest a server's listing is
+    /// kept, `ttlMs` or not (CON-005).
+    pub listing_ttl_max: Duration,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
     /// Whether a server setting, or a `[telemetry]` header, refers to a
@@ -965,6 +982,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
     }
+    map.insert(
+        "limits.listing_ttl_max".into(),
+        toml_duration(loaded.listing_ttl_max),
+    );
     let approvals = &loaded.approvals;
     map.insert("approvals.channels".into(), toml_array(&approvals.channels));
     map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
@@ -1316,6 +1337,9 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
+        listing_ttl_max: table(root, "limits")
+            .and_then(|t| duration(t, "listing_ttl_max"))
+            .unwrap_or(DEFAULT_LISTING_TTL_MAX),
         secrets: secrets_settings(bytes),
         uses_secrets: uses_secrets
             || telemetry
@@ -1817,6 +1841,9 @@ impl Checker {
                 if let Some(v) = table.get(key) {
                     self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
                 }
+            }
+            if let Some(v) = table.get("listing_ttl_max") {
+                self.bounded_duration(v, "`listing_ttl_max` in [limits]", &LISTING_TTL_MAX);
             }
         }
         if let Some(value) = root.get("approvals")

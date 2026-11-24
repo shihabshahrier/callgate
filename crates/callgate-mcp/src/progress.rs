@@ -201,10 +201,13 @@ impl Drop for Route {
 /// A connection's transport, with each `notifications/progress` the server
 /// sends routed to its call ([`Routes::deliver`]) as it is received: in the
 /// server's order, and before rmcp reads what follows it, such as the call's
-/// answer. rmcp then handles it as usual.
+/// answer. A `notifications/tools/list_changed` moves the server's listing
+/// epoch on, so the server is listed again before its listing is used
+/// (CON-005). rmcp then handles each as usual.
 pub(crate) struct Watched<T> {
     pub(crate) inner: T,
     pub(crate) routes: Arc<Routes>,
+    pub(crate) epoch: Arc<AtomicU64>,
 }
 
 impl<T: Transport<RoleClient>> Transport<RoleClient> for Watched<T> {
@@ -219,10 +222,16 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for Watched<T> {
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
         let message = self.inner.receive().await?;
-        if let JsonRpcMessage::Notification(notification) = &message
-            && let ServerNotification::ProgressNotification(progress) = &notification.notification
-        {
-            self.routes.deliver(progress.params.clone());
+        if let JsonRpcMessage::Notification(notification) = &message {
+            match &notification.notification {
+                ServerNotification::ProgressNotification(progress) => {
+                    self.routes.deliver(progress.params.clone());
+                }
+                ServerNotification::ToolListChangedNotification(_) => {
+                    self.epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
         }
         Some(message)
     }

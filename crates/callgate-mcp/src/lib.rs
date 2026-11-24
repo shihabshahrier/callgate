@@ -25,7 +25,7 @@ mod sse;
 mod stderr;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
-pub use dispatcher::{Answer, Dispatcher, inheritable};
+pub use dispatcher::{Answer, Dispatcher, Listed, TtlHint, inheritable};
 pub use error::DispatchError;
 pub use front::{
     CallContext, ClientAsk, FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd, InputSender,

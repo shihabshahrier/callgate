@@ -174,6 +174,17 @@ impl Calls {
         self.journal.record_outcome(run_id, seq, recorded).await;
     }
 
+    /// Tool listings kept until they expire by `clock`, each at most `cap`
+    /// (`[limits] listing_ttl_max`; CON-005).
+    pub(crate) fn listing_cache(
+        mut self,
+        clock: Arc<dyn crate::clock::Clock>,
+        cap: Duration,
+    ) -> Self {
+        self.listings = self.listings.expiring(clock, cap);
+        self
+    }
+
     /// The calls of a surface that offers scripts, or not (passthrough).
     pub(crate) fn offering_scripts(mut self, scripts: bool) -> Self {
         self.scripts = scripts;
@@ -219,10 +230,11 @@ impl Calls {
         self.secrets.clone()
     }
 
-    /// Every server's usable tools, listed now and at once, in config
-    /// order, and kept ([`Listings::list_all`]).
+    /// Every server's usable tools, in config order: from its kept listing
+    /// while that is fresh, else listed now ([`Listings::current`];
+    /// passthrough's `tools/list`, ruling 2 on #225).
     pub(crate) async fn list_all(&self) -> Vec<(String, Result<Vec<Tool>, DispatchError>)> {
-        self.listings.list_all().await
+        self.listings.current().await
     }
 
     /// `server`'s tool `tool` ([`Listings::lookup`]).
