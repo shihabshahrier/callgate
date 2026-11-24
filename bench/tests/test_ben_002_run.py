@@ -269,8 +269,7 @@ def test_ben_002_the_relay_records_each_call_the_server_received(tmp_path: Path)
     ("suite", "condition", "task", "needle"),
     [
         ("mcpmark", "C3", TASK, "GAT-006"),
-        # Its servers' image is not defined yet (the next step on #259).
-        ("livemcpbench", "C2", None, "no definition"),
+        ("livemcpbench", "C3", None, "GAT-006"),
     ],
 )
 def test_ben_002_cells_without_a_runner_yet_are_refused(
