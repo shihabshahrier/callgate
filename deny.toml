@@ -26,6 +26,12 @@ ignore = [
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on
     # #249). Remove when sqlx takes libsqlite3-sys 0.39 (#258).
     { id = "RUSTSEC-2026-0459", reason = "bundled SQLite < 3.54.0 via sqlx 0.9; only `runs --store` opens a journal someone else wrote, and its memory holds no server secret; #258" },
+    # chrono is marked unmaintained, every version, with no vulnerability
+    # reported and no upgrade. callgate calls none of it (it dates with jiff,
+    # and CEL is built without chrono); it arrives through monty 1.4 (the
+    # worker's `datetime`), rmcp 3.9 and schemars 1.2's `chrono04`. Proposed
+    # on #282. Remove when the three drop it (#283).
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; via monty 1.4, rmcp 3.9 and schemars 1.2, never called by callgate; #283" },
 ]
 
 [licenses]
