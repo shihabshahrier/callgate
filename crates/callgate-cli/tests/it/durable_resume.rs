@@ -33,6 +33,9 @@
 //!   error, `approval_pending`, with `details.approval_id`, `run_id` and
 //!   `expires_at`, and `next` naming `resume_run`; `resume_run` before the
 //!   answer gives it again, for the same approval.
+//! - **Q1 on #280:** every `serve` and `callgate` command reads the test
+//!   clock, at `T1`, so two runs print the same `time.time()`; the clock
+//!   moves to `T2` before a resume, whose output must still print `T1`.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -58,6 +61,17 @@ const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
 const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA2LXRlc3RzLTMyLWJ5dGU=";
+
+/// The test clock (`CALLGATE_TEST_CLOCK`, #206 ruling 1) every `serve` and
+/// `callgate` command here reads: runs start at `T1` (Q1 on #280), so two
+/// runs print the same `time.time()`.
+const T1: &str = "2031-05-06T07:08:09Z";
+/// `T1` in seconds since the Unix epoch, as `time.time()` prints it.
+const T1_EPOCH: &str = "1935817689";
+/// Ten minutes after `T1`, within the approvals' `timeout` of an hour: the
+/// clock moves here before a resume, which must still print `T1`, the
+/// stored `clock_ms` (criterion 4: the same seed and `clock_ms`).
+const T2: &str = "2031-05-06T07:18:09Z";
 
 /// The script every test runs unless it says otherwise: a read, a refund
 /// a person must approve, another read, and values from the run's seed
@@ -114,7 +128,13 @@ impl Setup {
         let svc = StdioMock::new(&scenario());
         let setup = Setup { dir, svc, channels };
         setup.write_config(short_wait, ask_all, more, "ask");
+        setup.set_clock(T1);
         setup
+    }
+
+    /// Moves the test clock to `rfc3339`.
+    fn set_clock(&self, rfc3339: &str) {
+        std::fs::write(self.path().join("clock"), rfc3339).expect("clock");
     }
 
     fn write_config(&self, short_wait: &str, ask_all: bool, more: &str, refund_verdict: &str) {
@@ -183,6 +203,7 @@ impl Setup {
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .env("CALLGATE_TEST_CLOCK", dir.join("clock"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -211,7 +232,10 @@ impl Setup {
     }
 
     fn callgate(&self, args: &[&str]) -> Run {
-        callgate_with_env(self.path(), self.path(), &Setup::env(), args)
+        let clock = self.path().join("clock").display().to_string();
+        let mut env: Vec<(&str, &str)> = Setup::env().into_iter().collect();
+        env.push(("CALLGATE_TEST_CLOCK", clock.as_str()));
+        callgate_with_env(self.path(), self.path(), &env, args)
     }
 
     /// The pending approvals, as `approvals list --json` gives them.
@@ -373,6 +397,7 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
     // kill, and completes, after its approval, with the uninterrupted
     // output; `ping` is served from the record and `refund` sent once.
     let (expected, expected_calls) = uninterrupted(SCRIPT, false).await;
+    assert!(expected.contains(T1_EPOCH), "not run at T1: {expected}");
     for short_wait in ["5m", "0s"] {
         let setup = Setup::new(short_wait, false, "");
         let (child, client) = setup.serve(&[]).await;
@@ -397,6 +422,8 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
             "{short_wait}: sent before its approval"
         );
 
+        // The resume runs later: its output must still print T1.
+        setup.set_clock(T2);
         let (child, client) = setup.serve(&[]).await;
         setup.approve(&approval);
         let resumed = resume(&client, &run_id).await;
@@ -430,12 +457,14 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_second_serve_resumes_the_run_and_a_second_resume_replays_nothing() {
     let (expected, _) = uninterrupted(SCRIPT, false).await;
+    assert!(expected.contains(T1_EPOCH), "not run at T1: {expected}");
     let setup = Setup::new("0s", false, "");
     let (child_a, client_a) = setup.serve(&[]).await;
     let waiting = call(&client_a, "execute_code", json!({"code": SCRIPT})).await;
     assert!(awaits_approval(&waiting), "{waiting}");
     let (approval, run_id) = setup.one_pending().await;
     setup.approve(&approval);
+    setup.set_clock(T2);
 
     let (child_b, client_b) = setup.serve(&[]).await;
     let from_b = resume(&client_b, &run_id).await;
@@ -543,9 +572,11 @@ async fn app_006_a_run_suspended_at_every_call_ends_as_an_uninterrupted_one() {
     // Every call asks, so the run is suspended at each of its three calls
     // and resumed each time: same output, same downstream log.
     let (expected, expected_calls) = uninterrupted(SCRIPT, true).await;
+    assert!(expected.contains(T1_EPOCH), "not run at T1: {expected}");
     let setup = Setup::new("0s", true, "");
     let (child, client) = setup.serve(&[]).await;
     let mut answer = call(&client, "execute_code", json!({"code": SCRIPT})).await;
+    setup.set_clock(T2);
     let run_id = pending_details(&answer)
         .and_then(|details| details["run_id"].as_str())
         .unwrap_or_else(|| panic!("not approval_pending with a run_id: {answer}"))
