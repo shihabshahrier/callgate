@@ -211,6 +211,8 @@ Each preset ships with a fixture suite of at least 30 calls and expected verdict
 
 Presets are ordinary rules, merged with the operator's rules under most-restrictive-wins. In the expressions below, `seen(x)` stands for `(run.seen(x) || conv.seen(x))`. A preset that allows reads does so explicitly, so default deny still applies to anything no rule matches.
 
+A preset rule's id is `<preset>/<rule>`, and decisions, denials and `policy explain` name it. `/` is reserved for these ids: `check` refuses it in an operator's rule id, whether or not a preset is loaded, so a preset added later never collides with an operator's rule. `check` also refuses a preset named twice (rulings 3 and 4 on #210).
+
 ```toml
 # read-only
 [[rule]]

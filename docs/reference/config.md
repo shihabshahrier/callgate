@@ -134,7 +134,7 @@ Labels for tools, by pattern (gate.md, "Where labels come from"). For a tool, th
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict` | **Not in effect yet**: GAT-006 (Phase 2). `check` warns for each preset named. The gate loads only the config's own rules. |
+| `presets` | array of strings | `[]` | `read-only`, `ask-on-write`, `no-trifecta`, `strict`, each at most once | Built-in rule sets (GAT-006), loaded beside the config's own rules under most-restrictive-wins. Their rules are [gate.md's](../architecture/gate.md#preset-rules-normative), with ids `<preset>/<rule>`, which decisions, denials and `policy explain` name. |
 
 ## `[[rule]]`
 
@@ -142,7 +142,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
+| `id` | string | required | non-empty, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004). A condition that reads conversation taint (`conv`) is evaluated fail-closed until GAT-005 (Phase 2), and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |

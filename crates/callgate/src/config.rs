@@ -21,6 +21,7 @@ use callgate_mcp::ServerConfig;
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
 use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
+use callgate_policy::presets;
 use callgate_policy::{
     LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
 };
@@ -194,15 +195,11 @@ const fn later(
     }
 }
 
-/// `[policy] presets`, which warn by name.
-const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-006", 2);
-
-/// Every key, or value, that has no effect yet. Presets warn by name
-/// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
+/// Every key, or value, that has no effect yet, each warned for by
+/// [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
-    PRESETS_NOT_IN_EFFECT,
     later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
@@ -460,9 +457,12 @@ pub fn secrets_settings(bytes: &[u8]) -> SecretsSettings {
 }
 
 /// The built-in presets `[policy] presets` may name (gate.md, "Presets";
-/// GAT-006). None is in effect before Phase 2: the gate loads only the
-/// config's own rules.
-pub const PRESETS: &[&str] = &["read-only", "ask-on-write", "no-trifecta", "strict"];
+/// GAT-006). Their rules load beside the config's own.
+pub const PRESETS: &[&str] = &callgate_policy::presets::NAMES;
+
+/// What separates a preset from its rule in a preset rule id; reserved, so
+/// no `[[rule]]` id may contain it (ruling 3 on #210).
+const PRESET_ID_SEPARATOR: char = callgate_policy::presets::ID_SEPARATOR;
 
 /// The presets `[policy] presets` names, in order; none when the file
 /// does not parse or names none.
@@ -742,8 +742,11 @@ pub struct TelemetrySettings {
 pub struct Loaded {
     /// The downstream servers, in the order the file lists them.
     pub servers: Vec<ServerConfig>,
-    /// Every `[[rule]]`, of the main file and the included ones, compiled.
+    /// Every `[[rule]]`, of the main file and the included ones, and the
+    /// rules of each preset `[policy] presets` names (GAT-006), compiled.
     pub policy: Policy,
+    /// The presets `[policy] presets` names, in order (GAT-006).
+    pub presets: Vec<String>,
     /// Every `[[label]]`, of the main file and the included ones, compiled
     /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
     /// are resolved with them before the gate decides.
@@ -943,6 +946,7 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         toml_array(&loaded.labels.declared(labels::Kind::Sink)),
     );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
+    map.insert("policy.presets".into(), toml_array(&loaded.presets));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
     map.insert(
@@ -1309,6 +1313,7 @@ pub fn load_with(
     Ok(Loaded {
         servers,
         policy,
+        presets: presets(bytes),
         labels,
         trusted_servers,
         expose,
@@ -1535,6 +1540,8 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// The presets `[policy] presets` names, each once, in order (GAT-006).
+    presets: Vec<&'static str>,
     /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
     budgets: Vec<Budget>,
     /// Every valid `[server.*]` name, for the budget-pattern warning.
@@ -1578,6 +1585,7 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            presets: Vec::new(),
             budgets: Vec::new(),
             server_names: Vec::new(),
             budget_patterns: Vec::new(),
@@ -2022,10 +2030,6 @@ impl Checker {
     /// labels and rules, so it is checked for the top-level keys only.
     fn not_in_effect(&mut self, root: &DeTable<'_>, included: bool) {
         for entry in NOT_IN_EFFECT {
-            if entry.key == PRESETS_NOT_IN_EFFECT.key && entry.table == PRESETS_NOT_IN_EFFECT.table
-            {
-                continue;
-            }
             if included && !entry.table.is_empty() {
                 continue;
             }
@@ -2978,6 +2982,17 @@ impl Checker {
                     format!("{ctx} has no `id`"),
                     Some("give every rule a unique `id`; decisions record it".into()),
                 ),
+                // Ruling 3 on #210: `/` is reserved for preset rule ids
+                // (`<preset>/<rule>`), whether or not a preset is loaded, so
+                // a preset added later never collides with an operator's rule.
+                Some((id, span)) if id.contains(PRESET_ID_SEPARATOR) => {
+                    let message = format!(
+                        "rule id `{id}` contains `{PRESET_ID_SEPARATOR}`, which is reserved for \
+                         the rule ids of presets (`<preset>{PRESET_ID_SEPARATOR}<rule>`)"
+                    );
+                    let hint = "use another character, such as `-`";
+                    self.error(Some(span), message, Some(hint.into()));
+                }
                 Some((id, span)) => match self.rule_ids.get(&id) {
                     Some(first) => {
                         let first = first.clone();
@@ -3124,48 +3139,48 @@ impl Checker {
         rules.len()
     }
 
-    /// `[policy] presets`: each entry names a preset callgate has (#149).
-    /// None is in effect before Phase 2, so naming one warns, rather than
-    /// letting `check` print "ok, 0 rules" for a file of presets.
+    /// `[policy] presets`: each entry names a preset callgate has (#149),
+    /// once (ruling 4 on #210: the second occurrence is the error, as a
+    /// duplicate rule id would be). [`Checker::policy`] loads their rules
+    /// beside the config's own (GAT-006).
     fn presets(&mut self, value: &Value<'_>) {
         let what = "`presets` in [policy]";
         let Some(items) = self.array_of(value, what, "an array of strings") else {
             return;
         };
-        let mut named = Vec::new();
+        // Where each preset is first named.
+        let mut first: Vec<(&'static str, String)> = Vec::new();
         for item in items {
-            match item.get_ref() {
-                DeValue::String(name) if PRESETS.contains(&name.as_ref()) => {
-                    let name = format!("`{name}`");
-                    if !named.contains(&name) {
-                        named.push(name);
-                    }
-                }
-                DeValue::String(name) => self.error(
+            let DeValue::String(name) = item.get_ref() else {
+                self.wrong_type(item, &format!("each entry of {what}"), "a string");
+                continue;
+            };
+            let Some(&known) = PRESETS.iter().find(|known| **known == name.as_ref()) else {
+                self.error(
                     Some(item.span()),
                     format!("unknown preset `{name}` in [policy]"),
                     Some(format!("callgate's presets are {}", list(PRESETS))),
-                ),
-                _ => self.wrong_type(item, &format!("each entry of {what}"), "a string"),
+                );
+                continue;
+            };
+            if let Some((_, at)) = first.iter().find(|(named, _)| *named == known) {
+                let message = format!(
+                    "preset `{known}` is named twice in [policy]; it is first named at {at}"
+                );
+                self.error(
+                    Some(item.span()),
+                    message,
+                    Some(
+                        "name each preset once: its rules would be loaded twice, and rule ids \
+                         are unique"
+                            .into(),
+                    ),
+                );
+                continue;
             }
+            first.push((known, self.location(&item.span())));
+            self.presets.push(known);
         }
-        if named.is_empty() {
-            return;
-        }
-        let diagnostic = Diagnostic {
-            file: self.file.clone(),
-            position: Some(position(self.source.as_bytes(), value.span().start)),
-            message: format!(
-                "{} {} no effect yet: presets arrive with {} (Phase {}), and until then the \
-                 gate loads only the config's own rules",
-                named.join(", "),
-                if named.len() == 1 { "has" } else { "have" },
-                PRESETS_NOT_IN_EFFECT.requirement,
-                PRESETS_NOT_IN_EFFECT.phase
-            ),
-            hint: Some("write the rules you need as `[[rule]]` entries for now".into()),
-        };
-        self.warnings.push((self.order, diagnostic));
     }
 
     /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
@@ -3642,9 +3657,15 @@ impl Checker {
             return;
         }
         let budgets = std::mem::take(&mut self.budgets);
-        match Policy::new(std::mem::take(&mut self.policy_rules))
-            .and_then(|policy| policy.with_budgets(budgets))
-        {
+        // GAT-006: each named preset's rules, beside the config's own.
+        // Their ids contain `/`, which no operator rule id may, so they
+        // never collide with the config's rules.
+        let mut rules = std::mem::take(&mut self.policy_rules);
+        for name in &self.presets {
+            let sources = presets::rules(name).unwrap_or_default();
+            rules.extend(sources.iter().map(presets::RuleSource::rule));
+        }
+        match Policy::new(rules).and_then(|policy| policy.with_budgets(budgets)) {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }

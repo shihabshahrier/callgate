@@ -134,7 +134,6 @@ pub fn shown(path: &Path, cwd: &Path) -> String {
 enum Config {
     Loaded {
         loaded: Box<Loaded>,
-        bytes: Vec<u8>,
     },
     /// Why the checks that need it are skipped.
     Missing(String),
@@ -156,7 +155,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     };
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
-        Config::Loaded { loaded, bytes } => {
+        Config::Loaded { loaded } => {
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -173,7 +172,7 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             let store: Arc<dyn SecretStore> = Arc::new(read.clone());
             checks.push(servers_check(&loaded, timeout, Some(store), &secrets).await);
             checks.push(secrets_check(&loaded, &opened, &read));
-            checks.push(policy_check(&loaded, &bytes));
+            checks.push(policy_check(&loaded));
         }
         Config::Missing(why) => {
             for name in ["servers", "secrets", "policy"] {
@@ -248,7 +247,6 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 check,
                 Config::Loaded {
                     loaded: Box::new(loaded),
-                    bytes,
                 },
             )
         }
@@ -1098,15 +1096,21 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
 }
 
 /// The policy compiled and each preset is one callgate has (the config
-/// check would have failed otherwise, #149); lint: an `allow` rule that
-/// matches every tool without a `when`, and presets, which have no effect
-/// yet.
-fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
+/// check would have failed otherwise, #149); lint: an operator's `allow`
+/// rule that matches every tool without a `when`. A preset's rules are
+/// gate.md's on purpose (`no-trifecta/base` is such a rule, with the
+/// preset's asks beside it), so they are not linted (GAT-006).
+fn policy_check(loaded: &Loaded) -> Check {
     let rules: Vec<Value> = serde_json::from_str(&loaded.policy.canonical()).unwrap_or_default();
-    let presets = config::presets(bytes);
+    let presets = &loaded.presets;
     let broad: Vec<String> = rules
         .iter()
         .filter(|rule| rule["verdict"] == "allow" && rule["when"].is_null())
+        .filter(|rule| {
+            !rule["id"]
+                .as_str()
+                .is_some_and(|id| id.contains(callgate_policy::presets::ID_SEPARATOR))
+        })
         .filter(|rule| {
             let tools: Vec<&str> = rule["tools"]
                 .as_array()
@@ -1119,36 +1123,34 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     let details = json!({
         "rules": rules.len(), "presets": presets, "broad_allows": broad,
     });
-    let mut warnings = Vec::new();
-    let mut fixes = Vec::new();
-    for id in &broad {
-        warnings.push(format!(
-            "rule `{id}` allows every tool without a `when`, so the gate denies nothing"
-        ));
-    }
-    if !broad.is_empty() {
-        fixes.push("narrow its `tools`, or give it a `when`".to_owned());
-    }
-    if !presets.is_empty() {
-        warnings.push(format!(
-            "presets ({}) have no effect yet: they arrive with GAT-006 (Phase 2)",
-            presets.join(", ")
-        ));
-        fixes.push("write the rules you need as `[[rule]]` entries for now".to_owned());
-    }
-    if warnings.is_empty() {
-        return Check::new(
-            "policy",
-            Status::Ok,
+    if broad.is_empty() {
+        let message = if presets.is_empty() {
             format!(
                 "{} compiled, none that allows everything",
                 count(rules.len(), "rule")
-            ),
-        )
-        .details(details);
+            )
+        } else {
+            format!(
+                "{} compiled, with the {} {}, and no `[[rule]]` that allows everything",
+                count(rules.len(), "rule"),
+                if presets.len() == 1 {
+                    "preset"
+                } else {
+                    "presets"
+                },
+                presets.join(", ")
+            )
+        };
+        return Check::new("policy", Status::Ok, message).details(details);
     }
+    let warnings: Vec<String> = broad
+        .iter()
+        .map(|id| {
+            format!("rule `{id}` allows every tool without a `when`, so the gate denies nothing")
+        })
+        .collect();
     Check::new("policy", Status::Warn, warnings.join("; "))
-        .fix(fixes.join("; "))
+        .fix("narrow its `tools`, or give it a `when`")
         .details(details)
 }
 
