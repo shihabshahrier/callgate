@@ -56,6 +56,25 @@ def calls(log: Path) -> list[list[str]]:
     return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
+@pytest.fixture
+def undefined_livemcpbench(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LiveMCPBench's servers as a part with no definition yet: every suite
+    has one now, so the tests of an undefined part point its definition at a
+    directory that does not exist."""
+    import callgate_bench.containers as containers
+    import callgate_bench.runner as runner
+
+    real = containers.definition
+
+    def definition(suite: str, part: str) -> Path:
+        if suite == "livemcpbench":
+            return CONTAINERS / suite / "undefined-for-the-test"
+        return real(suite, part)
+
+    monkeypatch.setattr(containers, "definition", definition)
+    monkeypatch.setattr(runner, "definition", definition)
+
+
 def test_ben_002_mcpmarks_filesystem_image_is_pinned() -> None:
     definition = CONTAINERS / "mcpmark" / "filesystem"
     dockerfile = (definition / "Dockerfile").read_text()
@@ -128,7 +147,7 @@ def test_ben_002_an_images_reference_changes_with_its_definition(tmp_path: Path)
 
 
 def test_ben_002_bench_images_lists_each_image_and_whether_it_is_built(
-    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undefined_livemcpbench: None
 ) -> None:
     from callgate_bench.suites import SUITES
 
@@ -165,14 +184,14 @@ def test_ben_002_bench_images_build_builds_only_what_is_missing(
 
 
 def test_ben_002_a_part_with_no_definition_is_named_not_built(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undefined_livemcpbench: None
 ) -> None:
     from callgate_bench.runner import unbuilt_images
 
     docker, log = fake_docker(tmp_path, [])
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
-    config = SimpleNamespace(suites=("livemcpbench",), task_ids=None)
+    config = SimpleNamespace(suites=("livemcpbench",), conditions=("C2",), task_ids=None)
     problems = unbuilt_images(config)
     assert problems and all("no definition" in p for p in problems), problems
-    assert "bench/containers/livemcpbench/servers" in problems[0]
+    assert "bench/containers/livemcpbench/undefined-for-the-test" in problems[0]
     assert not [c for c in calls(log) if c[:2] == ["image", "inspect"]]
