@@ -521,6 +521,47 @@ async fn typ_004_the_type_is_kept_across_restarts_and_processes_in_any_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_a_key_seen_once_in_each_of_two_processes_is_promoted() {
+    // The architect's test on #230 (the ruling on builder 3's item 1): two
+    // `serve` processes on one store, alive at once, each see `TWICE` in one
+    // result. After the first, the key is pending and its text is in no
+    // file; after the second, it has been seen twice, so a third process
+    // shows it as a field of the observed type.
+    const TWICE: &str = "twice_CANARY_key_typ004";
+    let mut setup = Setup::new(
+        "code",
+        &scenario(&[json!({"id": 1, TWICE: "a"})], &[], json!({})),
+    );
+    let (child_a, client_a) = setup.serve().await;
+    setup.use_server(
+        "code",
+        &scenario(&[json!({"id": 2, TWICE: "b"})], &[], json!({})),
+    );
+    let (child_b, client_b) = setup.serve().await;
+
+    sample_quietly(&client_a, 1).await;
+    stop(child_a, client_a).await;
+    let written = setup.written();
+    assert!(
+        !written.windows(TWICE.len()).any(|w| w == TWICE.as_bytes()),
+        "a key seen once was written as text"
+    );
+
+    sample_quietly(&client_b, 1).await;
+    stop(child_b, client_b).await;
+
+    let (child, client) = setup.serve().await;
+    let class = observed_class(&stub(&client, "shape").await);
+    stop(child, client).await;
+    assert!(class.contains("observed from 2 results"), "{class}");
+    assert!(class.contains("id: int"), "{class}");
+    assert!(
+        class.contains(&format!("{TWICE}: str")),
+        "the key seen once in each process is not a field: {class}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typ_004_a_change_of_pin_resets_the_observed_type() {
     // Criterion 8: `shape` changes its description, so its pin changes;
     // once accepted, its observed type starts again from nothing.
