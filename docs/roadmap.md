@@ -6,6 +6,8 @@ Six phases take callgate from an empty repository to 1.0. Each phase ends at a g
 
 Standing rules (owner, 2026-11-01): every feature in a phase is implemented end to end, with no stubs; every gate includes an end-to-end test of the whole system as it stands; when a gate passes, the next phase starts immediately. Owner-only actions (publishing, releases, making the repository public, money) are queued for the owner without stopping other work.
 
+Build to 1.0 before going public (owner, 2026-11-24, D7): every phase's features and every gate item we can meet ourselves, Phases 2 to 5, are built before the repository goes public. Phase 3's release work (pipelines, installers, docs, benchmark report) is still built in Phase 3, but the public launch step moves to after Phase 5's features. Gate items that need people outside the project (outside teams or organizations running callgate, an integration merged upstream, the external audit, the foundation application, third-party conformance publication) wait until the repository is public, and are then done in order.
+
 BikroyBuddy after callgate (owner, 2026-11-10, D6): we finish callgate first and then test it inside BikroyBuddy (our test product, in its own repository). From Phase 2 on, each gate's end-to-end test runs against callgate's test kit only. BikroyBuddy work is paused, and every BikroyBuddy item a gate used to carry moves to the [BikroyBuddy integration gate](#bikroybuddy-integration-after-callgate-is-complete) at the end. Phases 0 and 1 passed with BikroyBuddy runs; their text below is kept as it was.
 
 Week numbers are estimates for one human owner plus Claude agents doing most of the implementation (see [workflow.md](engineering/workflow.md)). They will move; the order matters more than the dates.
@@ -149,5 +151,6 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 | D4 | Move to `Shahriar-Labs`, go public | Start of Phase 3 | Open |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
+| D7 | Build everything to 1.0 before going public; outside-party gate items follow the launch | 2026-11-24 | Decided (owner) |
 
 Architecture decisions are recorded separately in [decisions.md](architecture/decisions.md).
