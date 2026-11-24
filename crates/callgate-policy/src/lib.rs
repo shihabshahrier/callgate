@@ -1946,15 +1946,15 @@ mod tests {
         policy.evaluate(call).verdict
     }
 
-    /// #31: taint (`run.seen`, `conv.seen`) compiles, and until it is tracked
-    /// a condition on it is fail-closed: an allow never matches, an ask or a
-    /// deny always applies.
+    /// #31: run taint (`run.seen`) compiles, and until it is tracked
+    /// (GAT-004) a condition on it is fail-closed: an allow never matches, an
+    /// ask or a deny always applies. Conversation taint (`conv.seen`) is
+    /// tracked since GAT-005 (#209, criterion 13).
     #[test]
     fn gat_002_taint_conditions_evaluate_fail_closed() {
         let call = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
         for when in [
             r#"run.seen("untrusted")"#,
-            r#"!conv.seen("private")"#,
             r#"run.seen("untrusted") || true"#,
             r#""public" in tool.sinks && run.seen("untrusted")"#,
         ] {
@@ -2516,14 +2516,21 @@ mod tests {
             "run.seen.size() > 0",
             "has(run.seen)",
             r#"run.seen("pii")"#,
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
-            "has(conv.seen)",
-            r#"conv.seen("pii")"#,
             r#"run.calls > 3 && "pii" in run.seen"#,
         ] {
             let needs = needs(condition);
             assert!(needs.taint, "{condition}: {needs:?}");
+        }
+        // Conversation taint is tracked since GAT-005 (#209, criterion 13):
+        // no form of it is needed any more.
+        for condition in [
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
+        ] {
+            let needs = needs(condition);
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool.sinks"#,
@@ -2571,12 +2578,15 @@ mod tests {
             r#""pii" in run["seen"]"#,
             "size(run.seen) > 0",
             r#"size(run["seen"]) > 0"#,
-            r#""pii" in conv["seen"]"#,
-            "size(conv.seen) > 0",
             "run != null",
         ] {
             let needs = needs(condition);
             assert!(needs.taint, "{condition}: {needs:?}");
+        }
+        // Conversation taint is tracked since GAT-005 (#209, criterion 13).
+        for condition in [r#""pii" in conv["seen"]"#, "size(conv.seen) > 0"] {
+            let needs = needs(condition);
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool["sinks"]"#,

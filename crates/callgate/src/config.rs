@@ -4373,8 +4373,6 @@ mod tests {
             "run.seen.size() > 0",
             "has(run.seen)",
             r#"run.seen("pii")"#,
-            r#""pii" in conv.seen"#,
-            "conv.seen.size() > 0",
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -4390,6 +4388,10 @@ mod tests {
             r#"tool.name == "x""#,
             r#""write" in tool.sinks"#,
             "has(tool.sources)",
+            // Conversation taint is tracked since GAT-005 (#209, criterion 13).
+            r#""pii" in conv.seen"#,
+            "conv.seen.size() > 0",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
