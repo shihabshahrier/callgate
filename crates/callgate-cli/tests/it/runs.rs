@@ -729,13 +729,21 @@ async fn jrn_002_no_secret_value_reaches_runs_output() {
     }
 }
 
+/// A journal config dated by the system clock, as `serve`'s is outside the
+/// test clock: the journal reads no clock of its own (#266), and `callgate
+/// runs` judges `--since` and abandoned runs against the system time.
+fn system_clocked() -> callgate_journal::JournalConfig {
+    callgate_journal::JournalConfig::default()
+        .clock(std::sync::Arc::new(callgate::clock::SystemClock))
+}
+
 /// Direct runs `run_FIXTURE<n>` for each `n` in `numbers`, written to the
 /// journal at `path` through the journal API, `gap` apart, oldest first.
 /// Each has no calls and ends `done`, or `denied` when `n % 3 == 2`.
 async fn api_journal(path: &Path, numbers: std::ops::Range<usize>, gap: Duration) -> Vec<String> {
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let store = SqliteStore::open(path).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     let mut ids = Vec::new();
     for n in numbers {
         let id = format!("run_FIXTURE{n:02}");
@@ -945,9 +953,7 @@ async fn jrn_002_runs_finds_the_journal_from_the_config_or_store() {
 /// with its start moved back, its run id changed and its hash recomputed, so
 /// the run's chain is intact.
 async fn unfinished_run(path: &Path, id: &str, age: Duration) {
-    use callgate_journal::{
-        Entry, Journal, JournalConfig, RunRecord, SqliteStore, Store, verify_chain,
-    };
+    use callgate_journal::{Entry, Journal, RunRecord, SqliteStore, Store, verify_chain};
     let scratch = tempfile::tempdir().expect("scratch");
     let template = {
         let store = std::sync::Arc::new(
@@ -955,7 +961,7 @@ async fn unfinished_run(path: &Path, id: &str, age: Duration) {
                 .await
                 .expect("store"),
         );
-        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let journal = Journal::new(store.clone(), system_clocked());
         journal
             .run_started(
                 RunRecord::without_script("run_TEMPLATE00")
@@ -1171,9 +1177,9 @@ fn raw_chars(text: &str) -> Vec<String> {
 /// (`Journal::close`, re-verification on #131: dropping the journal does not
 /// close its pool reliably on macOS).
 async fn journal_with(path: &Path, id: &str, client: &str, script: &str, output: &str) {
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let store = SqliteStore::open(path).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     journal
         .run_started(
             RunRecord::new(id, "python")
@@ -1328,12 +1334,12 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
     // and filters, sorts and limits in SQL. 200 runs, each with a 256 KiB
     // script and a 256 KiB output (100 MiB in the journal): `runs list
     // --limit 1` stays far below what loading them would take.
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let setup = Setup::new();
     let blob = "x".repeat(256 * 1024);
     {
         let store = SqliteStore::open(setup.journal()).await.expect("store");
-        let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+        let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
         for n in 0..200 {
             let id = format!("run_01BIG{n:019}");
             journal
@@ -1947,11 +1953,11 @@ async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
     // The test hook `CALLGATE_TEST_RUNS_SHOW_PAUSE=<dir>` (test-hooks builds
     // only) makes `runs show` stop between the two reads: it creates
     // `<dir>/paused`, then waits until `<dir>/resume` exists.
-    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
     let setup = Setup::new();
     let id = "run_01ONETRANSACTION0000000000";
     let store = SqliteStore::open(&setup.journal()).await.expect("store");
-    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
     journal
         .run_started(
             RunRecord::new(id, "python")
