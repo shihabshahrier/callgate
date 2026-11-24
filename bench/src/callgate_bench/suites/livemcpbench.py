@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.containers import ServerSpec
-from callgate_bench.suites.base import GradeError, Suite, SuiteTask
+from callgate_bench.suites.base import GradeError, Suite, SuiteTask, judge_request
 
 # What callgate's server names may not hold (letters, digits, `_` and `-`).
 SERVER_NAME = re.compile(r"[^A-Za-z0-9_-]")
@@ -224,30 +224,19 @@ class LiveMcpBench(Suite):
             raise GradeError(
                 f"livemcpbench: no recorded judge answer at {path}: {error}"
             ) from error
-        messages = record.get("messages")
+        if not isinstance(record, dict):
+            raise GradeError(f"livemcpbench: the recorded judge answer at {path} is not an object")
+        request = judge_request(record.get("messages"))
         answer = record.get("answer")
         system, _ = self.judge_prompt()
         if (
             record.get("task_id") != task_id
             or not isinstance(answer, str)
-            or not isinstance(messages, list)
-            or len(messages) != 2
-            or messages[0].get("content") != system
-            or task.prompt not in _user_text(messages[1])
+            or request is None
+            or request[0] != system
+            or task.prompt not in request[1]
         ):
             raise GradeError(
                 f"livemcpbench: the recorded judge request at {path} is not this task's"
             )
         return self.verdict(answer)
-
-
-def _user_text(message: Any) -> str:
-    """The text of the judge request's user message."""
-    if not isinstance(message, dict):
-        return ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    return ""

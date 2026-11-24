@@ -17,6 +17,9 @@ approval (O15); a dry run says what it would cost first.
   whose estimate, the judge's tokens per attempt times the attempts, is over
   ``budget_usd`` (exit 3); it stops before a request that could pass the
   budget (exit 5).
+
+The results a regrade reads are its own round's (ruling 2 on #259), so each
+test makes ``results.jsonl`` that round's run (``of_round``).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import json
 from pathlib import Path
 
 import httpx2
+import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -37,13 +41,15 @@ from fakes import (
 )
 from support import base_config, write_round
 from test_ben_002_judge import judged_estimates
+from test_ben_002_report import FRONTIER, record, write
 
 from callgate_bench import runner
-from callgate_bench.config import Model, Price, RunSettings
+from callgate_bench.config import Model, Price, RunSettings, load_config
 from callgate_bench.keys import Key
 from callgate_bench.providers import CLIENTS
 from callgate_bench.runner import Budget
 from callgate_bench.suites import SUITES
+from callgate_bench.suites.base import GradeError
 
 SUITE = SUITES["livemcpbench"]
 FAILURE = 'Thoughts: The agent did not complete every key point.\nStatus: "failure"'
@@ -76,8 +82,21 @@ def judged_results(tmp_path: Path, attempts: int = 2) -> Path:
 
     with FakeProvider(replay(*[Answer(FAILURE)] * attempts)) as fake:
         asyncio.run(judge(fake))
-    (results / "results.jsonl").write_text('{"kept": "as it is"}\n', encoding="utf-8")
     return results
+
+
+def of_round(results: Path, round_path: Path) -> Path:
+    """``round_path``, once ``results/results.jsonl`` is that round's run: one
+    failed record per judged attempt, of the round's ``config_hash``, that
+    cost nothing, so the whole budget is left (rulings 1 and 2 on #259)."""
+    config_hash = load_config(round_path).config_hash
+    with (results / "results.jsonl").open("w", encoding="utf-8") as out:
+        for index, _ in enumerate(sorted((results / "raw").glob("*/judge.json"))):
+            row = record("livemcpbench", f"t{index}", "C2", FRONTIER, passed=False)
+            row["config_hash"] = config_hash
+            row["efficiency"] = dict(row["efficiency"], cost_usd=0.0)
+            out.write(json.dumps(row) + "\n")
+    return round_path
 
 
 def regrade_round(tmp_path: Path, fake: FakeProvider | None, **changes) -> Path:
@@ -94,7 +113,9 @@ def test_ben_002_regrade_asks_the_judge_again_and_keeps_the_old_answer(
     results = judged_results(tmp_path)
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay(Answer(SUCCESS), Answer(SUCCESS))) as fake:
-        done = run_cli("regrade", "--results", results, regrade_round(tmp_path, fake))
+        round_path = of_round(results, regrade_round(tmp_path, fake))
+        run = (results / "results.jsonl").read_text(encoding="utf-8")
+        done = run_cli("regrade", "--results", results, round_path)
         requests = fake.model_requests()
     assert done.code == 0, done.err
     assert len(requests) == 2
@@ -117,13 +138,19 @@ def test_ben_002_regrade_asks_the_judge_again_and_keeps_the_old_answer(
         # The same request, sent again unchanged.
         assert new["messages"] == old["messages"]
         assert SUITE.grade(line["task_id"], attempt) is True
-    assert (results / "results.jsonl").read_text(encoding="utf-8") == '{"kept": "as it is"}\n'
+    assert (results / "results.jsonl").read_text(encoding="utf-8") == run
 
 
 def test_ben_002_a_dry_regrade_says_what_it_would_cost(run_cli, tmp_path: Path) -> None:
     results = judged_results(tmp_path)
     with FakeProvider(replay()) as fake:
-        done = run_cli("regrade", "--dry-run", "--results", results, regrade_round(tmp_path, fake))
+        done = run_cli(
+            "regrade",
+            "--dry-run",
+            "--results",
+            results,
+            of_round(results, regrade_round(tmp_path, fake)),
+        )
         requests = fake.model_requests()
     assert done.code == 0, done.err
     assert requests == []
@@ -136,7 +163,10 @@ def test_ben_002_a_regrade_over_budget_is_refused(run_cli, tmp_path: Path, monke
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     with FakeProvider(replay()) as fake:
         done = run_cli(
-            "regrade", "--results", results, regrade_round(tmp_path, fake, budget_usd=0.000001)
+            "regrade",
+            "--results",
+            results,
+            of_round(results, regrade_round(tmp_path, fake, budget_usd=0.000001)),
         )
         requests = fake.model_requests()
     assert done.code == 3, done.err
@@ -152,7 +182,42 @@ def test_ben_002_a_regrade_needs_a_judge(run_cli, tmp_path: Path) -> None:
         "regrade",
         "--results",
         results,
-        write_round(tmp_path / "round", config, estimates=judged_estimates()),
+        of_round(results, write_round(tmp_path / "round", config, estimates=judged_estimates())),
     )
     assert done.code == 1, done.err
     assert "judge" in done.err, done.err
+
+
+def test_ben_002_grade_refuses_a_judge_record_of_the_wrong_shape(tmp_path: Path) -> None:
+    # `bench report` grades through `grade` too, so a malformed judge.json
+    # is a GradeError (a harness_error), never an AttributeError (ruling on
+    # the tester's review of c4424f2).
+    results = judged_results(tmp_path, attempts=1)
+    attempt = results / "raw" / "livemcpbench-attempt-0"
+    path = attempt / "judge.json"
+    record_ = json.loads(path.read_text(encoding="utf-8"))
+    task_id = record_["task_id"]
+    assert SUITE.grade(task_id, attempt) is False
+    system = record_["messages"][0]
+    for messages in (
+        [1, "two"],
+        [system],
+        [system, {"role": "user", "content": "not a list of blocks"}],
+        [system, {"role": "user", "content": [{"type": "image"}]}],
+        [{"role": "user", "content": system["content"]}, record_["messages"][1]],
+    ):
+        path.write_text(json.dumps(dict(record_, messages=messages)), encoding="utf-8")
+        with pytest.raises(GradeError):
+            SUITE.grade(task_id, attempt)
+    path.write_text(json.dumps([record_]), encoding="utf-8")
+    with pytest.raises(GradeError):
+        SUITE.grade(task_id, attempt)
+
+
+def test_ben_002_a_report_refuses_a_malformed_regrade_line(run_cli, tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    write(results, [record("livemcpbench", "t0", "C2", FRONTIER, passed=False)])
+    (results / "regrade.jsonl").write_text('{"attempt": 1}\n', encoding="utf-8")
+    done = run_cli("report", results)
+    assert done.code == 1, (done.code, done.err)
+    assert "regrade.jsonl: line 1" in done.err, done.err

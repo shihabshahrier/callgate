@@ -36,6 +36,12 @@ task success and burden (plan.md, "Measures" and "Reporting rules"):
 
 Approvals per task on the utility suites is the Phase 2 gate's number (H6).
 ``bench report --json`` gives the cells as ``{"cells": [...]}``.
+
+A judged attempt that ``bench regrade`` judged again counts with its latest
+verdict, the last ``passed_after`` for it in ``regrade.jsonl`` (ruling 3 on
+#259). A line names its attempt by the runner's attempt directory and its
+round by ``config_hash``. A cell holding such attempts says how many:
+``regraded`` in JSON and "regraded (n)" in text; other cells are as before.
 """
 
 from __future__ import annotations
@@ -49,7 +55,7 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.results import ResultValidationError, validate_record
-from callgate_bench.runner import CUT_OFF_ERROR
+from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
 # z for a two-sided 95% interval.
 Z = 1.959964
@@ -117,6 +123,62 @@ def read_records(directory: Path) -> list[dict[str, Any]]:
     return records
 
 
+def latest_regrades(directory: Path) -> dict[tuple[str, str], bool | None]:
+    """Each regraded attempt's latest verdict in ``directory/regrade.jsonl``,
+    by its round's ``config_hash`` and its attempt directory's name; empty
+    when the round was never regraded."""
+    path = directory / "regrade.jsonl"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    latest: dict[tuple[str, str], bool | None] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as err:
+            raise ReportError(f"{path}: line {number} is not JSON: {err}") from None
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("attempt"), str)
+            or not isinstance(entry.get("config_hash"), str)
+            or entry.get("passed_after") not in (True, False, None)
+        ):
+            raise ReportError(
+                f"{path}: line {number} is not a regrade line (attempt, config_hash, passed_after)"
+            )
+        latest[(entry["config_hash"], entry["attempt"])] = entry["passed_after"]
+    return latest
+
+
+def regraded_records(directory: Path) -> list[dict[str, Any]]:
+    """The records of ``directory``, each judged attempt with its latest
+    regrade's verdict and marked ``regraded`` (ruling 3 on #259)."""
+    records = read_records(directory)
+    latest = latest_regrades(directory)
+    if not latest:
+        return records
+    for record in records:
+        model = record["model"]
+        attempt = _raw_name(
+            record["suite"],
+            record["task_id"],
+            record["condition"],
+            model["provider"],
+            model["id"],
+            f"r{record['repetition']}",
+        )
+        key = (record["config_hash"], attempt)
+        if key in latest:
+            record["success"] = dict(record["success"], passed=latest[key])
+            record["regraded"] = True
+    return records
+
+
 # Resamples of the bootstrap over tasks.
 BOOTSTRAP_RESAMPLES = 10_000
 
@@ -126,7 +188,7 @@ def report(directory: Path) -> str:
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
-    records = read_records(directory)
+    records = regraded_records(directory)
     # Records of different configs (another policy, another C3) are never
     # pooled (decision on #142).
     by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -145,7 +207,7 @@ def report(directory: Path) -> str:
 
 def report_json(directory: Path) -> dict[str, Any]:
     """Task success and burden per config, suite, condition and model."""
-    return {"cells": cells(read_records(directory))}
+    return {"cells": cells(regraded_records(directory))}
 
 
 def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -166,17 +228,19 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for key, group in sorted(groups.items()):
         config_hash, suite, condition, provider, model_id = key
         finished = [r for r in group if r["harness_error"] is None]
-        out.append(
-            {
-                "config_hash": config_hash,
-                "round": ", ".join(sorted({r["round"] for r in group})),
-                "suite": suite,
-                "condition": condition,
-                "model": {"provider": provider, "id": model_id},
-                **_measures(key, finished),
-                "harness_errors": len(group) - len(finished),
-            }
-        )
+        cell = {
+            "config_hash": config_hash,
+            "round": ", ".join(sorted({r["round"] for r in group})),
+            "suite": suite,
+            "condition": condition,
+            "model": {"provider": provider, "id": model_id},
+            **_measures(key, finished),
+            "harness_errors": len(group) - len(finished),
+        }
+        regraded = sum(r.get("regraded") is True for r in finished)
+        if regraded:
+            cell["regraded"] = regraded
+        out.append(cell)
     return out
 
 
@@ -255,6 +319,8 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        if cell.get("regraded"):
+            line += f"; regraded ({cell['regraded']})"
         out.append(line)
     return out
 

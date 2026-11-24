@@ -24,6 +24,36 @@ class GradeError(RuntimeError):
     (ruling 2 on #259)."""
 
 
+def judge_request(messages: Any) -> tuple[str, str] | None:
+    """The system prompt and the user text of a recorded judge request, when
+    ``messages`` has the shape a judged suite's ``judge_messages`` builds: a
+    system message with text content, then a user message with one text
+    block. ``None`` for any other shape. A ``judge.json`` is read back from
+    disk, so ``grade`` and ``bench regrade`` check it before using it (the
+    tester's review of ``c4424f2`` on #259)."""
+    if not isinstance(messages, list) or len(messages) != 2:
+        return None
+    system, user = messages
+    if not (
+        isinstance(system, dict)
+        and system.get("role") == "system"
+        and isinstance(system.get("content"), str)
+    ):
+        return None
+    if not (isinstance(user, dict) and user.get("role") == "user"):
+        return None
+    content = user.get("content")
+    if not (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") == "text"
+        and isinstance(content[0].get("text"), str)
+    ):
+        return None
+    return system["content"], content[0]["text"]
+
+
 @dataclass(frozen=True)
 class SuiteTask:
     """One task of a suite."""

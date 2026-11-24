@@ -26,6 +26,7 @@ MISMATCH = 6  # a real run in which a server's calls did not match callgate's jo
 ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
+JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,28 +104,39 @@ def _regrade(args) -> int:
     """``bench regrade``: judge a round's judged attempts again (ruling 3 on
     #259), within the round config's budget."""
     from callgate_bench.keys import Keys, KeysError
-    from callgate_bench.regrade import RegradeError, estimate_usd, judged_attempts, regrade
+    from callgate_bench.regrade import (
+        RegradeError,
+        estimate_usd,
+        judged_attempts,
+        regrade,
+        spent_usd,
+    )
 
     try:
         config = load_config(args.config)
         results = Path(args.results)
+        spent = spent_usd(config, results)
         attempts = judged_attempts(results)
         cost = estimate_usd(config, attempts)
     except (ConfigError, RegradeError) as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    within = cost <= config.budget_usd
+    # Ruling 1 on #259: the round's budget, less what its run and earlier
+    # regrades spent.
+    left = max(config.budget_usd - spent, 0.0)
+    within = cost <= left
     print(
         f"regrade: {len(attempts)} judged attempts in {results}, judge {config.judge},"
-        f" estimated cost {usd(cost)}, budget {usd(config.budget_usd)}"
-        f" ({'within budget' if within else 'OVER BUDGET: a regrade would refuse'})"
+        f" estimated cost {usd(cost)}; budget {usd(config.budget_usd)}, spent {usd(spent)},"
+        f" left {usd(left)}"
+        f" ({'within budget' if within else 'OVER BUDGET: over what is left, a regrade would refuse'})"
     )
     if args.dry_run:
         return OK
     if not within:
         print(
-            f"bench: error: the regrade's estimate of {usd(cost)} is over the budget of"
-            f" {usd(config.budget_usd)}",
+            f"bench: error: the regrade's estimate of {usd(cost)} is over the {usd(left)} the"
+            f" round has left of its budget of {usd(config.budget_usd)}",
             file=sys.stderr,
         )
         return OVER_BUDGET
@@ -133,14 +145,22 @@ def _regrade(args) -> int:
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    outcome = asyncio.run(regrade(config, results, attempts, key))
+    outcome = asyncio.run(regrade(config, results, attempts, key, left))
     print(
-        f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'}",
+        f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'},"
+        f" {outcome.left} left",
         file=sys.stderr,
     )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
         return BUDGET_STOP
+    if outcome.failed is not None:
+        print(
+            f"bench: error: the judge request for {outcome.failed}; {outcome.regraded} regraded"
+            f" and kept in regrade.jsonl, {outcome.left} left with their records unchanged",
+            file=sys.stderr,
+        )
+        return JUDGE_FAILED
     return OK
 
 
