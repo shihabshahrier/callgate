@@ -855,7 +855,7 @@ mod tests {
                 "a reason",
                 "a next step",
             )));
-            let CallOutcome::Error { kind: wired, .. } = outcome else {
+            let Some(CallOutcome::Error { kind: wired, .. }) = outcome else {
                 panic!("{code:?} is an error on the wire");
             };
             assert_eq!(wired, kind, "{code:?}");
