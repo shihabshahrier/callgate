@@ -556,21 +556,60 @@ mod tests {
         }
     }
 
-    /// #290, criterion 3: numbers that hold no secret are unchanged, byte for
-    /// byte: large integers, floats, exponents, negatives, zero, and digit
-    /// runs shorter than the secret.
+    /// #290, criterion 3, as the architect ruled on #293 (B6): a number
+    /// that holds no secret keeps its value. Forms the JSON layer keeps as
+    /// written come back as written; forms it respells (an exponent's sign
+    /// or case) are listed with their respelling, so a new rewrite is
+    /// caught here.
     #[test]
     fn crd_003_a_number_without_a_secret_is_unchanged_byte_for_byte() {
         let redactor = numeric();
-        let input = r#"{"big":123456789012345678901234567890,"f":1.5e300,"neg":-7,"zero":0,"frac":0.1,"near":411111111111111,"list":[3.141592653589793,1e-7,42]}"#;
-        let redacted = redactor.redact_json(&parsed(input));
-        assert_eq!(redacted.to_string(), parsed(input).to_string());
-        assert_eq!(
-            redacted["big"].to_string(),
-            "123456789012345678901234567890"
-        );
-        assert_eq!(redacted["near"].to_string(), "411111111111111");
+        let many = "9".repeat(5000);
+        let kept = [
+            "1.0",
+            "-0",
+            "-0.0",
+            "0.10",
+            "100",
+            "-7",
+            "0",
+            "5e-324",
+            "1e+5",
+            "1e-5",
+            "2.5e-0",
+            "1e-05",
+            "1e-400",
+            "-0e-0",
+            "12e+34",
+            "123456789012345678901234567890",
+            "1.00000000000000000001",
+            "411111111111111",
+            "3.141592653589793",
+            many.as_str(),
+        ];
+        for form in kept {
+            assert_eq!(shown(&redactor, form), form, "changed");
+        }
+        for (form, respelled) in RESPELLED {
+            assert_eq!(shown(&redactor, form), *respelled, "{form}");
+        }
     }
+
+    /// How the JSON layer (serde_json 1.0 with `arbitrary_precision`)
+    /// respells a number as it parses it: an exponent's `E` becomes `e`,
+    /// and an exponent with no sign gets `+`. Value-preserving, and older
+    /// than #290.
+    const RESPELLED: &[(&str, &str)] = &[
+        ("1.7976931348623157e308", "1.7976931348623157e+308"),
+        ("1e5", "1e+5"),
+        ("1E5", "1e+5"),
+        ("1E+5", "1e+5"),
+        ("1E-5", "1e-5"),
+        ("-1.5E+10", "-1.5e+10"),
+        ("0e0", "0e+0"),
+        ("1e05", "1e+05"),
+        ("1e400", "1e+400"),
+    ];
 
     /// #43 follow-up: a value shown with `{:?}` (a panic's message, a quoted
     /// unknown key) is Debug-escaped, which differs from JSON for a control
