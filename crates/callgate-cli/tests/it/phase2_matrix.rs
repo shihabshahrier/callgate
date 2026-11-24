@@ -701,6 +701,85 @@ async fn app_005_matrix_a_client_that_can_answer_is_asked_in_the_protocol(
     assert_eq!(matrix.received("refund"), 1);
 }
 
+/// A client that declares no elicitation, and counts any it is sent.
+#[derive(Clone, Default)]
+struct Silent {
+    asked: std::sync::Arc<std::sync::Mutex<usize>>,
+}
+
+impl ClientHandler for Silent {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            rmcp::model::ClientCapabilities::default(),
+            Implementation::new("matrix-silent", "0"),
+        )
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        *self.asked.lock().expect("lock") += 1;
+        Ok(serde_json::from_value(json!({"action": "decline"})).expect("an elicit result"))
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_matrix_a_client_that_cannot_answer_is_never_asked(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // #301 criterion 3: a client that declares no elicitation is never sent
+    // `input_required` or an elicitation, over any transport and revision.
+    // The terminal channel decides instead: a person approves with
+    // `callgate approvals approve`, and the call completes, made once.
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[approvals]\nchannels = [\"mcp\", \"terminal\"]\ntimeout = \"60s\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let silent = Silent::default();
+    let asked = silent.asked.clone();
+    let (child, client) = matrix.serve_as(transport, revision, silent).await;
+    let peer = client.peer().clone();
+    let pending_call = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(60), peer.call_tool_once(refund(mode))).await
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let id = loop {
+        let listed = matrix.callgate(&["approvals", "list", "--json"]);
+        let pending: Value = serde_json::from_str(&listed.stdout).unwrap_or(json!([]));
+        if let Some(id) = pending[0]["id"].as_str() {
+            break id.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline && !pending_call.is_finished(),
+            "no approval request, or the call ended first"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let approved = matrix.callgate(&["approvals", "approve", &id]);
+    assert_eq!(approved.code, Some(0), "{}", approved.stderr);
+    let response = pending_call
+        .await
+        .expect("task")
+        .expect("an answer in time")
+        .expect("the call");
+    stop(child, client).await;
+    let result = crate::approval_mcp::complete(response);
+    assert_eq!(*asked.lock().expect("lock"), 0, "sent an elicitation");
+    assert_eq!(
+        crate::approval_mcp::texts(&result),
+        "refunded",
+        "{result:?}"
+    );
+    assert_eq!(matrix.received("refund"), 1);
+}
+
 // --- JRN-006: OpenTelemetry -------------------------------------------------------------------
 
 #[rstest]
