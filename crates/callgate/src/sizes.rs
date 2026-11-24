@@ -456,6 +456,26 @@ mod tests {
         assert!(shaped.truncated.is_none());
     }
 
+    /// Tester's review of #271: a result of exactly the limit is within it,
+    /// on both paths, and one byte more is cut ("over the per-result
+    /// limit", criterion 1).
+    #[test]
+    fn dat_002_a_result_of_exactly_the_limit_is_whole() {
+        let result = CallToolResult::success(vec![ContentBlock::text("x".repeat(300))]);
+        let exact = json_len(&result);
+        let shaped = blocks_answer(result.clone(), exact, None);
+        assert_eq!(shaped.result, result, "exactly {exact} bytes");
+        assert!(shaped.truncated.is_none());
+        let shaped = blocks_answer(result.clone(), exact - 1, None);
+        assert!(shaped.truncated.is_some(), "one byte over");
+
+        let shaped = text_answer("y".repeat(1024), 1024, Box::new(|_| panic!("kept")));
+        assert_eq!(texts(&shaped.result), ["y".repeat(1024)]);
+        assert!(shaped.truncated.is_none());
+        let shaped = text_answer("y".repeat(1025), 1024, never());
+        assert!(shaped.truncated.is_some(), "one byte over");
+    }
+
     #[test]
     fn dat_002_a_server_cannot_set_the_mark() {
         let mut result = CallToolResult::success(vec![ContentBlock::text("hello")]);

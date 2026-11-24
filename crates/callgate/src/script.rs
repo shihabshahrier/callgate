@@ -1100,6 +1100,23 @@ fn shown_name(name: &str, secrets: &LoadedSecrets) -> String {
 mod tests {
     use super::*;
 
+    /// Tester's review of #271: results that add up to exactly
+    /// `run_results_mb` go on; the one that passes it stops the run, and
+    /// says where (criterion 3).
+    #[test]
+    fn dat_002_results_up_to_the_run_limit_go_on_and_past_it_stop() {
+        let results = Results::new(1);
+        assert!(results.count(1024 * 1024 - 10, 1, "svc.a").is_ok());
+        assert!(results.count(10, 2, "svc.b").is_ok(), "exactly 1 MiB");
+        assert!(!results.passed());
+        let stop = results.count(1, 3, "svc.c").expect_err("one byte past");
+        assert!(results.passed());
+        assert!(
+            stop.contains("1 MiB") && stop.contains("call 3") && stop.contains("`svc.c`"),
+            "{stop}"
+        );
+    }
+
     /// #146: a script's failure message is redacted before it is cut, at
     /// the worker's 4,000-character cut and at the error's own.
     #[test]
