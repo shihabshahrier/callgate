@@ -2182,6 +2182,19 @@ mod tests {
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
+    /// The host's clock in these tests (#266): stopped at 2031-05-06, so a
+    /// record's `at_ms` and a listing's "now" are one known time.
+    const NOW_MS: u64 = 1_935_817_689_000;
+
+    #[derive(Debug)]
+    struct Stopped;
+
+    impl Clock for Stopped {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS))
+        }
+    }
+
     /// A real proof that `svc.refund` with `args`, in run `run_1`, was
     /// approved in `apr_7` (finding 11 of the review of #273).
     fn approval(args: &Value) -> callgate_gate::approvals::Approval {
@@ -2389,7 +2402,8 @@ mod tests {
             Arc::new(store),
             JournalConfig::default()
                 .secret_values(Arc::new(Canary))
-                .mac_key([5; 32]),
+                .mac_key([5; 32])
+                .clock(Arc::new(Stopped)),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
         let gate = Gate::new(policy, journal.clone());
@@ -2471,7 +2485,7 @@ mod tests {
             run_id: None,
             limit: 100,
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let runs = reader.runs(&all(now)).await.expect("runs");
         assert_eq!(runs.len(), 2);
         let show = runs.iter().find(|r| r.run_id == "run_SHOW01").expect("run");
@@ -2553,7 +2567,7 @@ mod tests {
         let path = dir.path().join("journal.db");
         let journal = Journal::new(
             Arc::new(SqliteStore::open(&path).await.expect("store")),
-            JournalConfig::default(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
         );
         for (id, end) in [
             ("run_A_DONE", Some(RunEnd::Done)),
@@ -2587,7 +2601,7 @@ mod tests {
                 .map(|r| r.status.clone())
                 .expect("listed")
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let rows = reader.runs(&query(now, None, 100)).await.expect("runs");
         for (id, status) in [
             ("run_A_DONE", "ok"),
