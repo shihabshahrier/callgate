@@ -40,6 +40,7 @@ mod readme;
 mod redteam;
 mod runs;
 mod schema;
+mod scoped_grants;
 mod secrets;
 mod serve;
 mod serve_logs;
