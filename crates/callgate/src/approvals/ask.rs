@@ -121,6 +121,8 @@ pub(crate) enum Waited {
     Suspended {
         /// The request the run waits for.
         approval_id: String,
+        /// When that request expires, in ms since the Unix epoch.
+        expires_at_ms: u64,
     },
     /// The run could not be stored before its request, so no request went
     /// out: the run stops with this error (`journal_error`).
@@ -274,6 +276,7 @@ impl Approver {
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
         let row = pending.row;
+        let expires_at_ms = row.expires_at_ms;
         // The callback gets the request until it is answered or expires.
         let delivery = self.callback.as_ref().map(|callback| {
             AbortOnDrop(Some(tokio::spawn(callback.clone().deliver(
@@ -326,7 +329,10 @@ impl Approver {
                     delivery.detach();
                 }
                 drop(elicitation);
-                return Waited::Suspended { approval_id };
+                return Waited::Suspended {
+                    approval_id,
+                    expires_at_ms,
+                };
             }
             WaitEnd::Unavailable => return Waited::Answered(Answered::Unavailable),
             WaitEnd::ExpiredHere => Answered::Expired {
@@ -338,7 +344,10 @@ impl Approver {
                 if let Some(suspend) = &ask.suspend
                     && !suspend.claim(&approval_id).await
                 {
-                    return Waited::Suspended { approval_id };
+                    return Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    };
                 }
                 self.act(&row, &call).await
             }
@@ -347,7 +356,10 @@ impl Approver {
             && matches!(waited, Answered::Expired { .. })
             && !suspend.claim(&approval_id).await
         {
-            return Waited::Suspended { approval_id };
+            return Waited::Suspended {
+                approval_id,
+                expires_at_ms,
+            };
         }
         if ask.suspend.is_some() {
             self.journal
@@ -387,6 +399,7 @@ impl Approver {
                 }
                 return Waited::Suspended {
                     approval_id: approval_id.to_owned(),
+                    expires_at_ms: row.expires_at_ms,
                 };
             }
             return Waited::Answered(Answered::Unavailable);

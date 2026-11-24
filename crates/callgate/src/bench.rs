@@ -113,7 +113,7 @@ impl Bench {
                 (callgate_mcp::error_result(&error), RunEnd::Failed)
             }
             // A direct call waits live: it never suspends.
-            CallEnd::Suspended { approval_id } => {
+            CallEnd::Suspended { approval_id, .. } => {
                 return Err(format!("{name}: suspended waiting for {approval_id}"));
             }
         };

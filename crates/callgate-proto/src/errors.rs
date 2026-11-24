@@ -43,6 +43,10 @@ pub enum ErrorCode {
     /// The policy asked for a person's approval, and the person refused
     /// the call (APP-005).
     ApprovalDenied,
+    /// The policy asked for a person's approval, and nobody has answered
+    /// yet: the run is stored and waits without its worker, and is resumed
+    /// once the request is answered (APP-006; the shape is #214's ruling).
+    ApprovalPending,
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
@@ -122,6 +126,7 @@ impl ErrorCode {
         ErrorCode::ApprovalUnavailable,
         ErrorCode::ApprovalExpired,
         ErrorCode::ApprovalDenied,
+        ErrorCode::ApprovalPending,
         ErrorCode::BudgetExceeded,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
@@ -156,6 +161,7 @@ impl ErrorCode {
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::ApprovalDenied => "approval_denied",
+            ErrorCode::ApprovalPending => "approval_pending",
             ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",

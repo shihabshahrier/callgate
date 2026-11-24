@@ -554,9 +554,9 @@ pub(crate) fn resume_run_tool() -> Tool {
     serde_json::from_value(json!({
         "name": RESUME_RUN,
         "description": "Continue a script that `execute_code` reported as waiting for a person's \
-            approval. Call it with that answer's `run_id` once the user says the request is \
-            answered. If it is still waiting, you get the wait status again and nothing is \
-            sent; this tool never approves anything. Once it is answered, the script runs on, \
+            approval (`approval_pending`). Call it with that answer's `run_id` once the user says \
+            the request is answered. If it is still waiting, you get `approval_pending` again and \
+            nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
             and you get what `execute_code` gives for a finished script; calls it made before \
             are not made again.",
         "inputSchema": {

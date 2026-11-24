@@ -24,7 +24,7 @@ use callgate_exec::RunRequest;
 use callgate_journal::{Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{Language, Limits};
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::CallToolResult;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -351,24 +351,38 @@ pub(crate) fn unknown_run() -> ModelError {
     )
 }
 
-/// The answer to a run that waits for a person (APP-005's criterion 5,
-/// moved here): not an error. It names the run, the request to answer and
-/// how, and `resume_run`.
-pub(crate) fn waiting(run_id: &str, approval_id: &str) -> CallToolResult {
-    let text = format!(
-        "Run {run_id} is waiting for a person to approve a call (approval {approval_id}). \
-         Nothing more was sent. Ask the user to answer it: `callgate approvals approve \
-         {approval_id}`, or `callgate approvals deny {approval_id}`. Once it is answered, call \
-         `resume_run` with run_id \"{run_id}\" to continue the run; calls it already made are \
-         not made again."
-    );
-    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(json!({
-        "status": "waiting",
-        "run_id": run_id,
+/// `approval_pending`: the answer to a run that waits for a person past the
+/// short wait (APP-006). It is an error in the standard shape on every
+/// path (#214's ruling, confirmed for `execute_code` on #280): `details`
+/// always holds `approval_id`, `run_id` and `expires_at`, so a client never
+/// parses the text, and `next` names how to answer and `resume_run`. The
+/// text leaves the expiry to `details`, so it is the same for every wait.
+pub(crate) fn pending(run_id: &str, approval_id: &str, expires_at_ms: u64) -> ModelError {
+    let expires_at = crate::runs::rfc3339(expires_at_ms).unwrap_or_default();
+    ModelError::new(
+        ErrorCode::ApprovalPending,
+        format!(
+            "Run {run_id} is waiting for a person to approve a call (approval {approval_id}), \
+             and nothing more was sent."
+        ),
+        "The policy asks a person before this call and nobody has answered yet, so the run \
+         is stored without its worker until the request is answered or expires.",
+        format!(
+            "Ask the user to answer it (`callgate approvals approve {approval_id}` or \
+             `callgate approvals deny {approval_id}`), then call `resume_run` with run_id \
+             \"{run_id}\"; calls the run already made are not made again."
+        ),
+    )
+    .details(json!({
         "approval_id": approval_id,
-    }));
-    result
+        "run_id": run_id,
+        "expires_at": expires_at,
+    }))
+}
+
+/// [`pending`] as the tool result a client gets.
+pub(crate) fn waiting(run_id: &str, approval_id: &str, expires_at_ms: u64) -> CallToolResult {
+    callgate_mcp::error_result(&pending(run_id, approval_id, expires_at_ms))
 }
 
 /// `CALLGATE_TEST_STORE=fail:put_suspended` (test-hooks builds only; #206
@@ -419,6 +433,7 @@ impl SuspendedStore for FailingPut {
 #[cfg(test)]
 mod tests {
     use callgate_journal::{JournalConfig, MemoryStore};
+    use rmcp::model::ContentBlock;
 
     use super::*;
 
@@ -479,14 +494,15 @@ mod tests {
         assert!(suspend.claim("apr_1").await);
         assert!(!suspend.claim("apr_1").await);
         // Its answer is kept for every later resume.
-        suspend.answered(&waiting("run_01", "apr_1")).await;
+        let answer = CallToolResult::success(vec![ContentBlock::text("done")]);
+        suspend.answered(&answer).await;
         let row = suspensions
             .peek("run_01")
             .await
             .expect("peek")
             .expect("row");
         let kept = suspensions.answer_of(&row).expect("an answer");
-        assert_eq!(kept, waiting("run_01", "apr_1"));
+        assert_eq!(kept, answer);
         // A row whose fields were swapped does not open.
         let mut swapped = row.clone();
         swapped.sequence = 3;
@@ -496,21 +512,53 @@ mod tests {
         assert!(suspensions.open(&swapped).is_err());
     }
 
+    /// The architect's answer to Q2 on #280 (#214's ruling): a run waiting
+    /// past the short wait answers `approval_pending`, an error in the
+    /// standard shape whose `details` hold the request, the run and the
+    /// expiry, and whose text is errors.md's golden.
     #[test]
-    fn app_006_the_waiting_answer_names_the_run_the_request_and_resume_run() {
-        let answer = waiting("run_01", "apr_1");
-        assert_ne!(answer.is_error, Some(true));
+    fn app_006_a_waiting_run_answers_approval_pending_with_errors_md_golden() {
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let approval_id = "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P";
+        let answer = waiting(run_id, approval_id, 1_795_524_000_000);
+        assert_eq!(answer.is_error, Some(true));
         let content = answer.structured_content.expect("structured");
-        assert_eq!(content["status"], "waiting");
-        assert_eq!(content["run_id"], "run_01");
-        let text = serde_json::to_string(&answer.content).expect("json");
+        assert_eq!(content["code"], "approval_pending");
+        assert_eq!(
+            content["details"],
+            json!({
+                "approval_id": approval_id,
+                "run_id": run_id,
+                "expires_at": "2026-11-24T12:40:00.000Z",
+            })
+        );
+        let next = content["next"].as_str().expect("next");
         for part in [
-            "run_01",
-            "apr_1",
             "callgate approvals approve",
+            "callgate approvals deny",
             "resume_run",
+            run_id,
         ] {
-            assert!(text.contains(part), "{part}: {text}");
+            assert!(next.contains(part), "{part}: {next}");
         }
+        // The one text block is the catalog's example, to the byte.
+        let text = match answer.content.as_slice() {
+            [block] => block.as_text().expect("text").text.clone(),
+            other => panic!("one text block, not {other:?}"),
+        };
+        let errors = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+        )
+        .expect("errors.md");
+        let section = errors
+            .split("\n### ")
+            .find(|section| section.starts_with("approval_pending\n"))
+            .expect("errors.md has an approval_pending section");
+        let golden = section
+            .split("```text\n")
+            .nth(1)
+            .and_then(|example| example.split("\n```").next())
+            .expect("an example");
+        assert_eq!(text, golden);
     }
 }

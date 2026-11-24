@@ -68,7 +68,7 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
 | `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
 | `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
-| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status: `structuredContent.status = "waiting"`, with `run_id` and `approval_id` |
+| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or, while the request is pending, the `approval_pending` error again: `details` holds `approval_id`, `run_id` and `expires_at` (errors.md) |
 
 No meta-tool takes a conversation id: the conversation comes from the client, never from arguments the model writes. gate.md ("Taint tracking") lists where callgate reads it (decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 

@@ -646,7 +646,10 @@ impl Calls {
                     Waited::Answered(answered) => answered,
                     // APP-006: the run is stored and stops here; the call
                     // is decided again when it resumes.
-                    Waited::Suspended { approval_id } => {
+                    Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    } => {
                         log_call(
                             run_id,
                             &namespaced,
@@ -660,7 +663,10 @@ impl Calls {
                             rules: ticket.decision().rules.clone(),
                             ..SpanEnd::default()
                         });
-                        return CallEnd::Suspended { approval_id };
+                        return CallEnd::Suspended {
+                            approval_id,
+                            expires_at_ms,
+                        };
                     }
                     Waited::Failed(error) => {
                         log_call(
@@ -958,6 +964,8 @@ pub(crate) enum CallEnd {
     Suspended {
         /// The request the run waits for.
         approval_id: String,
+        /// When that request expires, in ms since the Unix epoch.
+        expires_at_ms: u64,
     },
     /// Its run stops here with this error, the call not made: the run could
     /// not be stored before its request (`journal_error`).

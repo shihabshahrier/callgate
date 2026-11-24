@@ -36,7 +36,7 @@ use callgate_exec::{
     Violation, WorkerPool,
 };
 use callgate_journal::{
-    ApprovalState, OutputRead as ReadRecord, RunEnd, RunStateKind, SecretValues as _,
+    ApprovalState, OutputRead as ReadRecord, RunEnd, RunStateKind, SecretValues as _, SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -46,7 +46,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::PauseClock;
+use crate::approvals::{Approver, PauseClock};
 use crate::calls::{
     CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
 };
@@ -258,7 +258,7 @@ impl Scripts {
     /// `resume_run(run_id)` (APP-006; rulings 5 to 8 on #218): continues a
     /// run of the caller's that waits for a person, once the request is
     /// answered, by replaying it in a fresh worker. Before the answer it
-    /// gives the wait status again and sends nothing; it never answers the
+    /// gives `approval_pending` again and sends nothing; it never answers the
     /// request itself.
     pub(crate) async fn resume(
         &self,
@@ -287,21 +287,18 @@ impl Scripts {
         if row.user != LOCAL_USER {
             return refused();
         }
-        if row.taken {
-            return suspensions.answer_of(&row).unwrap_or_else(|| {
-                // Claimed, and not ended yet: the replay is in flight.
-                waiting(run_id, &row.approval_id)
-            });
-        }
         let Some(approver) = calls.approver() else {
             return refused();
         };
+        if row.taken {
+            return claimed(suspensions, approver, &row).await;
+        }
         let now = crate::approvals::now_ms();
         match approver.engine().row(&row.approval_id).await {
             Ok(Some(request))
                 if request.state == ApprovalState::Pending && now < request.expires_at_ms =>
             {
-                return waiting(run_id, &row.approval_id);
+                return waiting(run_id, &row.approval_id, request.expires_at_ms);
             }
             Ok(_) => {}
             Err(error) => {
@@ -315,14 +312,12 @@ impl Scripts {
             Err(error) => return error_result(&error),
         };
         // Claimed once, on any replica (ruling 8): a second resume gets the
-        // answer, or the wait status while this replay runs.
+        // answer, or `approval_pending` while this replay runs.
         let row = match suspensions.take(run_id, &row.approval_id).await {
             Ok(Some(row)) => row,
             Ok(None) => {
                 return match suspensions.peek(run_id).await {
-                    Ok(Some(row)) => suspensions
-                        .answer_of(&row)
-                        .unwrap_or_else(|| waiting(run_id, &row.approval_id)),
+                    Ok(Some(row)) => claimed(suspensions, approver, &row).await,
                     _ => refused(),
                 };
             }
@@ -518,12 +513,15 @@ impl Scripts {
             // The host stopped the run at a call (APP-006): it waits for a
             // person, stored, or it may not go on.
             Ok(RunOutcome::Stopped { seq, .. }) => match stop {
-                Some(Stop::Suspended { approval_id }) => {
+                Some(Stop::Suspended {
+                    approval_id,
+                    expires_at_ms,
+                }) => {
                     calls
                         .journal()
                         .run_state(&run_id, RunStateKind::Suspended)
                         .await;
-                    return waiting(&run_id, &approval_id);
+                    return waiting(&run_id, &approval_id, expires_at_ms);
                 }
                 Some(Stop::Failed(error)) => {
                     let answer = error_result(&error);
@@ -576,12 +574,39 @@ struct Replay {
 /// Why a run stopped at a call (APP-006).
 #[derive(Debug)]
 enum Stop {
-    /// It is stored and waits for request `approval_id`.
-    Suspended { approval_id: String },
+    /// It is stored and waits for request `approval_id`, which expires at
+    /// `expires_at_ms`.
+    Suspended {
+        approval_id: String,
+        expires_at_ms: u64,
+    },
     /// It may not go on: a resume that diverged, a recorded result that
     /// does not open, a call whose outcome is unknown, or a run that could
     /// not be stored.
     Failed(ModelError),
+}
+
+/// The answer to a resume of run `row`, claimed already by its live run or
+/// another resume (ruling 8 on #218): the run's final answer once it has
+/// one, or, while the run goes on, `approval_pending` again, with the
+/// request's expiry. A run whose request was never stored was never
+/// reported waiting, so it is refused like any other.
+async fn claimed(
+    suspensions: &Suspensions,
+    approver: &Approver,
+    row: &SuspendedRow,
+) -> CallToolResult {
+    if let Some(answer) = suspensions.answer_of(row) {
+        return answer;
+    }
+    match approver.engine().row(&row.approval_id).await {
+        Ok(Some(request)) => waiting(&row.run_id, &row.approval_id, request.expires_at_ms),
+        Ok(None) => error_result(&unknown_run()),
+        Err(error) => {
+            tracing::warn!(run_id = %row.run_id, error = %error, "an approval request cannot be read");
+            error_result(&store_unavailable(&row.run_id))
+        }
+    }
 }
 
 /// Whether `id` has the form of a run id: `run_` and 26 Crockford base32
@@ -920,7 +945,13 @@ impl Host<'_> {
                 ToolOutcome::Error(self.redacted(&error))
             }
             // APP-006: the run is stored and waits without its worker.
-            CallEnd::Suspended { approval_id } => self.stop_with(Stop::Suspended { approval_id }),
+            CallEnd::Suspended {
+                approval_id,
+                expires_at_ms,
+            } => self.stop_with(Stop::Suspended {
+                approval_id,
+                expires_at_ms,
+            }),
             CallEnd::Stopped(error) => {
                 self.record(seq, tool, "failed", Some(&error));
                 self.stop_with(Stop::Failed(error))
