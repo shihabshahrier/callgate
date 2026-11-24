@@ -167,10 +167,11 @@ Lists and shows the runs in the journal (JRN-002). The journal is `--store sqlit
 Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; `passthrough`). Its status is:
 - `ok`: it finished;
 - `error`: it failed, or its only call was refused before the gate (`rejected`);
-- `denied`: the gate denied it;
+- `denied`: the gate denied it, or a person denied the request a stored run waits for (derived from the request in the same file until `serve` ends the run; Q6 on #280);
 - `waiting`: it waits for an approval (Phase 2);
 - `running`: it has not ended, and its wall-time limit and 60 s have not yet passed since it started; `duration_ms` is `null`;
 - `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
+- `expired`: a stored run whose approval request expired with nobody answering. Until `serve` ends the run (as it starts, or at a `resume_run` of it), this is derived from the request in the same file, judged on the command's clock; `runs` itself stays read-only (Q6 on #280);
 - `interrupted`: a run that waited for an approval and went on (its answer came, or a `resume_run` resumed it), with no end, though its wall-time limit and 30 s have passed since it went on. callgate stopped mid-way; `resume_run` continues it (APP-006; A2 of the review of #280). Derived when the journal is read and never written; `duration_ms` is `null`.
 
 A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.

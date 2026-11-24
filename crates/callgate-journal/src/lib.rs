@@ -3314,6 +3314,121 @@ mod tests {
         }
     }
 
+    /// Q6 on #280: `runs list` stays read-only, and shows a stored run
+    /// whose request a person denied as `denied`, and one whose request
+    /// expired, judged on the command's clock, as `expired`. Once `serve`
+    /// ends it, the journal says so (cause `approval_expired`), with the row
+    /// gone, and it still lists as `expired`.
+    #[tokio::test]
+    async fn app_006_runs_list_derives_a_refused_requests_run() {
+        use crate::{SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        for (run_id, approval_id, state) in [
+            ("run_D", "apr_D", "denied"),
+            ("run_E", "apr_E", "pending"),
+            ("run_P", "apr_P", "pending"),
+        ] {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: approval_id.to_owned(),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                })
+                .await
+                .expect("stored");
+            let expires = if run_id == "run_E" {
+                NOW_MS - 1
+            } else {
+                NOW_MS + 60_000
+            };
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, '{}')",
+            )
+            .bind(approval_id)
+            .bind(state)
+            .bind(i64::try_from(expires).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+        }
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms: NOW_MS,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_D").await, "denied");
+        assert_eq!(status("run_E").await, "expired");
+        assert_eq!(status("run_P").await, "waiting");
+
+        // `serve` ends the expired one: its journal says so, and its row goes.
+        journal
+            .run_finished(
+                RunFinished::new("run_E", RunEnd::Denied)
+                    .code("approval_expired")
+                    .cause("approval_expired"),
+            )
+            .await;
+        journal.flush().await.expect("flush");
+        store.delete_suspended("run_E").await.expect("removed");
+        assert_eq!(status("run_E").await, "expired");
+
+        // A journal from before the store of suspended runs lists as before.
+        sqlx::query("DROP TABLE suspended")
+            .execute(store.pool())
+            .await
+            .expect("dropped");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let query = RunQuery {
+            now_ms: NOW_MS,
+            since_ms: None,
+            status: None,
+            run_id: Some("run_P".to_owned()),
+            limit: 1,
+        };
+        assert_eq!(
+            reader.runs(&query).await.expect("runs")[0].status,
+            "waiting"
+        );
+        assert_eq!(
+            reader
+                .run("run_D", NOW_MS)
+                .await
+                .expect("run")
+                .expect("listed")
+                .0
+                .status,
+            "waiting"
+        );
+    }
+
     /// APP-006 criterion 9: a run whose last state waits for a person lists
     /// as `waiting`, never `abandoned`, however long it waits; once resumed,
     /// its wall time counts from the resume.

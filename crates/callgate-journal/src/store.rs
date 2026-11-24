@@ -518,7 +518,7 @@ pub struct RunEntries {
 /// script or an output is parsed but never returned, then filtered, sorted
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
-    ($where:literal) => {
+    ($where:literal, $requests:literal) => {
         concat!("WITH scoped AS (
     SELECT * FROM journal_entries ", $where, "
 ), finals AS (
@@ -543,6 +543,7 @@ macro_rules! runs_query {
            MAX(kind = 'run_finished') AS finished,
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.state') END) AS state,
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.at_ms') END) AS ended_ms,
+           MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.cause') END) AS cause,
            -- Distinct calls: a resumed call that asked has one record.
            COUNT(DISTINCT CASE WHEN kind = 'call' THEN json_extract(data, '$.sequence') END)
                AS calls,
@@ -553,13 +554,28 @@ macro_rules! runs_query {
     SELECT runs.*,
            COALESCE(denied.denials, 0) AS denials,
            json_extract(last.data, '$.state') AS run_state,
-           json_extract(last.data, '$.at_ms') AS state_ms
+           json_extract(last.data, '$.at_ms') AS state_ms,
+           req.request_state, req.request_expires
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
         LEFT JOIN denied ON denied.run_id = runs.run_id
+        ", $requests, "
 ), listed AS (
     SELECT *, CASE
-        WHEN finished THEN CASE state WHEN 'done' THEN 'ok' WHEN 'denied' THEN 'denied' ELSE 'error' END
+        WHEN finished THEN CASE
+            WHEN cause = 'approval_expired' THEN 'expired'
+            WHEN state = 'done' THEN 'ok'
+            WHEN state = 'denied' THEN 'denied'
+            ELSE 'error'
+        END
+        -- A stored run whose request was refused ends when `serve` next
+        -- sees it; until then it is shown as it will end, derived from the
+        -- request in the same file (Q6 on #280).
+        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+            AND request_state = 'denied' THEN 'denied'
+        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+            AND (request_state = 'expired'
+                 OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
         WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
         -- A stored run claimed to go on (its answer came, or a resume),
         -- past the claim's lease: the claimer stopped mid-way, and
@@ -606,10 +622,33 @@ async fn pause_between_reads() {
     }
 }
 
-/// [`runs_query`] over every run.
-const RUNS_ALL: &str = runs_query!("");
+/// [`runs_query`] over every run. Each stored run's request comes from the
+/// `suspended` and `approvals` tables (Q6 on #280).
+const RUNS_ALL: &str = runs_query!(
+    "",
+    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+                FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
+         AS req ON req.run_id = runs.run_id"
+);
 /// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7");
+const RUNS_ONE: &str = runs_query!(
+    "WHERE run_id = ?7",
+    "LEFT JOIN (SELECT s.run_id, a.state AS request_state, a.expires_at_ms AS request_expires
+                FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
+         AS req ON req.run_id = runs.run_id"
+);
+/// [`RUNS_ALL`], for a journal from before the store of suspended runs.
+const RUNS_ALL_BEFORE: &str = runs_query!(
+    "",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
+         AS req ON 0"
+);
+/// [`RUNS_ONE`], for a journal from before the store of suspended runs.
+const RUNS_ONE_BEFORE: &str = runs_query!(
+    "WHERE run_id = ?7",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
+         AS req ON 0"
+);
 
 impl JournalReader {
     /// Opens the journal at `path` read-only. A file that does not exist is
@@ -629,7 +668,8 @@ impl JournalReader {
 
     /// The runs `query` selects, newest first ([`RunQuery`]).
     pub async fn runs(&self, query: &RunQuery) -> Result<Vec<RunRow>, StoreError> {
-        Self::runs_on(&self.pool, query).await
+        let stored_runs = self.has_suspended_table().await?;
+        Self::runs_on(&self.pool, query, stored_runs).await
     }
 
     /// Run `run_id`'s row, its status judged at `now_ms`, and its entries,
@@ -648,10 +688,11 @@ impl JournalReader {
             run_id: Some(run_id.to_owned()),
             limit: 1,
         };
+        let stored_runs = self.has_suspended_table().await?;
         // A deferred transaction: its first read fixes the snapshot (WAL)
         // that the second reads too.
         let mut transaction = self.pool.begin().await.map_err(sql)?;
-        let rows = Self::runs_on(&mut *transaction, &query).await?;
+        let rows = Self::runs_on(&mut *transaction, &query, stored_runs).await?;
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
@@ -665,11 +706,13 @@ impl JournalReader {
     async fn runs_on<'c>(
         executor: impl sqlx::SqliteExecutor<'c>,
         query: &RunQuery,
+        stored_runs: bool,
     ) -> Result<Vec<RunRow>, StoreError> {
-        let text = if query.run_id.is_some() {
-            RUNS_ONE
-        } else {
-            RUNS_ALL
+        let text = match (query.run_id.is_some(), stored_runs) {
+            (true, true) => RUNS_ONE,
+            (false, true) => RUNS_ALL,
+            (true, false) => RUNS_ONE_BEFORE,
+            (false, false) => RUNS_ALL_BEFORE,
         };
         let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let mut statement = sqlx::query(text)

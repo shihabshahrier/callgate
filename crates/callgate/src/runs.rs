@@ -66,7 +66,9 @@ pub enum Status {
     Ok,
     /// It failed, or its only call was refused before the gate.
     Error,
-    /// The gate denied it (a direct or passthrough call).
+    /// The gate denied it (a direct or passthrough call), or a person
+    /// denied the request a stored run waits for (derived until `serve`
+    /// ends the run; Q6 on #280).
     Denied,
     /// It waits for an approval (Phase 2).
     Waiting,
@@ -77,6 +79,10 @@ pub enum Status {
     /// passed: callgate stopped (a crash, a kill) before it could record
     /// its end. Derived when the journal is read, never written.
     Abandoned,
+    /// A stored run whose request expired with nobody answering: ended, or
+    /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
+    /// Derived when the journal is read.
+    Expired,
     /// A stored run that went on after its approval (live, or resumed),
     /// past its claim's lease with no end: callgate stopped mid-way, and
     /// `resume_run` continues it (APP-006; A2 of the review of #280).
@@ -94,10 +100,11 @@ impl Status {
         Status::Running,
         Status::Abandoned,
         Status::Interrupted,
+        Status::Expired,
     ];
 
-    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned` or
-    /// `interrupted`.
+    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
+    /// `interrupted` or `expired`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -107,6 +114,7 @@ impl Status {
             Self::Running => "running",
             Self::Abandoned => "abandoned",
             Self::Interrupted => "interrupted",
+            Self::Expired => "expired",
         }
     }
 
