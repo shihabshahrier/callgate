@@ -369,6 +369,9 @@ pub struct DecisionView {
     pub run_taint: Vec<String>,
     /// The hash of the policy that decided.
     pub policy_hash: Option<String>,
+    /// Every budget that applied, as the decision recorded it (GAT-007):
+    /// `[{"id", "limit", "count", "resets_at"?}]`; `None` when none did.
+    pub budgets: Option<Value>,
 }
 
 /// One of a call's labels, as its decision records it (data.md, "Phase 2
@@ -454,7 +457,7 @@ impl CallView {
         call.insert(
             "decision".into(),
             self.decision.as_ref().map_or(Value::Null, |d| {
-                json!({
+                let mut decision = json!({
                     "verdict": d.verdict,
                     "code": d.code,
                     "rules": d.rules,
@@ -467,7 +470,12 @@ impl CallView {
                     }).collect::<Vec<_>>(),
                     "run_taint": d.run_taint,
                     "policy_hash": d.policy_hash,
-                })
+                });
+                // No field when no budget applied (data.md, "Phase 2 records").
+                if let Some(budgets) = &d.budgets {
+                    decision["budgets"] = budgets.clone();
+                }
+                decision
             }),
         );
         call.insert(
@@ -567,6 +575,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     labels: label_views(&data["labels"]),
                     run_taint: strings(&data["run_taint"]),
                     policy_hash: text(&data["policy_hash"]),
+                    budgets: data.get("budgets").and_then(budgets_view),
                 };
                 // By the call's sequence; an entry without one decides the
                 // earliest undecided call of its tool.
@@ -702,6 +711,26 @@ fn result_view(data: &Value) -> ResultView {
         error_code: text(&data["error_code"]),
         replayed: 0,
     }
+}
+
+/// A decision's `budgets` as `runs show` gives them (cli.md): each
+/// `resets_at_ms` as `resets_at` in RFC 3339 UTC (GAT-007).
+fn budgets_view(budgets: &Value) -> Option<Value> {
+    let entries = budgets.as_array()?;
+    Some(Value::Array(
+        entries
+            .iter()
+            .map(|entry| {
+                let mut entry = entry.clone();
+                if let Some(object) = entry.as_object_mut()
+                    && let Some(ms) = object.remove("resets_at_ms").and_then(|v| v.as_i64())
+                {
+                    object.insert("resets_at".into(), json!(crate::clock::rfc3339_ms(ms)));
+                }
+                entry
+            })
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
