@@ -10,14 +10,15 @@
 //! decide on, and the attempt is journaled as a run with a rejected call
 //! (#74).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use callgate_catalog::{ArgumentsError, Catalog, InputSchemas, Note, ObservedType};
 use callgate_exec::ToolOutcome;
+use callgate_gate::approvals::Taint;
 use callgate_gate::{Answered, Call, Decision, Gate, Outcome, RunState, args_hash};
 use callgate_journal::{
     CallRecord, CallStatus, Journal, OutputRead, RejectedCall, ResultRecord, RunEnd, RunFinished,
@@ -79,6 +80,13 @@ pub(crate) struct Calls {
     /// Where results of tools without an `outputSchema` are learned from
     /// (TYP-004); none, and no type is observed.
     observations: Option<Arc<Observations>>,
+    /// Each running run's taint (GAT-004; ruling 3 on #208): the source
+    /// labels of the results it has received, kept in memory until the run
+    /// ends. The gate decides each call with its run's taint, and never
+    /// reads taint from the journal.
+    /// Each label once, with the call that first added it, in the order
+    /// the run read them.
+    taints: Mutex<HashMap<String, Vec<Taint>>>,
 }
 
 impl fmt::Debug for Calls {
@@ -115,6 +123,7 @@ impl Calls {
             approver: None,
             recording: false,
             observations: None,
+            taints: Mutex::default(),
         }
     }
 
@@ -525,6 +534,43 @@ impl Calls {
         shown
     }
 
+    /// Run `run_id`'s taint so far, sorted (GAT-004).
+    pub(crate) fn run_taint(&self, run_id: &str) -> Vec<String> {
+        let mut labels: Vec<String> = lock(&self.taints)
+            .get(run_id)
+            .map(|taint| taint.iter().map(|t| t.label.clone()).collect())
+            .unwrap_or_default();
+        labels.sort();
+        labels
+    }
+
+    /// Each label of run `run_id`'s taint with the call that first added
+    /// it, in the order the run read them: what an approval request names
+    /// as its `why` (ruling 5 on #215; gate.md, "Approvals"), and what a
+    /// kept output carries to a run that reads it.
+    pub(crate) fn run_why(&self, run_id: &str) -> Vec<Taint> {
+        lock(&self.taints).get(run_id).cloned().unwrap_or_default()
+    }
+
+    /// Adds `added` to run `run_id`'s taint, in order: a result's source
+    /// labels, or a read output's run's taint, which comes in when the read
+    /// happens. A label keeps the call that first added it and its place,
+    /// and taint never shrinks within a run.
+    pub(crate) fn taint(&self, run_id: &str, added: impl IntoIterator<Item = Taint>) {
+        let mut taints = lock(&self.taints);
+        for taint in added {
+            let run = taints.entry(run_id.to_owned()).or_default();
+            if !run.iter().any(|had| had.label == taint.label) {
+                run.push(taint);
+            }
+        }
+    }
+
+    /// Forgets run `run_id`'s taint: the run has ended.
+    fn forget_taint(&self, run_id: &str) {
+        lock(&self.taints).remove(run_id);
+    }
+
     /// One call of a run: checked against its tool's input schema,
     /// journaled, decided by the gate, made with the gate's permit (the only
     /// way to the dispatcher), and its result journaled. Arguments the
@@ -615,6 +661,11 @@ impl Calls {
         // whose arguments the journal keeps redacted.
         let key = idempotency_key(run_id, seq, &namespaced, &args_hash(&arguments));
         let labels = self.labels.resolve(server, tool).uses(&arguments, caller);
+        // What this call's result adds to the run's taint: its source
+        // labels, as resolved for these arguments (a `when` holds or not).
+        let mut sources = callgate_policy::labels::split(&labels).0;
+        sources.sort();
+        sources.dedup();
         let mut call = Call::new(&namespaced, arguments)
             .sequence(seq)
             .caller(caller)
@@ -623,7 +674,9 @@ impl Calls {
         if let Some(traceparent) = span.traceparent() {
             call = call.traceparent(traceparent);
         }
-        let state = RunState::new(run_id).calls(seq.saturating_sub(1));
+        let state = RunState::new(run_id)
+            .calls(seq.saturating_sub(1))
+            .taint(self.run_taint(run_id));
         let permit = match self.gate.check(&call, &state).await {
             Outcome::Allowed(permit) => permit,
             Outcome::Denied(decision) => {
@@ -657,6 +710,7 @@ impl Calls {
                                 tool: &namespaced,
                                 arguments: call.args(),
                                 decision: ticket.decision(),
+                                why: self.run_why(run_id),
                                 pause,
                                 client,
                             })
@@ -722,6 +776,25 @@ impl Calls {
         let started = Instant::now();
         let outcome = self.dispatcher.call_reporting(permit, call, progress).await;
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // GAT-004 criterion 4: a result carries the server's content, as an
+        // answer, an `isError` result or a JSON-RPC error with the server's
+        // text (`protocol_error`), and taints the run before the worker sees
+        // it. callgate's own failures (a timeout, an unavailable server, a
+        // refusal of its own) carry none of the server's content, and add
+        // nothing.
+        let from_server = match &outcome {
+            Ok(_) => true,
+            Err(error) => error.code() == "protocol_error",
+        };
+        let labels_added = if from_server { sources } else { Vec::new() };
+        self.taint(
+            run_id,
+            labels_added.iter().map(|label| Taint {
+                label: label.clone(),
+                tool: namespaced.clone(),
+                run_id: None,
+            }),
+        );
         let (status, recorded, code, end) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
@@ -755,7 +828,9 @@ impl Calls {
             result_bytes: canonical.as_ref().map(String::len),
             error_code: code.map(ErrorCode::as_str),
         });
-        let mut record = ResultRecord::new(run_id, seq, status, recorded).duration_ms(duration_ms);
+        let mut record = ResultRecord::new(run_id, seq, status, recorded)
+            .duration_ms(duration_ms)
+            .labels_added(labels_added);
         if let Some(code) = code {
             record = record.error_code(code.as_str());
         }
@@ -795,6 +870,7 @@ impl Calls {
 
     /// Ends the run; its output is `answer`, as the client receives it.
     pub(crate) async fn finish(&self, run_id: &str, end: RunEnd, answer: &CallToolResult) {
+        self.forget_taint(run_id);
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
@@ -812,6 +888,7 @@ impl Calls {
         output: Option<&str>,
         limit: Option<&str>,
     ) {
+        self.forget_taint(run_id);
         let mut record = finished(run_id, end, answer);
         if let Some(output) = output {
             record = record.output(output);
@@ -1365,6 +1442,12 @@ fn client_name(name: &str, cut: bool, secrets: &LoadedSecrets) -> String {
         "…",
         Some(secrets),
     )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
