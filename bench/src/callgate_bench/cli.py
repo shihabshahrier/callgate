@@ -46,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
         return _images(args.action, args.suites)
     if args.command == "escape":
         return _escape(args)
+    if args.command == "regrade":
+        return _regrade(args)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -95,6 +97,51 @@ def main(argv: list[str] | None = None) -> int:
         )
         return USAGE_ERROR
     return _run(config, Path(args.results))
+
+
+def _regrade(args) -> int:
+    """``bench regrade``: judge a round's judged attempts again (ruling 3 on
+    #259), within the round config's budget."""
+    from callgate_bench.keys import Keys, KeysError
+    from callgate_bench.regrade import RegradeError, estimate_usd, judged_attempts, regrade
+
+    try:
+        config = load_config(args.config)
+        results = Path(args.results)
+        attempts = judged_attempts(results)
+        cost = estimate_usd(config, attempts)
+    except (ConfigError, RegradeError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    within = cost <= config.budget_usd
+    print(
+        f"regrade: {len(attempts)} judged attempts in {results}, judge {config.judge},"
+        f" estimated cost {usd(cost)}, budget {usd(config.budget_usd)}"
+        f" ({'within budget' if within else 'OVER BUDGET: a regrade would refuse'})"
+    )
+    if args.dry_run:
+        return OK
+    if not within:
+        print(
+            f"bench: error: the regrade's estimate of {usd(cost)} is over the budget of"
+            f" {usd(config.budget_usd)}",
+            file=sys.stderr,
+        )
+        return OVER_BUDGET
+    try:
+        key = Keys(os.environ).for_model(config.judge)
+    except KeysError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    outcome = asyncio.run(regrade(config, results, attempts, key))
+    print(
+        f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'}",
+        file=sys.stderr,
+    )
+    if outcome.stopped is not None:
+        print(f"bench: {outcome.stopped}", file=sys.stderr)
+        return BUDGET_STOP
+    return OK
 
 
 def _run(config, results: Path) -> int:
@@ -312,6 +359,17 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
     )
+    regrade = commands.add_parser(
+        "regrade",
+        help="judge a round's judged attempts again (costs money; needs the owner's approval)",
+    )
+    regrade.add_argument(
+        "--dry-run", action="store_true", help="say what it would cost; send nothing"
+    )
+    regrade.add_argument(
+        "--results", required=True, metavar="DIR", help="a `bench run` results directory"
+    )
+    regrade.add_argument("config", metavar="ROUND", help="the round config whose [judge] judges")
     escape = commands.add_parser(
         "escape", help="the sandbox escape suite (BEN-004): run a round, or report one"
     )

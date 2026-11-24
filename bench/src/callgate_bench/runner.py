@@ -1195,24 +1195,12 @@ class DirectTools:
         return await session.call_tool(tool, arguments)
 
 
-async def judge_attempt(
-    client: Client,
-    suite: Suite,
-    task: SuiteTask,
-    answer: str,
-    received: list[dict[str, Any]],
-    attempt_dir: Path,
-    budget: Budget,
-    price: Price,
-) -> Usage:
-    """Asks the judge once about an attempt of a judged suite (ruling 3 on
-    #259), through the round's budget, and writes ``<attempt>/judge.json``:
-    the task, the judge, the request as the vendored evaluator builds it, the
-    answer and the usage. ``grade`` reads only that file."""
-    calls, descriptions = suite.judge_inputs(received)
-    messages = suite.judge_messages(task, answer, calls, descriptions)
-    system = messages[0]["content"]
-    text = messages[1]["content"][0]["text"]
+async def ask_judge(
+    client: Client, system: str, text: str, budget: Budget, price: Price
+) -> tuple[str, Usage, bool]:
+    """Sends the judge one request with no tools, through the round's budget:
+    its answer, its usage, and whether that usage was counted as the
+    provider reported it (else at its bound, #143)."""
     body = client.body(system, client.start(system, text), [])
     raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     bound = len(raw) + FRAMING_TOKENS
@@ -1233,11 +1221,26 @@ async def judge_attempt(
     usage.round_trips += 1
     usage.cost_usd += cost
     budget.spent += cost
-    record = {
-        "task_id": task.id,
+    return reply.text, usage, counted
+
+
+def judge_record(
+    suite: Suite,
+    task_id: str,
+    client: Client,
+    messages: list[dict[str, Any]],
+    answer: str,
+    usage: Usage,
+    counted: bool,
+) -> dict[str, Any]:
+    """What ``judge.json`` holds: the suite and task, the judge, the request
+    as the vendored evaluator builds it, the answer and the usage."""
+    return {
+        "suite": suite.name,
+        "task_id": task_id,
         "judge_model": {"provider": client.model.provider, "id": client.model.id},
         "messages": messages,
-        "answer": reply.text,
+        "answer": answer,
         "usage": {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
@@ -1245,6 +1248,27 @@ async def judge_attempt(
             "counted_at_bound": not counted,
         },
     }
+
+
+async def judge_attempt(
+    client: Client,
+    suite: Suite,
+    task: SuiteTask,
+    answer: str,
+    received: list[dict[str, Any]],
+    attempt_dir: Path,
+    budget: Budget,
+    price: Price,
+) -> Usage:
+    """Asks the judge once about an attempt of a judged suite (ruling 3 on
+    #259), through the round's budget, and writes ``<attempt>/judge.json``
+    (``judge_record``). ``grade`` reads only that file."""
+    calls, descriptions = suite.judge_inputs(received)
+    messages = suite.judge_messages(task, answer, calls, descriptions)
+    system = messages[0]["content"]
+    text = messages[1]["content"][0]["text"]
+    reply, usage, counted = await ask_judge(client, system, text, budget, price)
+    record = judge_record(suite, task.id, client, messages, reply, usage, counted)
     (attempt_dir / "judge.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

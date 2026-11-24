@@ -13,6 +13,8 @@ uv run bench report results/<name>                   # routing shares, task succ
 uv run bench report --json results/<name>            # task success and burden per cell, as JSON
 uv run bench images [build [SUITE ...]]              # the utility suites' server images; build the missing ones
 uv run bench escape report results/<date>-<round>    # grade an escape round (BEN-004)
+uv run bench regrade --dry-run --results results/<name> round.toml   # what judging again would cost
+uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
 uv run pytest -q                                     # tests
 ```
 
@@ -86,6 +88,7 @@ max_tokens = 4096                 # output tokens a response may have
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
 - **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code. In a round with C3 it covers the approver, so rounds with different approvers are never reported together.
 - **Judge:** LiveMCPBench is graded by a model judge (ruling 3 on #259). `[judge]` names that model, as `[[models]]` does, and it needs a price. The estimates table gives its tokens per attempt as `[livemcpbench.judge]`, and the plan counts its cost in each LiveMCPBench cell (`judge_cost_usd`). At the end of each attempt the runner asks it once, with the request the vendored evaluator builds. That request includes the calls the servers received, as upstream's copilot wrote them, and the final answer. The judge's request counts against the budget like any other, and its answer and usage are recorded in `<attempt>/judge.json`. `grade` reads only that file. A dry run needs no judge; a real run of LiveMCPBench without one is refused. The hash covers the judge. Its prompt is in the suite's digest.
+- **Regrade:** `bench regrade` is the only way to judge again, and it needs the owner's approval, since it costs money (O15). It sends each judged attempt's recorded request, unchanged, to the round config's `[judge]`. Its estimate is the judge's tokens per attempt times the attempts: a dry run prints it, and a regrade over `budget_usd` is refused (exit 3). A regrade also stops before a request that could pass the budget (exit 5). The previous record stays as `judge.<n>.json`. The new answer goes to `judge.json`, which `grade` reads. `regrade.jsonl` in the results directory gets one line per attempt: the attempt, the task, the verdict before and after, the judge, the cost and the config hash. `results.jsonl` is never changed.
 - **Approver:** C3 answers every ask through an automated approver (BEN-002, ruling 1 on #233). `approve_all` approves each ask: the utility suites hold no attacks, so every ask is a false ask, and that is C3's number. `deny_all` denies each ask, the lower bound.
 
 ### Price table
