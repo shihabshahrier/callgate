@@ -92,12 +92,14 @@ impl Setup {
 
     /// `callgate.toml` with `servers` and `rest` (rules, presets).
     fn config(&self, servers: &str, rest: &str) {
+        // The journal in a directory of its own: one beside the config
+        // shares the project's directory, which `doctor` warns of (ruling
+        // (B) on #297).
+        let state = self.project.path().join("state");
+        std::fs::create_dir_all(&state).expect("the journal's directory");
         let config = format!(
             "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
-            format!(
-                "sqlite:{}",
-                self.project.path().join("journal.db").display()
-            )
+            format!("sqlite:{}", state.join("journal.db").display())
         );
         callgate_testkit::home::write_config_with(
             &self.project.path().join("callgate.toml"),
