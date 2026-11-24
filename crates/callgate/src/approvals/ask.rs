@@ -186,7 +186,7 @@ impl Approver {
         };
         let pending = match self
             .engine
-            .request(ask.run_id, Kind::Call, vec![asked], now_ms())
+            .request(ask.run_id, Kind::Call, vec![asked], self.engine.now_ms())
             .await
         {
             Ok(pending) => pending,
@@ -253,7 +253,7 @@ impl Approver {
     /// Waits for request `approval_id`'s answer, or its expiry.
     async fn wait(&self, approval_id: &str, call: &Called<'_>, woken: &Notify) -> Answered {
         loop {
-            let now = now_ms();
+            let now = self.engine.now_ms();
             let row = match self.engine.row(approval_id).await {
                 Ok(Some(row)) => row,
                 Ok(None) => return Answered::Unavailable,
@@ -330,15 +330,6 @@ impl Drop for NotifyOnDrop {
     fn drop(&mut self) {
         self.0.notify_one();
     }
-}
-
-/// Milliseconds since 1970, from the host's clock.
-pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
