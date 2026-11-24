@@ -449,16 +449,21 @@ impl Policy {
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
         let context = call_context(call, &self.base);
         let pessimistic;
-        let labels = if call.labels_known {
+        let (sources, sinks) = if call.labels_known {
             (call.sources.as_slice(), call.sinks.as_slice())
         } else {
             pessimistic = labels::split(&labels::pessimistic());
             (pessimistic.0.as_slice(), pessimistic.1.as_slice())
         };
+        let known = Known {
+            sources,
+            sinks,
+            run_taint: &call.run_taint,
+        };
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref(), labels))
+            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref(), known))
             .collect();
 
         let Some(verdict) = matching
@@ -498,12 +503,12 @@ impl Compiled {
         self.tools.is_empty() || self.tools.iter().any(|pattern| pattern.matches(tool))
     }
 
-    /// Whether the condition holds, for a call with `labels` (its sources,
-    /// then its sinks). A condition that cannot be evaluated (or whose
-    /// context could not be built), or that reads conversation taint, not
-    /// tracked yet, never loosens the verdict. One whose value its label tests decide
+    /// Whether the condition holds, for a call with these labels and run
+    /// taint. A condition that cannot be evaluated (or whose context could
+    /// not be built), or that reads conversation taint, not tracked yet,
+    /// never loosens the verdict. One whose value its label tests decide
     /// ([`Shortcut`]) is not run.
-    fn holds(&self, context: Option<&Context<'_, '_>>, labels: (&[String], &[String])) -> bool {
+    fn holds(&self, context: Option<&Context<'_, '_>>, known: Known<'_>) -> bool {
         let Some(program) = &self.when else {
             return true;
         };
@@ -514,7 +519,7 @@ impl Compiled {
         let Some(context) = context.filter(|_| !self.needs.taint) else {
             return fail_closed;
         };
-        let result = match self.shortcut.decide(labels.0, labels.1) {
+        let result = match self.shortcut.decide(known) {
             Decision::Value(value) => return value,
             Decision::Residual(residual) => cel::Value::resolve(residual, context),
             Decision::Whole => program.execute(context),
@@ -1267,8 +1272,9 @@ fn environment() -> &'static Arc<Env> {
     })
 }
 
-/// What decides a condition's value from the call's labels alone, so it
-/// need not run (the review of #240, finding 2: a cheap reject before CEL).
+/// What decides a condition's value from the call's labels and its run's
+/// taint alone, so it need not run (the review of #240, finding 2: a cheap
+/// reject before CEL; GAT-004 criterion 12 for the run's taint).
 /// In a top-level `&&` chain, one conjunct that is a label test and false
 /// makes the whole condition false; in a top-level `||` chain, one such
 /// disjunct that is true makes it true. CEL's `&&` and `||` absorb errors
@@ -1298,12 +1304,30 @@ enum Decision<'s> {
     Whole,
 }
 
-/// `"x" in tool.sources` (or `tool.sinks`), negated or not.
+/// `"x" in tool.sources` (or `tool.sinks`), or `run.seen("x")` (or
+/// `"x" in run.seen`), negated or not.
 #[derive(Debug, Clone)]
 struct LabelTest {
     label: String,
-    sinks: bool,
+    within: Within,
     negated: bool,
+}
+
+/// The list a [`LabelTest`] looks in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Sources,
+    Sinks,
+    RunTaint,
+}
+
+/// What label tests read: the call's sources and sinks, and its run's
+/// taint.
+#[derive(Debug, Clone, Copy)]
+struct Known<'a> {
+    sources: &'a [String],
+    sinks: &'a [String],
+    run_taint: &'a [String],
 }
 
 impl Shortcut {
@@ -1353,13 +1377,18 @@ impl Shortcut {
         }
     }
 
-    /// What decides the condition for a call with these labels.
-    fn decide(&self, sources: &[String], sinks: &[String]) -> Decision<'_> {
+    /// What decides the condition for a call with these labels and run
+    /// taint.
+    fn decide(&self, known: Known<'_>) -> Decision<'_> {
         if self.tests.is_empty() {
             return Decision::Whole;
         }
         for test in &self.tests {
-            let labels = if test.sinks { sinks } else { sources };
+            let labels = match test.within {
+                Within::Sources => known.sources,
+                Within::Sinks => known.sinks,
+                Within::RunTaint => known.run_taint,
+            };
             let value = labels.contains(&test.label) != test.negated;
             if value == self.any {
                 return Decision::Value(value);
@@ -1373,8 +1402,10 @@ impl Shortcut {
     }
 }
 
-/// `expr` as a label test: `"x" in tool.sources` or `tool.sinks` (also
-/// `tool["…"]`), under any number of `!`.
+/// `expr` as a label test, under any number of `!`: `"x" in tool.sources`
+/// or `tool.sinks` (also `tool["…"]`), or a test of the run's taint,
+/// `run.seen("x")` or `"x" in run.seen` (also `run["seen"]`). Neither can
+/// error: `run` is always the run's map, and its `seen` a list of strings.
 fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     use cel::common::ast::{Expr, LiteralValue, operators};
     let Expr::Call(call) = &expr.expr else {
@@ -1386,17 +1417,58 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
             ..test
         });
     }
+    let literal = |arg: &cel::IdedExpr| match &arg.expr {
+        Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
+        _ => None,
+    };
+    // `run.seen("x")`, the function Base registers.
+    if call.func_name == "seen" {
+        let on_run = matches!(
+            call.target.as_deref().map(|target| &target.expr),
+            Some(Expr::Ident(name)) if name == "run"
+        );
+        let [label] = call.args.as_slice() else {
+            return None;
+        };
+        if !on_run {
+            return None;
+        }
+        return Some(LabelTest {
+            label: literal(label)?,
+            within: Within::RunTaint,
+            negated: false,
+        });
+    }
     if call.func_name != operators::IN || call.args.len() != 2 {
         return None;
     }
-    let Expr::Literal(LiteralValue::String(label)) = &call.args[0].expr else {
-        return None;
+    let label = literal(&call.args[0])?;
+    let within = if is_run_seen(&call.args[1]) {
+        Within::RunTaint
+    } else if label_list(&call.args[1])? {
+        Within::Sinks
+    } else {
+        Within::Sources
     };
     Some(LabelTest {
-        label: label.inner().to_owned(),
-        sinks: label_list(&call.args[1])?,
+        label,
+        within,
         negated: false,
     })
+}
+
+/// Whether `expr` is `run.seen`, selected or indexed by a string literal.
+fn is_run_seen(expr: &cel::IdedExpr) -> bool {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+    match &expr.expr {
+        Expr::Select(select) => !select.test && is_run(&select.operand) && select.field == "seen",
+        Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
+            is_run(&call.args[0])
+                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen")
+        }
+        _ => false,
+    }
 }
 
 /// Whether `expr` is `tool.sources` (`Some(false)`) or `tool.sinks`
