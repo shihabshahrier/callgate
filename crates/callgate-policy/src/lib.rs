@@ -24,6 +24,7 @@ use cel::{Context, Env, ExecutionError, Program};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value as Json;
 
+pub mod budgets;
 pub mod labels;
 
 /// A rule's or a decision's verdict.
@@ -231,6 +232,8 @@ pub struct Policy {
     /// What conditions are evaluated in: `matches()` over every pattern
     /// compiled at load, and the typed comparisons.
     base: Arc<Base>,
+    /// The budgets (GAT-007), sorted by id.
+    budgets: Vec<budgets::Budget>,
 }
 
 /// A rule's condition and patterns are compiled from config, and its
@@ -348,6 +351,7 @@ impl Policy {
         Ok(Policy {
             rules: compiled,
             base: Arc::new(Base::new(Arc::new(regexes))),
+            budgets: Vec::new(),
         })
     }
 
@@ -371,7 +375,38 @@ impl Policy {
                 })
             })
             .collect();
-        Json::Array(rules).to_string()
+        if self.budgets.is_empty() {
+            return Json::Array(rules).to_string();
+        }
+        // Budgets decide calls too (step 5), so they are part of the hash;
+        // a policy without them hashes as before.
+        let budgets: Vec<Json> = self
+            .budgets
+            .iter()
+            .map(budgets::Budget::canonical)
+            .collect();
+        serde_json::json!({"rules": rules, "budgets": budgets}).to_string()
+    }
+
+    /// The policy with `budgets` (GAT-007), which must have unique ids.
+    pub fn with_budgets(
+        mut self,
+        mut budgets: Vec<budgets::Budget>,
+    ) -> Result<Policy, PolicyError> {
+        budgets.sort_by(|a, b| a.id().cmp(b.id()));
+        if let Some(pair) = budgets.windows(2).find(|pair| pair[0].id() == pair[1].id()) {
+            return Err(PolicyError {
+                rule: pair[0].id().to_owned(),
+                message: "another budget has the same id".into(),
+            });
+        }
+        self.budgets = budgets;
+        Ok(self)
+    }
+
+    /// The budgets that count calls to `tool`, sorted by id.
+    pub fn budgets_for(&self, tool: &str) -> Vec<&budgets::Budget> {
+        self.budgets.iter().filter(|b| b.applies_to(tool)).collect()
     }
 
     /// The policy with no rules: it denies every call.
@@ -579,6 +614,19 @@ pub fn check_tool_pattern(pattern: &str) -> Result<(), &'static str> {
         return Err("the tool part may use only letters, digits, `_`, `-`, `.` and `*`");
     }
     Ok(())
+}
+
+/// Whether tool pattern `pattern` can match a tool of server `server`: `*`
+/// matches every server, and otherwise the server part (before the first
+/// `.`, `*` matching any run) must match the whole name. `check` uses it to
+/// warn about a budget that names no server (#260, ruling 8).
+pub fn pattern_names_server(pattern: &str, server: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    pattern
+        .split_once('.')
+        .is_some_and(|(part, _)| glob(part.as_bytes(), server.as_bytes()))
 }
 
 /// Whole-text match where `*` matches any run of bytes (empty included).

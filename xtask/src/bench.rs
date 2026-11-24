@@ -26,7 +26,8 @@
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
 //!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
-//!               | "label_resolution" | "gate_overhead_telemetry",
+//!               | "label_resolution" | "gate_overhead_budgeted" | "gate_overhead_budgeted_fsync"
+//!               | "gate_overhead_telemetry",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -121,6 +122,22 @@ pub const BUDGETS: &[Budget] = &[
             p50_ms: 0.05,
             p99_ms: Some(0.05),
         }),
+    },
+    // A call a budget counts (GAT-007): its counters' store write, reported
+    // and not budgeted, as the fsync case is (#260, finding 7d).
+    Budget {
+        name: "gate_overhead_budgeted",
+        group: "gate_overhead",
+        measured: "calls_call_budgeted",
+        baseline: "mock_alone",
+        limits: None,
+    },
+    Budget {
+        name: "gate_overhead_budgeted_fsync",
+        group: "gate_overhead",
+        measured: "calls_call_budgeted_fsync",
+        baseline: "mock_alone",
+        limits: None,
     },
     // JRN-006, criterion 6: the gate's budget holds with telemetry on.
     Budget {

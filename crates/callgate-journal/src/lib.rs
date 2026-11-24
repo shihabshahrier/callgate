@@ -54,8 +54,8 @@ pub use chain::{ChainError, render, verify_chain};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{
-    DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
-    RunRow, SqliteStore, Store, StoreError,
+    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -2059,6 +2059,24 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // Every budget that applied, sorted by id (GAT-007; data.md, "Phase 2
+    // records"); no field when none did.
+    if !decision.budgets.is_empty() {
+        data["budgets"] = Value::Array(
+            decision
+                .budgets
+                .iter()
+                .map(|used| {
+                    let mut entry =
+                        json!({"id": used.id, "limit": used.limit, "count": used.count});
+                    if let Some(at) = used.resets_at_ms {
+                        entry["resets_at_ms"] = json!(at);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
     // An answered ask (APP-005): what allowed it, and the approval.
     if let Some(allowed_by) = &decision.allowed_by {
         data["allowed_by"] = json!(allowed_by);
@@ -2185,9 +2203,14 @@ mod tests {
     /// A real proof that `svc.refund` with `args`, in run `run_1`, was
     /// approved in `apr_7` (finding 11 of the review of #273).
     fn approval(args: &Value) -> callgate_gate::approvals::Approval {
-        use callgate_gate::approvals::{Binding, BoundArgs, Called, KeyRing, approve, sign};
-        // 32 bytes of 7, in base64.
-        let ring = KeyRing::parse("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("a ring");
+        use callgate_gate::approvals::{
+            Binding, BoundArgs, Called, KeyLine, KeyRing, approve, sign,
+        };
+        let ring = KeyRing::new(vec![KeyLine {
+            secret: [7u8; 32],
+            expires_at_ms: None,
+        }])
+        .expect("a ring");
         let binding = Binding {
             approval_id: "apr_7".into(),
             item: 1,

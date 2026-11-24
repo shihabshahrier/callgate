@@ -1,0 +1,12 @@
+---
+source: crates/callgate-cli/tests/it/model_errors.rs
+expression: "normalize(&golden, setup.dir.path())"
+---
+budget_exceeded: `svc.fails` is over a budget. Budget `fails-per-minute` allows 1/min and is spent; its window resets at 2026-11-10T12:01:00.000Z. Do not retry this call before the window resets; tell the user if the task cannot wait.
+
+{
+  "code": "budget_exceeded",
+  "message": "`svc.fails` is over a budget.",
+  "next": "Do not retry this call before the window resets; tell the user if the task cannot wait.",
+  "reason": "Budget `fails-per-minute` allows 1/min and is spent; its window resets at 2026-11-10T12:01:00.000Z."
+}
