@@ -146,3 +146,26 @@ fn app_003_approval_expired_is_a_model_facing_code() {
         "errors.md has no `### approval_expired` section with an example"
     );
 }
+
+/// GAT-007 (#211), criterion 8: `budget_exceeded` is a model-facing code
+/// with its catalog entry and an example, which names a budget's id and,
+/// for a window, when it resets.
+#[test]
+fn gat_007_budget_exceeded_is_a_catalogued_model_facing_code() {
+    assert!(
+        ErrorCode::ALL
+            .iter()
+            .any(|code| code.as_str() == "budget_exceeded"),
+        "no ErrorCode is `budget_exceeded`"
+    );
+    let sections = catalog();
+    let examples = sections
+        .iter()
+        .find(|(code, _)| code == "budget_exceeded")
+        .map(|(_, examples)| examples.clone())
+        .unwrap_or_default();
+    assert!(
+        examples.iter().any(|e| e.contains("reset")),
+        "errors.md has no `budget_exceeded` example saying when a window resets: {examples:?}"
+    );
+}
