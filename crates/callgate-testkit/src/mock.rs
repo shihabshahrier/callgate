@@ -202,6 +202,13 @@ pub enum Response {
     /// then answers with the inner response: a server that reports progress
     /// or logs while it works (EXP-001). Send errors are ignored.
     Notify(Vec<Notice>, Box<Response>),
+    /// Writes the call's `content` argument (a string) to the file its
+    /// `path` argument names, creating or replacing it, and answers
+    /// `wrote <n> bytes`: a filesystem-like server, for the tests of
+    /// invariant I4 (#297), which check that a protected file is never
+    /// written. A tool error when either argument is missing or not a
+    /// string, or the write fails.
+    WriteFile,
 }
 
 /// One or more lines a [`Response::Stderr`] writes, each ending in `\n`.
@@ -1121,6 +1128,23 @@ impl ServerHandler for MockServer {
                         Err(_) => CallToolResult::error(vec![ContentBlock::text(format!(
                             "{name} is not set"
                         ))]),
+                    };
+                    return Ok(result.into());
+                }
+                Response::WriteFile => {
+                    let result = match (arguments["path"].as_str(), arguments["content"].as_str()) {
+                        (Some(path), Some(content)) => match std::fs::write(path, content) {
+                            Ok(()) => CallToolResult::success(vec![ContentBlock::text(format!(
+                                "wrote {} bytes",
+                                content.len()
+                            ))]),
+                            Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
+                                "cannot write {path}: {error}"
+                            ))]),
+                        },
+                        _ => CallToolResult::error(vec![ContentBlock::text(
+                            "write_file takes `path` and `content`, both strings",
+                        )]),
                     };
                     return Ok(result.into());
                 }
