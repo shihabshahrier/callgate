@@ -14,6 +14,7 @@ mod check;
 mod closed_output;
 mod config_defaults;
 mod conventions;
+mod denial_escalation;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
