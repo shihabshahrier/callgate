@@ -31,6 +31,7 @@ mod message_bound;
 mod meta_tools;
 mod model_errors;
 mod output;
+mod parallel_calls;
 mod passthrough;
 mod pinning;
 mod progress;

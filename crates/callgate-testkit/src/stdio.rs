@@ -173,6 +173,13 @@ pub enum ResponseSpec {
         /// The response after it.
         then: Box<ResponseSpec>,
     },
+    /// The call held `hold_ms` milliseconds, then the text `in_flight=<n>`,
+    /// the most calls of this kind the server held at once
+    /// ([`Response::InFlight`]).
+    InFlight {
+        /// How long each call is held.
+        hold_ms: u64,
+    },
 }
 
 impl ResponseSpec {
@@ -206,6 +213,9 @@ impl ResponseSpec {
             }
             ResponseSpec::Notify { notices, then } => {
                 Response::notify(notices.iter().cloned(), then.to_response())
+            }
+            ResponseSpec::InFlight { hold_ms } => {
+                Response::InFlight(Duration::from_millis(*hold_ms))
             }
         }
     }
