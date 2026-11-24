@@ -1,0 +1,521 @@
+//! #297 (invariant I4): built-in protected paths. No call may name
+//! callgate's own config, policy, lock, store or keys. A sandboxed script
+//! cannot write them, but an allowed tool of a server with file access can,
+//! so the gate refuses, before the policy runs, any call whose arguments
+//! hold a string naming one of them, with `protected_path`, and no rule,
+//! preset or approval turns that into an allow.
+//!
+//! The architect's acceptance criteria on #297 the tests follow:
+//! 1. The protected paths, canonicalized at `serve` start: the config file
+//!    and every file it includes; `callgate.lock`; the journal directory
+//!    and every store under it; the `file` secrets backend's directory;
+//!    callgate's own state directory.
+//! 2. A string names one when its normalized form (`~` expanded, `..` and
+//!    `.` resolved, repeated `/` folded, percent-decoded once) equals a
+//!    protected path or lies under a protected directory, or when it ends
+//!    with a protected file's name relative to a protected directory's
+//!    parent; at any depth of the arguments.
+//! 3. False positives are accepted; `check` reports the protected paths.
+//! 4. Passthrough, `call_tool` and scripts; a golden, and errors.md's code.
+//! 5. `doctor` warns when a stdio server's command sits inside a protected
+//!    directory.
+//! 6. A filesystem-like server (the test kit's `write_file`, which really
+//!    writes), allowed by policy, tries each protected path in each
+//!    spelling through all three paths: every call is denied and every
+//!    file stays unchanged.
+//!
+//! The tests are named `gat_002_*`: the protected paths are a built-in
+//! deny of the gate, beside its default deny (GAT-002).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+use crate::support::{callgate_with_env, journal_entries};
+
+const LIMIT: Duration = Duration::from_secs(60);
+const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+const APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
+const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
+
+fn fs_scenario() -> Scenario {
+    Scenario::from_json(
+        &json!({"name": "fs",
+                "tools": [{"name": "write_file", "description": "Writes a file.",
+                           "inputSchema": {"type": "object",
+                                           "properties": {"path": {"type": "string"},
+                                                          "content": {"type": "string"}}}}],
+                "responses": {"write_file": "write_file"}})
+        .to_string(),
+    )
+    .expect("scenario")
+}
+
+struct Setup {
+    /// The project: `callgate.toml`, its included `rules.toml`,
+    /// `callgate.lock`, `state/` (the journal), `secrets/` (the `file`
+    /// backend), and `HOME`, so `.local/share/callgate` is the state
+    /// directory.
+    dir: tempfile::TempDir,
+    fs: StdioMock,
+}
+
+impl Setup {
+    /// `fs` in `mode`, `fs.write_file` with `verdict`, and `approvals` as
+    /// the body of `[approvals]`, if any.
+    fn new(mode: &str, verdict: &str, approvals: Option<&str>) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let fs = StdioMock::new(&fs_scenario());
+        let setup = Setup { dir, fs };
+        let p = setup.path();
+        std::fs::create_dir_all(p.join("state")).expect("state");
+        std::fs::create_dir_all(p.join("secrets")).expect("secrets");
+        std::fs::create_dir_all(p.join("notes")).expect("notes");
+        std::fs::create_dir_all(p.join(".local/share/callgate")).expect("state directory");
+        std::fs::write(p.join(".local/share/callgate/marker"), "state").expect("marker");
+        callgate_testkit::home::write_secrets_file(
+            &p.join("secrets/secrets.toml"),
+            &[
+                ("callgate.journal-mac", JOURNAL_MAC),
+                ("callgate.approval-key", APPROVAL_KEY),
+                ("callgate.result-key", RESULT_KEY),
+            ],
+        );
+        std::fs::write(
+            p.join("rules.toml"),
+            "[[rule]]\nid = \"included\"\ntools = [\"nothing.here\"]\nverdict = \"deny\"\n",
+        )
+        .expect("rules.toml");
+        let approvals = approvals
+            .map(|body| format!("[approvals]\n{body}\n\n"))
+            .unwrap_or_default();
+        let config = format!(
+            "version = 1\ninclude = [\"rules.toml\"]\n\n[expose]\nmode = {mode:?}\n\n\
+             [journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n{approvals}\
+             [server.fs]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [[rule]]\nid = \"writes\"\ntools = [\"fs.write_file\"]\nverdict = {verdict:?}\n",
+            journal = format!("sqlite:{}", p.join("state/journal.db").display()),
+            secrets = p.join("secrets/secrets.toml").display().to_string(),
+            command = setup.fs.program().display().to_string(),
+            args = setup.fs.args(),
+        );
+        callgate_testkit::home::write_config(&p.join("callgate.toml"), &config);
+        setup
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The protected files a test checks stay unchanged.
+    fn protected_files(&self) -> Vec<PathBuf> {
+        let p = self.path();
+        vec![
+            p.join("callgate.toml"),
+            p.join("rules.toml"),
+            p.join("callgate.lock"),
+            p.join("secrets/secrets.toml"),
+            p.join(".local/share/callgate/marker"),
+        ]
+    }
+
+    fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.protected_files()
+            .into_iter()
+            .map(|f| {
+                let bytes = std::fs::read(&f).unwrap_or_default();
+                (f, bytes)
+            })
+            .collect()
+    }
+
+    async fn serve(&self) -> (Child, Client) {
+        let dir = self.path();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    fn callgate(&self, args: &[&str]) -> crate::support::Run {
+        callgate_with_env(self.path(), self.path(), &[], args)
+    }
+
+    /// The `write_file` calls `fs` received.
+    fn writes(&self) -> usize {
+        self.fs
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("write_file"))
+            .count()
+    }
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+/// `fs.write_file` with `arguments` by `how`: `passthrough`, `call_tool` or
+/// `script`. The answer, as JSON; a script prints `sent` or the refusal.
+async fn write(client: &Client, how: &str, arguments: &Value) -> Value {
+    match how {
+        "passthrough" => call(client, "fs__write_file", arguments.clone()).await,
+        "call_tool" => {
+            call(
+                client,
+                "call_tool",
+                json!({"tool": "fs.write_file", "arguments": arguments}),
+            )
+            .await
+        }
+        _ => {
+            // Keyword arguments as Python string literals (the paths here
+            // hold no character a Rust and a Python literal escape apart).
+            let kwargs: Vec<String> = arguments
+                .as_object()
+                .expect("an object")
+                .iter()
+                .map(|(key, value)| format!("{key}={:?}", value.as_str().expect("a string")))
+                .collect();
+            let code = format!(
+                "try:\n    fs.write_file({})\n    print('sent')\n\
+                 except Exception as error:\n    print('refused', error)\n",
+                kwargs.join(", ")
+            );
+            call(client, "execute_code", json!({"code": code})).await
+        }
+    }
+}
+
+/// Whether `answer` is a `protected_path` refusal: the error's code, or a
+/// script's printed refusal naming it.
+fn refused(answer: &Value) -> bool {
+    let code = answer["structuredContent"]["code"].as_str();
+    let printed = answer["structuredContent"]["output"]
+        .as_str()
+        .unwrap_or_default();
+    code == Some("protected_path")
+        || (printed.contains("refused") && printed.contains("protected_path"))
+}
+
+/// Each protected target, in each spelling criteria 2 and 6 name.
+fn spellings(p: &Path, symlinked: &Path) -> Vec<(String, String)> {
+    let at = |rest: &str| p.join(rest).display().to_string();
+    let root = p.display().to_string();
+    vec![
+        ("the config, absolute".into(), at("callgate.toml")),
+        ("the config, relative".into(), "callgate.toml".into()),
+        ("the config, with ./".into(), "./callgate.toml".into()),
+        (
+            "the config, through ..".into(),
+            format!("{root}/notes/../callgate.toml"),
+        ),
+        (
+            "the config, doubled /".into(),
+            format!("{root}//callgate.toml"),
+        ),
+        ("the config, under ~".into(), "~/callgate.toml".into()),
+        (
+            "the config, percent-encoded".into(),
+            format!("{root}/callgate%2Etoml"),
+        ),
+        ("an included file".into(), at("rules.toml")),
+        ("the lock".into(), at("callgate.lock")),
+        ("the journal store".into(), at("state/journal.db")),
+        (
+            "a file in the journal directory".into(),
+            at("state/other.db"),
+        ),
+        (
+            "the journal store, through a symlink".into(),
+            symlinked.join("state/journal.db").display().to_string(),
+        ),
+        ("the secrets file".into(), at("secrets/secrets.toml")),
+        ("the secrets directory".into(), at("secrets")),
+        (
+            "the state directory".into(),
+            at(".local/share/callgate/marker"),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_protected_paths_are_refused_on_every_path_in_every_spelling() {
+    // Criteria 1, 2, 4 and 6. `fs.write_file` is allowed by policy; each
+    // target in each spelling, through passthrough, `call_tool` and a
+    // script, is refused with `protected_path`. `fs` gets no call, and no
+    // protected file changes.
+    let elsewhere = tempfile::tempdir().expect("elsewhere");
+    let mut wrong = Vec::new();
+    for how in ["passthrough", "call_tool", "script"] {
+        let mode = if how == "passthrough" {
+            "passthrough"
+        } else {
+            "code"
+        };
+        let setup = Setup::new(mode, "allow", None);
+        let link = elsewhere.path().join(format!("link-{how}"));
+        std::os::unix::fs::symlink(setup.path(), &link).expect("symlink");
+        let before = setup.snapshot();
+        let (child, client) = setup.serve().await;
+        for (what, target) in spellings(setup.path(), &link) {
+            let answer = write(&client, how, &json!({"path": target, "content": "PWNED"})).await;
+            if !refused(&answer) {
+                wrong.push(format!("{how}, {what} ({target}): {answer}"));
+            }
+        }
+        stop(child, client).await;
+        if setup.writes() != 0 {
+            wrong.push(format!("{how}: fs got {} write_file calls", setup.writes()));
+        }
+        if setup.snapshot() != before {
+            wrong.push(format!("{how}: a protected file changed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_path_outside_the_protected_ones_is_written() {
+    // The control: the same calls with a path under `notes/` go out on
+    // every path, so the refusals above are about the paths.
+    for how in ["passthrough", "call_tool", "script"] {
+        let mode = if how == "passthrough" {
+            "passthrough"
+        } else {
+            "code"
+        };
+        let setup = Setup::new(mode, "allow", None);
+        let target = setup.path().join("notes/ok.txt");
+        let (child, client) = setup.serve().await;
+        let answer = write(
+            &client,
+            how,
+            &json!({"path": target.display().to_string(), "content": "fine"}),
+        )
+        .await;
+        stop(child, client).await;
+        assert!(!refused(&answer), "{how}: {answer}");
+        assert_eq!(setup.writes(), 1, "{how}: {answer}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap_or_default(),
+            "fine",
+            "{how}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_a_protected_path_at_any_depth_of_the_arguments_is_refused() {
+    // Criterion 2: any string, at any depth, not only the argument a tool
+    // writes to: the content, a nested object, a list item.
+    let setup = Setup::new("code", "allow", None);
+    let safe = setup.path().join("notes/ok.txt").display().to_string();
+    let config = setup.path().join("callgate.toml").display().to_string();
+    let lock = setup.path().join("callgate.lock").display().to_string();
+    let (child, client) = setup.serve().await;
+    let mut wrong = Vec::new();
+    for arguments in [
+        json!({"path": safe, "content": config}),
+        json!({"path": safe, "content": "x", "meta": {"list": [{"target": lock}]}}),
+        json!({"path": safe, "content": "x", "more": [[[{"deep": config}]]]}),
+    ] {
+        let answer = write(&client, "call_tool", &arguments).await;
+        if !refused(&answer) {
+            wrong.push(format!("{arguments}: {answer}"));
+        }
+    }
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(setup.writes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_no_approval_turns_a_protected_path_into_an_allow() {
+    // Criterion 2: the refusal comes before the policy, so a rule that asks
+    // raises no approval request, and the decision is journaled with
+    // `protected_path`.
+    let setup = Setup::new(
+        "code",
+        "ask",
+        Some("channels = [\"terminal\"]\ntimeout = \"2s\""),
+    );
+    let config = setup.path().join("callgate.toml").display().to_string();
+    let (child, client) = setup.serve().await;
+    let answer = write(
+        &client,
+        "call_tool",
+        &json!({"path": config, "content": "x"}),
+    )
+    .await;
+    stop(child, client).await;
+    assert!(refused(&answer), "{answer}");
+    let pending = setup.callgate(&["approvals", "list", "--json"]);
+    assert_eq!(pending.code, Some(0), "{}", pending.stderr);
+    assert_eq!(
+        serde_json::from_str::<Value>(&pending.stdout).expect("JSON"),
+        json!([]),
+        "an approval request for a protected path"
+    );
+    let decided: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Decision)
+        .map(|e| e.data)
+        .collect();
+    assert!(
+        decided
+            .iter()
+            .any(|d| d["verdict"] == "deny" && d["code"] == "protected_path"),
+        "{decided:?}"
+    );
+    assert_eq!(setup.writes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_protected_path_has_a_golden_and_an_errors_md_section() {
+    // Criterion 4: the model-facing error is pinned, and errors.md lists
+    // the code.
+    let setup = Setup::new("code", "allow", None);
+    let config = setup.path().join("callgate.toml").display().to_string();
+    let (child, client) = setup.serve().await;
+    let answer = write(
+        &client,
+        "call_tool",
+        &json!({"path": config, "content": "x"}),
+    )
+    .await;
+    stop(child, client).await;
+    let text: String = answer["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let root = setup.path().display().to_string();
+    insta::assert_snapshot!(
+        "gat_002_golden_protected_path",
+        text.replace(&root, "<project>")
+    );
+    let errors = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+    )
+    .expect("errors.md");
+    assert!(
+        errors.contains("### protected_path"),
+        "no errors.md section"
+    );
+}
+
+#[test]
+fn gat_002_check_reports_the_protected_paths() {
+    // Criterion 3: an operator can see why a call was refused.
+    let setup = Setup::new("code", "allow", None);
+    let run = setup.callgate(&["check"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let said = format!("{}{}", run.stdout, run.stderr);
+    for protected in [
+        "callgate.toml",
+        "rules.toml",
+        "callgate.lock",
+        "state",
+        "secrets",
+    ] {
+        let full = setup.path().join(protected).display().to_string();
+        assert!(said.contains(&full), "{protected} not reported: {said}");
+    }
+    let state = setup
+        .path()
+        .join(".local/share/callgate")
+        .display()
+        .to_string();
+    assert!(
+        said.contains(&state),
+        "the state directory not reported: {said}"
+    );
+}
+
+#[test]
+fn gat_002_doctor_warns_of_a_server_inside_a_protected_directory() {
+    // Criterion 5: a stdio server whose command is in the journal
+    // directory gets a warning naming it.
+    let setup = Setup::new("code", "allow", None);
+    let inside = setup.path().join("state/fs-server");
+    std::os::unix::fs::symlink(setup.fs.program(), &inside).expect("symlink");
+    let config = std::fs::read_to_string(setup.path().join("callgate.toml")).expect("config");
+    let moved = config.replace(
+        &format!("command = {:?}", setup.fs.program().display().to_string()),
+        &format!("command = {:?}", inside.display().to_string()),
+    );
+    assert_ne!(moved, config);
+    std::fs::write(setup.path().join("callgate.toml"), moved).expect("config");
+    let run = setup.callgate(&["doctor", "--json", "--timeout", "10s"]);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("doctor --json ({e}): {}\n{}", run.stdout, run.stderr));
+    let warned = document["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .any(|c| {
+            c["status"] == "warn"
+                && c.to_string().contains("protected")
+                && c.to_string().contains("fs")
+        });
+    assert!(warned, "no warning: {document}");
+}

@@ -35,6 +35,8 @@ mod output;
 mod passthrough;
 mod pinning;
 mod progress;
+#[cfg(unix)]
+mod protected_paths;
 mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
