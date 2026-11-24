@@ -580,8 +580,25 @@ impl JournalReader {
         Ok(JournalReader { pool })
     }
 
+    /// Whether the database has the journal's table. A store that only
+    /// `callgate tools` has opened holds the pending tools (CON-004), and no
+    /// journal until `serve` first opens it: it has no runs, which is no
+    /// error (#295).
+    async fn has_journal(&self) -> Result<bool, StoreError> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'journal_entries'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        Ok(found.is_some())
+    }
+
     /// The runs `query` selects, newest first ([`RunQuery`]).
     pub async fn runs(&self, query: &RunQuery) -> Result<Vec<RunRow>, StoreError> {
+        if !self.has_journal().await? {
+            return Ok(Vec::new());
+        }
         Self::runs_on(&self.pool, query).await
     }
 
@@ -594,6 +611,9 @@ impl JournalReader {
         run_id: &str,
         now_ms: u64,
     ) -> Result<Option<(RunRow, RunEntries)>, StoreError> {
+        if !self.has_journal().await? {
+            return Ok(None);
+        }
         let query = RunQuery {
             now_ms,
             since_ms: None,
@@ -673,6 +693,9 @@ impl JournalReader {
         &self,
         id: &str,
     ) -> Result<(Option<String>, Option<String>), StoreError> {
+        if !self.has_journal().await? {
+            return Ok((None, None));
+        }
         let before: Option<String> =
             sqlx::query_scalar("SELECT MAX(run_id) FROM journal_entries WHERE run_id < ?")
                 .bind(id)
@@ -691,6 +714,12 @@ impl JournalReader {
     /// Every entry of `run_id` of a kind this build knows, in index order,
     /// and how many of other kinds were left out.
     pub async fn entries(&self, run_id: &str) -> Result<RunEntries, StoreError> {
+        if !self.has_journal().await? {
+            return Ok(RunEntries {
+                entries: Vec::new(),
+                unknown: 0,
+            });
+        }
         Self::entries_on(&self.pool, run_id).await
     }
 
@@ -726,6 +755,9 @@ impl JournalReader {
         prefix: &str,
         limit: u32,
     ) -> Result<Vec<String>, StoreError> {
+        if !self.has_journal().await? {
+            return Ok(Vec::new());
+        }
         // `substr`, not `LIKE`: `_` is a wildcard there, and in every run id.
         let length = i64::try_from(prefix.chars().count())
             .map_err(|_| StoreError::new("prefix too long"))?;
@@ -874,6 +906,48 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #295: `callgate tools` makes the store with the pending tools only;
+    /// a reader finds no runs there, rather than failing on the journal's
+    /// missing table.
+    #[tokio::test]
+    async fn bench_295_a_store_with_no_journal_yet_has_no_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let pending = crate::PendingTools::open(&path)
+            .await
+            .expect("pending tools");
+        pending.close().await;
+        let reader = JournalReader::open(&path).await.expect("open");
+        let query = RunQuery {
+            now_ms: 1,
+            since_ms: None,
+            status: None,
+            run_id: None,
+            limit: 10,
+        };
+        assert!(reader.runs(&query).await.expect("runs").is_empty());
+        assert!(reader.run("run_x", 1).await.expect("run").is_none());
+        assert_eq!(
+            reader.neighbours("run_x").await.expect("neighbours"),
+            (None, None)
+        );
+        assert!(
+            reader
+                .ids_with_prefix("run", 5)
+                .await
+                .expect("ids")
+                .is_empty()
+        );
+        assert!(
+            reader
+                .entries("run_x")
+                .await
+                .expect("entries")
+                .entries
+                .is_empty()
+        );
+    }
 
     fn rate(counter: &str, limit: u64, window_ms: i64) -> CounterCharge {
         CounterCharge {

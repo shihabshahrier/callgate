@@ -172,6 +172,8 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 - `running`: it has not ended, and its wall-time limit and 60 s have not yet passed since it started; `duration_ms` is `null`;
 - `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
 
+A journal store that only `callgate tools` has opened holds the pending tools (CON-004), and no journal until `serve` first opens it. `runs` lists no runs there, and `runs show` finds none (#295).
+
 A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[execute.limits]`), or a direct or passthrough call's server timeout. A run that recorded none, or a call refused before reaching a server, counts 30 s.
 
 ### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--config <FILE>] [--json]`
