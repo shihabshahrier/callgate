@@ -2408,7 +2408,16 @@ mod tests {
             r#""untrusted" in tool.sources || args.tags || args.flag"#,
             r#"!("private" in tool.sources) && args.meta"#,
             r#"args.flag || !("egress" in tool.sinks) || args.n"#,
+            // The run's taint (GAT-004 criterion 12), in each form.
+            r#"run.seen("private") && "destructive" in tool.sinks && args.database == "prod""#,
+            r#"run.seen("untrusted") && "egress" in tool.sinks"#,
+            r#"!run.seen("private") && !("private" in tool.sources) && args.repo.startsWith("docs")"#,
+            r#""pii" in run.seen || args.flag"#,
+            r#"args.missing.x && !("finance" in run["seen"])"#,
+            r#"args.n || run.seen("untrusted")"#,
+            r#"size(run.seen) > 1 && args.n > 1"#,
         ];
+        let taints: [&[&str]; 3] = [&[], &["untrusted", "finance"], &["private", "pii"]];
         let labels: [(&[&str], &[&str]); 4] = [
             (&[], &[]),
             (&["untrusted"], &["write"]),
@@ -2447,17 +2456,27 @@ mod tests {
                 };
                 (verdict, Policy::new(rules).expect("valid"))
             });
-            for (sources, sinks) in labels {
+            let cases = labels
+                .iter()
+                .flat_map(|labels| taints.iter().map(move |taint| (labels, taint)));
+            for ((sources, sinks), taint) in cases {
                 let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
                 let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
+                let taint: Vec<String> = taint.iter().map(|l| (*l).to_owned()).collect();
                 for args in &args {
                     let call = CallFacts::new("svc.t", args.clone())
                         .sources(sources.clone())
-                        .sinks(sinks.clone());
+                        .sinks(sinks.clone())
+                        .run_taint(taint.clone());
                     let context = call_context(&call, &base).expect("a context");
                     let whole = condition.execute(&context);
-                    let case = format!("{when} with {sources:?} {sinks:?} {args}");
-                    match shortcut.decide(&sources, &sinks) {
+                    let case = format!("{when} with {sources:?} {sinks:?} {taint:?} {args}");
+                    let known = Known {
+                        sources: &sources,
+                        sinks: &sinks,
+                        run_taint: &taint,
+                    };
+                    match shortcut.decide(known) {
                         Decision::Value(value) => {
                             decided += 1;
                             assert_eq!(whole, Ok(cel::Value::Bool(value)), "{case}");
