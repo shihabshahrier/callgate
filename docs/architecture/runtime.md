@@ -64,7 +64,7 @@ The worker never receives host objects; only JSON values cross the boundary. Too
 
 - The host provides a `tools` namespace. Monty suspends on an unknown `import` (`OsFunctionCall::Import`), so the worker can supply `tools` as a host-backed module; calls on it arrive as `RunProgress::FunctionCall` with the function name, arguments, a call id, and the source position. Bare server names (`github.create_pull_request(...)`) are also bound for convenience.
 - Each `FunctionCall` becomes one `call` message. The worker resumes the interpreter with the `result`.
-- Parallel calls: tool functions are awaitable; `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), and the host checks and dispatches them concurrently. Each call still gets its own gate decision.
+- Parallel calls (EXE-006; rulings on #229): `asyncio.gather` over several calls lets Monty report them together (`ResolveFutures`), the worker sends them as one `calls` message, and the host decides every one of them before it dispatches any, then dispatches the allowed ones concurrently. Each call still gets its own gate decision, its own `seq` and its own call, decision and result records ("Parallel calls" below).
 - The source position lets the run manager match runtime calls to plan-preview call sites.
 - Time and randomness come from the host (seeded per run), so a replayed run takes the same path.
 
@@ -75,7 +75,19 @@ What the Tier 0 worker binds (EXE-002):
 - **Results.** A `result` value becomes the call's return value. An error becomes an exception with the host's message: `denied`, `approval_denied` and `approval_expired` raise `PermissionError`, `tool_error` and `timeout` raise `RuntimeError`.
 - **The operating system.** Every file, environment, network or process operation Monty hands to the worker fails with `PermissionError`; an import that is neither a server nor one of Monty's modules fails with `ModuleNotFoundError`. The clock is frozen at the run's start (`clock_ms`, Unix milliseconds): `time.time()`, `datetime.now()` and the monotonic clocks return it throughout, `time.process_time()` is 0, `sleep` returns at once, and `random` is seeded from the run's `seed`.
 - **Output.** Printed text, stdout and stderr, goes to the host as `log` chunks of at most 16 KiB, sent as soon as a line is complete, before every suspension and at the end; the worker keeps none of it. So a worker the kernel ends for its CPU time (`SIGXCPU`), which can say nothing more, loses at most an unfinished last line, and every limit's answer carries what was printed before it (EXE-003). `done.output` and `failed.partial_output` carry only what was printed after the last chunk, which for this worker is nothing, and the host joins the chunks and that text into the run's output. A run that prints more than 16 MiB fails with the `output` limit ("Limits").
-- **Awaiting several calls at once** (`asyncio.gather`, EXE-006) is not supported yet and fails with `NotImplementedError`.
+- **Parallel calls** (`asyncio.gather`, EXE-006; rulings on #229). Monty's host answers each external call at the call, with a value or with a pending future, and Monty does not say which the script needs. So the worker reads it from the script's syntax, once, with the parser Monty itself links:
+  - a call that is a direct argument of `asyncio.gather(...)` (through any name `asyncio` or its `gather` is bound to), or an item of a list, tuple or comprehension starred into it, is a future, and so is a call that is the operand of `await`;
+  - every other call is a value, as before, so a script that never gathers is unchanged;
+  - a call made first and gathered later (`t = svc.a(); await asyncio.gather(t)`) is a value, which `gather` refuses with Monty's `TypeError`: write the calls inside `gather(...)`.
+  - A future awaited at once with nothing else to run (`allow_eager_await`) goes out as a single `call`. The others wait until every task waits on one, and then all of them go out as one `calls` message.
+  - A misread call can only raise inside the script. It never passes the gate, since every call, value or future, is decided alike.
+- **Batches.** The worker refuses a gather of more than 64 calls (`MAX_CALLS_IN_FLIGHT`), counting any still out, with a `script_error`, before it sends any of them. The host:
+  - decides a batch only once it has the outcome of every earlier call, so a decision never depends on which results the worker had read;
+  - decides every call of the batch before it dispatches any;
+  - sends the allowed calls at once, while the asking ones share one approval request, each item bound on its own;
+  - gives the worker the results in `seq` order.
+  A batch that would pass `calls_per_run` ends the run with `tool_calls`, and none of it is sent. More than 64 calls in flight, a reused `seq` or a gap is a protocol violation (`bad_seq`).
+- **`return_exceptions`** is not supported: Monty's `gather` takes no keyword arguments yet (ruling 1 on #229; an upstream request is drafted on #126). A refused call in a `gather` raises at the `await`, and the other calls' results are lost, though those calls were made.
 
 Monty does not support class inheritance, metaclasses, `@property`/`@classmethod`/`@staticmethod`, generators (`yield`), `del`, `super`, user-defined exceptions, `async with`/`async for`, third-party packages, and several stdlib modules (`enum`, `contextlib`, `io`, `struct`, `logging`, `uuid`, `urllib`). The `execute_code` description tells the model this in one short paragraph; scripts that hit these limits escalate to Tier 1 when it is available.
 

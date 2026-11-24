@@ -876,6 +876,9 @@ dependencies = [
  "monty-types",
  "nix",
  "num-bigint",
+ "ruff_python_ast",
+ "ruff_python_parser",
+ "ruff_text_size",
  "seccompiler",
  "serde_json",
 ]

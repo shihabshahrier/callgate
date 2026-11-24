@@ -32,6 +32,11 @@ use serde_json::{Map, Value, json};
 /// `calls` message (EXE-006).
 pub const PROTOCOL_VERSION: u32 = 2;
 
+/// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
+/// the worker refuses a gather of more before it sends anything, and the
+/// host treats more in flight as `bad_seq`.
+pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
+
 /// Largest payload of one frame, in bytes (after the 4-byte length).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 

@@ -607,7 +607,11 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
                 prints what you need. Use it for loops, filtering, joining results or more \
                 than two calls: large results stay in the script, and only what it prints \
                 comes back, with the run id and each call's status. Every call in the script \
-                is checked against the user's policy. The clock is frozen at the run's start.",
+                is checked against the user's policy. Independent calls can run at once: \
+                `a, b = await asyncio.gather(svc.x(), svc.y())`, at most 64 together, each \
+                call written inside `gather(...)`; a refused call raises at the `await` and \
+                the others' results are lost (no `return_exceptions`). The clock is frozen at \
+                the run's start.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

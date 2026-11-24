@@ -49,7 +49,7 @@ const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
 /// Most calls a run may have out at once: a batch's, with any still out
 /// before it (EXE-006, ruling 5 on #229). The worker refuses a gather of
 /// more first, so only a worker that breaks the protocol passes it.
-pub const MAX_IN_FLIGHT: u64 = 64;
+pub const MAX_IN_FLIGHT: u64 = callgate_proto::MAX_CALLS_IN_FLIGHT;
 
 /// The exit status a worker over its hard memory ceiling ends with
 /// (`monty_types::OOM_EXIT_CODE`).
