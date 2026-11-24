@@ -425,10 +425,11 @@ async fn exe_006_more_gathered_calls_than_the_servers_concurrency_wait_for_a_slo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_a_denied_call_raises_and_the_others_complete() {
-    // As Python's `asyncio.gather`: without `return_exceptions` the gather
-    // raises the denied call's `PermissionError`; with it, the exception is
-    // in its place among the results. Either way the other two calls are
-    // dispatched and complete.
+    // As Python's `asyncio.gather` without `return_exceptions`: the gather
+    // raises the denied call's `PermissionError` at the `await`, and the
+    // other two calls are dispatched and complete; their results are lost
+    // (ruling 1 on #229: Monty's `gather` takes no keyword arguments yet, so
+    // `return_exceptions` is the ignored test below).
     let setup = Setup::new(3, "");
     let (child, client) = setup.serve(&[]).await;
     let raised = run(
@@ -441,6 +442,31 @@ async fn exe_006_a_denied_call_raises_and_the_others_complete() {
          \x20   print('denied')\n",
     )
     .await;
+    stop(child, client).await;
+
+    assert_eq!(output(&raised), "denied\n");
+    let mut pinged: Vec<u64> = setup
+        .received("ping")
+        .iter()
+        .filter_map(|a| a["n"].as_u64())
+        .collect();
+    pinged.sort_unstable();
+    assert_eq!(
+        pinged,
+        [1, 2],
+        "the other calls were dispatched: {pinged:?}"
+    );
+    assert!(setup.received("blocked").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "waits for Monty's gather(return_exceptions=True): ruling 1 on #229, the upstream request is drafted on #126"]
+async fn exe_006_return_exceptions_puts_the_denial_among_the_results() {
+    // Criterion 4's second half, for when Monty's `gather` takes
+    // `return_exceptions`: the denied call's exception is in its place among
+    // the results, and the other two calls are dispatched and complete.
+    let setup = Setup::new(3, "");
+    let (child, client) = setup.serve(&[]).await;
     let returned = run(
         &client,
         "import asyncio\n\
@@ -450,19 +476,17 @@ async fn exe_006_a_denied_call_raises_and_the_others_complete() {
     .await;
     stop(child, client).await;
 
-    assert_eq!(output(&raised), "denied\n");
     let printed = output(&returned);
     assert!(printed.starts_with("3 PermissionError "), "{printed}");
-    let pinged: Vec<u64> = setup
+    let mut pinged: Vec<u64> = setup
         .received("ping")
         .iter()
         .filter_map(|a| a["n"].as_u64())
         .collect();
-    let mut sorted = pinged.clone();
-    sorted.sort_unstable();
+    pinged.sort_unstable();
     assert_eq!(
-        sorted,
-        [1, 2, 3, 4],
+        pinged,
+        [3, 4],
         "the other calls were dispatched: {pinged:?}"
     );
     assert!(setup.received("blocked").is_empty());
