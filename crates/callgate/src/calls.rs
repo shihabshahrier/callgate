@@ -1282,6 +1282,23 @@ impl RunIds {
     }
 }
 
+/// A gate instance for decision ids (#298): 80 random bits from the
+/// operating system, as 16 Crockford base32 digits, so no two `serve`
+/// processes on one store share a decision id.
+pub(crate) fn gate_instance() -> Result<callgate_gate::Instance, String> {
+    let mut bits = [0u8; 10];
+    getrandom::fill(&mut bits)
+        .map_err(|error| format!("no operating-system randomness for decision ids: {error}"))?;
+    let mut value = [0u8; 16];
+    value[6..].copy_from_slice(&bits);
+    let value = u128::from_be_bytes(value);
+    let text: String = (0..16)
+        .rev()
+        .map(|digit| char::from(CROCKFORD[((value >> (digit * 5)) & 0x1f) as usize]))
+        .collect();
+    callgate_gate::Instance::new(&text).ok_or_else(|| format!("{text:?} is no gate instance"))
+}
+
 const LOW_80: u128 = (1 << 80) - 1;
 pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 

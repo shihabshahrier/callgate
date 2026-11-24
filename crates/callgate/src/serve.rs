@@ -421,9 +421,13 @@ pub(crate) async fn open(
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
     let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    // #298: decision ids unique within the journal, across restarts and
+    // every process on the store.
+    let instance = crate::calls::gate_instance().map_err(ServeError)?;
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .instance(&instance);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
