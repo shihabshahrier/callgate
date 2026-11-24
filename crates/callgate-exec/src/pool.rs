@@ -383,11 +383,26 @@ impl WorkerPool {
     }
 }
 
+/// What the worker is sent for a call's `outcome`: [`wire`]'s message, or,
+/// when the host stops the run, nothing: the run ends.
+fn answer(outcome: ToolOutcome) -> Result<CallOutcome, Broken> {
+    match outcome {
+        ToolOutcome::Stop(message) => Err(Broken::Stopped(message)),
+        outcome => Ok(wire(outcome)),
+    }
+}
+
 /// A call's outcome as the worker sees it: a value, or an error of one of
-/// the wire's kinds with the error's rendered text (runtime.md).
+/// the wire's kinds with the error's rendered text (runtime.md). [`answer`]
+/// ends the run on a [`ToolOutcome::Stop`] before it gets here; were one
+/// sent, the worker would see it as a tool error.
 fn wire(outcome: ToolOutcome) -> CallOutcome {
     match outcome {
         ToolOutcome::Result(value) => CallOutcome::Value(value),
+        ToolOutcome::Stop(message) => CallOutcome::Error {
+            kind: CallErrorKind::ToolError,
+            message,
+        },
         // An end never reaches the worker (`exchange` stops the run first);
         // were it to, the script sees it as the error it is.
         ToolOutcome::Error(error) | ToolOutcome::End(error) => {
@@ -436,6 +451,9 @@ enum Broken {
     Timeout,
     /// The run hit a limit the host enforces (tool calls, logged bytes).
     Limit(LimitKind, String),
+    /// The host stopped the run at a limit of its own
+    /// ([`ToolOutcome::Stop`]).
+    Stopped(String),
     /// The host ended the run at a call ([`ToolOutcome::End`]).
     Ended(ModelError),
 }
@@ -494,9 +512,12 @@ impl Run<'_> {
                 pooled.discard(match broken {
                     Broken::Protocol(..) => Kill::Protocol,
                     Broken::Exited(_) => Kill::Crash,
-                    // A run the host ended is stopped mid-script, as one
-                    // past a limit is: its worker never serves another.
-                    Broken::Timeout | Broken::Limit(..) | Broken::Ended(_) => Kill::Limit,
+                    // A run the host stopped or ended is stopped mid-script,
+                    // as one past a limit is: its worker never serves another.
+                    Broken::Timeout
+                    | Broken::Limit(..)
+                    | Broken::Stopped(_)
+                    | Broken::Ended(_) => Kill::Limit,
                 });
                 self.broken(pooled.worker(), broken).await
             }
@@ -597,7 +618,7 @@ impl Run<'_> {
                             .ok_or(Broken::Timeout)?;
                         let result = HostMessage::Result {
                             seq,
-                            outcome: wire(outcome),
+                            outcome: answer(outcome)?,
                         };
                         tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
                             .await
@@ -636,7 +657,7 @@ impl Run<'_> {
                     }
                     let result = HostMessage::Result {
                         seq,
-                        outcome: wire(outcome),
+                        outcome: answer(outcome)?,
                     };
                     tokio::time::timeout_at(kill_at(), worker.channel.send(&result))
                         .await
@@ -713,6 +734,7 @@ impl Run<'_> {
                 limit = Some(hit);
                 (FailureKind::Limit, message)
             }
+            Broken::Stopped(message) => (FailureKind::Limit, message),
             Broken::Protocol(broke, reason) => {
                 violation = Some(broke);
                 (

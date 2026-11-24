@@ -163,6 +163,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Denied calls per run | none | Host (`[limits] denials_per_run`, APP-008) |
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
+| Tool results per run, added up | 64 MiB (`[limits] run_results_mb`, DAT-002) | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
 | Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | `calls_per_run` + 1,000 | Worker |
@@ -174,6 +175,7 @@ How each limit ends a run:
 - **Wall time.** The host's deadline (the worker pool, above); the run fails with `wall_time`.
 - **CPU time.** At checkout the host reads the worker's used CPU time (`/proc/<pid>/stat`) and its hard `RLIMIT_CPU` (`/proc/<pid>/limits`), and sets the soft limit to the time used plus `cpu_ms`, rounded up to whole seconds and never above the hard limit (`prlimit`). Past it the kernel sends `SIGXCPU`, the worker dies, and the run fails with `cpu_time`. A worker whose CPU limit cannot be set is killed and the run does not start (fail closed). On macOS and Windows wall time bounds CPU time.
 - **Memory.** Monty's allocator raises `MemoryError` at `memory_mb` (`memory`). Past the allocator's hard ceiling the worker exits with code 65 (`OOM_EXIT_CODE`), which the host reads as `memory` too.
+- **Tool results.** The host counts each result it receives as its JSON, as the server sent it. The result that passes `[limits] run_results_mb` is not sent to the worker: the host ends the run (`ToolOutcome::Stop`), the worker is killed as after any limit, and the run fails with `limit_exceeded`, journaled as `results` (DAT-002).
 - **Tool calls.** The executor counts the worker's tool calls (`callgate.read_output` is none); the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).

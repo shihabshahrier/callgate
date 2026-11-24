@@ -408,6 +408,9 @@ pub struct ResultView {
     /// How many times a resume served it from the recorded results
     /// (`replayed` records; JRN-004).
     pub replayed: u64,
+    /// How the result was cut before the client got it (DAT-002):
+    /// `{"handle", "total_bytes", "returned_bytes"}`, when it was.
+    pub truncated: Option<Value>,
 }
 
 impl Detail {
@@ -493,6 +496,9 @@ impl CallView {
                 result.insert("duration_ms".into(), json!(r.duration_ms));
                 result.insert("error_code".into(), json!(r.error_code));
                 result.insert("replayed".into(), json!(r.replayed));
+                if let Some(truncated) = &r.truncated {
+                    result.insert("truncated".into(), truncated.clone());
+                }
                 Value::Object(result)
             }),
         );
@@ -698,6 +704,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             duration_ms: None,
             error_code: text(&data["code"]),
             replayed: 0,
+            truncated: None,
         }),
     }
 }
@@ -716,6 +723,7 @@ fn result_view(data: &Value) -> ResultView {
         duration_ms: data["duration_ms"].as_u64(),
         error_code: text(&data["error_code"]),
         replayed: 0,
+        truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }
 }
 

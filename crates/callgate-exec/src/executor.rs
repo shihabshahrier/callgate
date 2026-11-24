@@ -250,6 +250,12 @@ pub enum ToolOutcome {
     Result(Value),
     /// No result; the script sees an exception.
     Error(ModelError),
+    /// No result, and the run ends here: the call passed a limit the host
+    /// enforces itself, such as DAT-002's `run_results_mb`. The script
+    /// never gets an answer, the worker is killed as after any limit, and
+    /// the run fails with kind `limit`, this message and no [`LimitKind`]:
+    /// the host knows which of its own limits it was.
+    Stop(String),
     /// No result, and the run ends at this call: the worker is stopped, so
     /// the script cannot catch it, and no further call is made. The run's
     /// outcome is [`RunOutcome::Ended`] with this error (APP-008: a run's
