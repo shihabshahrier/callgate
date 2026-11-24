@@ -1,8 +1,11 @@
 //! The host's clock (#206, ruling 1).
 //!
-//! Everything in `serve` that needs the time of day reads it through one
-//! [`Clock`]. Policy evaluation never does: the host reads the clock and
-//! passes facts (a budget is spent, a window resets at) to the gate.
+//! Budgets read the time of day through a [`Clock`], and so does the test
+//! clock. Policy evaluation never reads it: the host reads the clock and
+//! passes facts (a budget is spent, a window resets at) to the gate. Run
+//! ids, the journal's `at_ms` and the executor still read `SystemTime`, so
+//! under the test clock a decision's `at_ms` and its `resets_at_ms` come
+//! from different clocks; #266 moves them onto one `Clock`.
 //!
 //! Builds with the `test-hooks` feature read `CALLGATE_TEST_CLOCK=<file>`:
 //! "now" is that file's content, as RFC 3339, on every reading, so a test

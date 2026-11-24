@@ -12,6 +12,7 @@ mod approval_text;
 mod approval_tokens;
 mod approvals;
 mod args_hash;
+mod budgets;
 mod check;
 mod clippy_probe;
 mod clock_free;

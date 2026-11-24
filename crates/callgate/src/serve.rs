@@ -345,8 +345,8 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = open_store(path, loaded.journal.durability).await?;
-    let journal = Arc::new(Journal::new(Arc::new(store.clone()), config));
+    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
+    let journal = Arc::new(Journal::new(store.clone(), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
     let callback = match (&secrets, &loaded.approvals.callback, approvals) {
@@ -373,7 +373,7 @@ pub(crate) async fn open(
     let approver = ring.map(|ring| {
         let engine = crate::approvals::Approvals::new(
             ring,
-            Arc::new(store),
+            store.clone(),
             journal.clone(),
             loaded.approvals.timeout,
         )
@@ -418,7 +418,11 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
-    let gate = Gate::new(loaded.policy, journal.clone()).approvals(approvals);
+    // Budgets count in the journal's store, at the host's clock (GAT-007).
+    let ledger = crate::budgets::StoreLedger::new(store, crate::clock::from_env());
+    let gate = Gate::new(loaded.policy, journal.clone())
+        .with_ledger(Arc::new(ledger))
+        .approvals(approvals);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
@@ -728,7 +732,7 @@ pub(crate) async fn read_approval_key_ring(loaded: &Loaded) -> Result<KeyRing, S
 }
 
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {
-    KeyRing::parse(text).map_err(|error| ServeError(approval_key_message(&error)))
+    crate::approvals::parse_key_ring(text).map_err(|error| ServeError(approval_key_message(&error)))
 }
 
 /// A key ring error, naming the secret and the line, never the value.
@@ -739,7 +743,7 @@ fn approval_key_message(error: &KeyRingError) -> String {
 /// Why `text` is not an approval key ring `serve` can start with now, if it
 /// is not one: the message naming the secret and the line, never the value.
 pub fn approval_key_problem(text: &str) -> Option<String> {
-    match KeyRing::parse(text) {
+    match crate::approvals::parse_key_ring(text) {
         Err(error) => Some(approval_key_message(&error)),
         Ok(ring) => ring
             .check(crate::clock::now_ms(crate::clock::from_env().as_ref()))

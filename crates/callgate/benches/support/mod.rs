@@ -43,12 +43,18 @@ pub fn runtime() -> tokio::runtime::Runtime {
 /// `svc` and callgate in front of it, on `runtime`, the journal as durable
 /// as `durability` (`process` or `fsync`).
 pub fn fixture(runtime: &tokio::runtime::Runtime, durability: &str) -> Fixture {
-    fixture_with(runtime, durability, false)
+    fixture_with(runtime, durability, "", false)
 }
 
-/// [`fixture`], exporting spans to a collector of its own when `traced`
+/// [`fixture`], with `extra` appended to the config (a `[[budget]]`, say),
+/// and exporting spans to a collector of its own when `traced`
 /// (`[telemetry] otlp_endpoint`).
-pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, traced: bool) -> Fixture {
+pub fn fixture_with(
+    runtime: &tokio::runtime::Runtime,
+    durability: &str,
+    extra: &str,
+    traced: bool,
+) -> Fixture {
     let mock = MockServer::builder("svc")
         .tool(
             MockTool::new("ping")
@@ -71,7 +77,7 @@ pub fn fixture_with(runtime: &tokio::runtime::Runtime, durability: &str, traced:
     let config = format!(
         "version = 1\n\n[journal]\nstore = {store:?}\ndurability = {durability:?}\n\n\
          [server.svc]\nurl = {url:?}\n\n\
-         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{telemetry}",
+         [[rule]]\nid      = \"svc\"\ntools   = [\"svc.ping\"]\nverdict = \"allow\"\n{extra}{telemetry}",
         store = format!("sqlite:{}", journal.display()),
         url = http.url(),
     );
