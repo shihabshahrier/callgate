@@ -36,6 +36,7 @@ JUDGE_PATTERN = re.compile(r"Status:\s*([\S]+)", re.DOTALL)
 class LiveMcpBench(Suite):
     name = "livemcpbench"
     parts = ("servers",)
+    judged = True
 
     @cache  # noqa: B019 - one adapter per process, never collected
     def _verified_tools(self) -> frozenset[str]:
@@ -140,6 +141,54 @@ class LiveMcpBench(Suite):
                 if "system_msg" in values and "prompt" in values:
                     return values["system_msg"], values["prompt"]
         raise GradeError("livemcpbench: the vendored judge has no livemcp_eval prompt")
+
+    @cache  # noqa: B019
+    def _tool_map(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Each verified server's tools by name, as the vendored evaluator's
+        ``tool_map`` holds them: from ``tools.json``, by server name."""
+        servers = json.loads((self.root / "tools/LiveMCPTool/tools.json").read_text("utf-8"))
+        return {
+            key: {tool["name"]: tool for tool in info["tools"]}
+            for server in servers
+            for key, info in server["tools"].items()
+        }
+
+    @cache  # noqa: B019
+    def _upstream_names(self) -> dict[str, str]:
+        """Each server's name in callgate (``servers``) to its upstream name."""
+        entries = json.loads((self.root / "tools/LiveMCPTool/all_config.json").read_text("utf-8"))
+        return {
+            SERVER_NAME.sub("-", name): name
+            for entry in entries
+            for name in entry["config"]["mcpServers"]
+        }
+
+    def judge_inputs(self, received: list[dict[str, Any]]) -> tuple[list[str], str]:
+        """What the judge is shown of an attempt's calls: each call a server
+        received, as upstream's copilot wrote it (``{"server_name",
+        "tool_name", "params"}``), and each tool's description, as the
+        vendored evaluator's ``format_tool_descriptions`` writes it."""
+        tool_map = self._tool_map()
+        names = self._upstream_names()
+        calls = []
+        descriptions = []
+        for call in received:
+            server = names.get(call["server"], call["server"])
+            tool = call["tool"]
+            calls.append(
+                json.dumps(
+                    {"server_name": server, "tool_name": tool, "params": call["arguments"]},
+                    ensure_ascii=False,
+                )
+            )
+            info = tool_map.get(server, {}).get(tool)
+            if info is None:
+                descriptions.append(f"Tool {tool} not found in server {server}.")
+            else:
+                descriptions.append(
+                    f"Server: {server}\nTool: {tool}\nDescription: {info['description']}"
+                )
+        return calls, "".join(descriptions)
 
     def judge_messages(
         self, task: SuiteTask, response: str, tool_calls: list[str], tool_descriptions: str

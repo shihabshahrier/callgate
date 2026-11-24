@@ -122,7 +122,8 @@ def _run(config, results: Path) -> int:
         return CONFIG_ERROR
     try:
         keys = Keys(os.environ)
-        resolved = {model: keys.for_model(model) for model in config.models}
+        judged = [config.judge] if config.judge is not None else []
+        resolved = {model: keys.for_model(model) for model in (*config.models, *judged)}
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR

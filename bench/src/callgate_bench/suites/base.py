@@ -39,6 +39,9 @@ class Suite:
 
     name: str = ""
     system: str = SYSTEM
+    # Graded by a model judge (ruling 3 on #259): the runner asks the round's
+    # `[judge]` once per attempt and records the answer for `grade`.
+    judged: bool = False
 
     @property
     def root(self) -> Path:

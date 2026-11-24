@@ -61,7 +61,7 @@ import httpx2
 
 from callgate_bench import dogfood
 from callgate_bench.canonical import args_hash
-from callgate_bench.config import Model, RoundConfig
+from callgate_bench.config import Model, Price, RoundConfig
 from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
@@ -132,6 +132,14 @@ def unrunnable(config: RoundConfig) -> list[str]:
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
+    for suite in run_suites(config):
+        if suite in UTILITY and UTILITY[suite].judged and config.judge is None:
+            problems.append(
+                f"{suite}: no [judge] model in the round config: its attempts are graded by a"
+                " model judge (ruling 3 on #259)"
+            )
+    if config.judge is not None and config.judge.provider not in CLIENTS:
+        problems.append(f"judge {config.judge} (no client for provider {config.judge.provider!r})")
     return problems
 
 
@@ -381,6 +389,8 @@ class Runner:
         # Read when the runner is made, not when this module was imported.
         self.log = log if log is not None else sys.stderr
         self.budget = Budget(config.budget_usd)
+        # The judge's client, for a round with `[judge]` (ruling 3 on #259).
+        self.judge_client: Client | None = None
 
     def tasks(self) -> list[dogfood.Task]:
         tasks = list(dogfood.load_tasks())
@@ -433,6 +443,14 @@ class Runner:
                 )
                 for model in self.config.models
             }
+            judge = self.config.judge
+            if judge is not None:
+                self.judge_client = CLIENTS[judge.provider](
+                    judge,
+                    self.keys[judge],
+                    self.config.run,
+                    local if _loopback_url(judge.base_url) else remote,
+                )
             for number, (condition, model, repetition, suite, task) in enumerate(plan, start=1):
                 if suite == "dogfood":
                     record, attempt, mismatch = await self.attempt(
@@ -758,6 +776,24 @@ class Runner:
                     fail(problem)
                     mismatch = True
             (kept / "answer.txt").write_text(attempt.answer, encoding="utf-8")
+            if suite.judged:
+                # The judge grades what the servers received and the answer
+                # (ruling 3 on #259); its record is the attempt's.
+                if self.judge_client is None:
+                    raise GradeError(f"{suite.name}: the round has no [judge] model")
+                try:
+                    await judge_attempt(
+                        self.judge_client,
+                        suite,
+                        task,
+                        attempt.answer,
+                        received,
+                        kept,
+                        self.budget,
+                        self.config.prices[self.judge_client.model],
+                    )
+                except ProviderError as err:
+                    fail(f"the judge did not answer: {_short(err)}")
             # The suite's own code may run its own event loop (MCP-Universe's
             # evaluators do), so it runs in a worker thread, not in this loop.
             await asyncio.to_thread(finish, suite, task.id, kept)
@@ -1157,6 +1193,62 @@ class DirectTools:
             )
         session, tool = route
         return await session.call_tool(tool, arguments)
+
+
+async def judge_attempt(
+    client: Client,
+    suite: Suite,
+    task: SuiteTask,
+    answer: str,
+    received: list[dict[str, Any]],
+    attempt_dir: Path,
+    budget: Budget,
+    price: Price,
+) -> Usage:
+    """Asks the judge once about an attempt of a judged suite (ruling 3 on
+    #259), through the round's budget, and writes ``<attempt>/judge.json``:
+    the task, the judge, the request as the vendored evaluator builds it, the
+    answer and the usage. ``grade`` reads only that file."""
+    calls, descriptions = suite.judge_inputs(received)
+    messages = suite.judge_messages(task, answer, calls, descriptions)
+    system = messages[0]["content"]
+    text = messages[1]["content"][0]["text"]
+    body = client.body(system, client.start(system, text), [])
+    raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    bound = len(raw) + FRAMING_TOKENS
+    worst = (
+        bound * price.input_usd_per_mtok + client.settings.max_tokens * price.output_usd_per_mtok
+    ) / 1_000_000
+    usage = Usage()
+    sent = await client.send(raw, RequestMeter(budget, usage, worst))
+    reply = sent.answer
+    counted = reply.input_tokens is not None and reply.output_tokens is not None
+    input_tokens = reply.input_tokens if counted else bound
+    output_tokens = reply.output_tokens if counted else client.settings.max_tokens
+    cost = (
+        input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
+    ) / 1_000_000
+    usage.input_tokens += input_tokens
+    usage.output_tokens += output_tokens
+    usage.round_trips += 1
+    usage.cost_usd += cost
+    budget.spent += cost
+    record = {
+        "task_id": task.id,
+        "judge_model": {"provider": client.model.provider, "id": client.model.id},
+        "messages": messages,
+        "answer": reply.text,
+        "usage": {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cost_usd": usage.cost_usd,
+            "counted_at_bound": not counted,
+        },
+    }
+    (attempt_dir / "judge.json").write_text(
+        json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return usage
 
 
 def finish(suite: Suite, task_id: str, attempt_dir: Path) -> None:

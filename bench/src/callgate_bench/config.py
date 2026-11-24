@@ -37,7 +37,10 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver")
+OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge")
+# The suites graded by a model judge (ruling 3 on #259): a real run of one
+# needs `[judge]`, and its estimates name the judge's tokens per attempt.
+JUDGED_SUITES = ("livemcpbench",)
 
 # C3's automated approver (BEN-002, ruling 1 on #233): `approve_all` answers
 # every ask with an approval, which is C3's number on the utility suites,
@@ -125,6 +128,10 @@ class RoundConfig:
     run: RunSettings = field(default_factory=RunSettings)
     # How C3's approver answers each ask (APPROVERS).
     approver: str = "approve_all"
+    # The model that judges a judged suite's attempts (`[judge]`), if any.
+    judge: Model | None = None
+    # The judge's tokens per attempt of each judged suite the round runs.
+    judge_estimates: dict[str, Estimate] = field(default_factory=dict)
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -182,7 +189,16 @@ def load_config(path: str | Path) -> RoundConfig:
     estimates_path = _table_path(path, raw.get("estimates"), "estimates.toml")
 
     prices = _prices(prices_path, models, where)
+    judge = None
+    if "judge" in raw:
+        (judge,) = _models([raw["judge"]], f"{where}: judge")
+        prices.update(_prices(prices_path, (judge,), f"{where}: judge"))
     tasks, estimates = _estimates(estimates_path, suites, conditions)
+    judge_estimates = (
+        _judge_estimates(estimates_path, [s for s in suites if s in JUDGED_SUITES], conditions)
+        if judge is not None
+        else {}
+    )
     if "dogfood" in suites:
         from callgate_bench.dogfood import load_tasks
 
@@ -220,6 +236,31 @@ def load_config(path: str | Path) -> RoundConfig:
         # approvers are never pooled (#233, criterion 2). It means nothing
         # without C3, and then leaves the hash alone.
         **({"approver": approver} if "C3" in conditions else {}),
+        # The judge grades a judged suite (ruling 3 on #259); its prompt is
+        # the vendored evaluator's, in the suite's digest. A round without
+        # one keeps the hash it had.
+        **(
+            {}
+            if judge is None
+            else {
+                "judge": {
+                    "model": {
+                        "provider": judge.provider,
+                        "id": judge.id,
+                        "base_url": judge.base_url,
+                        "key": judge.key,
+                    },
+                    "price": {
+                        "input_usd_per_mtok": prices[judge].input_usd_per_mtok,
+                        "output_usd_per_mtok": prices[judge].output_usd_per_mtok,
+                    },
+                    "estimates": {
+                        suite: {"input_tokens": e.input_tokens, "output_tokens": e.output_tokens}
+                        for suite, e in judge_estimates.items()
+                    },
+                }
+            }
+        ),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
         "prices": {
@@ -261,6 +302,8 @@ def load_config(path: str | Path) -> RoundConfig:
         task_ids=task_ids,
         run=run,
         approver=approver,
+        judge=judge,
+        judge_estimates=judge_estimates,
     )
 
 
@@ -332,6 +375,32 @@ def _estimates(
                 output_tokens=_tokens(numbers, "output_tokens", where),
             )
     return tasks, estimates
+
+
+def _judge_estimates(
+    path: Path, judged: list[str], conditions: tuple[str, ...]
+) -> dict[str, Estimate]:
+    """The judge's tokens per attempt (``[<suite>] judge``) of each judged
+    suite with a cell that runs."""
+    from callgate_bench.plan import NOT_APPLICABLE
+
+    table = _read_toml(path, "estimates table")
+    out = {}
+    for suite in judged:
+        if all((suite, condition) in NOT_APPLICABLE for condition in conditions):
+            continue
+        numbers = table.get(suite, {}).get("judge")
+        if not isinstance(numbers, dict):
+            raise ConfigError(
+                f"{path}: no judge estimate for suite {suite!r} (add a [{suite}.judge] table:"
+                " the judge's tokens per attempt)"
+            )
+        where = f"{path}: [{suite}.judge]"
+        out[suite] = Estimate(
+            input_tokens=_tokens(numbers, "input_tokens", where),
+            output_tokens=_tokens(numbers, "output_tokens", where),
+        )
+    return out
 
 
 def _tokens(numbers: dict[str, Any], key: str, where: str) -> int:

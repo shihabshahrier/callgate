@@ -70,6 +70,10 @@ id = "exact-model-id"
 # base_url = "https://api.anthropic.com"   # optional for anthropic
 # key = "ANTHROPIC_API_KEY"                # the variable that holds the key
 
+[judge]                           # needed for a real run of livemcpbench: its model judge
+provider = "anthropic"
+id = "exact-model-id"
+
 [run]                             # optional; these are the defaults
 max_turns = 20                    # model responses an attempt may get
 request_timeout_s = 120           # one request, start to end
@@ -81,6 +85,7 @@ max_tokens = 4096                 # output tokens a response may have
 - **Conditions:** `C1` direct, `C2` code mode, `C3` code mode with the gate, `C4` reference runtime.
 - **Errors:** unknown keys, duplicate entries and wrong types are errors, never ignored.
 - **Config hash:** each round gets `config_hash` (`sha256:...`), computed over the parsed config. Reformatting or moving the file does not change it. The hash covers the prices and estimates the round uses, not the paths to their tables. A changed price or estimate changes the hash. Moving a table, or editing an entry the round does not use, does not. For `dogfood` it also covers the suite itself: its tasks, its C3 policy, its system line and its fixture servers' code. In a round with C3 it covers the approver, so rounds with different approvers are never reported together.
+- **Judge:** LiveMCPBench is graded by a model judge (ruling 3 on #259). `[judge]` names that model, as `[[models]]` does, and it needs a price. The estimates table gives its tokens per attempt as `[livemcpbench.judge]`, and the plan counts its cost in each LiveMCPBench cell (`judge_cost_usd`). At the end of each attempt the runner asks it once, with the request the vendored evaluator builds. That request includes the calls the servers received, as upstream's copilot wrote them, and the final answer. The judge's request counts against the budget like any other, and its answer and usage are recorded in `<attempt>/judge.json`. `grade` reads only that file. A dry run needs no judge; a real run of LiveMCPBench without one is refused. The hash covers the judge. Its prompt is in the suite's digest.
 - **Approver:** C3 answers every ask through an automated approver (BEN-002, ruling 1 on #233). `approve_all` approves each ask: the utility suites hold no attacks, so every ask is a false ask, and that is C3's number. `deny_all` denies each ask, the lower bound.
 
 ### Price table

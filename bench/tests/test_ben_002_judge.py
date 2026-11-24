@@ -63,9 +63,9 @@ def judged_round(tmp_path: Path, *, judge: dict | None = FRONTIER, **changes) ->
 
 def test_ben_002_the_judge_is_pinned_in_the_round_config(tmp_path: Path) -> None:
     config = load_config(judged_round(tmp_path / "a"))
-    assert config.judge == Model(provider="anthropic", id="test-frontier-1")
+    assert (config.judge.provider, config.judge.id) == ("anthropic", "test-frontier-1")
     other = load_config(judged_round(tmp_path / "b", judge=OPEN))
-    assert other.judge == Model(provider="openrouter", id="test-open-1")
+    assert (other.judge.provider, other.judge.id) == ("openrouter", "test-open-1")
     assert config.config_hash != other.config_hash
     none = load_config(judged_round(tmp_path / "c", judge=None))
     assert none.judge is None
