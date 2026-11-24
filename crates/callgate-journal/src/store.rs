@@ -72,12 +72,14 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries, approval requests and recorded results, in memory, for tests.
+/// Entries, approval requests, recorded results and suspended runs, in
+/// memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
     approvals: Mutex<MemoryApprovals>,
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
+    suspended: Mutex<crate::suspended::MemorySuspended>,
 }
 
 impl MemoryStore {
@@ -88,6 +90,12 @@ impl MemoryStore {
 
     pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
         self.approvals.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn suspended_rows(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::suspended::MemorySuspended> {
+        self.suspended.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -248,6 +256,7 @@ impl SqliteStore {
             .iter()
             .chain(crate::approvals::SCHEMA)
             .chain(crate::results::SCHEMA)
+            .chain(crate::suspended::SCHEMA)
         {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
@@ -328,7 +337,7 @@ pub struct RunRow {
     pub conversation_id: Option<String>,
     /// `code`, `direct` or `passthrough`.
     pub mode: Option<String>,
-    /// `ok`, `error`, `denied`, `running` or `abandoned` (see
+    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned` (see
     /// [`RunQuery`]).
     pub status: String,
     /// Its call entries, rejected calls included.
@@ -339,9 +348,13 @@ pub struct RunRow {
 
 /// Which runs [`JournalReader::runs`] returns, newest first. A run's status
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
-/// `error`); one with no end is `running` until its start's `wall_ms`
-/// ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`] have passed
-/// at `now_ms`, then `abandoned`, which is never written.
+/// `error`). One with no end is `waiting` while its last `run_state` is
+/// `awaiting_call_approval` or `suspended` (APP-006): it is stored, and a
+/// resume continues it. Otherwise it is `running` until its start's
+/// `wall_ms` ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`]
+/// have passed at `now_ms`, counted from its start or its last change of
+/// state (a resume), whichever is later, then `abandoned`, which is never
+/// written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunQuery {
     /// The time statuses are judged at, in milliseconds since 1970.
@@ -382,16 +395,26 @@ macro_rules! runs_query {
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.state') END) AS state,
            MAX(CASE WHEN kind = 'run_finished' THEN json_extract(data, '$.at_ms') END) AS ended_ms,
            SUM(kind = 'call') AS calls,
-           SUM(kind = 'decision' AND json_extract(data, '$.verdict') IS NOT 'allow') AS denials
+           SUM(kind = 'decision' AND json_extract(data, '$.verdict') IS NOT 'allow') AS denials,
+           MAX(CASE WHEN kind = 'run_state' THEN idx END) AS state_idx
     FROM journal_entries ", $where, "
     GROUP BY run_id
+), stated AS (
+    SELECT runs.*,
+           json_extract(last.data, '$.state') AS run_state,
+           json_extract(last.data, '$.at_ms') AS state_ms
+    FROM runs LEFT JOIN journal_entries AS last
+        ON last.run_id = runs.run_id AND last.idx = runs.state_idx
 ), listed AS (
     SELECT *, CASE
         WHEN finished THEN CASE state WHEN 'done' THEN 'ok' WHEN 'denied' THEN 'denied' ELSE 'error' END
-        WHEN started_ms IS NOT NULL AND ?1 > started_ms + COALESCE(wall_ms, ?2) + ?3 THEN 'abandoned'
+        WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
+        WHEN started_ms IS NOT NULL
+            AND ?1 > MAX(started_ms, COALESCE(state_ms, started_ms)) + COALESCE(wall_ms, ?2) + ?3
+            THEN 'abandoned'
         ELSE 'running'
     END AS status
-    FROM runs
+    FROM stated
 )
 SELECT run_id, started_ms, ended_ms, client, conversation_id, mode, status, calls, denials
 FROM listed

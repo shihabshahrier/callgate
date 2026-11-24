@@ -191,11 +191,15 @@ impl Service {
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
+        // `[execute] pool_size`, else one worker per CPU (runtime.md,
+        // "Worker pool").
+        let size = loaded
+            .pool_size
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
         let (calls, parts) = open(loaded, redaction).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
             mode => {
-                let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
                 let scripts = Arc::new(

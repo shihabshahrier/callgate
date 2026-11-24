@@ -590,6 +590,26 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
+    if !detail.states.is_empty() {
+        // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
+        let states: Vec<String> = detail
+            .states
+            .iter()
+            .map(|state| {
+                format!(
+                    "{} at {}",
+                    escape::line(state["state"].as_str().unwrap_or("-")),
+                    escape::line(state["at"].as_str().unwrap_or("-"))
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "
+states: {}",
+            states.join(", ")
+        );
+    }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {
             ("1 entry".to_owned(), "was")

@@ -28,6 +28,7 @@ mod chain;
 mod pending;
 mod results;
 mod store;
+mod suspended;
 
 pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore};
 
@@ -57,6 +58,7 @@ pub use store::{
     DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
     RunRow, SqliteStore, Store, StoreError,
 };
+pub use suspended::{MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -401,6 +403,31 @@ impl ResultRecord {
     }
 }
 
+/// A run's state, as a `run_state` record gives it (APP-006; runtime.md,
+/// "Run lifecycle"; data.md, "Phase 2 records"). A run that never asks a
+/// person writes none: its `run_started` and `run_finished` say it all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RunStateKind {
+    /// A worker is executing the script: after a live answer, or on resume.
+    Running,
+    /// A call waits for a person's answer, the worker held.
+    AwaitingCallApproval,
+    /// The run is stored and holds no worker.
+    Suspended,
+}
+
+impl RunStateKind {
+    /// `running`, `awaiting_call_approval` or `suspended`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::AwaitingCallApproval => "awaiting_call_approval",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
 /// A call of a resumed run answered from its recorded result (JRN-004;
 /// data.md, "Idempotency"). Nothing was sent, so it gets no decision (I1
 /// counts sent requests), only this record.
@@ -713,12 +740,14 @@ pub enum EntryKind {
     ApprovalDeliveryFailed,
     /// A call of a resumed run served from its recorded result (JRN-004).
     Replayed,
+    /// A change of a run's state (APP-006).
+    RunState,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed` or `replayed`.
+    /// `approval_delivery_failed`, `replayed` or `run_state`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -731,6 +760,7 @@ impl EntryKind {
             Self::ApprovalInvalid => "approval_invalid",
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
+            Self::RunState => "run_state",
         }
     }
 }
@@ -750,6 +780,7 @@ impl FromStr for EntryKind {
             "approval_invalid" => Self::ApprovalInvalid,
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
+            "run_state" => Self::RunState,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -964,6 +995,7 @@ enum Body {
     /// A call's outcome, sealed, for `results`: a row, not an entry.
     Recorded(SealedResult),
     Replayed(Box<Replayed>),
+    RunState(RunStateKind),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1186,6 +1218,12 @@ impl Journal {
                 "the recorded result of call #{sequence} of run {run_id} is not JSON"
             ))
         })
+    }
+
+    /// Records that run `run_id` changed to `state` (APP-006). Does not wait
+    /// for the store; waits only while the queue is full.
+    pub async fn run_state(&self, run_id: &str, state: RunStateKind) {
+        self.enqueue(run_id.to_owned(), Body::RunState(state)).await;
     }
 
     /// Records that a call of a resumed run was answered from its recorded
@@ -1664,6 +1702,11 @@ impl Writer {
             Body::Replayed(replayed) => (
                 EntryKind::Replayed,
                 self.replayed_data(&replayed, at_ms),
+                None,
+            ),
+            Body::RunState(state) => (
+                EntryKind::RunState,
+                json!({"state": state.as_str(), "at_ms": at_ms}),
                 None,
             ),
             Body::Result(result) if result.status == CallStatus::Abandoned => {

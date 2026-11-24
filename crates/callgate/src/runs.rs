@@ -330,6 +330,10 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// Its changes of state while people decided (APP-006): each
+    /// `run_state` record, its time as RFC 3339. None for a run that never
+    /// asked.
+    pub states: Vec<Value>,
 }
 
 /// One call of a run.
@@ -435,6 +439,9 @@ impl Detail {
         }
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
+        }
+        if !self.states.is_empty() {
+            document["states"] = json!(self.states);
         }
         document
     }
@@ -547,6 +554,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -598,6 +606,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
@@ -629,6 +638,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        states,
     }
 }
 
