@@ -8,7 +8,9 @@ joins that network (as ``proxy``) and the default bridge. The servers get
 - refuses, by the address it resolves, loopback, RFC 1918, RFC 6598,
   link-local, multicast and reserved ranges, the docker networks' subnets
   and the box's own addresses;
-- allows CONNECT only to port 443 and plain HTTP only to port 80;
+- allows HTTPS only to port 443, as CONNECT or as an ``https://`` URL that
+  squid fetches itself (a Node client with ``HTTPS_PROXY`` sends those), and
+  plain HTTP only to port 80; refuses any other request;
 - logs every request to ``egress/access.log`` in the attempt directory.
 
 The network and the proxy are removed after the attempt, whatever happened.
@@ -133,11 +135,15 @@ def test_ben_002_the_proxy_refuses_private_ranges_and_other_ports() -> None:
     for deny in (
         "http_access deny refused_dst",
         "http_access deny CONNECT !SSL_ports",
-        "http_access deny !CONNECT !plain_port",
+        "http_access deny !CONNECT http_url !plain_port",
+        "http_access deny !CONNECT https_url !SSL_ports",
+        "http_access deny !CONNECT !http_url !https_url",
     ):
         assert lines.index(deny) < allow, deny
     assert "acl SSL_ports port 443" in lines
     assert "acl plain_port port 80" in lines
+    assert "acl http_url proto HTTP" in lines
+    assert "acl https_url proto HTTPS" in lines
     assert "pinger_enable off" in lines
     assert "access_log stdio:/var/log/squid/access.log" in lines
     assert "cache deny all" in lines
