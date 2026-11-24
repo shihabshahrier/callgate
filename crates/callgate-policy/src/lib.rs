@@ -2086,6 +2086,48 @@ mod tests {
         }
     }
 
+    /// GAT-004, review of #274: only `seen()` on `run` reads the run taint
+    /// (gate.md, "Expression context"). Called on anything else (`args`,
+    /// `tool`, a literal map) or in its global form, it counts as
+    /// conversation taint, not tracked until GAT-005, so it stays
+    /// fail-closed and `check` warns, whatever the call holds. The arguments
+    /// are the model's: `args.seen("x")` must never read a list the model
+    /// put there.
+    #[test]
+    fn gat_004_seen_on_anything_but_run_stays_fail_closed() {
+        let call = CallFacts::new("a.b", serde_json::json!({"seen": ["pii"]})).run_taint(["pii"]);
+        for when in [
+            r#"args.seen("pii")"#,
+            r#"tool.seen("pii")"#,
+            r#"{"seen": ["pii"]}.seen("pii")"#,
+            r#"seen(run, "pii")"#,
+        ] {
+            let policy = Policy::new(vec![Rule::new("r", Verdict::Deny).when(when)])
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(policy.needs("r").expect("the rule").taint, "{when}");
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &call),
+                Verdict::Deny,
+                "{when}: an allow rule never matches"
+            );
+            assert_eq!(
+                verdict_of(Verdict::Ask, when, &call),
+                Verdict::Ask,
+                "{when}: an ask rule always applies"
+            );
+        }
+        // The model's own list, empty, loosens nothing.
+        let empty = CallFacts::new("a.b", serde_json::json!({"seen": []}));
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"args.seen("pii")"#, &empty),
+            Verdict::Ask
+        );
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
+            Verdict::Deny
+        );
+    }
+
     /// GAT-003 criterion 7: a condition on labels evaluates normally. A call
     /// given no labels has the pessimistic default, all six built-in labels
     /// (R2.1 on #207), where Phase 1 evaluated it fail-closed.
