@@ -202,7 +202,7 @@ executor_unavailable: callgate cannot run scripts here. The script sandbox could
 ### script_error
 
 The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch. `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
-- `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`, and `size`, the bytes of the server's answer, for a call its server answered. No entry quotes a result.
+- `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`, and `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length. No entry quotes a result.
 - `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.
 
 The answer has a second text block: what the script printed before it failed, then the report. The report says how many calls completed (`ok` and `tool_error`), lists each call as `#<seq>` with its tool, status, size, and "outcome unknown" for a call that may have taken effect without an answer (a `timeout`, a `server_unavailable` for a call that was sent), then the line the script failed at. When a call completed, it ends with "Submitting this script again starts a new run and repeats these calls." `callgate runs show <run_id>` lists every call.

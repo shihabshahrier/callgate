@@ -7,12 +7,12 @@ It printed nothing before it failed.
 
 run [RUN]: 6 tool calls
 6 calls completed.
-#1 svc.ping ok, 83 bytes
-#2 svc.ping ok, 83 bytes
-#3 svc.ping ok, 83 bytes
-#4 svc.ping ok, 83 bytes
-#5 svc.ping ok, 83 bytes
-#6 svc.ping ok, 83 bytes
+#1 svc.ping ok, 6 bytes
+#2 svc.ping ok, 6 bytes
+#3 svc.ping ok, 6 bytes
+#4 svc.ping ok, 6 bytes
+#5 svc.ping ok, 6 bytes
+#6 svc.ping ok, 6 bytes
 Then the script failed at line 7.
 
 Submitting this script again starts a new run and repeats these calls.
@@ -23,37 +23,37 @@ Submitting this script again starts a new run and repeats these calls.
     "calls": [
       {
         "seq": 1,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       },
       {
         "seq": 2,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       },
       {
         "seq": 3,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       },
       {
         "seq": 4,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       },
       {
         "seq": 5,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       },
       {
         "seq": 6,
-        "size": 83,
+        "size": 6,
         "status": "ok",
         "tool": "svc.ping"
       }

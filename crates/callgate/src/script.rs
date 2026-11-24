@@ -342,8 +342,9 @@ struct Summary {
     tool: String,
     status: &'static str,
     error_code: Option<&'static str>,
-    /// Bytes of the server's answer, for a call that reached it and was
-    /// answered (JRN-003): never its content.
+    /// Bytes of what the script got, normalized and redacted (its result's
+    /// compact JSON, or a tool error's text), for a call its server answered
+    /// (JRN-003): never its content, nor a secret's length.
     size: Option<u64>,
     /// Whether the call may have taken effect without an answer: a
     /// `timeout`, a `server_unavailable` for a call that may have been sent,
@@ -363,7 +364,7 @@ impl Summary {
     }
 
     /// The call as a failure's `details.calls` lists it (JRN-003): with the
-    /// size of its answer, when its server answered.
+    /// size of what the script got, when its server answered.
     fn report_json(&self) -> Value {
         let mut call = self.json();
         if let (Some(size), Value::Object(fields)) = (self.size, &mut call) {
@@ -423,8 +424,8 @@ impl Host<'_> {
         self.record_sized(seq, tool, status, error, None);
     }
 
-    /// [`record`](Self::record), for a call its server answered with `size`
-    /// bytes.
+    /// [`record`](Self::record), for a call its server answered, whose
+    /// script got `size` bytes.
     fn record_sized(
         &self,
         seq: u64,
@@ -614,14 +615,16 @@ impl Host<'_> {
         match calls.call(dispatch, arguments).await {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result) => {
-                // The size of the server's answer, never its content
-                // (JRN-003, ruling 1 on #220).
-                let size = Some(json_len(&result));
+                // A call's size is that of what the script gets, normalized
+                // and redacted, never its content (JRN-003, ruling 1 on
+                // #220): measured before redaction, it would tell a
+                // secret's length (the tester's review of #292).
                 match normalize_redacted(&result, output_schema.as_ref(), Some(calls.secrets())) {
                     Normalized::Value(value) => {
-                        self.record_sized(seq, tool, "ok", None, size);
                         // The script never holds a loaded secret (CRD-003).
-                        ToolOutcome::Result(calls.secrets().redact(&value))
+                        let value = calls.secrets().redact(&value);
+                        self.record_sized(seq, tool, "ok", None, Some(json_len(&value)));
+                        ToolOutcome::Result(value)
                     }
                     Normalized::ToolError { message } => {
                         let error = ModelError::with_outside_reason(
@@ -632,8 +635,11 @@ impl Host<'_> {
                          another tool.",
                             Some(calls.secrets()),
                         );
-                        self.record_sized(seq, tool, "tool_error", Some(&error), size);
-                        ToolOutcome::Error(self.redacted(&error))
+                        let error = self.redacted(&error);
+                        // The script gets the error's text as its exception.
+                        let size = u64::try_from(error.text().len()).unwrap_or(u64::MAX);
+                        self.record_sized(seq, tool, "tool_error", Some(&error), Some(size));
+                        ToolOutcome::Error(error)
                     }
                 }
             }

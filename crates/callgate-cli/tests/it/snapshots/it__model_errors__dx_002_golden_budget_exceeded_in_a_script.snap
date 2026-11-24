@@ -8,7 +8,7 @@ It printed nothing before it failed.
 
 run [RUN]: 2 tool calls
 1 call completed.
-#1 svc.echo ok, 116 bytes
+#1 svc.echo ok, 7 bytes
 #2 svc.echo denied (budget_exceeded)
 Then the script failed at line 2.
 
@@ -20,7 +20,7 @@ Submitting this script again starts a new run and repeats these calls.
     "calls": [
       {
         "seq": 1,
-        "size": 116,
+        "size": 7,
         "status": "ok",
         "tool": "svc.echo"
       },
