@@ -249,6 +249,15 @@ impl Events {
                 None => handle(&self.server, &self.oversized, Seen::Dropped(self.retained)),
             }
         } else if !self.event.is_empty() {
+            // Recorded before rmcp reads the answer (C4 (d) of the review
+            // of #275).
+            if let Some(id) = self.message.empty_cache_scope_answer() {
+                handle(
+                    &self.server,
+                    &self.oversized,
+                    Seen::EmptyCacheScope(id.clone()),
+                );
+            }
             self.event.push(b'\n');
             out.push_back(Bytes::from(std::mem::take(&mut self.event)));
         }

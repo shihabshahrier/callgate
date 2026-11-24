@@ -906,8 +906,14 @@ async fn list_page(
         answer = handle.await_response() => answer,
     };
     abandoned.id = None;
+    // rmcp reads `cacheScope: ""` as none; the transport saw it (C4 (d) of
+    // the review of #275), and it is warned of as any other bad scope.
+    let empty_scope = oversized.take_empty_cache_scope(&id);
     page_of(answer?)
-        .map(Ok)
+        .map(|mut page| {
+            page.cache_scope_invalid |= empty_scope;
+            Ok(page)
+        })
         .ok_or(ServiceError::UnexpectedResponse)
 }
 
@@ -1559,8 +1565,10 @@ mod tests {
     /// on its own. An integer `ttlMs` is kept beside a `cacheScope` rmcp
     /// refuses, a negative one is 0, one past `u64` is `u64::MAX` for the
     /// caller to cut, and only one that is no integer is invalid; a bad
-    /// `cacheScope` counts as absent and is flagged. Each page is read from
-    /// a JSON-RPC response's text, as the transports read one.
+    /// `cacheScope` counts as absent and is flagged, `""` included (ruling
+    /// (d)): rmcp reads it as none, and the transport's scan of the text
+    /// sees it. Each page is read from a JSON-RPC response's text, as the
+    /// transports read one and `list_page` takes it.
     #[test]
     fn con_005_a_pages_hints_are_read_each_on_their_own() {
         fn read(extra: serde_json::Value) -> (TtlHint, bool) {
@@ -1578,7 +1586,12 @@ mod tests {
             let result = response.result;
             let page = page_of(result).expect("a listing");
             assert_eq!(page.page.tools.len(), 1);
-            (page.ttl, page.cache_scope_invalid)
+            let mut scan = crate::line::Message::default();
+            for &byte in text.as_bytes() {
+                scan.byte(byte);
+            }
+            let empty_scope = scan.empty_cache_scope_answer().is_some();
+            (page.ttl, page.cache_scope_invalid || empty_scope)
         }
         for (extra, expected) in [
             (
@@ -1641,7 +1654,7 @@ mod tests {
             ),
             (
                 serde_json::json!({"ttlMs": 60000, "cacheScope": ""}),
-                (TtlHint::Ms(60_000), false),
+                (TtlHint::Ms(60_000), true),
             ),
         ] {
             assert_eq!(read(extra.clone()), expected, "{extra}");

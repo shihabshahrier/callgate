@@ -38,7 +38,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::{Sse, SseStream};
 
-use crate::line::{Oversized, Seen, handle};
+use crate::line::{Message, Oversized, Seen, handle};
 use crate::listing::MAX_MESSAGE_BYTES;
 use crate::server_lists::ServerLists;
 use crate::sse::{Bounded, Events, too_large};
@@ -549,6 +549,16 @@ impl StreamableHttpClient for BoundedHttp {
             BoundedBody::Whole(body) => body,
             BoundedBody::Over(bytes) => return Ok(self.too_large(&message, bytes, new_session)),
         };
+        // An answer whose `result` has `cacheScope: ""`, which rmcp reads
+        // as none, is recorded first, as a stdio line's is (C4 (d) of the
+        // review of #275).
+        let mut scan = Message::default();
+        for &byte in body.iter() {
+            scan.byte(byte);
+        }
+        if let Some(id) = scan.empty_cache_scope_answer() {
+            self.oversized.empty_cache_scope(id.clone());
+        }
         match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
             Ok(parsed) => Ok(StreamableHttpPostResponse::Json(parsed, new_session)),
             // A notification's or an answer's POST waits for no reply.
