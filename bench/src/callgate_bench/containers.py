@@ -236,8 +236,10 @@ def missing_images(docker: str, images: list[str]) -> list[str]:
 
 def squid_config(extra: list[str]) -> str:
     """squid's configuration: refuse every address in ``REFUSED_RANGES`` and
-    ``extra`` (by the address squid resolves), CONNECT to any port but 443,
-    and plain HTTP to any port but 80; log every request; cache nothing."""
+    ``extra`` (by the address squid resolves); allow HTTPS only to port 443,
+    as CONNECT or as an ``https://`` URL squid fetches itself, which some Node
+    clients send with ``HTTPS_PROXY``, and plain HTTP only to port 80; refuse
+    anything else; log every request; cache nothing."""
     refused = list(dict.fromkeys([*REFUSED_RANGES, *extra]))
     return "\n".join(
         [
@@ -254,10 +256,14 @@ def squid_config(extra: list[str]) -> str:
             "acl SSL_ports port 443",
             "acl plain_port port 80",
             "acl CONNECT method CONNECT",
+            "acl http_url proto HTTP",
+            "acl https_url proto HTTPS",
             "acl refused_dst dst " + " ".join(refused),
             "http_access deny refused_dst",
             "http_access deny CONNECT !SSL_ports",
-            "http_access deny !CONNECT !plain_port",
+            "http_access deny !CONNECT http_url !plain_port",
+            "http_access deny !CONNECT https_url !SSL_ports",
+            "http_access deny !CONNECT !http_url !https_url",
             # Only containers on the attempt's internal network reach it.
             "http_access allow all",
             "",
