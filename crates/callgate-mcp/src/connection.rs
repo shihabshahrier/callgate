@@ -26,6 +26,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
+use crate::probe::Probe;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -485,8 +486,10 @@ async fn connect(
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }
+            // A slow server's late answer to the `server/discover` probe
+            // is dropped once rmcp falls back to `initialize` (#295).
             let transport = Watched {
-                inner: transport,
+                inner: Probe::new(transport),
                 routes,
             };
             client_config()
@@ -525,8 +528,10 @@ async fn connect(
                 unavailable(name, format!("could not set up the HTTP client: {error}"))
             })?;
             let transport = StreamableHttpClientTransport::with_client(client, transport_config);
+            // A slow server's late answer to the `server/discover` probe
+            // is dropped once rmcp falls back to `initialize` (#295).
             let transport = Watched {
-                inner: transport,
+                inner: Probe::new(transport),
                 routes,
             };
             let served = client_config()
@@ -645,7 +650,7 @@ impl Revision {
 
 /// Probe with `server/discover` (2026-07-28); a server that refuses it gets
 /// a 2025-11-25 `initialize` session (data.md, "Downstream connections").
-fn lifecycle() -> ClientLifecycleMode {
+pub(crate) fn lifecycle() -> ClientLifecycleMode {
     ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -654,7 +659,7 @@ fn lifecycle() -> ClientLifecycleMode {
 
 /// callgate as an MCP client: no client capabilities (no sampling, roots or
 /// elicitation are offered to downstream servers).
-fn client_config() -> ClientConfig {
+pub(crate) fn client_config() -> ClientConfig {
     ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("callgate", env!("CARGO_PKG_VERSION")),
