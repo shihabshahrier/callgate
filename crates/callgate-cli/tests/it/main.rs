@@ -8,6 +8,7 @@ mod approval_flows;
 mod approval_key;
 mod approval_mcp;
 mod approval_processes;
+mod approval_taint;
 mod approval_wall_time;
 mod budgets;
 mod calling_modes;
@@ -41,6 +42,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod run_taint;
 mod runs;
 mod schema;
 mod secrets;
