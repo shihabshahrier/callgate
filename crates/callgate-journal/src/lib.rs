@@ -328,6 +328,9 @@ pub struct ResultRecord {
     error_code: Option<String>,
     /// The result's canonical JSON, when the caller computed it already.
     canonical: Option<String>,
+    /// How the result was cut for the client (DAT-002): `{"handle",
+    /// "total_bytes", "returned_bytes"}`, never the cut content.
+    truncated: Option<Value>,
 }
 
 impl ResultRecord {
@@ -348,6 +351,7 @@ impl ResultRecord {
             reason: None,
             error_code: None,
             canonical: None,
+            truncated: None,
         }
     }
 
@@ -398,6 +402,15 @@ impl ResultRecord {
     /// computes it. It must be the result's own.
     pub fn canonical(mut self, canonical: String) -> Self {
         self.canonical = Some(canonical);
+        self
+    }
+
+    /// How the result was cut before the client got it (DAT-002; data.md,
+    /// "Phase 2 records"): EXE-004's `{"handle", "total_bytes",
+    /// "returned_bytes"}`, `handle` `null` when nothing was kept. Sizes and
+    /// the handle only: the record never holds the cut content.
+    pub fn truncated(mut self, truncated: Value) -> Self {
+        self.truncated = Some(truncated);
         self
     }
 }
@@ -1723,6 +1736,9 @@ impl Writer {
                 if let Value::Object(fields) = &mut data {
                     if let Some(code) = &result.error_code {
                         fields.insert("error_code".into(), json!(code));
+                    }
+                    if let Some(truncated) = result.truncated.take() {
+                        fields.insert("truncated".into(), truncated);
                     }
                     if redacted {
                         // A plain hash of a result with a secret in it could be
