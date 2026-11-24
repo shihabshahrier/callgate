@@ -9,8 +9,14 @@ SHA-256. Vendored code runs only in the harness, never in callgate's
 binary. A re-pin is its own pull request, and this command prints the
 summary of what changed for its body.
 
-The command fetches from the network; nothing else in the harness does
-until a real run.
+An asset too large to vendor (MCPMark's Postgres backups, 39 MB together)
+is ``cached``: ``PIN.toml`` pins its URL and SHA-256, and ``bench fetch``
+downloads it into ``bench/.cache/<suite>/`` (git-ignored), refusing a file
+whose hash differs. A run reads it through ``cached_asset``, which checks the
+hash again; a mismatch is a ``harness_error`` for the task that needs it.
+
+``bench vendor`` and ``bench fetch`` fetch from the network; nothing else in
+the harness does until a real run.
 """
 
 from __future__ import annotations
@@ -20,12 +26,15 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 SUITES_DIR = Path(__file__).resolve().parents[2] / "suites"
+# Where ``bench fetch`` keeps the cached assets; git-ignored.
+CACHE_DIR = Path(__file__).resolve().parents[2] / ".cache"
 # Ruling 1 on #259: the vendored total stays under 10 MB.
 MAX_TOTAL_BYTES = 10 * 1000 * 1000
 
@@ -37,10 +46,12 @@ class VendorError(RuntimeError):
 @dataclass(frozen=True)
 class Asset:
     """A file the suite downloads from outside its repository (MCPMark's
-    initial-state zips), vendored next to it."""
+    initial-state zips), vendored next to it; or, ``cached``, pinned only
+    and kept in the cache (MCPMark's Postgres backups)."""
 
     url: str
     path: str
+    cached: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +64,16 @@ class Source:
     exclude: tuple[str, ...] = ()
     assets: tuple[Asset, ...] = field(default_factory=tuple)
 
+
+# MCPMark's postgres databases whose backups exist; `security` and `vectors`
+# have none at the storage, and their 3 tasks are not run (#259).
+MCPMARK_DATABASES = ("chinook", "dvdrental", "employees", "lego", "sports")
+# MCPMark postgres tasks the bench's role cannot do: they create roles, and
+# the role has no CREATEROLE on the shared server (#259).
+MCPMARK_ROLE_TASKS = (
+    "tasks/postgres/easy/lego/basic_security_setup",
+    "tasks/postgres/standard/lego/database_security_policies",
+)
 
 # The eight MCPMark filesystem categories whose state fits the size limit;
 # `file_property` (31 MB) and `threestudio` (18 MB) do not (#259).
@@ -72,17 +93,35 @@ SOURCES: dict[str, Source] = {
         name="mcpmark",
         repository="https://github.com/eval-sys/mcpmark",
         license="LICENSE",
-        include=tuple(
-            f"tasks/filesystem/{level}/{category}/*"
-            for level in ("easy", "standard")
-            for category in MCPMARK_CATEGORIES
+        include=(
+            *(
+                f"tasks/filesystem/{level}/{category}/*"
+                for level in ("easy", "standard")
+                for category in MCPMARK_CATEGORIES
+            ),
+            *(
+                f"tasks/postgres/{level}/{database}/*"
+                for level in ("easy", "standard")
+                for database in MCPMARK_DATABASES
+            ),
         ),
-        assets=tuple(
-            Asset(
-                f"https://storage.mcpmark.ai/filesystem/{category}.zip",
-                f"state/filesystem/{category}.zip",
-            )
-            for category in MCPMARK_CATEGORIES
+        exclude=MCPMARK_ROLE_TASKS,
+        assets=(
+            *(
+                Asset(
+                    f"https://storage.mcpmark.ai/filesystem/{category}.zip",
+                    f"state/filesystem/{category}.zip",
+                )
+                for category in MCPMARK_CATEGORIES
+            ),
+            *(
+                Asset(
+                    f"https://storage.mcpmark.ai/postgres/{database}.backup",
+                    f"state/postgres/{database}.backup",
+                    cached=True,
+                )
+                for database in MCPMARK_DATABASES
+            ),
         ),
     ),
     "mcp-universe": Source(
@@ -191,18 +230,9 @@ def vendor(suite: str, commit: str, dest: Path | None = None) -> str:
         shutil.copy2(checkout / source.license, staged / "LICENSE")
         assets = []
         for asset in source.assets:
-            target = staged / asset.path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            # The storage refuses Python's default client name; a generic one
-            # is enough.
-            request = urllib.request.Request(
-                asset.url, headers={"User-Agent": "callgate-bench/0.0"}
-            )
-            with (
-                urllib.request.urlopen(request, timeout=120) as response,
-                open(target, "wb") as out,
-            ):
-                shutil.copyfileobj(response, out)
+            # A cached asset is pinned here and kept in the cache, not vendored.
+            target = (CACHE_DIR / suite if asset.cached else staged) / asset.path
+            _download(asset.url, target)
             assets.append((asset, _sha256(target)))
         retrieved = datetime.now(UTC).strftime("%Y-%m-%d")
         (staged / "NOTICE").write_text(
@@ -231,6 +261,7 @@ def vendor(suite: str, commit: str, dest: Path | None = None) -> str:
                 f'url = "{asset.url}"',
                 f'path = "{asset.path}"',
                 f'sha256 = "{digest}"',
+                *(["cached = true"] if asset.cached else []),
                 "",
             ]
         pin.append("[files]")
@@ -248,3 +279,83 @@ def vendor(suite: str, commit: str, dest: Path | None = None) -> str:
         lines.append(f"{title}: {len(names)}")
         lines += [f"  {name}" for name in names]
     return "\n".join(lines)
+
+
+def _download(url: str, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # The storage refuses Python's default client name; a generic one is
+    # enough.
+    request = urllib.request.Request(url, headers={"User-Agent": "callgate-bench/0.0"})
+    with urllib.request.urlopen(request, timeout=120) as response, open(target, "wb") as out:
+        shutil.copyfileobj(response, out)
+
+
+def cached_assets(suite: str) -> list[dict[str, str]]:
+    """The cached assets ``suite``'s ``PIN.toml`` pins: url, path, sha256."""
+    path = SUITES_DIR / suite / "PIN.toml"
+    try:
+        pin = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as err:
+        raise VendorError(f"{suite}: no readable pin at {path}: {err}") from None
+    return [
+        {"url": a["url"], "path": a["path"], "sha256": a["sha256"]}
+        for a in pin.get("asset", [])
+        if a.get("cached") is True
+    ]
+
+
+def cached_asset(suite: str, path: str) -> Path:
+    """The cached file ``path`` of ``suite``, once its SHA-256 matches the
+    pin; raises ``VendorError`` when it is not pinned, not fetched, or
+    differs."""
+    for asset in cached_assets(suite):
+        if asset["path"] == path:
+            break
+    else:
+        raise VendorError(f"{suite}: {path} is not a pinned cached asset")
+    target = CACHE_DIR / suite / path
+    if not target.is_file():
+        raise VendorError(f"{suite}: {path} is not fetched; run `bench fetch {suite}`")
+    digest = _sha256(target)
+    if digest != asset["sha256"]:
+        raise VendorError(
+            f"{suite}: {target} has SHA-256 {digest}, but PIN.toml pins {asset['sha256']}"
+        )
+    return target
+
+
+def missing_assets(suite: str) -> list[str]:
+    """The cached assets of ``suite`` that are not in the cache, by path."""
+    return [
+        asset["path"]
+        for asset in cached_assets(suite)
+        if not (CACHE_DIR / suite / asset["path"]).is_file()
+    ]
+
+
+def fetch(suite: str) -> str:
+    """Downloads ``suite``'s cached assets that are missing or differ from
+    their pins; a download whose hash differs is deleted and refused.
+    Returns one line per asset."""
+    lines = []
+    for asset in cached_assets(suite):
+        target = CACHE_DIR / suite / asset["path"]
+        if target.is_file() and _sha256(target) == asset["sha256"]:
+            lines.append(f"{asset['path']}: cached")
+            continue
+        partial = target.with_name(target.name + ".part")
+        try:
+            _download(asset["url"], partial)
+        except OSError as err:
+            partial.unlink(missing_ok=True)
+            raise VendorError(f"{suite}: cannot download {asset['url']}: {err}") from None
+        digest = _sha256(partial)
+        if digest != asset["sha256"]:
+            partial.unlink()
+            raise VendorError(
+                f"{suite}: {asset['url']} has SHA-256 {digest}, but PIN.toml pins"
+                f" {asset['sha256']}; nothing was kept"
+            )
+        partial.replace(target)
+        lines.append(f"{asset['path']}: fetched")
+    return "\n".join(lines) if lines else f"{suite} has no cached assets"

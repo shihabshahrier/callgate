@@ -21,7 +21,12 @@ def test_ben_002_vendored_files_match_their_pin(name: str) -> None:
     pin = tomllib.loads((root / "PIN.toml").read_text())
     assert files(root) == pin["files"]
     for asset in pin.get("asset", []):
-        assert pin["files"][asset["path"]] == asset["sha256"]
+        if asset.get("cached") is True:
+            # Too large to vendor (MCPMark's Postgres backups): pinned only,
+            # and fetched into the cache.
+            assert asset["path"] not in pin["files"]
+        else:
+            assert pin["files"][asset["path"]] == asset["sha256"]
     for required in ("LICENSE", "NOTICE"):
         assert required in pin["files"]
     assert pin["commit"] in (root / "NOTICE").read_text()
