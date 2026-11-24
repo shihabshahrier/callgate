@@ -421,8 +421,11 @@ impl Scripts {
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
     /// a `requestState` retry that resumes it (Q3 on #280): `None` when it
-    /// is not the caller's, waits for another request or was claimed
-    /// already; an error, and no claim, when it cannot run here.
+    /// is not the caller's, waits for another request, or was claimed and
+    /// its answer kept (the retry is told how the request was decided); an
+    /// error, and no claim, when it cannot run here. A run another claimer
+    /// holds under a lease, with no answer yet, answers `run_resuming`, as
+    /// `resume_run` does (E1 of the re-review of #280).
     pub(crate) async fn claim(
         &self,
         calls: &Calls,
@@ -453,11 +456,17 @@ impl Scripts {
                 .await
                 .map(Err);
         }
-        // Claimed and answered, or under a lease that holds: not here. Past
-        // the lease with no answer, it is claimed again (A2 of the review
-        // of #280).
-        if row.taken && (row.answer.is_some() || suspensions.now_ms() < row.lease_until_ms) {
-            return None;
+        // Claimed and answered: not here. Under a lease that holds, it is
+        // being resumed: retry later. Past the lease with no answer, it is
+        // claimed again (A2 of the review of #280).
+        if row.taken {
+            if row.answer.is_some() {
+                return None;
+            }
+            let now = suspensions.now_ms();
+            if now < row.lease_until_ms {
+                return Some(Err(claimed(suspensions, &row, now)));
+            }
         }
         // A run is claimed only where it can run.
         let pool = match self.pool().await {
@@ -465,7 +474,15 @@ impl Scripts {
             Err(error) => return Some(Err(error_result(&error))),
         };
         match suspensions.take(run_id, approval_id).await {
-            Ok(row) => row.map(|row| Ok(Claimed { row, pool })),
+            Ok(Some(row)) => Some(Ok(Claimed { row, pool })),
+            // Another claimer took it between the peek and the take: it is
+            // being resumed there.
+            Ok(None) => match suspensions.peek(run_id).await {
+                Ok(Some(row)) if row.taken && row.answer.is_none() => {
+                    Some(Err(claimed(suspensions, &row, suspensions.now_ms())))
+                }
+                _ => None,
+            },
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
                 Some(Err(error_result(&store_unavailable(run_id))))
@@ -546,6 +563,7 @@ impl Scripts {
                 recorded,
                 pending: stored.sequence,
                 approval_id: stored.approval_id,
+                reached: std::sync::atomic::AtomicBool::new(false),
             }),
             stop: Mutex::new(None),
         };
@@ -566,6 +584,30 @@ impl Scripts {
         let run_id = run_id.to_owned();
         let scope = host.scope.clone();
         let suspend = host.suspend;
+        // E2 of the re-review of #280: a replay that ends, done or failed,
+        // before the call that asked stopped there: that call, which a
+        // person approved, was never made.
+        let ended_early = host
+            .replay
+            .as_ref()
+            .filter(|replay| !replay.reached.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|_| {
+                matches!(
+                    &outcome,
+                    Ok(RunOutcome::Done { .. })
+                        | Ok(RunOutcome::Failed {
+                            violation: None,
+                            ..
+                        })
+                ) && !matches!(
+                    &outcome,
+                    Ok(RunOutcome::Failed {
+                        kind: FailureKind::Internal,
+                        ..
+                    })
+                )
+            })
+            .map(|replay| (replay.pending, replay.recorded.ended_before(replay.pending)));
         // The whole output, redacted, under a handle (EXE-004).
         // With the run's taint at its end, which a read adds (GAT-004).
         let keep = |output: String| {
@@ -605,6 +647,22 @@ impl Scripts {
             });
         }
         summary.sort_by_key(|call| call.seq);
+        if let Some((seq, error)) = ended_early {
+            tracing::warn!(run_id = %run_id, seq, "a resumed run ended before the call that asked");
+            let answer = error_result(&error);
+            calls
+                .stop_script(
+                    &run_id,
+                    &answer,
+                    error.code().as_str(),
+                    Some((seq, Some("replay_diverged".to_owned()))),
+                )
+                .await;
+            if let Some(suspend) = suspend {
+                suspend.answered(&answer).await;
+            }
+            return answer;
+        }
         // The journal keeps what the client was shown of the output (JRN-002).
         let (answer, end, shown) = match outcome {
             Ok(RunOutcome::Done { output, value, .. }) => {
@@ -764,6 +822,19 @@ struct Replay {
     pending: u64,
     /// The request it asked.
     approval_id: String,
+    /// Whether the replay made a call or read at `pending` or later: one
+    /// that ends without has diverged (E2 of the re-review of #280).
+    reached: std::sync::atomic::AtomicBool,
+}
+
+impl Replay {
+    /// Call or read `seq` came.
+    fn came(&self, seq: u64) {
+        if seq >= self.pending {
+            self.reached
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Why a run stopped at a call (APP-006).
@@ -1074,6 +1145,7 @@ impl ToolHost for Host<'_> {
         // A resumed run's call is served from what it recorded, and never
         // recorded again (forward note 2 of the review of #242).
         if let Some(replay) = &self.replay {
+            replay.came(seq);
             let args = Value::Object(arguments.clone());
             match replay
                 .recorded
@@ -1118,6 +1190,7 @@ impl ToolHost for Host<'_> {
         // A resumed run's read is served from what it recorded: a replay
         // never reads the output store (A5 of the review of #280).
         if let Some(replay) = &self.replay {
+            replay.came(seq);
             match replay
                 .recorded
                 .serve_read(self.calls.journal(), seq, &read)
@@ -1166,12 +1239,13 @@ impl Host<'_> {
                     page.offset,
                     bytes,
                 )
+                .limit(read.limit)
                 .labels_added(labels);
                 self.calls.read_output(record).await;
                 ToolOutcome::Result(Value::String(page.text))
             }
             None => {
-                let record = ReadRecord::unknown(self.run_id, seq, &read.handle);
+                let record = ReadRecord::unknown(self.run_id, seq, &read.handle).limit(read.limit);
                 self.calls.read_output(record).await;
                 ToolOutcome::Error(ModelError::new(
                     ErrorCode::UnknownHandle,

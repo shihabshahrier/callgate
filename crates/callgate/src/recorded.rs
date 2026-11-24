@@ -231,7 +231,7 @@ impl Recorded {
             }
             return Served::Send;
         };
-        if !journal.records_read(entry, run_id, seq, &read.handle, read.offset) {
+        if !journal.records_read(entry, run_id, seq, &read.handle, read.offset, read.limit) {
             return Served::Stop(diverged(run_id, seq, READ_OUTPUT));
         }
         let recorded = match journal.recorded_outcome(run_id, seq).await {
@@ -353,6 +353,32 @@ fn unresumable(run_id: &str) -> ModelError {
         "Tell the user the journal of this run is damaged.",
     )
     .details(json!({"run_id": run_id}))
+}
+
+impl Recorded {
+    /// The run stopped at call `seq`, the call that asked, which the
+    /// replay ended before it reached (E2 of the re-review of #280): a
+    /// divergence, never a success, since the approved call was never made.
+    pub(crate) fn ended_before(&self, seq: u64) -> ModelError {
+        let tool = self
+            .calls
+            .get(&seq)
+            .and_then(|entry| entry.data["tool"].as_str())
+            .unwrap_or("the call that asked");
+        ended_early(&self.run_id, seq, tool)
+    }
+}
+
+/// `internal_error`, cause `replay_diverged`, at call `seq`, which the
+/// resumed run ended without making.
+fn ended_early(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::InternalError,
+        format!("The resumed run ended before its call #{seq} (`{tool}`), which it made the first time, so the run stopped."),
+        "A resumed script must make the same calls, with the same arguments, in the same order.",
+        "Tell the user; submitting the script again starts a new run.",
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "cause": "replay_diverged"}))
 }
 
 /// `internal_error`, cause `replay_diverged`: call `seq` is not the call
@@ -894,9 +920,10 @@ mod tests {
     }
 
     /// A5 of the review of #280: a replayed read is served from what the
-    /// run recorded, never from the output store. Another handle or offset
-    /// at that sequence, a read where the run called a tool, a call where it
-    /// read, and a read whose outcome was not recorded all stop the run.
+    /// run recorded, never from the output store. Another handle, offset or
+    /// limit (E3 of its re-review) at that sequence, a read where the run
+    /// called a tool, a call where it read, and a read whose outcome was not
+    /// recorded all stop the run.
     #[tokio::test]
     async fn app_006_a_replayed_read_is_served_from_its_record() {
         use callgate_exec::OutputRead as Read;
@@ -914,13 +941,13 @@ mod tests {
         )
         .await;
         journal
-            .read_output(OutputRead::read(RUN, 2, "out_1", "run_source", 0, 5))
+            .read_output(OutputRead::read(RUN, 2, "out_1", "run_source", 0, 5).limit(5))
             .await;
         journal
             .record_outcome(RUN, 2, json!({"result": "hello"}))
             .await;
         journal
-            .read_output(OutputRead::read(RUN, 3, "out_1", "run_source", 5, 5))
+            .read_output(OutputRead::read(RUN, 3, "out_1", "run_source", 5, 5).limit(5))
             .await;
         let recorded = recorded(&journal).await;
         let read = |handle: &str, offset: u64| Read::new(handle, offset, 5);
@@ -947,6 +974,13 @@ mod tests {
                 code,
             );
         }
+        // The same handle and offset, with another limit.
+        stopped(
+            recorded
+                .serve_read(&journal, 2, &Read::new("out_1", 0, 100))
+                .await,
+            ErrorCode::InternalError,
+        );
         // A tool call where the run read an output.
         stopped(
             recorded.serve(&journal, 2, "repo.fetch", &json!({})).await,
@@ -978,6 +1012,7 @@ mod tests {
         journal
             .read_output(
                 OutputRead::read(RUN, 2, "out_1", "run_source", 0, 10)
+                    .limit(10)
                     .labels_added(["private", "untrusted"]),
             )
             .await;

@@ -681,6 +681,10 @@ pub struct OutputRead {
     run_id: String,
     sequence: u64,
     handle: String,
+    /// The most bytes the read asked for, when given: what a replay's read
+    /// is compared on, with the handle and offset (E3 of the re-review of
+    /// #280).
+    limit: Option<u64>,
     found: Option<Found>,
 }
 
@@ -704,8 +708,15 @@ impl OutputRead {
             run_id: run_id.into(),
             sequence,
             handle: kept,
+            limit: None,
             found: None,
         }
+    }
+
+    /// The read asked for at most `limit` bytes.
+    pub fn limit(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        self
     }
 
     /// Run `run_id`'s request `sequence` read `bytes` bytes from `offset` of
@@ -1305,10 +1316,12 @@ impl Journal {
     }
 
     /// Whether `entry`, a `read_output` entry of run `run_id`, records read
-    /// `sequence` of `handle` from `offset` (APP-006, A5 of the review of
-    /// #280): the same handle as the journal shows it, and, for a read that
-    /// found its output, the same offset. What decides whether a recorded
-    /// read may answer a resumed run's read.
+    /// `sequence` of `handle` from `offset` for at most `limit` bytes
+    /// (APP-006, A5 of the review of #280 and E3 of its re-review): the
+    /// same handle as the journal shows it and the same limit, and, for a
+    /// read that found its output, the same offset. What decides whether a
+    /// recorded read may answer a resumed run's read. An entry with no
+    /// limit records no read a replay can match.
     pub fn records_read(
         &self,
         entry: &Entry,
@@ -1316,12 +1329,14 @@ impl Journal {
         sequence: u64,
         handle: &str,
         offset: u64,
+        limit: u64,
     ) -> bool {
         let data = &entry.data;
         entry.kind == EntryKind::ReadOutput
             && entry.run_id == run_id
             && data["sequence"].as_u64() == Some(sequence)
             && data["handle"].as_str() == Some(&shown(&self.config, handle, MAX_HANDLE_CHARS))
+            && data["limit"].as_u64() == Some(limit)
             && (data["status"] != "ok" || data["offset"].as_u64() == Some(offset))
     }
 
@@ -1866,6 +1881,9 @@ impl Writer {
                     "at_ms": at_ms,
                 });
                 if let Value::Object(fields) = &mut data {
+                    if let Some(limit) = read.limit {
+                        fields.insert("limit".into(), json!(limit));
+                    }
                     match read.found {
                         Some(found) => {
                             fields.insert("status".into(), json!("ok"));
