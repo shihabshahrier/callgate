@@ -176,12 +176,22 @@ A server over a listing limit is left out: its tools are not offered, and a call
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `channels` | array of strings | none | | **Not in effect yet**: APP-005 (Phase 2). Where approval requests go: `terminal`, `mcp` and `callback` from Phase 2 (gate.md, "Channels"). Any strings are accepted today. |
-| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | **Not in effect yet**: APP-005 (Phase 2). How long a request waits before the call is denied with `approval_expired`. |
+| `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask. `callgate init` writes `["mcp", "terminal"]`. |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer. A run waits live meanwhile, its wall time paused; then the call is denied with `approval_expired`. |
+| `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 
 **Planned**, each refused by `check` until its feature lands with its row:
 - `short_wait`, a duration from `0s` to `5m`, default `"30s"`: how long a run waiting for approval keeps its worker (APP-006, Phase 2; #214).
-- `[approvals.callback]`, the local signed HTTP callback: `url`, `listen` and `secret` (APP-005, Phase 2; gate.md, "Channels"; interface.md, "Approval callback"; #217).
+
+## `[approvals.callback]`
+
+The local signed HTTP callback (APP-005; interface.md, "Approval callback"): callgate POSTs each request to `url`, and the approver POSTs its answer to `listen`. Every key is required when the table is set, and the table is required when `channels` lists `callback`.
+
+| Key | Type | Default | Values | Notes |
+|---|---|---|---|---|
+| `url` | string | none | `http://` or `https://` to `127.0.0.0/8` or `[::1]` | Where requests go. A literal loopback address only: a host name is refused, `localhost` included (write `127.0.0.1`), and so are a user name or password and a fragment. Redirects are not followed. A URL on another host is Phase 4's webhook. |
+| `listen` | string | none | `<loopback address>:<port>` | Where answers come: `127.0.0.1:8091` or `[::1]:8091`. A listener of its own, apart from `/mcp`, in every transport. |
+| `secret` | string | none | `secret:<name>` | The secret both directions are signed with: `Callgate-Signature`, an HMAC-SHA256 whose key is the secret's value. A reference only; a value written here is refused and never repeated. |
 
 ## `[journal]`
 
@@ -205,9 +215,8 @@ When results are recorded (`[expose] mode` is `code` or `hybrid`, and `record_re
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `otlp_endpoint` | string | none | may be empty | **Not in effect yet**: JRN-006 (Phase 2). An OpenTelemetry collector. Empty is off, and gives no warning. |
-
-**Planned:** `headers`, a table of headers sent with each export, each value literal or `secret:<name>` (JRN-006, Phase 2; #223). `check` refuses it until then.
+| `otlp_endpoint` | string | none | `https://<host>[:<port>][/<path>]`, or `http://` to a loopback address; may be empty | An OpenTelemetry collector: spans go to `<endpoint>/v1/traces` as OTLP/HTTP protobuf (JRN-006; data.md, "Telemetry"). Empty is off. `http://` is only for a loopback address such as `127.0.0.1` or `[::1]`, since spans carry tool names and run ids; `localhost` is a name and is refused, and so is an address written another way (`http://2130706433`, `http://127.1`). The endpoint has no user info, query or fragment, and `check` parses it as the exporter does, so what passes is what loads. Spans go to the endpoint directly: no proxy from the environment (`HTTP_PROXY`, `ALL_PROXY` and the like) is used, so the headers never pass through one. A build without the `telemetry` feature refuses a set endpoint. |
+| `headers` | table of strings | `{}` | names are HTTP tokens, case-insensitive, once; each value literal, with no control character, or `secret:<name>` | Sent with every export, such as a collector's API key. `Content-Type`, `Host`, `Content-Length` and `Connection` are refused: the exporter sets them. A secret is resolved when `serve` starts, redacted from logs and never exported. |
 
 
 ## `[secrets]`

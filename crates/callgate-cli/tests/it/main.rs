@@ -1,7 +1,14 @@
 //! End-to-end tests for the `callgate` binary (one integration-test binary per
 //! crate, see docs/engineering/testing.md).
 
+mod approval_answers;
+mod approval_channels;
+mod approval_expiry;
+mod approval_flows;
 mod approval_key;
+mod approval_mcp;
+mod approval_processes;
+mod approval_wall_time;
 mod calling_modes;
 mod catalog_cache;
 mod check;
@@ -42,6 +49,7 @@ mod server_lists;
 mod server_processes;
 mod smoke;
 mod support;
+mod telemetry;
 mod tool_error_cuts;
 mod tools;
 mod version;

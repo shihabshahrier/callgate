@@ -20,6 +20,7 @@ use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
 pub use callgate_mcp::{FrontEnd, FrontEndError, HTTP_PATH, HttpFrontEnd};
 
+use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
@@ -28,6 +29,7 @@ use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
 use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
+use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
@@ -129,6 +131,10 @@ pub struct Service {
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
+    /// The local callback's answer listener, when it runs (APP-005).
+    pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
+    /// The span exporter, stopped after the servers (JRN-006).
+    pub(crate) telemetry: Telemetry,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -226,7 +232,12 @@ impl Service {
         let Some(parts) = self.parts else {
             return Ok(());
         };
+        if let Some(listener) = &parts.listener {
+            listener.abort();
+        }
         parts.dispatcher.shutdown().await;
+        // What is queued is sent within a bound, and never holds the exit.
+        parts.telemetry.stop().await;
         parts
             .journal
             .close()
@@ -300,9 +311,11 @@ pub(crate) async fn open(
     .await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
-    if let (Some(store), true) = (&secrets, approvals) {
-        approval_key_ring(store.as_ref(), now_ms()).await?;
-    }
+    let ring = match (&secrets, approvals) {
+        (Some(store), true) => Some(Arc::new(approval_key_ring(store.as_ref(), now_ms()).await?)),
+        _ => None,
+    };
+    let telemetry = start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded).await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
@@ -326,7 +339,53 @@ pub(crate) async fn open(
         )
     })?;
     let store = open_store(path, loaded.journal.durability).await?;
-    let journal = Arc::new(Journal::new(Arc::new(store), config));
+    let journal = Arc::new(Journal::new(Arc::new(store.clone()), config));
+    // APP-005: asks wait for a person, through the store the journal is in,
+    // and go to the local callback when `channels` lists it.
+    let callback = match (&secrets, &loaded.approvals.callback, approvals) {
+        (Some(secret_store), Some(settings), true)
+            if loaded.approvals.channels.iter().any(|c| c == "callback") =>
+        {
+            let key = secret_store
+                .get(&settings.secret, None)
+                .await
+                .map_err(|error| {
+                    ServeError(format!(
+                        "cannot read the callback's secret, `secret:{}` ([approvals.callback] \
+                         secret): {error}",
+                        settings.secret
+                    ))
+                })?;
+            Some(Arc::new(
+                Callback::new(&settings.url, settings.listen, key).map_err(ServeError)?,
+            ))
+        }
+        _ => None,
+    };
+    let approver = ring.map(|ring| {
+        let engine = crate::approvals::Approvals::new(
+            ring,
+            Arc::new(store),
+            journal.clone(),
+            loaded.approvals.timeout,
+        );
+        let mut approver = Approver::new(Arc::new(engine), journal.clone());
+        if let Some(callback) = &callback {
+            approver = approver.callback(callback.clone());
+        }
+        if loaded.approvals.channels.iter().any(|c| c == "mcp") {
+            approver = approver.asking_clients();
+        }
+        Arc::new(approver)
+    });
+    let listener = match (&callback, &approver) {
+        (Some(callback), Some(approver)) => callback
+            .clone()
+            .listen(approver.clone())
+            .await
+            .map_err(ServeError)?,
+        _ => None,
+    };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
     let pending = PendingTools::open(path).await.map_err(|error| {
@@ -350,7 +409,7 @@ pub(crate) async fn open(
         .map(|server| server.name().to_owned())
         .collect();
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
-    let gate = Gate::new(loaded.policy, journal.clone());
+    let gate = Gate::new(loaded.policy, journal.clone()).approvals(approvals);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new().map_err(|error| {
         ServeError(format!(
@@ -366,19 +425,95 @@ pub(crate) async fn open(
         secrets_loaded,
         pins,
     )
+    .telemetry(telemetry.clone())
     .calling_modes(loaded.calling_modes)
     // Passthrough offers no scripts, so no refusal points to one.
     .offering_scripts(loaded.expose != ExposeMode::Passthrough)
     .labels(labels)
     .recording(recording)
     .excluding(excluded);
+    let calls = match approver {
+        Some(approver) => calls.with_approver(approver),
+        None => calls,
+    };
     Ok((
         Arc::new(calls),
         Parts {
             dispatcher,
             journal,
+            listener,
+            telemetry,
         },
     ))
+}
+
+/// A build without the `telemetry` feature: `check` refuses an endpoint, so
+/// a config with one never gets here.
+#[cfg(not(feature = "telemetry"))]
+async fn start_telemetry(
+    loaded: &Loaded,
+    _store: Option<&dyn SecretStore>,
+    _seen: &Arc<LoadedSecrets>,
+) -> Result<Telemetry, ServeError> {
+    match &loaded.telemetry {
+        None => Ok(Telemetry::off()),
+        Some(_) => Err(ServeError(
+            "[telemetry] otlp_endpoint is set, but this callgate was built without the \
+             `telemetry` feature"
+                .into(),
+        )),
+    }
+}
+
+/// The span exporter `[telemetry]` sets up (JRN-006), or none without an
+/// endpoint. A `secret:` header is resolved now, from `store`, and joins
+/// what logs redact; it is never exported.
+#[cfg(feature = "telemetry")]
+async fn start_telemetry(
+    loaded: &Loaded,
+    store: Option<&dyn SecretStore>,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Telemetry, ServeError> {
+    let Some(settings) = &loaded.telemetry else {
+        return Ok(Telemetry::off());
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in &settings.headers {
+        let value = match value.strip_prefix("secret:") {
+            Some(reference) => {
+                let missing = |why: String| {
+                    ServeError(format!(
+                        "cannot resolve `secret:{reference}` for the telemetry header `{name}`: \
+                         {why}"
+                    ))
+                };
+                let name = SecretName::parse(reference).map_err(|e| missing(e.to_string()))?;
+                let store = store.ok_or_else(|| missing("no secrets backend is open".into()))?;
+                let secret = store
+                    .get(&name, None)
+                    .await
+                    .map_err(|e| missing(e.to_string()))?;
+                secret.expose_secret().to_owned()
+            }
+            None => value.clone(),
+        };
+        let header = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| ServeError(format!("the telemetry header `{name}`: {e}")))?;
+        let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+            ServeError(format!(
+                "the telemetry header `{name}` has an invalid value"
+            ))
+        })?;
+        value.set_sensitive(true);
+        headers.insert(header, value);
+    }
+    Telemetry::start(
+        &settings.endpoint,
+        headers,
+        seen.clone(),
+        crate::clock::from_env(),
+    )
+    .map_err(ServeError)
 }
 
 /// The secrets backend `loaded` names, when `needed`, with every value it
@@ -563,6 +698,28 @@ async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRi
         );
     }
     Ok(ring)
+}
+
+/// The approval key ring `loaded`'s secrets backend holds, read only: for
+/// another process than `serve` (`callgate approvals`, APP-005), which
+/// answers with the ring `serve` signs with and never makes one. Missing,
+/// it is an error naming the secret.
+pub(crate) async fn read_approval_key_ring(loaded: &Loaded) -> Result<KeyRing, ServeError> {
+    let seen = LoadedSecrets::shared();
+    let store = secrets_store(loaded, &seen).map_err(|error| {
+        ServeError(format!(
+            "cannot open the `{}` secrets backend: {error}",
+            loaded.secrets.backend
+        ))
+    })?;
+    let name = SecretName::parse(APPROVAL_KEY_SECRET)
+        .map_err(|error| ServeError(format!("secret `{APPROVAL_KEY_SECRET}`: {error}")))?;
+    let value = store.get(&name, None).await.map_err(|error| {
+        ServeError(format!(
+            "cannot read the approval key, secret `{APPROVAL_KEY_SECRET}`: {error}"
+        ))
+    })?;
+    parse_approval_key(value.expose_secret())
 }
 
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {

@@ -212,7 +212,7 @@ impl CallRecord {
 }
 
 /// Longest tool name a [`RejectedCall`] keeps, in characters.
-const MAX_REJECTED_TOOL_CHARS: usize = 256;
+pub const MAX_REJECTED_TOOL_CHARS: usize = 256;
 
 /// A tool call refused before the gate, because it names no tool that is
 /// offered (`unknown_tool`) or the tool could not be looked up (#74). It
@@ -325,6 +325,8 @@ pub struct ResultRecord {
     reason: Option<String>,
     /// The model-facing code of a call that did not succeed.
     error_code: Option<String>,
+    /// The result's canonical JSON, when the caller computed it already.
+    canonical: Option<String>,
 }
 
 impl ResultRecord {
@@ -344,6 +346,7 @@ impl ResultRecord {
             duration_ms: None,
             reason: None,
             error_code: None,
+            canonical: None,
         }
     }
 
@@ -384,6 +387,16 @@ impl ResultRecord {
     /// as `tool_error` or `server_unavailable`.
     pub fn error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
+        self
+    }
+
+    /// The result's canonical JSON (`callgate_gate::canonical_json` of
+    /// it), when the caller has computed it already: the record's size,
+    /// hash or MAC is taken from it, so a result is serialized once per
+    /// call (finding 3 of the review of #252). Without it the writer
+    /// computes it. It must be the result's own.
+    pub fn canonical(mut self, canonical: String) -> Self {
+        self.canonical = Some(canonical);
         self
     }
 }
@@ -579,6 +592,24 @@ pub struct ApprovalInvalid {
     pub reason: String,
 }
 
+/// A request a channel could not deliver (APP-005; data.md, "Phase 2
+/// records"): one `approval_delivery_failed` record per failed attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryFailed {
+    /// The run that asked.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// The channel, such as `callback`.
+    pub channel: String,
+    /// What failed, in callgate's words, such as `status 500`; never the
+    /// URL, which a query may give a token.
+    pub error: String,
+}
+
+/// Longest error a [`DeliveryFailed`] keeps, in characters.
+const MAX_DELIVERY_ERROR_CHARS: usize = 256;
+
 /// Longest handle an [`OutputRead`] keeps, in characters.
 const MAX_HANDLE_CHARS: usize = 128;
 
@@ -678,14 +709,16 @@ pub enum EntryKind {
     Approval,
     /// An answer whose token authorized nothing (APP-003).
     ApprovalInvalid,
+    /// A request a channel could not deliver (APP-005).
+    ApprovalDeliveryFailed,
     /// A call of a resumed run served from its recorded result (JRN-004).
     Replayed,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
-    /// `run_finished`, `read_output`, `approval`, `approval_invalid` or
-    /// `replayed`.
+    /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
+    /// `approval_delivery_failed` or `replayed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -696,6 +729,7 @@ impl EntryKind {
             Self::ReadOutput => "read_output",
             Self::Approval => "approval",
             Self::ApprovalInvalid => "approval_invalid",
+            Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
         }
     }
@@ -714,6 +748,7 @@ impl FromStr for EntryKind {
             "read_output" => Self::ReadOutput,
             "approval" => Self::Approval,
             "approval_invalid" => Self::ApprovalInvalid,
+            "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
@@ -919,11 +954,12 @@ enum Body {
     RunStarted(Box<RunRecord>),
     Call(CallRecord),
     Rejected(RejectedCall),
-    Result(ResultRecord),
+    Result(Box<ResultRecord>),
     RunFinished(RunFinished),
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
+    DeliveryFailed(DeliveryFailed),
     Decision(Box<Decision>, Stored),
     /// A call's outcome, sealed, for `results`: a row, not an entry.
     Recorded(SealedResult),
@@ -975,6 +1011,7 @@ impl Journal {
             config: config.clone(),
             chains: HashMap::new(),
             unmatched_calls: HashMap::new(),
+            asked: HashMap::new(),
         };
         tokio::spawn(writer.run());
         Journal {
@@ -1026,7 +1063,7 @@ impl Journal {
     /// while the queue is full.
     pub async fn result(&self, result: ResultRecord) {
         let run_id = result.run_id.clone();
-        self.enqueue(run_id, Body::Result(result)).await;
+        self.enqueue(run_id, Body::Result(Box::new(result))).await;
     }
 
     /// Records that a run ended. Does not wait for the store; waits only
@@ -1055,6 +1092,13 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records a failed delivery of an approval request. Does not wait for
+    /// the store; waits only while the queue is full.
+    pub async fn approval_delivery_failed(&self, failed: DeliveryFailed) {
+        let run_id = failed.run_id.clone();
+        self.enqueue(run_id, Body::DeliveryFailed(failed)).await;
     }
 
     /// Records `outcome`, call `sequence`'s outcome as run `run_id`'s script
@@ -1344,6 +1388,9 @@ struct Writer {
     chains: HashMap<String, (u64, Option<String>)>,
     /// Per run: call records no decision has used yet, by sequence.
     unmatched_calls: HashMap<String, HashMap<u64, Unmatched>>,
+    /// Per run: the calls whose ask waits for its answer, by the ask's
+    /// decision id.
+    asked: HashMap<String, HashMap<String, (CallArgs, u64)>>,
 }
 
 /// A call record that waits for its decision: what the decision must be
@@ -1629,8 +1676,11 @@ impl Writer {
                 });
                 (EntryKind::Result, data, None)
             }
-            Body::Result(result) => {
-                let canonical = canonical_json(&result.result);
+            Body::Result(mut result) => {
+                let canonical = result
+                    .canonical
+                    .take()
+                    .unwrap_or_else(|| canonical_json(&result.result));
                 let redacted = self
                     .config
                     .values
@@ -1704,10 +1754,21 @@ impl Writer {
                 }),
                 None,
             ),
+            Body::DeliveryFailed(failed) => (
+                EntryKind::ApprovalDeliveryFailed,
+                json!({
+                    "approval_id": failed.approval_id,
+                    "channel": failed.channel,
+                    "error": self.shown(&failed.error, MAX_DELIVERY_ERROR_CHARS),
+                    "at_ms": at_ms,
+                }),
+                None,
+            ),
             // A row of `results`: `write` stores it before it gets here.
             Body::Recorded { .. } => return None,
             Body::RunFinished(finished) => {
                 self.unmatched_calls.remove(run_id);
+                self.asked.remove(run_id);
                 let mut data = json!({
                     "state": finished.end.as_str(),
                     "output_size": finished.output_size,
@@ -1729,12 +1790,32 @@ impl Writer {
         })
     }
 
-    /// Uses up the call record `decision` is about: the one at the
-    /// decision's own sequence, with its tool and arguments (finding 1 of
-    /// the review of #242), never another call that looks the same. Says how
-    /// the decision refers to the call's arguments, and the sequence. A
-    /// decision with no sequence, or none waiting at it, is about no call.
+    /// Uses up the call record `decision` is about, and says how the
+    /// decision refers to the call's arguments, and the sequence. The answer
+    /// to an ask is about the ask's own call (APP-005); any other decision is
+    /// about the call at its sequence.
     fn take_call(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
+        // The answer to an ask follows the ask's own call (APP-005).
+        if let Some(ask) = &decision.answers {
+            return self.asked.get_mut(run_id)?.remove(&ask.to_string());
+        }
+        let taken = self.take_waiting(run_id, decision)?;
+        // An ask that waits for its answer leaves its call open to one more
+        // decision: the answer's.
+        if decision.verdict == callgate_policy::Verdict::Ask && decision.code.is_none() {
+            self.asked
+                .entry(run_id.to_owned())
+                .or_default()
+                .insert(decision.id.to_string(), taken.clone());
+        }
+        Some(taken)
+    }
+
+    /// Uses up the call record at `decision`'s own sequence, with its tool
+    /// and arguments (finding 1 of the review of #242), never another call
+    /// that looks the same. A decision with no sequence, or none waiting at
+    /// it, is about no call.
+    fn take_waiting(&mut self, run_id: &str, decision: &Decision) -> Option<(CallArgs, u64)> {
         let sequence = decision.sequence?;
         let calls = self.unmatched_calls.get_mut(run_id)?;
         let waiting = calls.get(&sequence)?;
@@ -1978,6 +2059,13 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // An answered ask (APP-005): what allowed it, and the approval.
+    if let Some(allowed_by) = &decision.allowed_by {
+        data["allowed_by"] = json!(allowed_by);
+    }
+    if let Some(approval_id) = &decision.approval_id {
+        data["approval_id"] = json!(approval_id);
+    }
     // A decision about a redacted call carries the call's MAC, never the
     // plain hash of its arguments.
     match args {
@@ -2094,6 +2182,96 @@ mod tests {
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
+    /// A real proof that `svc.refund` with `args`, in run `run_1`, was
+    /// approved in `apr_7` (finding 11 of the review of #273).
+    fn approval(args: &Value) -> callgate_gate::approvals::Approval {
+        use callgate_gate::approvals::{Binding, BoundArgs, Called, KeyRing, approve, sign};
+        // 32 bytes of 7, in base64.
+        let ring = KeyRing::parse("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("a ring");
+        let binding = Binding {
+            approval_id: "apr_7".into(),
+            item: 1,
+            tool: "svc.refund".into(),
+            args: BoundArgs::Hash(callgate_gate::args_hash(args)),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 2,
+        };
+        let token = sign(&ring, &binding);
+        let called = Called {
+            tool: "svc.refund",
+            arguments: args,
+            args_mac: None,
+            run_id: "run_1",
+            user: "local",
+        };
+        approve(&ring, &token, &binding, called, 1, &mut HashSet::new()).expect("approved")
+    }
+
+    /// APP-005: an answered ask is two decision records at the ask's own
+    /// call: the ask, then the answer, which carries `allowed_by` and the
+    /// approval's id. An identical call decided in between keeps its own.
+    #[tokio::test]
+    async fn app_005_an_answer_is_written_at_the_call_that_asked() {
+        use callgate_gate::Answered;
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let policy = Policy::new(vec![
+            Rule::new("ask", Verdict::Ask).when("run.calls == 0"),
+            Rule::new("allow", Verdict::Allow).when("run.calls > 0"),
+        ])
+        .expect("policy");
+        let gate = Gate::new(policy, journal.clone()).approvals(true);
+        let args = json!({"order": "o-1"});
+        for seq in [1, 2] {
+            journal
+                .call(CallRecord::new("run_1", seq, "svc.refund", args.clone()))
+                .await;
+        }
+        let Outcome::NeedsApproval(ticket) = gate
+            .check(
+                &Call::new("svc.refund", args.clone()).sequence(1),
+                &RunState::new("run_1"),
+            )
+            .await
+        else {
+            panic!("the first call asks")
+        };
+        let second = gate
+            .check(
+                &Call::new("svc.refund", args.clone()).sequence(2),
+                &RunState::new("run_1").calls(1),
+            )
+            .await;
+        assert!(matches!(second, Outcome::Allowed(_)), "{second:?}");
+        let answered = gate
+            .answer(ticket, Answered::Approved(approval(&args)))
+            .await;
+        assert!(matches!(answered, Outcome::Allowed(_)), "{answered:?}");
+        journal.flush().await.expect("stored");
+        assert!(journal.ensure_writable("run_1").is_ok());
+        let decisions: Vec<Value> = journal
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == EntryKind::Decision)
+            .map(|entry| entry.data)
+            .collect();
+        let at = |seq: u64| -> Vec<&Value> {
+            decisions.iter().filter(|d| d["sequence"] == seq).collect()
+        };
+        assert_eq!(at(1).len(), 2, "{decisions:?}");
+        assert_eq!(at(1)[0]["verdict"], "ask");
+        assert_eq!(at(1)[1]["verdict"], "allow");
+        assert_eq!(at(1)[1]["allowed_by"], "approval");
+        assert_eq!(at(1)[1]["approval_id"], "apr_7");
+        assert_eq!(at(2).len(), 1, "{decisions:?}");
+        assert!(at(2)[0].get("allowed_by").is_none());
+    }
+
     #[tokio::test]
     async fn jrn_001_a_decision_about_a_redacted_call_stores_its_mac_not_the_plain_hash() {
         let journal = Arc::new(Journal::new(
@@ -2130,6 +2308,46 @@ mod tests {
             decision["args_mac"], call["args_mac"],
             "the decision binds the call"
         );
+    }
+
+    /// Finding 3 of the review of #252: a result handed over with its
+    /// canonical JSON gets its size and hash from that text, so the writer
+    /// does not serialize the result again; without it, the writer does.
+    #[tokio::test]
+    async fn jrn_006_a_result_handed_its_canonical_json_is_not_serialized_again() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let result = json!({"b": 2, "a": 1});
+        // Not the result's own text, so the record shows which one it used.
+        let handed = "[\"handed\"]".to_owned();
+        journal
+            .result(
+                ResultRecord::new("run_1", 1, CallStatus::Ok, result.clone())
+                    .canonical(handed.clone()),
+            )
+            .await;
+        journal
+            .result(ResultRecord::new(
+                "run_1",
+                2,
+                CallStatus::Ok,
+                result.clone(),
+            ))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries("run_1").await.expect("entries");
+        let results: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Result)
+            .map(|entry| &entry.data)
+            .collect();
+        assert_eq!(results[0]["size"], json!(handed.len()));
+        assert_eq!(
+            results[0]["result_hash"],
+            json!(hex_sha256(handed.as_bytes()))
+        );
+        let own = canonical_json(&result);
+        assert_eq!(results[1]["size"], json!(own.len()));
+        assert_eq!(results[1]["result_hash"], json!(hex_sha256(own.as_bytes())));
     }
 
     /// Stands in for the secrets redactor: `ghp-secret` becomes a marker.
