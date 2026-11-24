@@ -471,6 +471,39 @@ fn wide(objects: usize, leaves: usize) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_004_observed_keys_that_are_not_identifiers_use_the_functional_form() {
+    // Criterion 7 (interface.md, "Script stubs"): keys that are not
+    // identifiers (a hyphen, a Python keyword, a quote) make the observed
+    // class use the functional form, each key a string literal, escaped, so
+    // what a server names its keys cannot break out of the stub.
+    let sample = |n: i64| json!({"first-name": "a", "class": n, "say \"hi\"": true, "id": n});
+    let setup = Setup::new("code", &scenario(&[sample(1), sample(2)], &[], json!({})));
+    let (child, client) = setup.serve().await;
+    sample_quietly(&client, 2).await;
+    let stubbed = stub(&client, "shape").await;
+    stop(child, client).await;
+    assert!(stubbed.contains(OBSERVED), "{stubbed}");
+    assert!(
+        stubbed.contains("TypedDict(\""),
+        "not the functional form: {stubbed}"
+    );
+    for field in [
+        r#""first-name": str"#,
+        r#""class": int"#,
+        r#""say \"hi\"": bool"#,
+        r#""id": int"#,
+    ] {
+        assert!(stubbed.contains(field), "{field}: {stubbed}");
+    }
+    assert!(
+        !stubbed
+            .lines()
+            .any(|line| line.trim_start().starts_with("class:")),
+        "a keyword as an attribute: {stubbed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typ_004_types_are_bounded_in_fields_and_depth() {
     // Depth 16, as the stub rule: past it, `Any`.
     let deep = stub_of_twice(nested(15)).await;
