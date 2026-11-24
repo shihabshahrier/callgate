@@ -32,6 +32,13 @@ const RESULT_KEY: (&str, &str) = (
     "cmVzdWx0LWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
 );
 
+/// The resume key, needed by the approval key's rule (OQ3 on #218;
+/// APP-006, Q3 on #280): a one-line ring, 32 bytes, base64.
+const RESUME_KEY: (&str, &str) = (
+    "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+    "cmVzdW1lLWtleS1hcHAtMDAzLXRlc3RzLTMyLWJ5dGU=",
+);
+
 fn write_config(dir: &Path, backend: &str, rest: &str) {
     let journal = format!("sqlite:{}", dir.join("journal.db").display());
     let config = format!(
@@ -91,6 +98,7 @@ fn app_003_serve_needs_the_approval_key_when_approvals_are_in_use() {
         &[
             ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
             RESULT_KEY,
+            RESUME_KEY,
         ],
     );
     assert_starts(&run);
@@ -120,6 +128,7 @@ fn app_003_serve_needs_the_approval_key_when_approvals_are_in_use() {
         &[
             ("callgate.approval-key", APPROVAL_KEY),
             ("callgate.result-key", RESULT_KEY.1),
+            ("callgate.resume-key", RESUME_KEY.1),
         ],
     );
     assert_starts(&serve(dir.path(), &[]));
@@ -155,6 +164,7 @@ fn app_003_no_approval_key_is_needed_without_approvals_in_use() {
         &[
             ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", APPROVAL_KEY),
             RESULT_KEY,
+            RESUME_KEY,
         ],
     ));
 }
@@ -203,7 +213,11 @@ fn app_003_the_approval_key_ring_is_checked_at_startup() {
     let key = |value: &str| {
         serve(
             dir.path(),
-            &[("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", value), RESULT_KEY],
+            &[
+                ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", value),
+                RESULT_KEY,
+                RESUME_KEY,
+            ],
         )
     };
 
