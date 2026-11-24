@@ -21,7 +21,7 @@ The `callgate` commands that exist today, with their flags, exit status and `--j
 - **Secret values are never printed**, in any mode and in no error message.
 - **Untrusted text is escaped** (#131, #133, R7.3 on #241): what a command prints from a config, the journal, a server or a client's config shows a character raw only when it draws as itself. That is a letter, mark, number, punctuation mark, symbol or U+0020 that is not a default-ignorable code point, and a mark only up to the third in a row. Every other character but a newline is an escape (`\t`, `\r`, else `\u{…}`, such as `\u{1b}`, `\u{202e}` or `\u{fe0f}`), so text can neither drive the terminal nor show other text than it holds. That covers controls, bidi and other format characters, line and paragraph separators, spaces other than U+0020, variation selectors and tags, private-use and unassigned code points, and a fourth stacked mark. A value shown within one line (a table cell, a field, a check's message) shows a newline as `\n` too, so it cannot start a line that looks like another row. In `--json` output, those characters but C0, which JSON escapes already, are `\uXXXX` escapes inside the strings.
 - **`--help`** (`-h`) and **`--version`** (`-V`) print to stdout and exit `0`.
-- **No surprises:** `check`, `--version` and every `--help` start no server, open no connection and resolve no secret.
+- **No surprises:** `check`, `policy test`, `policy explain`, `--version` and every `--help` start no server, open no connection and resolve no secret.
 
 ## `callgate check [FILE] [--json]`
 
@@ -379,6 +379,98 @@ Pins `TOOL` in `callgate.lock` at its recorded pending pin, the definition `tool
 | `holds_secret` | 1 | `accept`: the tool's listed definition held a loaded secret's value, so it is not pinned |
 
 A missing `QUERY` or `TOOL`, a `--limit` outside 1 to 50 or a query over 500 characters is a usage error, exit 2.
+
+## `callgate policy`
+
+Decides calls with the gate itself, from the facts a file gives, under the config's policy (GAT-008). `policy test` checks a suite of calls against the decisions they expect; `policy explain` shows why one call is decided as it is. Each call goes through `Gate::check`, as in `serve`: the same rule compiler and evaluator, the same label resolution, budgets and codes. Neither command starts a server, resolves a secret, or opens or writes the journal: decisions are recorded in memory only, and dropped.
+
+**The policy** is the discovered config's (`--config <FILE>`, then the discovery order above), or the one a fixture file names with `policy = "<path>"`, relative to the fixture file. That file is in `callgate.toml` format and is checked as `check` checks it. Its rules, `[[budget]]` entries, `[[label]]` entries, `[label_kinds]` and `[approvals]` decide; nothing else in it is used. `--config` together with a fixture file that names its own policy is a usage error (exit 2), so it is always clear which policy ran. The config's warnings go to stderr, as `check` prints them.
+
+### Fixtures
+
+A fixture file is TOML: an optional `policy`, then one `[[fixture]]` entry per call, each with a `[fixture.expect]` table. It holds at most 4 MiB.
+
+```toml
+policy = "policies/p.toml"        # optional, relative to this file; not with --config
+
+[[fixture]]
+name               = "a pull request after untrusted content"
+tool               = "github.create_pull_request"
+arguments          = { owner = "acme", title = "Fix" }
+caller             = "code"                  # direct (the default), code or adapter
+labels             = ["write", "public"]     # final; or annotations, below
+run_taint          = ["untrusted"]
+run_calls          = 2
+conversation_taint = ["private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"             # optional
+rule    = "no-public-after-untrusted"        # optional: the deciding rule
+rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching rule
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | The fixture's name, shown with its result |
+| `tool` | yes | The tool, `server.tool` |
+| `arguments` | yes | The call's arguments, a table (`{}` for none), nested at most 64 deep. A TOML date or time has no JSON form and is refused |
+| `caller` | no | `direct` (the default), `code` or `adapter` |
+| `labels` | no | The tool's labels, final: no `[[label]]` entry or annotation changes them. Each is a built-in label or one `[label_kinds]` declares |
+| `annotations` | no | The tool's MCP annotations: `readOnlyHint`, `destructiveHint` and `openWorldHint` decide labels; `title` and `idempotentHint` are accepted and change nothing |
+| `trust_annotations` | no | Whether the tool's server is trusted, so its annotations give the tool's labels (`false` by default, as in `[server.<name>]`) |
+| `run_taint` | no | The source labels the run has read so far (`run.seen`) |
+| `run_calls` | no | The calls the run has made so far (`run.calls`), 0 by default |
+| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says |
+
+- **Labels.** With `labels`, the call has exactly those. Without them, the tool's labels are resolved as the gate resolves them (gate.md, "Where labels come from"): the policy's most specific operator entry, else `annotations` when `trust_annotations` is `true`, else the pessimistic default; then each `[[label]]` entry with `when` whose condition holds for the arguments, or cannot be evaluated. Nothing is listed from a server. `labels` together with `annotations` or `trust_annotations` is refused.
+- **Taint** lists source labels only: `untrusted`, `private`, or a source `[label_kinds]` declares. A sink there is refused.
+- **`[fixture.expect]`**: `verdict` (`allow`, `ask` or `deny`), and, when given, `code`, the decision's code (`denied_by_rule`, `no_matching_rule`, `approval_unavailable`, `budget_exceeded`, …); `rule`, the deciding rule; and `rules`, every matching rule, in any order. A fixture passes when the verdict and each one given are the decision's. An ask keeps its verdict while it is enforced as a deny: with no approval channel, its code is `approval_unavailable`; with approvals in use (`[approvals] channels`), it has no code, since it would wait for a person.
+- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. Budgets count 0 calls in every fixture, so they never refuse one. `grants` (APP-004), `over_budget` (GAT-007) and `approved` join the format with their rulings on #212, and are refused until then.
+- **Strict.** An unknown key, a repeated key, a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
+
+### `callgate policy test <FIXTURES> [--config <FILE>] [--json]`
+
+Decides each fixture's call and checks the decision against `[fixture.expect]`. Exit 0 when every fixture passes, 1 when any does not (`fixtures_failed`), 2 on a usage error.
+
+Without `--json`, each passing fixture is a line on stdout, `ok    <name>: <verdict> (<code>)`, and a summary line ends the run. Each failing fixture goes to stderr: `FAIL  <name> (<file>:<line>:<column>)`, then what it expected and what the gate decided, each with its code, deciding rule and matching rules. Names, tools and rule ids are escaped as untrusted text.
+
+```json
+{"file": "fixtures.toml", "policy": "./callgate.toml", "policy_hash": "<64 hex>", "passed": 5, "failed": 1,
+ "fixtures": [{"name": "wrongly expected to publish", "line": 2, "passed": false, "verdict": "ask", "code": "approval_unavailable",
+               "rule": "no-public-after-untrusted", "rules": ["no-public-after-untrusted", "publish"],
+               "expected": {"verdict": "allow", "rule": "publish"}}],
+ "error": {"code": "fixtures_failed", "message": "1 of 6 fixtures failed"}}
+```
+
+- `fixtures` lists every fixture in file order; `expected` holds only what the fixture states.
+- When the file or the config cannot be used, `fixtures` is empty and `error` says why.
+
+### `callgate policy explain <CALL> [--config <FILE>] [--json]`
+
+Shows why the gate decides one call as it does: the verdict and its code, the deciding rule and its reason, every matching rule (sorted), each label with its kind and where it came from, the run's calls and taint, the conversation's taint, the budgets that applied, and the policy's hash. `CALL` is a JSON file with a fixture's keys but `expect` (and `name` is optional), at most 1 MiB, parsed as strictly: no key is repeated at any depth. It exits 0 whatever the verdict.
+
+```json
+{"call": "call.json", "policy": "./callgate.toml", "tool": "github.create_pull_request", "caller": "direct",
+ "verdict": "ask", "code": "approval_unavailable", "rule": "no-public-after-untrusted",
+ "reason": "This run read untrusted content and is about to publish.", "rules": ["no-public-after-untrusted", "publish"],
+ "labels": [{"label": "public", "kind": "sink", "from": "fixture", "entry": null}, {"label": "write", "kind": "sink", "from": "fixture", "entry": null}],
+ "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "policy_hash": "<64 hex>"}
+```
+
+- `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
+- `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
+- `budgets` lists each budget that applied, with its `limit` and `count` (always 0, as above).
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `fixtures_failed` | 1 | `test`: a fixture's decision is not the one it expects |
+| `fixture_invalid` | 1 | The fixture or call file does not parse, is over its bound, or names a label the policy does not have; the message gives the file, line and column |
+| `config_invalid` | 1 | The config, or the policy file a fixture file names, is not valid |
+| `io_error` | 1 | No config is found, or the config, the fixture file or the call file cannot be read |
+
+A missing `FIXTURES` or `CALL`, an unknown flag or subcommand, and `--config` with a fixture file that names its own policy are usage errors, exit 2.
 
 ## `callgate secrets`
 

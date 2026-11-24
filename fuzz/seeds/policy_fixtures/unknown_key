@@ -1,0 +1,7 @@
+[[fixture]]
+name = "a"
+tool = "svc.a"
+arguments = {}
+now = "2026-11-11T00:00:00Z"
+[fixture.expect]
+verdict = "allow"

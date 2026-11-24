@@ -1,0 +1,25 @@
+policy = "policies/p.toml"
+
+[[fixture]]
+name      = "a pull request after untrusted content"
+tool      = "github.create_pull_request"
+arguments = { owner = "acme", title = "Fix", draft = false, labels = ["a", "b"], n = 0x1f }
+caller    = "code"
+labels    = ["write", "public"]
+run_taint = ["untrusted"]
+run_calls = 2
+conversation_taint = ["private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-public-after-untrusted"
+rules   = ["no-public-after-untrusted", "publish"]
+
+[[fixture]]
+name              = "a trusted read-only tool"
+tool              = "github.list_issues"
+arguments         = {}
+annotations       = { title = "List", readOnlyHint = true, openWorldHint = false, idempotentHint = true, destructiveHint = false }
+trust_annotations = true
+[fixture.expect]
+verdict = "allow"

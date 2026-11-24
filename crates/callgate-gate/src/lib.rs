@@ -608,6 +608,12 @@ impl Gate {
         }
     }
 
+    /// The hash of the policy this gate decides with, as each of its
+    /// decisions records it (`callgate policy explain`, GAT-008).
+    pub fn policy_hash(&self) -> PolicyHash {
+        self.policy_hash
+    }
+
     /// The gate, counting budgets in `ledger` (GAT-007). A policy with
     /// budgets and no ledger refuses every call they apply to: they cannot
     /// be counted, and an uncounted budget must not let calls through.

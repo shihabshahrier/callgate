@@ -130,3 +130,17 @@ path = "fuzz_targets/traceparent.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "policy_fixtures"
+path = "fuzz_targets/policy_fixtures.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_call"
+path = "fuzz_targets/policy_call.rs"
+test = false
+doc = false
+bench = false

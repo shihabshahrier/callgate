@@ -339,7 +339,7 @@ The commands that exist today, with every flag, are in [cli.md](../reference/cli
 | `callgate tools diff [<tool>]`, `callgate tools accept <tool> \| --all` | Review and pin quarantined tools (CON-004, "Pinning") |
 | `callgate runs list \| show <id>` | Inspect the journal. `runs stats` (APP-009) is planned for Phase 2 |
 | `callgate secrets set \| list \| rm` | Manage secrets in the configured store |
-| `callgate policy test <fixtures> \| explain <call.json>` | Planned: validate, test and explain policy (GAT-*) |
+| `callgate policy test <fixtures> \| explain <call.json>` | Test the policy against fixtures of calls and expected decisions, and explain one call's decision (GAT-008) |
 | `callgate approvals watch \| list \| approve <id> \| deny <id>` | Answer approval requests from a terminal of your own (APP-005) |
 | `callgate replay <run-id>` | Planned: re-run a recorded script against recorded results (JRN-005) |
 | `callgate bench run \| report` | Planned: the benchmark harness wrapper |
