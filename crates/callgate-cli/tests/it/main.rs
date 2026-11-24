@@ -40,6 +40,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod resume_key;
 mod runs;
 mod schema;
 mod secrets;
