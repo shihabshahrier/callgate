@@ -25,3 +25,5 @@ mod protocol;
 mod rug_pull;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sandbox;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod taint;
