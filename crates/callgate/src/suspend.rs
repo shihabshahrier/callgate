@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use callgate_exec::RunRequest;
-use callgate_journal::{Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore};
+use callgate_journal::{Claim, Journal, ResultKey, StoreError, SuspendedRow, SuspendedStore};
+
+use crate::clock::Clock;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{Language, Limits};
 use rmcp::model::CallToolResult;
@@ -99,6 +101,10 @@ pub(crate) struct Suspensions {
     key: Arc<ResultKey>,
     journal: Arc<Journal>,
     short_wait: Duration,
+    /// What a claim's lease is measured by: `serve`'s one clock (#266).
+    clock: Arc<dyn Clock>,
+    /// This process, as its claims name it (A2 of the review of #280).
+    claimer: String,
 }
 
 impl std::fmt::Debug for Suspensions {
@@ -124,7 +130,20 @@ impl Suspensions {
             key,
             journal,
             short_wait,
+            clock: crate::clock::from_env(),
+            claimer: crate::outputs::random_id("srv_").unwrap_or_else(|| "srv_".to_owned()),
         }
+    }
+
+    /// The runs, their claims' leases measured by `clock`, `serve`'s.
+    pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Now, on `serve`'s clock.
+    pub(crate) fn now_ms(&self) -> u64 {
+        crate::clock::now_ms(self.clock.as_ref())
     }
 
     /// How long a waiting run keeps its worker.
@@ -137,13 +156,25 @@ impl Suspensions {
         self.store.suspended(run_id).await
     }
 
-    /// Claims run `run_id`'s row for request `approval_id`, once.
+    /// The rows not claimed yet, at most `limit`: runs that wait for a
+    /// request.
+    pub(crate) async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.store.unclaimed(limit).await
+    }
+
+    /// Claims run `run_id`'s row for request `approval_id`, under a lease:
+    /// once, and again only once the lease passed with no answer kept (A2
+    /// of the review of #280).
     pub(crate) async fn take(
         &self,
         run_id: &str,
         approval_id: &str,
     ) -> Result<Option<SuspendedRow>, StoreError> {
-        self.store.take_suspended(run_id, approval_id).await
+        let claim = Claim {
+            claimer: self.claimer.clone(),
+            now_ms: self.now_ms(),
+        };
+        self.store.take_suspended(run_id, approval_id, &claim).await
     }
 
     /// What `row` holds, if it opens for its run and user under the key.
@@ -232,6 +263,9 @@ impl Suspensions {
             approval_id: approval_id.to_owned(),
             sequence,
             taken: false,
+            wall_ms: snapshot.limits.duration_ms,
+            claimer: None,
+            lease_until_ms: 0,
             sealed,
             answer: None,
         };
@@ -339,16 +373,36 @@ pub(crate) fn state_unreadable(run_id: &str) -> ModelError {
     .details(json!({"run_id": run_id}))
 }
 
-/// `unknown_run`: `resume_run` got an id that is no run of this caller
-/// suspended for approval. One message for every case, so a refusal says
+/// `unknown_run`: `resume_run` got an id that is no run of this caller that
+/// waited for approval. One message for every case, so a refusal says
 /// nothing of whether a run exists (forward note 1 of the review of #242).
+/// A run that waited and finished gives its final answer instead (A7 of
+/// the review of #280).
 pub(crate) fn unknown_run() -> ModelError {
     ModelError::new(
         ErrorCode::UnknownRun,
         "There is no run waiting for approval with that id that you can resume.",
-        "`resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval; a finished run cannot be resumed.",
-        "Use the `run_id` from that answer; to run a finished script again, submit it with `execute_code`.",
+        "`resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval.",
+        "Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.",
     )
+}
+
+/// `run_resuming`: another callgate process claimed run `run_id` to resume
+/// it, and its claim's lease holds for `retry_after_ms` more (A2 of the
+/// review of #280). Retryable: after the lease, a resume gets the run's
+/// answer, or claims it again if that process stopped.
+pub(crate) fn resuming(run_id: &str, retry_after_ms: u64) -> ModelError {
+    ModelError::new(
+        ErrorCode::RunResuming,
+        format!("Run {run_id} is being resumed by another callgate process."),
+        "Its request was answered, and a run is resumed in one place at a time; nothing more \
+         was sent from here.",
+        format!(
+            "Call `resume_run` with run_id \"{run_id}\" again in {} seconds to get its result.",
+            retry_after_ms.div_ceil(1000)
+        ),
+    )
+    .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms}))
 }
 
 /// `approval_pending`: the answer to a run that waits for a person past the
@@ -417,12 +471,17 @@ impl SuspendedStore for FailingPut {
         self.0.suspended(run_id).await
     }
 
+    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        self.0.unclaimed(limit).await
+    }
+
     async fn take_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
+        claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
-        self.0.take_suspended(run_id, approval_id).await
+        self.0.take_suspended(run_id, approval_id, claim).await
     }
 
     async fn put_answer(&self, run_id: &str, sealed: &[u8]) -> Result<(), StoreError> {
@@ -510,6 +569,34 @@ mod tests {
         swapped = row;
         swapped.user = "someone".to_owned();
         assert!(suspensions.open(&swapped).is_err());
+    }
+
+    /// A2 of the review of #280: a run another process is resuming answers
+    /// `run_resuming`, retryable, with the time left on the claim's lease
+    /// in `details`, and errors.md's golden text.
+    #[test]
+    fn app_006_a_run_being_resumed_elsewhere_answers_run_resuming() {
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let error = resuming(run_id, 30_500);
+        assert_eq!(error.code(), ErrorCode::RunResuming);
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"run_id": run_id, "retry_after_ms": 30_500})
+        );
+        let errors = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+        )
+        .expect("errors.md");
+        let section = errors
+            .split("\n### ")
+            .find(|section| section.starts_with("run_resuming\n"))
+            .expect("errors.md has a run_resuming section");
+        let golden = section
+            .split("```text\n")
+            .nth(1)
+            .and_then(|example| example.split("\n```").next())
+            .expect("an example");
+        assert_eq!(error.text(), golden);
     }
 
     /// The architect's answer to Q2 on #280 (#214's ruling): a run waiting

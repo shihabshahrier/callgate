@@ -561,6 +561,13 @@ macro_rules! runs_query {
     SELECT *, CASE
         WHEN finished THEN CASE state WHEN 'done' THEN 'ok' WHEN 'denied' THEN 'denied' ELSE 'error' END
         WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
+        -- A stored run claimed to go on (its answer came, or a resume),
+        -- past the claim's lease: the claimer stopped mid-way, and
+        -- `resume_run` continues it (A2 of the review of #280). 30000 is
+        -- `LEASE_GRACE_MS`.
+        WHEN run_state = 'running' AND started_ms IS NOT NULL
+            AND ?1 > COALESCE(state_ms, started_ms) + COALESCE(wall_ms, ?2) + 30000
+            THEN 'interrupted'
         WHEN started_ms IS NOT NULL
             AND ?1 > MAX(started_ms, COALESCE(state_ms, started_ms)) + COALESCE(wall_ms, ?2) + ?3
             THEN 'abandoned'
@@ -781,23 +788,56 @@ impl JournalReader {
         .map_err(sql)
     }
 
-    /// How many runs are suspended for approval and not claimed yet
-    /// (APP-006): stored runs a `resume_run` could still continue. A
-    /// journal from before the store of suspended runs has none.
-    pub async fn suspended_runs(&self) -> Result<u64, StoreError> {
+    /// How many stored runs were claimed for a replay that stopped before
+    /// it ended (A2 of the review of #280): claimed, with no answer kept,
+    /// and past the claim's lease at `now_ms`. `resume_run` continues them.
+    pub async fn interrupted_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        if !self.has_suspended_table().await? {
+            return Ok(0);
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM suspended
+             WHERE taken = 1 AND answer IS NULL AND lease_until_ms <= ?1",
+        )
+        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(sql)?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Whether the journal has the store of suspended runs: one written
+    /// before it has none.
+    async fn has_suspended_table(&self) -> Result<bool, StoreError> {
         let table: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'suspended'",
         )
         .fetch_one(&self.pool)
         .await
         .map_err(sql)?;
-        if table == 0 {
+        Ok(table > 0)
+    }
+
+    /// How many runs are suspended for approval and not claimed yet, with
+    /// their request still open at `now_ms` (APP-006): stored runs a
+    /// `resume_run` could still continue. A run whose request expired ends
+    /// when `serve` next sees it (A8 of the review of #280), so it is not
+    /// one. A journal from before the store of suspended runs has none.
+    pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        if !self.has_suspended_table().await? {
             return Ok(0);
         }
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM suspended WHERE taken = 0")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(sql)?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM suspended AS s
+             LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
+             WHERE s.taken = 0
+               AND NOT COALESCE(
+                   a.state = 'expired' OR (a.state = 'pending' AND a.expires_at_ms <= ?1), 0)",
+        )
+        .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 }

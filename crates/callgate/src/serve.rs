@@ -256,6 +256,12 @@ impl Service {
                 }
                 let scripts = Arc::new(scripts);
                 scripts.warm();
+                // Stored runs whose request expired meanwhile end now (A8 of
+                // the review of #280).
+                {
+                    let (scripts, calls) = (scripts.clone(), calls.clone());
+                    tokio::spawn(async move { scripts.end_expired_runs(&calls).await });
+                }
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -449,12 +455,15 @@ pub(crate) async fn open(
     // `resume_run`, so a run stored before a policy change that stops it
     // asking is resumed, and gets the new verdict (Q4 on #280).
     let suspensions = match (&ring, &result_key) {
-        (Some(_), Some(key)) if loaded.keeps_suspended_runs() => Some(Arc::new(Suspensions::new(
-            store.clone(),
-            key.clone(),
-            journal.clone(),
-            loaded.approvals.short_wait,
-        ))),
+        (Some(_), Some(key)) if loaded.keeps_suspended_runs() => Some(Arc::new(
+            Suspensions::new(
+                store.clone(),
+                key.clone(),
+                journal.clone(),
+                loaded.approvals.short_wait,
+            )
+            .clocked(clock.clone()),
+        )),
         _ => None,
     };
     let approver = ring.map(|ring| {

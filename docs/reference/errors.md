@@ -233,10 +233,18 @@ unknown_handle: This output is no longer available. Outputs are kept for 30 minu
 
 ### unknown_run
 
-`resume_run` named no run of the caller that waits for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, a run that finished, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent.
+`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer.
 
 ```text
-unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval; a finished run cannot be resumed. Use the `run_id` from that answer; to run a finished script again, submit it with `execute_code`.
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.
+```
+
+### run_resuming
+
+`resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of the run's wall-time limit plus 30 seconds (A2 of the review of #280). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
 ```
 
 ## Downstream servers

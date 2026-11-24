@@ -24,3 +24,11 @@
 - `callgate init --secrets env|file` lists every key `serve` needs for the config it writes:
   with its default `[approvals] channels`, the approval, resume and result keys too. The
   README's quickstart adds them.
+- A resumed run is claimed in one place at a time, under a lease of its wall-time limit plus 30 s:
+  a second resume meanwhile gets the new code `run_resuming`, with `details.retry_after_ms`. A
+  run whose resume stopped mid-way shows as `interrupted` in `callgate runs list`, `doctor`
+  counts such runs, and `resume_run` continues them.
+- A replay decides the call that asked again only as that same call, serves what
+  `callgate.read_output` gave from its record, and keeps a person's denial or an expiry final
+  whatever the policy says now. A run whose request expired ends with `approval_expired` the
+  first time `serve` sees it.

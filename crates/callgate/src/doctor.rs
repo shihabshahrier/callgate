@@ -161,6 +161,11 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
             }
+            // Runs whose replay stopped mid-way (A2 of the review of #280).
+            let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+            if let Some(interrupted) = interrupted_runs(&loaded, now).await {
+                warn_interrupted(&mut checks[0], interrupted);
+            }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -298,13 +303,55 @@ async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
         return None;
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
-    let count = reader.suspended_runs().await.ok()?;
+    let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+    let count = reader.suspended_runs(now).await.ok()?;
     let why = if loaded.approvals.channels.is_empty() {
         "no approval channel configured"
     } else {
         "`[expose] mode` is passthrough, which offers no `resume_run`"
     };
     (count > 0).then_some((count, why))
+}
+
+/// How many stored runs went on after their approval and stopped mid-way,
+/// past their claim's lease at `now_ms` (A2 of the review of #280): a
+/// `resume_run` continues each. `None` when there are none, or when the
+/// journal does not exist yet or cannot be read.
+async fn interrupted_runs(loaded: &Loaded, now_ms: u64) -> Option<u64> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let count = reader.interrupted_runs(now_ms).await.ok()?;
+    (count > 0).then_some(count)
+}
+
+/// `check`, the config check, with `count` interrupted runs: a warning (a
+/// failure stays one), the fix, and their count in
+/// `details.interrupted_runs`.
+fn warn_interrupted(check: &mut Check, count: u64) {
+    let runs = if count == 1 {
+        "1 interrupted run".to_owned()
+    } else {
+        format!("{count} interrupted runs")
+    };
+    let _ = write!(
+        check.message,
+        "; {runs}: callgate stopped while they went on after their approval"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "call `resume_run` with each run's id to continue it; `callgate runs list --status \
+               interrupted` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("interrupted_runs".into(), json!(count));
+    }
 }
 
 /// `check`, the config check, with `stranded` runs: a warning (a failure
@@ -1217,10 +1264,52 @@ mod tests {
             approval_id: "apr_1".to_owned(),
             sequence: 1,
             taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
             sealed: vec![1],
             answer: None,
         };
         store.put_suspended(&row).await.expect("stored");
+    }
+
+    /// A2 of the review of #280: a stored run claimed to go on, with no
+    /// answer kept past its lease, is an interrupted run, which the config
+    /// check names, with `resume_run` as the fix.
+    #[tokio::test]
+    async fn app_006_doctor_names_interrupted_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease - 1).await, None);
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_interrupted(&mut check, 1);
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check.message.ends_with(
+                "; 1 interrupted run: callgate stopped while they went on after their approval"
+            ),
+            "{}",
+            check.message
+        );
+        assert!(check.fix.as_deref().expect("fix").contains("resume_run"));
+        assert_eq!(check.details["interrupted_runs"], 1);
     }
 
     /// Q4 on #280: runs suspended while a channel was configured, and a

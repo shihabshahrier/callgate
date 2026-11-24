@@ -77,6 +77,11 @@ pub enum Status {
     /// passed: callgate stopped (a crash, a kill) before it could record
     /// its end. Derived when the journal is read, never written.
     Abandoned,
+    /// A stored run that went on after its approval (live, or resumed),
+    /// past its claim's lease with no end: callgate stopped mid-way, and
+    /// `resume_run` continues it (APP-006; A2 of the review of #280).
+    /// Derived when the journal is read, never written.
+    Interrupted,
 }
 
 impl Status {
@@ -88,9 +93,11 @@ impl Status {
         Status::Waiting,
         Status::Running,
         Status::Abandoned,
+        Status::Interrupted,
     ];
 
-    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned`.
+    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned` or
+    /// `interrupted`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -99,6 +106,7 @@ impl Status {
             Self::Waiting => "waiting",
             Self::Running => "running",
             Self::Abandoned => "abandoned",
+            Self::Interrupted => "interrupted",
         }
     }
 

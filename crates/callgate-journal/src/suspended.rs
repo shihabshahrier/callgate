@@ -42,8 +42,25 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS suspended (
         sequence    INTEGER NOT NULL,
         taken       INTEGER NOT NULL,
         sealed      BLOB    NOT NULL,
-        answer      BLOB
+        answer      BLOB,
+        wall_ms     INTEGER NOT NULL DEFAULT 0,
+        claimer     TEXT,
+        lease_until_ms INTEGER NOT NULL DEFAULT 0
     )"];
+
+/// What a claim's lease adds to the run's wall-time limit (A2 of the review
+/// of #280): past it, the claimer's replay is over, since the wall-time
+/// kill ends it, so the run may be claimed again.
+pub const LEASE_GRACE_MS: u64 = 30_000;
+
+/// Who claims a stored run, and until when (A2 of the review of #280).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// The claiming process, as it names itself.
+    pub claimer: String,
+    /// Now, by `serve`'s clock, in milliseconds since 1970.
+    pub now_ms: u64,
+}
 
 /// One row of the `suspended` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +75,14 @@ pub struct SuspendedRow {
     pub sequence: u64,
     /// Whether it was claimed, by the live run or a resume.
     pub taken: bool,
+    /// The run's wall-time limit, which a claim's lease is measured by.
+    pub wall_ms: u64,
+    /// Who claimed it last, when it is claimed.
+    pub claimer: Option<String>,
+    /// Until when the last claim holds, in milliseconds since 1970: its
+    /// time, plus `wall_ms`, plus [`LEASE_GRACE_MS`]; 0 unclaimed. A row
+    /// claimed with no answer kept and past its lease is claimed again.
+    pub lease_until_ms: u64,
     /// Its state, sealed by [`ResultKey::seal_state`].
     pub sealed: Vec<u8>,
     /// The run's final answer, once it ended, sealed by
@@ -75,14 +100,22 @@ pub trait SuspendedStore: Send + Sync {
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
 
-    /// Claims run `run_id`'s row for request `approval_id`, by
-    /// compare-and-set: the row as stored the first time, `None` when it is
-    /// claimed already, waits for another request, or is not stored. At
-    /// most one caller, in any process, gets it.
+    /// Every row not claimed yet, at most `limit`, by run id: the runs that
+    /// wait for a request, for a sweep of those whose request expired (A8
+    /// of the review of #280).
+    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError>;
+
+    /// Claims run `run_id`'s row for request `approval_id` with `claim`,
+    /// by compare-and-set: the row as stored, `None` when it waits for
+    /// another request, is not stored, is claimed under a lease that holds
+    /// at `claim.now_ms`, or has its answer. A claim whose lease passed
+    /// with no answer kept (the claimer stopped mid-way) is taken again:
+    /// never two replays at once (A2 of the review of #280).
     async fn take_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
+        claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
@@ -214,6 +247,8 @@ impl SuspendedStore for MemoryStore {
         let row = SuspendedRow {
             taken: false,
             answer: None,
+            claimer: None,
+            lease_until_ms: 0,
             ..row.clone()
         };
         self.suspended_rows().insert(row.run_id.clone(), row);
@@ -231,22 +266,47 @@ impl SuspendedStore for MemoryStore {
         Ok(self.suspended_rows().get(run_id).cloned())
     }
 
+    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        let mut rows: Vec<SuspendedRow> = self
+            .suspended_rows()
+            .values()
+            .filter(|row| !row.taken)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.run_id.cmp(&b.run_id));
+        rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+        Ok(rows)
+    }
+
     async fn take_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
+        claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).and_then(|row| {
-            (!row.taken && row.approval_id == approval_id).then(|| {
+            let free = !row.taken || (row.answer.is_none() && row.lease_until_ms <= claim.now_ms);
+            (free && row.approval_id == approval_id).then(|| {
                 row.taken = true;
-                SuspendedRow {
-                    taken: false,
-                    ..row.clone()
-                }
+                row.claimer = Some(claim.claimer.clone());
+                row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
+                row.clone()
             })
         }))
     }
+}
+
+/// When a claim made at `now_ms` of a run with wall-time limit `wall_ms`
+/// stops holding.
+fn lease_until(now_ms: u64, wall_ms: u64) -> u64 {
+    now_ms
+        .saturating_add(wall_ms)
+        .saturating_add(LEASE_GRACE_MS)
+}
+
+fn int(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 fn sequence_of(sequence: u64) -> Result<i64, StoreError> {
@@ -256,12 +316,17 @@ fn sequence_of(sequence: u64) -> Result<i64, StoreError> {
 fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let sequence: i64 = row.try_get("sequence").map_err(sql)?;
     let taken: i64 = row.try_get("taken").map_err(sql)?;
+    let wall_ms: i64 = row.try_get("wall_ms").map_err(sql)?;
+    let lease: i64 = row.try_get("lease_until_ms").map_err(sql)?;
     Ok(SuspendedRow {
         run_id: row.try_get("run_id").map_err(sql)?,
         user: row.try_get("user").map_err(sql)?,
         approval_id: row.try_get("approval_id").map_err(sql)?,
         sequence: u64::try_from(sequence).map_err(|_| StoreError::new("a negative sequence"))?,
         taken: taken != 0,
+        wall_ms: u64::try_from(wall_ms).unwrap_or(0),
+        claimer: row.try_get("claimer").map_err(sql)?,
+        lease_until_ms: u64::try_from(lease).unwrap_or(0),
         sealed: row.try_get("sealed").map_err(sql)?,
         answer: row.try_get("answer").map_err(sql)?,
     })
@@ -271,18 +336,21 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
 impl SuspendedStore for SqliteStore {
     async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO suspended (run_id, user, approval_id, sequence, taken, sealed)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)
+            "INSERT INTO suspended
+                 (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0)
              ON CONFLICT (run_id) DO UPDATE SET
                  user = excluded.user, approval_id = excluded.approval_id,
                  sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
-                 answer = NULL",
+                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
+                 lease_until_ms = 0",
         )
         .bind(&row.run_id)
         .bind(&row.user)
         .bind(&row.approval_id)
         .bind(sequence_of(row.sequence)?)
         .bind(&row.sealed)
+        .bind(int(row.wall_ms))
         .execute(self.pool())
         .await
         .map_err(sql)?;
@@ -291,7 +359,8 @@ impl SuspendedStore for SqliteStore {
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer
+            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
+                    claimer, lease_until_ms
              FROM suspended WHERE run_id = ?1",
         )
         .bind(run_id)
@@ -301,19 +370,40 @@ impl SuspendedStore for SqliteStore {
         row.as_ref().map(row_of).transpose()
     }
 
+    async fn unclaimed(&self, limit: u32) -> Result<Vec<SuspendedRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
+                    claimer, lease_until_ms
+             FROM suspended WHERE taken = 0 ORDER BY run_id LIMIT ?1",
+        )
+        .bind(i64::from(limit))
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        rows.iter().map(row_of).collect()
+    }
+
     async fn take_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
+        claim: &Claim,
     ) -> Result<Option<SuspendedRow>, StoreError> {
-        // One statement: only the first claim finds the row unclaimed.
+        // One statement: only one claim finds the row free, unclaimed or
+        // past its lease with no answer.
         let row = sqlx::query(
-            "UPDATE suspended SET taken = 1
-             WHERE run_id = ?1 AND approval_id = ?2 AND taken = 0
-             RETURNING run_id, user, approval_id, sequence, 0 AS taken, sealed, answer",
+            "UPDATE suspended SET taken = 1, claimer = ?3,
+                 lease_until_ms = ?4 + wall_ms + ?5
+             WHERE run_id = ?1 AND approval_id = ?2
+                 AND (taken = 0 OR (answer IS NULL AND lease_until_ms <= ?4))
+             RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
+                 claimer, lease_until_ms",
         )
         .bind(run_id)
         .bind(approval_id)
+        .bind(&claim.claimer)
+        .bind(int(claim.now_ms))
+        .bind(int(LEASE_GRACE_MS))
         .fetch_optional(self.pool())
         .await
         .map_err(sql)?;
@@ -344,8 +434,29 @@ mod tests {
             approval_id: approval_id.to_owned(),
             sequence: 2,
             taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
             sealed: vec![1, 2, 3],
             answer: None,
+        }
+    }
+
+    /// A claim by `who` at `now_ms`.
+    fn claim(who: &str, now_ms: u64) -> Claim {
+        Claim {
+            claimer: who.to_owned(),
+            now_ms,
+        }
+    }
+
+    /// `row` as claimed by `who` at `now_ms`.
+    fn claimed(row: SuspendedRow, who: &str, now_ms: u64) -> SuspendedRow {
+        SuspendedRow {
+            taken: true,
+            claimer: Some(who.to_owned()),
+            lease_until_ms: now_ms + row.wall_ms + LEASE_GRACE_MS,
+            ..row
         }
     }
 
@@ -399,16 +510,28 @@ mod tests {
             store.suspended("run_1").await.expect("peek"),
             Some(row("run_1", "apr_1"))
         );
+        let at = |now_ms| claim("srv_a", now_ms);
         assert_eq!(
-            store.take_suspended("run_1", "apr_9").await.expect("take"),
+            store
+                .take_suspended("run_1", "apr_9", &at(10))
+                .await
+                .expect("take"),
             None
         );
         assert_eq!(
-            store.take_suspended("run_1", "apr_1").await.expect("take"),
-            Some(row("run_1", "apr_1"))
+            store
+                .take_suspended("run_1", "apr_1", &at(10))
+                .await
+                .expect("take"),
+            Some(claimed(row("run_1", "apr_1"), "srv_a", 10))
         );
+        // Under its lease, nobody claims it again.
+        let lease = 10 + 1_000 + LEASE_GRACE_MS;
         assert_eq!(
-            store.take_suspended("run_1", "apr_1").await.expect("take"),
+            store
+                .take_suspended("run_1", "apr_1", &claim("srv_b", lease - 1))
+                .await
+                .expect("take"),
             None
         );
         assert!(
@@ -425,12 +548,36 @@ mod tests {
             .await
             .expect("put");
         assert_eq!(
-            store.take_suspended("run_1", "apr_2").await.expect("take"),
-            Some(row("run_1", "apr_2"))
+            store
+                .take_suspended("run_1", "apr_2", &at(20))
+                .await
+                .expect("take"),
+            Some(claimed(row("run_1", "apr_2"), "srv_a", 20))
         );
         assert_eq!(store.suspended("run_9").await.expect("peek"), None);
         assert_eq!(
-            store.take_suspended("run_9", "apr_1").await.expect("take"),
+            store
+                .take_suspended("run_9", "apr_1", &at(20))
+                .await
+                .expect("take"),
+            None
+        );
+        // Past its lease with no answer kept, the claimer stopped mid-way:
+        // the run is claimed again, by one caller (A2 of the review of
+        // #280).
+        let lease = 20 + 1_000 + LEASE_GRACE_MS;
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_2", &claim("srv_b", lease))
+                .await
+                .expect("take"),
+            Some(claimed(row("run_1", "apr_2"), "srv_b", lease))
+        );
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_2", &claim("srv_c", lease))
+                .await
+                .expect("take"),
             None
         );
         // The run's answer stays with its row, for every later resume; a
@@ -471,7 +618,7 @@ mod tests {
         let path = dir.path().join("journal.db");
         let store = SqliteStore::open(&path).await.expect("store");
         let reader = crate::JournalReader::open(&path).await.expect("reader");
-        assert_eq!(reader.suspended_runs().await.expect("count"), 0);
+        assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
         for run_id in ["run_1", "run_2", "run_3"] {
             store
                 .put_suspended(&row(run_id, "apr_1"))
@@ -480,12 +627,19 @@ mod tests {
         }
         assert!(
             store
-                .take_suspended("run_2", "apr_1")
+                .take_suspended("run_2", "apr_1", &claim("srv_a", 10))
                 .await
                 .expect("take")
                 .is_some()
         );
-        assert_eq!(reader.suspended_runs().await.expect("count"), 2);
+        assert_eq!(reader.suspended_runs(0).await.expect("count"), 2);
+        // A2 of the review of #280: a claim past its lease with no answer is
+        // an interrupted run, which `resume_run` continues.
+        let lease = 10 + 1_000 + LEASE_GRACE_MS;
+        assert_eq!(reader.interrupted_runs(lease - 1).await.expect("count"), 0);
+        assert_eq!(reader.interrupted_runs(lease).await.expect("count"), 1);
+        store.put_answer("run_2", b"ANSWER").await.expect("answer");
+        assert_eq!(reader.interrupted_runs(lease).await.expect("count"), 0);
     }
 
     /// A journal written before the store of suspended runs has no such
@@ -504,6 +658,6 @@ mod tests {
             .expect("table");
         pool.close().await;
         let reader = crate::JournalReader::open(&path).await.expect("reader");
-        assert_eq!(reader.suspended_runs().await.expect("count"), 0);
+        assert_eq!(reader.suspended_runs(0).await.expect("count"), 0);
     }
 }

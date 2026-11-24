@@ -59,7 +59,7 @@ pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
-pub use suspended::{MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
+pub use suspended::{Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore};
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -3343,15 +3343,17 @@ mod tests {
             "waiting",
             "a suspended run is never abandoned"
         );
-        // Resumed: running, then abandoned only past its wall time and the
-        // grace after the resume.
+        // Resumed: running, then interrupted only past its wall time and the
+        // claim's lease grace after the resume: `resume_run` continues it (A2
+        // of the review of #280).
         journal.run_state("run_W", RunStateKind::Running).await;
         journal.flush().await.expect("flush");
         let resumed = NOW_MS;
         assert_eq!(status(resumed).await, "running");
+        assert_eq!(status(resumed + 1000 + LEASE_GRACE_MS).await, "running");
         assert_eq!(
-            status(resumed + 1000 + GRACE_MS + 10_000).await,
-            "abandoned"
+            status(resumed + 1000 + LEASE_GRACE_MS + 1).await,
+            "interrupted"
         );
         journal
             .run_finished(RunFinished::new("run_W", RunEnd::Done))

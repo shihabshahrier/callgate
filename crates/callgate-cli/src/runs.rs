@@ -25,8 +25,10 @@ The journal is the config's [journal] store (the config is found as for every
 command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml, then the user config
 directory), or --store sqlite:<path>. It is read read-only, and works while
 callgate serve writes it. A run's status is ok, error, denied, waiting (for an
-approval), running (not ended yet) or abandoned (not ended, though its wall-time
-limit and a minute have passed: callgate stopped before it could end it).
+approval), running (not ended yet), abandoned (not ended, though its wall-time
+limit and a minute have passed: callgate stopped before it could end it) or
+interrupted (a run that waited for an approval and went on, past its wall-time
+limit and 30 seconds with no end: resume_run continues it).
 
 Exit status:
   0  done
@@ -74,7 +76,15 @@ pub(crate) fn command() -> Command {
                     Arg::new("status")
                         .long("status")
                         .value_name("STATUS")
-                        .value_parser(["ok", "error", "denied", "waiting", "running", "abandoned"])
+                        .value_parser([
+                            "ok",
+                            "error",
+                            "denied",
+                            "waiting",
+                            "running",
+                            "abandoned",
+                            "interrupted",
+                        ])
                         .help("Only runs with this status"),
                 )
                 .arg(

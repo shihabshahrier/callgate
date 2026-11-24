@@ -69,6 +69,10 @@ pub enum ErrorCode {
     /// `resume_run` named no run of the caller suspended for approval
     /// (APP-006): a made-up, malformed or finished run, alike.
     UnknownRun,
+    /// `resume_run` named a run another callgate process is resuming now
+    /// (APP-006): retryable once the claim's lease passes, which
+    /// `details.retry_after_ms` gives (A2 of the review of #280).
+    RunResuming,
     /// A resumed run's call was sent before callgate stopped, and its
     /// result was never recorded: it is never sent again, and the run stops
     /// (JRN-004).
@@ -135,6 +139,7 @@ impl ErrorCode {
         ErrorCode::ApprovalDecided,
         ErrorCode::UnknownApproval,
         ErrorCode::UnknownRun,
+        ErrorCode::RunResuming,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
@@ -167,6 +172,7 @@ impl ErrorCode {
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
             ErrorCode::UnknownRun => "unknown_run",
+            ErrorCode::RunResuming => "run_resuming",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::UnknownOutcome => "unknown_outcome",

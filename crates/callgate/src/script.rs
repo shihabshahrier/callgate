@@ -36,7 +36,8 @@ use callgate_exec::{
     Violation, WorkerPool,
 };
 use callgate_journal::{
-    ApprovalState, OutputRead as ReadRecord, RunEnd, RunStateKind, SecretValues as _, SuspendedRow,
+    ApprovalState, OutputRead as ReadRecord, RunEnd, RunFinished, RunStateKind, SecretValues as _,
+    SuspendedRow,
 };
 use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
@@ -46,7 +47,7 @@ use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, PauseClock};
+use crate::approvals::PauseClock;
 use crate::calls::{
     CallEnd, Calls, Dispatch, LOCAL_USER, dispatch_error, quarantined_tool, unknown_tool,
 };
@@ -56,7 +57,8 @@ use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::suspend::{
-    Snapshot, Suspend, Suspensions, state_unreadable, store_unavailable, unknown_run, waiting,
+    Snapshot, Suspend, Suspensions, resuming, state_unreadable, store_unavailable, unknown_run,
+    waiting,
 };
 
 /// How a script names a tool in messages: `server.tool`.
@@ -294,15 +296,30 @@ impl Scripts {
         let Some(approver) = calls.approver() else {
             return refused();
         };
-        if row.taken {
-            return claimed(suspensions, approver, &row).await;
+        let now = suspensions.now_ms();
+        // A claimed run: its answer once it ended, `run_resuming` while its
+        // claim's lease holds. Past the lease with no answer, the claimer
+        // stopped mid-way, and this resume claims it again (A2 of the
+        // review of #280).
+        if row.taken && (row.answer.is_some() || now < row.lease_until_ms) {
+            return claimed(suspensions, &row, now);
         }
-        let now = calls.now_ms();
         match approver.engine().row(&row.approval_id).await {
             Ok(Some(request))
                 if request.state == ApprovalState::Pending && now < request.expires_at_ms =>
             {
                 return waiting(run_id, &row.approval_id, request.expires_at_ms);
+            }
+            // Its request expired, and nobody answered: the run ends with
+            // `approval_expired`, unreplayed (A8 of the review of #280).
+            Ok(Some(request)) if expired(&request, now) => {
+                if let Some(answer) = end_expired(calls, suspensions, &row).await {
+                    return answer;
+                }
+                return match suspensions.peek(run_id).await {
+                    Ok(Some(row)) if row.taken => claimed(suspensions, &row, suspensions.now_ms()),
+                    _ => refused(),
+                };
             }
             Ok(_) => {}
             Err(error) => {
@@ -315,13 +332,14 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return error_result(&error),
         };
-        // Claimed once, on any replica (ruling 8): a second resume gets the
-        // answer, or `approval_pending` while this replay runs.
+        // Claimed on one replica at a time (A2 of the review of #280): a
+        // second resume gets the answer, or `run_resuming` while this
+        // replay runs.
         let row = match suspensions.take(run_id, &row.approval_id).await {
             Ok(Some(row)) => row,
             Ok(None) => {
                 return match suspensions.peek(run_id).await {
-                    Ok(Some(row)) => claimed(suspensions, approver, &row).await,
+                    Ok(Some(row)) if row.taken => claimed(suspensions, &row, suspensions.now_ms()),
                     _ => refused(),
                 };
             }
@@ -331,6 +349,33 @@ impl Scripts {
             }
         };
         self.replay(calls, Claimed { row, pool }, from).await
+    }
+
+    /// Ends every stored run whose request expired with nobody answering,
+    /// unreplayed, with `approval_expired`: `serve` does it as it starts,
+    /// and a `resume_run` of such a run does it too (A8 of the review of
+    /// #280). Criterion 8: a run that waits for a person has no deadline of
+    /// its own, but its request does.
+    pub(crate) async fn end_expired_runs(&self, calls: &Calls) {
+        let (Some(suspensions), Some(approver)) = (self.suspensions.as_deref(), calls.approver())
+        else {
+            return;
+        };
+        let rows = match suspensions.unclaimed(EXPIRY_SWEEP).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(error = %error, "the stored runs cannot be read");
+                return;
+            }
+        };
+        let now = suspensions.now_ms();
+        for row in rows {
+            if let Ok(Some(request)) = approver.engine().row(&row.approval_id).await
+                && expired(&request, now)
+            {
+                end_expired(calls, suspensions, &row).await;
+            }
+        }
     }
 
     /// Claims run `run_id`, stored waiting for request `approval_id`, for
@@ -353,7 +398,13 @@ impl Scripts {
                 return Some(Err(store_unavailable(run_id)));
             }
         };
-        if row.user != LOCAL_USER || row.taken || row.approval_id != approval_id {
+        if row.user != LOCAL_USER || row.approval_id != approval_id {
+            return None;
+        }
+        // Claimed and answered, or under a lease that holds: not here. Past
+        // the lease with no answer, it is claimed again (A2 of the review
+        // of #280).
+        if row.taken && (row.answer.is_some() || suspensions.now_ms() < row.lease_until_ms) {
             return None;
         }
         // A run is claimed only where it can run.
@@ -576,6 +627,16 @@ impl Scripts {
                     approval_id,
                     expires_at_ms,
                 }) => {
+                    // A live run whose answer came, and that lost the claim
+                    // to a resume elsewhere: the run goes on there. Nothing
+                    // is journaled here, and the client is told to ask that
+                    // run for its result (A2 of the review of #280).
+                    if let Some(suspensions) = self.suspensions.as_deref()
+                        && let Ok(Some(row)) = suspensions.peek(&run_id).await
+                        && row.taken
+                    {
+                        return claimed(suspensions, &row, suspensions.now_ms());
+                    }
                     calls
                         .journal()
                         .run_state(&run_id, RunStateKind::Suspended)
@@ -645,33 +706,88 @@ enum Stop {
     Failed(ModelError),
 }
 
+/// Most stored runs one sweep of expired requests ends: the next start, or
+/// a `resume_run`, ends the rest.
+const EXPIRY_SWEEP: u32 = 1_000;
+
+/// Whether `request` expired with nobody answering by `now_ms`: expired, or
+/// pending past its expiry.
+fn expired(request: &callgate_journal::ApprovalRow, now_ms: u64) -> bool {
+    request.state == ApprovalState::Expired
+        || (request.state == ApprovalState::Pending && now_ms >= request.expires_at_ms)
+}
+
+/// Ends stored run `row`, whose request expired with nobody answering
+/// (A8 of the review of #280): claims it, so one process ends it, expires
+/// the request (journaled as such), journals the run's end with
+/// `approval_expired`, and keeps that answer for every later `resume_run`.
+/// `None` when another process claimed it first.
+async fn end_expired(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+) -> Option<CallToolResult> {
+    let run_id = row.run_id.as_str();
+    let taken = match suspensions.take(run_id, &row.approval_id).await {
+        Ok(taken) => taken?,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
+            return None;
+        }
+    };
+    if let Some(approver) = calls.approver() {
+        let now = suspensions.now_ms();
+        if let Err(error) = approver.engine().expire(&row.approval_id, now).await {
+            tracing::warn!(run_id, error = %error, "an approval request could not be expired");
+        }
+    }
+    let answer = error_result(&run_expired(run_id, &row.approval_id));
+    calls
+        .journal()
+        .run_finished(
+            RunFinished::new(run_id, RunEnd::Denied).code(ErrorCode::ApprovalExpired.as_str()),
+        )
+        .await;
+    suspensions.keep_answer(run_id, &taken.user, &answer).await;
+    Some(answer)
+}
+
+/// `approval_expired`, for a stored run whose request expired with nobody
+/// answering: the run ended there, and its call was not made.
+fn run_expired(run_id: &str, approval_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ApprovalExpired,
+        format!(
+            "Run {run_id} waited for approval {approval_id}, which expired before anyone \
+             answered it, so the run ended."
+        ),
+        "Pending approvals fail closed: the call that asked was not made, and nothing after it \
+         ran.",
+        "Do not retry on your own; ask the user to approve the call or to make it, then run the \
+         script again.",
+    )
+    .details(json!({"run_id": run_id, "approval_id": approval_id}))
+}
+
 /// A run claimed from the store, and the pool it replays in.
 pub(crate) struct Claimed {
     row: SuspendedRow,
     pool: WorkerPool,
 }
 
-/// The answer to a resume of run `row`, claimed already by its live run or
-/// another resume (ruling 8 on #218): the run's final answer once it has
-/// one, or, while the run goes on, `approval_pending` again, with the
-/// request's expiry. A run whose request was never stored was never
-/// reported waiting, so it is refused like any other.
-async fn claimed(
-    suspensions: &Suspensions,
-    approver: &Approver,
-    row: &SuspendedRow,
-) -> CallToolResult {
+/// The answer to a resume of run `row`, claimed by its live run or another
+/// resume, at `now_ms`: the run's final answer once it has one, or, while
+/// the claim's lease holds, `run_resuming`, retryable after the lease (A2
+/// of the review of #280). It never says the run waits for a person: its
+/// request was answered.
+fn claimed(suspensions: &Suspensions, row: &SuspendedRow, now_ms: u64) -> CallToolResult {
     if let Some(answer) = suspensions.answer_of(row) {
         return answer;
     }
-    match approver.engine().row(&row.approval_id).await {
-        Ok(Some(request)) => waiting(&row.run_id, &row.approval_id, request.expires_at_ms),
-        Ok(None) => error_result(&unknown_run()),
-        Err(error) => {
-            tracing::warn!(run_id = %row.run_id, error = %error, "an approval request cannot be read");
-            error_result(&store_unavailable(&row.run_id))
-        }
-    }
+    error_result(&resuming(
+        &row.run_id,
+        row.lease_until_ms.saturating_sub(now_ms),
+    ))
 }
 
 /// Whether `id` has the form of a run id: `run_` and 26 Crockford base32
