@@ -1186,3 +1186,63 @@ async fn con_005_a_change_during_an_approval_is_never_sent() {
     assert_eq!(answer["isError"], json!(true), "{answer}");
     assert_eq!(echoed, 0, "alpha got the call: {log:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_an_integer_ttl_ms_past_u64_is_a_whole_number() {
+    // Ruling (c) on #275: an integer `ttlMs` too large for any integer type
+    // is still a whole number (criterion 4), so it is never warned of as
+    // one that is not. Positive, it is kept to the cap; negative, it is 0
+    // (SEP-2549), so it is not cached.
+    for (ttl, listed_after_two) in [("18446744073709551616", 1), ("-18446744073709551616", 2)] {
+        let extra: Value =
+            serde_json::from_str(&format!(r#"{{"list_result": {{"ttlMs": {ttl}}}}}"#))
+                .expect("the hint");
+        let setup = Setup::new("code", scenario("alpha", extra), plain("beta"), "");
+        let (child, client) = setup.serve().await;
+        get_tool(&client, "alpha.echo").await;
+        setup.clock(T0_59M);
+        get_tool(&client, "alpha.echo").await;
+        let listed = setup.listings().0;
+        stop(child, client).await;
+        assert_eq!(listed, listed_after_two, "ttlMs {ttl}");
+        assert_no_ttl_warning(&setup.stderr());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_an_empty_cache_scope_is_warned_of_and_counts_as_absent() {
+    // Ruling (d) on #275: `cacheScope: ""` is neither `public` nor
+    // `private`, so it is warned of once, naming the server, and counts as
+    // absent (private). The `ttlMs` beside it holds: 60 s.
+    let setup = Setup::new(
+        "code",
+        scenario(
+            "alpha",
+            json!({"list_result": {"ttlMs": 60_000, "cacheScope": ""}}),
+        ),
+        plain("beta"),
+        "",
+    );
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    setup.clock(T0_59S);
+    get_tool(&client, "alpha.echo").await;
+    let within = setup.listings().0;
+    setup.clock(T0_61S);
+    get_tool(&client, "alpha.echo").await;
+    // A miss lists alpha once more, with the same bad scope.
+    let missing = call(&client, "get_tool", json!({"name": "alpha.nothing"})).await;
+    let after = setup.listings().0;
+    stop(child, client).await;
+    assert_eq!(missing["isError"], json!(true), "{missing}");
+    assert_eq!(within, 1, "not kept for its ttlMs");
+    assert_eq!(after, 3, "kept past its ttlMs, or the miss listed nothing");
+    let stderr = setup.stderr();
+    assert_no_ttl_warning(&stderr);
+    let warned: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("cacheScope"))
+        .collect();
+    assert_eq!(warned.len(), 1, "warned of once: {stderr}");
+    assert!(warned[0].contains("alpha"), "{}", warned[0]);
+}
