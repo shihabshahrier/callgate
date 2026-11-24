@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use callgate::config;
 use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
@@ -312,10 +312,11 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
     Ok(())
 }
 
+/// Now on the host's clock, in ms since the Unix epoch: the one time
+/// source `serve` dates runs with (#266), so `--since` and abandoned runs
+/// are judged on the time the runs were dated by, the test clock included.
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    callgate::clock::now_ms(callgate::clock::from_env().as_ref())
 }
 
 /// The text view of a listing: a header, then one aligned line per run.
