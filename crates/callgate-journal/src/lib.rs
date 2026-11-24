@@ -36,7 +36,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use callgate_gate::approvals::{BoundArgs, Taint};
@@ -45,6 +45,7 @@ use callgate_gate::{
 };
 use callgate_policy::Caller;
 use callgate_policy::labels::LabelUse;
+use callgate_proto::clock::{Clock, now_ms};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -54,8 +55,8 @@ pub use chain::{ChainError, render, verify_chain};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, SealedResult};
 pub use store::{
-    DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader, MemoryStore, RunEntries, RunQuery,
-    RunRow, SqliteStore, Store, StoreError,
+    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
+    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -627,12 +628,14 @@ pub struct OutputRead {
     found: Option<Found>,
 }
 
-/// What a read found: the output's run, and the byte range returned.
+/// What a read found: the output's run, the byte range returned, and the
+/// taint the source run had at its end, which the read added (GAT-004).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
     source_run_id: String,
     offset: u64,
     bytes: u64,
+    labels_added: Vec<String>,
 }
 
 impl OutputRead {
@@ -664,9 +667,23 @@ impl OutputRead {
                 source_run_id: source_run_id.into(),
                 offset,
                 bytes,
+                labels_added: Vec::new(),
             }),
             ..Self::unknown(run_id, sequence, handle)
         }
+    }
+
+    /// The read added `labels` to the reading run's taint: the source run's
+    /// taint at its end (GAT-004, #208 item 4), stored sorted. A read of an
+    /// unknown handle adds nothing.
+    pub fn labels_added(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        if let Some(found) = &mut self.found {
+            let mut labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+            labels.sort();
+            labels.dedup();
+            found.labels_added = labels;
+        }
+        self
     }
 }
 
@@ -793,6 +810,7 @@ pub struct JournalConfig {
     result_key: Option<Arc<ResultKey>>,
     queue_capacity: Option<usize>,
     write_timeout: Option<Duration>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl fmt::Debug for JournalConfig {
@@ -805,6 +823,7 @@ impl fmt::Debug for JournalConfig {
             .field("result_key", &self.result_key.as_ref().map(|_| "<set>"))
             .field("queue_capacity", &self.queue_capacity)
             .field("write_timeout", &self.write_timeout)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -864,6 +883,20 @@ impl JournalConfig {
         let (min, max) = WRITE_TIMEOUT_RANGE;
         self.write_timeout = Some(timeout.clamp(min, max));
         self
+    }
+
+    /// The host's clock (#266), which dates each record's `at_ms`. `serve`
+    /// gives the one clock it dates everything with, so under the test clock
+    /// a run's records, its id and its worker read the same time. The
+    /// journal reads no other clock: without one, `at_ms` is 0.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Now on the clock, in ms since the Unix epoch; 0 without a clock.
+    fn now_ms(&self) -> u64 {
+        self.clock.as_deref().map_or(0, now_ms)
     }
 }
 
@@ -980,13 +1013,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
 }
 
 impl Journal {
@@ -1298,7 +1324,7 @@ impl Journal {
         self.take_slot().await;
         let item = Item::Record {
             run_id,
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body,
         };
         self.push(item, true);
@@ -1365,7 +1391,7 @@ impl DecisionLog for Journal {
         let (done, stored) = oneshot::channel();
         let item = Item::Record {
             run_id: decision.run_id.clone(),
-            at_ms: now_ms(),
+            at_ms: self.config.now_ms(),
             body: Body::Decision(Box::new(decision.clone()), done),
         };
         self.push(item, false);
@@ -1732,6 +1758,7 @@ impl Writer {
                             fields.insert("source_run_id".into(), json!(found.source_run_id));
                             fields.insert("offset".into(), json!(found.offset));
                             fields.insert("bytes".into(), json!(found.bytes));
+                            fields.insert("labels_added".into(), json!(found.labels_added));
                         }
                         None => {
                             fields.insert("status".into(), json!("unknown_handle"));
@@ -2056,9 +2083,28 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
         "rules": decision.rules,
         "reason": decision.reason,
         "labels": labels_data(&decision.labels),
+        "run_taint": decision.run_taint,
         "policy_hash": decision.policy_hash.to_string(),
         "at_ms": at_ms,
     });
+    // Every budget that applied, sorted by id (GAT-007; data.md, "Phase 2
+    // records"); no field when none did.
+    if !decision.budgets.is_empty() {
+        data["budgets"] = Value::Array(
+            decision
+                .budgets
+                .iter()
+                .map(|used| {
+                    let mut entry =
+                        json!({"id": used.id, "limit": used.limit, "count": used.count});
+                    if let Some(at) = used.resets_at_ms {
+                        entry["resets_at_ms"] = json!(at);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
     // An answered ask (APP-005): what allowed it, and the approval.
     if let Some(allowed_by) = &decision.allowed_by {
         data["allowed_by"] = json!(allowed_by);
@@ -2182,12 +2228,30 @@ mod tests {
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
+    /// The host's clock in these tests (#266): stopped at 2031-05-06, so a
+    /// record's `at_ms` and a listing's "now" are one known time.
+    const NOW_MS: u64 = 1_935_817_689_000;
+
+    #[derive(Debug)]
+    struct Stopped;
+
+    impl Clock for Stopped {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            Ok(std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(NOW_MS))
+        }
+    }
+
     /// A real proof that `svc.refund` with `args`, in run `run_1`, was
     /// approved in `apr_7` (finding 11 of the review of #273).
     fn approval(args: &Value) -> callgate_gate::approvals::Approval {
-        use callgate_gate::approvals::{Binding, BoundArgs, Called, KeyRing, approve, sign};
-        // 32 bytes of 7, in base64.
-        let ring = KeyRing::parse("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=").expect("a ring");
+        use callgate_gate::approvals::{
+            Binding, BoundArgs, Called, KeyLine, KeyRing, approve, sign,
+        };
+        let ring = KeyRing::new(vec![KeyLine {
+            secret: [7u8; 32],
+            expires_at_ms: None,
+        }])
+        .expect("a ring");
         let binding = Binding {
             approval_id: "apr_7".into(),
             item: 1,
@@ -2389,7 +2453,8 @@ mod tests {
             Arc::new(store),
             JournalConfig::default()
                 .secret_values(Arc::new(Canary))
-                .mac_key([5; 32]),
+                .mac_key([5; 32])
+                .clock(Arc::new(Stopped)),
         ));
         let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
         let gate = Gate::new(policy, journal.clone());
@@ -2471,7 +2536,7 @@ mod tests {
             run_id: None,
             limit: 100,
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let runs = reader.runs(&all(now)).await.expect("runs");
         assert_eq!(runs.len(), 2);
         let show = runs.iter().find(|r| r.run_id == "run_SHOW01").expect("run");
@@ -2553,7 +2618,7 @@ mod tests {
         let path = dir.path().join("journal.db");
         let journal = Journal::new(
             Arc::new(SqliteStore::open(&path).await.expect("store")),
-            JournalConfig::default(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
         );
         for (id, end) in [
             ("run_A_DONE", Some(RunEnd::Done)),
@@ -2587,7 +2652,7 @@ mod tests {
                 .map(|r| r.status.clone())
                 .expect("listed")
         };
-        let now = now_ms();
+        let now = NOW_MS;
         let rows = reader.runs(&query(now, None, 100)).await.expect("runs");
         for (id, status) in [
             ("run_A_DONE", "ok"),
