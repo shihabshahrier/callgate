@@ -45,16 +45,11 @@ fn config_of_size(size: usize) -> String {
 #[test]
 fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
-    // Its preset has no effect before Phase 2, which `check` warns about
-    // (#149).
-    // `direct` is in effect since EXP-004, and [approvals] since APP-005
+    // It gives no warning. Its preset is in effect since GAT-006 (#210,
+    // criterion 8), `direct` since EXP-004, and [approvals] since APP-005
     // (#217, criterion 7). Its `[[label]]` entries and `trust_annotations`
     // give none: labels decide calls since GAT-003 (criterion 9).
-    assert_valid_with_warnings_saying(
-        &check_fixture("valid", "full.toml"),
-        "full.toml",
-        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
-    );
+    assert_valid(&check_fixture("valid", "full.toml"), "full.toml");
 }
 
 #[test]
@@ -67,14 +62,13 @@ fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
     // servers. Its run-taint condition (`no-public-after-untrusted`) gives
     // no warning since GAT-004 (#208 criterion 8), as its label conditions
-    // give none since GAT-003 (criterion 7). Its preset warns that it has
-    // no effect yet (#149). Its ask rule, with no `[approvals] channels`,
-    // warns that every ask is refused at once (APP-005, #217).
+    // give none since GAT-003 (criterion 7). Its preset gives none since
+    // GAT-006 (#210, criterion 8). Its ask rule, with no `[approvals]
+    // channels`, warns that every ask is refused at once (APP-005, #217).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
-            ("policy.toml", 12, "`no-trifecta` has no effect yet"),
             ("policy.toml", 29, "names no channel"),
             // Denial limits have no effect yet either (the ruling on #177).
             (
