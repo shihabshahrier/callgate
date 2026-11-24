@@ -17,3 +17,7 @@
   offer `resume_run`, so it then needs `callgate.approval-key` and `callgate.result-key` even
   when no rule can ask: a run stored before a policy change that stops it asking is resumed and
   gets the new verdict. `callgate doctor` warns of suspended runs that nothing can resume.
+- A 2026-07-28 client's `requestState` retry resumes a run stored while it asked, on any
+  `serve` of the store, once: its `requestState` names the run and its user, signed under the
+  new secret `callgate.resume-key`, which `serve` needs wherever it needs
+  `callgate.approval-key`, in the same form.

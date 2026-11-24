@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC, RESULT_KEY};
+use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC, RESULT_KEY, RESUME_KEY};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1069,8 +1069,9 @@ fn secrets_check(
 }
 
 /// The keys `serve` needs for `loaded`: the journal MAC key when
-/// redaction can apply, the approval key when approvals are in use, the
-/// result key when results are recorded.
+/// redaction can apply, the approval and resume keys when approvals are in
+/// use or suspended runs are kept, the result key when results are
+/// recorded or suspended runs are kept.
 fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
     let mut keys = Vec::new();
     if loaded.needs_journal_mac() {
@@ -1078,6 +1079,9 @@ fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
     }
     if loaded.needs_approval_key() {
         keys.push(APPROVAL_KEY);
+    }
+    if loaded.needs_resume_key() {
+        keys.push(RESUME_KEY);
     }
     if loaded.needs_result_key() {
         keys.push(RESULT_KEY);
@@ -1111,6 +1115,8 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
         "not_a_journal_mac_key"
     } else if key == RESULT_KEY {
         "not_a_result_key"
+    } else if key == RESUME_KEY {
+        "not_a_resume_key_ring"
     } else {
         "not_an_approval_key_ring"
     };

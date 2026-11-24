@@ -43,6 +43,7 @@ pub use answer::{
 pub(crate) use ask::{Approver, Ask, PauseClock, Waited, now_ms};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
+pub(crate) use mcp::{Replay, Resume};
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_gate::approvals::Taint;
+use callgate_gate::approvals::{KeyRing, Taint};
 use callgate_gate::{Answered, Decision};
 use callgate_journal::{ApprovalRow, ApprovalState, Journal, RunStateKind};
 use callgate_mcp::{CallContext, ClientAsk};
@@ -152,6 +152,9 @@ pub(crate) struct Approver {
     callback: Option<Arc<Callback>>,
     /// The MCP channel's waiting calls, when `channels` lists `mcp`.
     mcp: Option<McpChannel>,
+    /// The resume key ring, `callgate.resume-key`, which signs the
+    /// `requestState` that resumes a suspended run (Q3 on #280).
+    resume_keys: Option<Arc<KeyRing>>,
     /// The waits in progress, by request: an answer taken in this process
     /// wakes its wait at once.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
@@ -165,6 +168,7 @@ impl Approver {
             journal,
             callback: None,
             mcp: None,
+            resume_keys: None,
             waiting: Mutex::new(HashMap::new()),
         }
     }
@@ -183,6 +187,18 @@ impl Approver {
     /// The MCP channel, when it is in use.
     pub(crate) fn mcp(&self) -> Option<&McpChannel> {
         self.mcp.as_ref()
+    }
+
+    /// Signs the `requestState` of a run that is stored while it asks
+    /// under `keys`, so a retry resumes it (Q3 on #280).
+    pub(crate) fn resuming(mut self, keys: Arc<KeyRing>) -> Self {
+        self.resume_keys = Some(keys);
+        self
+    }
+
+    /// The resume key ring, when runs can be resumed by a retry.
+    pub(crate) fn resume_keys(&self) -> Option<&KeyRing> {
+        self.resume_keys.as_deref()
     }
 
     /// Asks through the local callback too: each request is delivered to it.
@@ -305,7 +321,11 @@ impl Approver {
                 Some(ClientAsk::InputRequired) => {
                     // Never waits on the client: a request no retry took is
                     // replaced (finding 1 of the review of #273).
-                    if let (Some(input), Some(asked)) = (client.input(), self.input_required(&row))
+                    // A stored run's `requestState` resumes it (Q3 on
+                    // #280), on any `serve` of the store.
+                    let resumable = ask.suspend.is_some();
+                    if let (Some(input), Some(asked)) =
+                        (client.input(), self.input_required(&row, resumable))
                     {
                         input.send_replace(Some(asked));
                     }

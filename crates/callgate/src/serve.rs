@@ -46,6 +46,13 @@ pub const APPROVAL_KEY_SECRET: &str = "callgate.approval-key";
 /// [`APPROVAL_KEY_SECRET`] as the `env` backend's variable.
 pub const APPROVAL_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY";
 
+/// The secret that holds the resume key ring, which signs the
+/// `requestState` that resumes a suspended run: a ring as the approval key
+/// is (data.md, "Keys and cryptography"; OQ3 on #218, Q3 on #280).
+pub const RESUME_KEY_SECRET: &str = "callgate.resume-key";
+/// [`RESUME_KEY_SECRET`] as the `env` backend's variable.
+pub const RESUME_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_RESUME_KEY";
+
 /// The secret that holds the result key, which seals recorded results:
 /// 32 random bytes, base64 (data.md, "Recorded results"; JRN-004).
 pub use callgate_journal::RESULT_KEY_SECRET;
@@ -54,7 +61,7 @@ pub const RESULT_KEY_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_RESULT_KEY";
 
 /// A key `serve` needs and generates itself where the secrets backend can
 /// store it, or names, with how to create it, where it cannot: the journal
-/// MAC key, the approval key and the result key.
+/// MAC key, the approval key, the resume key and the result key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostKey {
     /// The secret's name.
@@ -79,6 +86,13 @@ pub const APPROVAL_KEY: HostKey = HostKey {
     noun: "approval key",
 };
 
+/// The resume key.
+pub const RESUME_KEY: HostKey = HostKey {
+    secret: RESUME_KEY_SECRET,
+    variable: RESUME_KEY_VARIABLE,
+    noun: "resume key",
+};
+
 /// The result key.
 pub const RESULT_KEY: HostKey = HostKey {
     secret: RESULT_KEY_SECRET,
@@ -87,6 +101,12 @@ pub const RESULT_KEY: HostKey = HostKey {
 };
 
 impl HostKey {
+    /// Whether its value is a key ring, 1 to 8 lines of a base64 key and an
+    /// optional expiry (the approval and resume keys), not one key.
+    pub fn is_ring(&self) -> bool {
+        *self == APPROVAL_KEY || *self == RESUME_KEY
+    }
+
     /// How to create it in `backend`: what `serve` says when it is missing
     /// from a backend that cannot store it, and what `doctor` and `init`
     /// say too (#179). A new key is 32 random bytes as base64, which is a
@@ -112,8 +132,8 @@ impl HostKey {
     /// Why `text` is not a value `serve` can use, if it is not one: the
     /// message `serve` would stop with, naming the secret, never the value.
     pub fn problem(&self, text: &str) -> Option<String> {
-        if *self == APPROVAL_KEY {
-            approval_key_problem(text)
+        if self.is_ring() {
+            ring_problem(*self, text)
         } else {
             decode_key(*self, text).err().map(|error| error.0)
         }
@@ -319,7 +339,9 @@ pub(crate) async fn open(
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     let ring = match (&secrets, approvals) {
-        (Some(store), true) => Some(Arc::new(approval_key_ring(store.as_ref(), now_ms()).await?)),
+        (Some(store), true) => Some(Arc::new(
+            key_ring(store.as_ref(), APPROVAL_KEY, now_ms()).await?,
+        )),
         _ => None,
     };
     let telemetry = start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded).await?;
@@ -343,6 +365,14 @@ pub(crate) async fn open(
         config = config.result_key(ResultKey::new(bytes));
         result_key = Some(Arc::new(ResultKey::new(bytes)));
     }
+    // The resume key signs the `requestState` that resumes a suspended run
+    // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
+    let resume_ring = match (&secrets, loaded.needs_resume_key()) {
+        (Some(store), true) => Some(Arc::new(
+            key_ring(store.as_ref(), RESUME_KEY, now_ms()).await?,
+        )),
+        _ => None,
+    };
     let path = loaded.journal.path.as_deref().ok_or_else(|| {
         ServeError(
             "no journal database: set `store = \"sqlite:<path>\"` in [journal] (no user data \
@@ -396,6 +426,9 @@ pub(crate) async fn open(
             loaded.approvals.timeout,
         );
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
+        if let Some(resume_ring) = &resume_ring {
+            approver = approver.resuming(resume_ring.clone());
+        }
         if let Some(callback) = &callback {
             approver = approver.callback(callback.clone());
         }
@@ -715,17 +748,22 @@ async fn journal_mac_key(store: &dyn SecretStore) -> Result<[u8; 32], ServeError
 /// The approval key ring from `store`, checked at `now_ms` (ruling 3 on
 /// #215): a signing key that has expired stops `serve`, and each
 /// verify-only key that has gets one `warn`, by its id.
-async fn approval_key_ring(store: &dyn SecretStore, now_ms: u64) -> Result<KeyRing, ServeError> {
-    let value = host_key_value(store, APPROVAL_KEY).await?;
-    let ring = parse_approval_key(value.expose_secret())?;
+async fn key_ring(
+    store: &dyn SecretStore,
+    key: HostKey,
+    now_ms: u64,
+) -> Result<KeyRing, ServeError> {
+    let value = host_key_value(store, key).await?;
+    let ring = crate::approvals::parse_key_ring(value.expose_secret())
+        .map_err(|error| ServeError(ring_message(key, &error)))?;
     let expired = ring
         .check(now_ms)
-        .map_err(|error| ServeError(approval_key_message(&error)))?;
+        .map_err(|error| ServeError(ring_message(key, &error)))?;
     if !expired.is_empty() {
         tracing::warn!(
-            secret = APPROVAL_KEY_SECRET,
+            secret = key.secret,
             key_ids = ?expired,
-            "approval keys past their expiry verify nothing; remove their lines"
+            "keys past their expiry verify nothing; remove their lines"
         );
     }
     Ok(ring)
@@ -754,23 +792,39 @@ pub(crate) async fn read_approval_key_ring(loaded: &Loaded) -> Result<KeyRing, S
 }
 
 fn parse_approval_key(text: &str) -> Result<KeyRing, ServeError> {
-    crate::approvals::parse_key_ring(text).map_err(|error| ServeError(approval_key_message(&error)))
+    crate::approvals::parse_key_ring(text)
+        .map_err(|error| ServeError(ring_message(APPROVAL_KEY, &error)))
 }
 
 /// A key ring error, naming the secret and the line, never the value.
-fn approval_key_message(error: &KeyRingError) -> String {
-    format!("secret `{APPROVAL_KEY_SECRET}` is not an approval key ring: {error}")
+fn ring_message(key: HostKey, error: &KeyRingError) -> String {
+    let article = if key.noun.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    };
+    format!(
+        "secret `{}` is not {article} {} ring: {error}",
+        key.secret, key.noun
+    )
 }
 
 /// Why `text` is not an approval key ring `serve` can start with now, if it
 /// is not one: the message naming the secret and the line, never the value.
 pub fn approval_key_problem(text: &str) -> Option<String> {
+    ring_problem(APPROVAL_KEY, text)
+}
+
+/// Why `text` is not a ring of `key` that `serve` can start with now, if
+/// it is not one: the message naming the secret and the line, never the
+/// value.
+fn ring_problem(key: HostKey, text: &str) -> Option<String> {
     match crate::approvals::parse_key_ring(text) {
-        Err(error) => Some(approval_key_message(&error)),
+        Err(error) => Some(ring_message(key, &error)),
         Ok(ring) => ring
             .check(now_ms())
             .err()
-            .map(|error| approval_key_message(&error)),
+            .map(|error| ring_message(key, &error)),
     }
 }
 

@@ -835,6 +835,14 @@ impl Loaded {
         self.approvals_in_use() || self.keeps_suspended_runs()
     }
 
+    /// Whether `serve` needs the resume key, `callgate.resume-key`, which
+    /// signs the `requestState` that resumes a suspended run: by the
+    /// approval key's rule (OQ3 on #218). `doctor` checks it by the same
+    /// rule.
+    pub fn needs_resume_key(&self) -> bool {
+        self.needs_approval_key()
+    }
+
     /// Whether results are recorded (data.md, "Recorded results"): only for
     /// code-mode runs, so only when `[expose] mode` offers `execute_code`,
     /// and then when approvals are in use or `[journal] record_results` is

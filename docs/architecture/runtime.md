@@ -156,7 +156,7 @@ Phase 2's replay (APP-006):
 - **Wall time.** A suspended run has no deadline of its own: it ends when its request is answered and the client resumes it. The replay's wall time counts from the resume.
 - **Divergence.** A replay whose script makes another call, or the same call with other arguments, at a recorded sequence stops with `internal_error`, `details.cause: "replay_diverged"` and the sequence, journaled in `run_finished`; nothing is sent (OQ2 on #218).
 
-**Planned (APP-006, Q3 on #280):** a 2026-07-28 client's `requestState` retry resumes a suspended run too, the `requestState` signed under `callgate.resume-key` (HMAC-SHA256 with key rotation), bound to the run and its user, and single use.
+- **Resumed by a retry (Q3 on #280).** A 2026-07-28 client asked through `input_required` gets a `requestState` that names the stored run and its user, signed under `callgate.resume-key`. When the call no longer runs in the `serve` that takes the retry (it was suspended after the short wait, or callgate restarted), the retry's answer decides the request and the retry resumes the run by the same replay, on any replica. The run is claimed once (`take_suspended`), so the same state again replays nothing and gets `approval_decided`.
 
 ## Limits (EXE-003)
 

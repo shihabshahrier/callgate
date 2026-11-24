@@ -31,6 +31,7 @@ use rmcp::model::{
 };
 use serde_json::{Value, json};
 
+use crate::approvals::{Replay, Resume};
 use crate::calls::{
     Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
 };
@@ -255,13 +256,32 @@ impl Surface for CodeMode {
             Some(approver) => {
                 let mode = self.clone();
                 approver
-                    .respond(from, move |from| async move {
+                    .respond(from, Some(self), move |from| async move {
                         Ok(mode.answer(request, &from).await)
                     })
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
         }
+    }
+}
+
+/// A `requestState` retry resumes a stored script run (Q3 on #280): the
+/// replay's answer is redacted as every answer of code mode is.
+#[async_trait]
+impl Resume for CodeMode {
+    async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        let claimed = self.scripts.claim(run_id, approval_id).await?;
+        let mode = self.clone();
+        Some(Box::new(move |from: CallContext| {
+            Box::pin(async move {
+                let answer = match claimed {
+                    Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
+                    Err(error) => error_result(&error),
+                };
+                mode.calls.secrets().result(answer)
+            })
+        }))
     }
 }
 

@@ -326,6 +326,61 @@ impl Scripts {
                 return error_result(&store_unavailable(run_id));
             }
         };
+        self.replay(calls, Claimed { row, pool }, from).await
+    }
+
+    /// Claims run `run_id`, stored waiting for request `approval_id`, for
+    /// a `requestState` retry that resumes it (Q3 on #280): `None` when it
+    /// is not the caller's, waits for another request or was claimed
+    /// already; an error, and no claim, when it cannot run here.
+    pub(crate) async fn claim(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Option<Result<Claimed, ModelError>> {
+        let suspensions = self.suspensions.as_deref()?;
+        if !is_run_id(run_id) {
+            return None;
+        }
+        let row = match suspensions.peek(run_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                return Some(Err(store_unavailable(run_id)));
+            }
+        };
+        if row.user != LOCAL_USER || row.taken || row.approval_id != approval_id {
+            return None;
+        }
+        // A run is claimed only where it can run.
+        let pool = match self.pool().await {
+            Ok(pool) => pool,
+            Err(error) => return Some(Err(error)),
+        };
+        match suspensions.take(run_id, approval_id).await {
+            Ok(row) => row.map(|row| Ok(Claimed { row, pool })),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
+                Some(Err(store_unavailable(run_id)))
+            }
+        }
+    }
+
+    /// Replays `claimed`, a run claimed from the store, in a fresh worker
+    /// for `from` (rulings 5 to 8 on #218): its recorded calls served, the
+    /// call that asked decided again with its request.
+    pub(crate) async fn replay(
+        &self,
+        calls: &Calls,
+        claimed: Claimed,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let Claimed { row, pool } = claimed;
+        let run_id = row.run_id.clone();
+        let run_id = run_id.as_str();
+        let Some(suspensions) = self.suspensions.as_deref() else {
+            return error_result(&unknown_run());
+        };
         let stored = match suspensions.open(&row) {
             Ok(stored) => stored,
             Err(error) => {
@@ -584,6 +639,12 @@ enum Stop {
     /// does not open, a call whose outcome is unknown, or a run that could
     /// not be stored.
     Failed(ModelError),
+}
+
+/// A run claimed from the store, and the pool it replays in.
+pub(crate) struct Claimed {
+    row: SuspendedRow,
+    pool: WorkerPool,
 }
 
 /// The answer to a resume of run `row`, claimed already by its live run or
