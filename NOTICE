@@ -1,0 +1,32 @@
+callgate
+
+This product includes third-party software under licenses other than
+callgate's own. Each entry names the license, the crate that carries the
+software into callgate, what it is, and where its source is.
+
+------------------------------------------------------------------------
+Python-2.0.1 (PSF License Agreement), in the `monty` crate 1.7.0
+------------------------------------------------------------------------
+
+Linked into: callgate-worker.
+
+What: three modules of CPython's standard library that Monty, the Python
+interpreter in callgate-worker, embeds as Python source and compiles when
+a script imports them:
+
+  - colorsys.py, unmodified;
+  - keyword.py, with the bound frozenset membership methods replaced by
+    Python functions;
+  - stat.py, without the optional `_stat` accelerator import.
+
+  Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+
+Source: CPython v3.14.10 (commit b703b2c5e704341d61e367b9b940b77ed11dded0),
+https://github.com/python/cpython/tree/v3.14.10/Lib. The copies Monty
+embeds, with its patches, are in the `monty` 1.7.0 crate's `stdlib/`
+directory (https://crates.io/crates/monty/1.7.0,
+https://github.com/pydantic/monty). The rest of `monty` is MIT.
+
+License: licenses/Python-2.0.1.txt, CPython's LICENSE file as Monty ships
+it, which holds the PSF License Agreement and the history of the
+software's licenses.
