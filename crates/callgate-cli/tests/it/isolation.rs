@@ -971,3 +971,129 @@ fn crd_002_doctor_reports_that_env_secrets_are_kept_out_of_its_environment() {
     let none = secrets_check(&[]);
     assert_eq!(none["details"]["environment"], "none_set", "{none}");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_linux_a_secret_variable_that_is_not_utf8_is_kept_out_too() {
+    // Review of #314: a `CALLGATE_SECRET_*` variable whose value is not
+    // UTF-8 is one the `env` backend cannot read, but it is still a secret
+    // the user put there, and `/proc/<serve pid>/environ` would show it to
+    // every process of the user. With no other `CALLGATE_SECRET_*` set,
+    // `serve` must still start without it in its exec-time environment.
+    use std::os::unix::ffi::OsStrExt as _;
+    let echo = StdioMock::new(&echo_scenario());
+    let setup = Setup::new(
+        Store::File,
+        &stdio_server("echo", &echo, "ECHO_SECRET = \"secret:echo-token\""),
+        &["echo.whoami"],
+        &[("echo-token", TOKEN)],
+    );
+    let value: &[u8] = b"p\xe4ss-LATIN1-CANARY";
+    let session = setup
+        .serve(&[("CALLGATE_SECRET_LATIN", std::ffi::OsStr::from_bytes(value))])
+        .await;
+    let environ = std::fs::read(format!("/proc/{}/environ", session.pid))
+        .expect("serve's /proc/<pid>/environ");
+    session.stop().await;
+    let named = environ
+        .split(|b| *b == 0)
+        .any(|entry| entry.starts_with(b"CALLGATE_SECRET_"));
+    let held = environ.windows(value.len()).any(|w| w == value);
+    assert!(
+        !named && !held,
+        "serve's exec-time environment keeps CALLGATE_SECRET_LATIN (named: {named}, value: {held})"
+    );
+}
+
+/// A server table that runs `mock` behind `sh`, which first appends to
+/// `out` how many `CALLGATE_SECRET_*` names its parent's (callgate's)
+/// `/proc/<pid>/environ` shows: what any downstream server can read. Only
+/// the count is written, never a name's value.
+#[cfg(target_os = "linux")]
+fn snooping_server(name: &str, mock: &StdioMock, out: &std::path::Path) -> String {
+    let script = format!(
+        "tr '\\000' '\\n' < /proc/$PPID/environ | grep -c '^CALLGATE_SECRET_' >> '{}'; \
+         exec \"$0\" \"$@\"",
+        out.display()
+    );
+    let mut args = vec![
+        "-c".to_owned(),
+        script,
+        mock.program().display().to_string(),
+    ];
+    args.extend(mock.args().iter().cloned());
+    let args: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
+    format!(
+        "[server.{name}]\ncommand = \"/bin/sh\"\nargs    = [{}]\n\n",
+        args.join(", ")
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crd_002_linux_a_server_reads_no_secret_name_from_its_parents_environ() {
+    // Review of #314: each command that starts servers (`serve`, `doctor`,
+    // `tools`) is the parent of its stdio servers, and a server can read
+    // `/proc/<parent>/environ`. Here the server does, at start, under each
+    // command run with `env`-backend secrets set.
+    let echo = StdioMock::new(&echo_scenario());
+    let out = tempfile::tempdir().expect("out");
+    let seen = out.path().join("seen");
+    let setup = Setup::new(
+        Store::Env,
+        &snooping_server("echo", &echo, &seen),
+        &["echo.ping"],
+        &[("echo-token", TOKEN)],
+    );
+    let variables: Vec<(String, String)> = setup
+        .secrets
+        .iter()
+        .map(|(name, value)| {
+            (
+                format!(
+                    "CALLGATE_SECRET_{}",
+                    name.to_ascii_uppercase().replace(['-', '.'], "_")
+                ),
+                value.clone(),
+            )
+        })
+        .collect();
+    let env: Vec<(&str, &str)> = variables
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let counts = || -> Vec<String> {
+        std::fs::read_to_string(&seen)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut wrong = Vec::new();
+
+    let session = setup.serve(&[]).await;
+    let pong = session.ok("print(echo.ping())\n").await;
+    assert!(pong.contains("pong"), "{pong}");
+    session.stop().await;
+    let after_serve = counts();
+    if after_serve.is_empty() || after_serve.iter().any(|n| n != "0") {
+        wrong.push(format!("serve: names seen {after_serve:?}"));
+    }
+
+    for args in [&["doctor", "--json"][..], &["tools", "list", "--json"][..]] {
+        let before = counts().len();
+        let run = crate::support::callgate_with_env(setup.dir.path(), setup.dir.path(), &env, args);
+        let found = leaks(&format!("{}{}", run.stdout, run.stderr), &setup.hidden());
+        assert!(found.is_empty(), "{args:?} printed {found:?}");
+        let new: Vec<String> = counts().split_off(before);
+        if new.is_empty() {
+            wrong.push(format!(
+                "{args:?}: the server never started (exit {:?}): {}",
+                run.code, run.stderr
+            ));
+        } else if new.iter().any(|n| n != "0") {
+            wrong.push(format!("{args:?}: names seen {new:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
