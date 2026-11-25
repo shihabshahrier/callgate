@@ -61,6 +61,11 @@ fn svc_scenario() -> Scenario {
                 tool("leaky_protocol", object.clone()),
                 // Not a JSON Schema: `type` names no type.
                 tool("bad_schema", json!({"type": "objekt"})),
+                // Code only and direct only (EXP-004).
+                tool("scripted", object.clone()),
+                tool("console", object.clone()),
+                // Pinned with another description: quarantined (CON-004).
+                tool("changed", object.clone()),
             ],
             "responses": {
                 "echo": "echo",
@@ -117,6 +122,8 @@ impl Setup {
 
 [expose]
 mode = "{mode}"
+code_only   = ["svc.scripted"]
+direct_only = ["svc.console"]
 
 [journal]
 store = {journal:?}
@@ -160,6 +167,25 @@ reason  = "Refunds need a person."
             crashy = server("crashy", &self.crashy, ""),
         );
         callgate_testkit::home::write_config(&self.dir.path().join("callgate.toml"), &config);
+        // The lock pins `svc.changed` as it was before its description
+        // changed, so the tool is quarantined (CON-004).
+        let mut svc = svc_scenario().server().expect("svc").listed_tools();
+        for tool in &mut svc {
+            if tool.name == "changed" {
+                tool.description = Some("The changed tool, as it was pinned.".into());
+            }
+        }
+        let listing =
+            |scenario: &StdioMock| callgate_testkit::home::Listing::listed_tools(scenario);
+        std::fs::write(
+            self.dir.path().join(callgate_testkit::home::LOCK_FILE),
+            callgate_testkit::home::lock_text(&[
+                ("svc".to_owned(), svc),
+                ("slow".to_owned(), listing(&self.slow)),
+                ("crashy".to_owned(), listing(&self.crashy)),
+            ]),
+        )
+        .expect("write the lock");
     }
 
     /// `callgate serve --stdio`, with `env` on top of the usual variables.
@@ -368,6 +394,12 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
             json!({"tool": "svc.nope", "arguments": {}}),
         ),
         (
+            "tool_quarantined",
+            "tool_quarantined",
+            "call_tool",
+            json!({"tool": "svc.changed", "arguments": {}}),
+        ),
+        (
             "tool_error",
             "tool_error",
             "call_tool",
@@ -396,6 +428,22 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
             "script_error",
             "execute_code",
             json!({"code": "print('before')\n1 / 0\n"}),
+        ),
+        // EXP-004: a direct call to a code-only tool.
+        (
+            "not_callable_directly",
+            "not_callable_directly",
+            "call_tool",
+            json!({"tool": "svc.scripted", "arguments": {}}),
+        ),
+        // EXP-004: a script's call to a direct-only tool raises
+        // `PermissionError`; uncaught, the model reads it in the script's
+        // error.
+        (
+            "not_callable_from_code",
+            "script_error",
+            "execute_code",
+            json!({"code": "svc.console()\n"}),
         ),
         (
             "limit_exceeded",
@@ -438,6 +486,80 @@ async fn dx_002_errors_that_reach_the_model_match_their_golden_files() {
         normalize(&first.texts.join("\n"), setup.dir.path()),
         normalize(&again.texts.join("\n"), setup.dir.path()),
         "the same denial rendered twice differs"
+    );
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// GAT-007, criterion 8 (#211; review of #260, finding 1):
+/// `budget_exceeded` as the model gets it, with a golden file each for a
+/// rate, refusing a direct call (the test clock fixed, so the reset time is
+/// stable), and a run budget, refusing a script's call that the script does
+/// not catch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_007_budget_exceeded_matches_its_golden_files() {
+    let setup = Setup::new();
+    setup.config(
+        "code",
+        "[[budget]]\nid = \"fails-per-minute\"\nscope = \"user\"\ntools = [\"svc.fails\"]\n\
+         per = \"1/min\"\n\n\
+         [[budget]]\nid = \"echo-per-run\"\nscope = \"run\"\ntools = [\"svc.echo\"]\n\
+         max_calls = 1\n",
+    );
+    let clock = setup.dir.path().join("clock");
+    std::fs::write(&clock, "2026-11-10T12:00:00Z").expect("the test clock");
+    let clock = clock.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_CLOCK", &clock)]).await;
+
+    // The window's one slot goes to the first call, which fails downstream
+    // and still counts (ruling 6); the second is refused.
+    let first = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.fails", "arguments": {}}),
+    )
+    .await;
+    assert_eq!(first.structured["code"], "tool_error", "{:?}", first.texts);
+    let rate = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.fails", "arguments": {}}),
+    )
+    .await;
+    let in_a_script = call(
+        &client,
+        "execute_code",
+        json!({"code": "svc.echo(n=1)\nsvc.echo(n=2)\n"}),
+    )
+    .await;
+
+    let mut wrong = Vec::new();
+    for (name, code, answer) in [
+        ("budget_exceeded_on_a_rate", "budget_exceeded", &rate),
+        ("budget_exceeded_in_a_script", "script_error", &in_a_script),
+    ] {
+        for problem in problems(answer, code) {
+            wrong.push(format!("{name}: {problem}"));
+        }
+        let golden = format!(
+            "{}\n\n{}",
+            answer.texts.join("\n---\n"),
+            serde_json::to_string_pretty(&answer.structured).expect("json")
+        );
+        insta::assert_snapshot!(
+            format!("dx_002_golden_{name}"),
+            normalize(&golden, setup.dir.path())
+        );
+    }
+    let rate_text = rate.texts.join("\n");
+    assert!(
+        rate_text.contains("fails-per-minute") && rate_text.contains("2026-11-10T12:01:00"),
+        "the rate refusal does not name its budget and its reset: {rate_text}"
+    );
+    let script_text = in_a_script.texts.join("\n");
+    assert!(
+        script_text.contains("budget_exceeded") && script_text.contains("echo-per-run"),
+        "the script's failure does not name the budget: {script_text}"
     );
     stop(child, client).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));

@@ -527,7 +527,7 @@ mod tests {
             journal
                 .call(CallRecord::new(*run, 1, *tool, args.clone()))
                 .await;
-            let call = callgate_gate::Call::new(*tool, args.clone());
+            let call = callgate_gate::Call::new(*tool, args.clone()).sequence(1);
             let _ = gate.check(&call, &callgate_gate::RunState::new(*run)).await;
         }
         journal.flush().await.expect("flush");

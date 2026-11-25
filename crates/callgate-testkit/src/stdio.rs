@@ -65,6 +65,10 @@ pub struct Scenario {
     /// Speak only the 2025-era protocol ([`MockServerBuilder::legacy_only`](crate::MockServerBuilder::legacy_only)).
     #[serde(default)]
     pub legacy_only: bool,
+    /// Answer `initialize` with this revision and support no other
+    /// ([`MockServerBuilder::revision`](crate::MockServerBuilder::revision)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     /// Stop reading stdin when a call arrives after this many calls
     /// ([`MockServerBuilder::freeze_after_calls`](crate::MockServerBuilder::freeze_after_calls)):
     /// a hung server, as opposed to a hung tool. Over stdio only.
@@ -121,6 +125,10 @@ pub enum ResponseSpec {
     Text(String),
     /// A structured result.
     Json(Value),
+    /// A complete tool result as MCP sends it, `content` blocks of any kind
+    /// and `structuredContent` included (DAT-002: results with several
+    /// blocks).
+    Result(Value),
     /// The call's arguments, as a structured result.
     Echo,
     /// A tool error (`isError: true`) with this text.
@@ -148,6 +156,8 @@ pub enum ResponseSpec {
     Env(String),
     /// A text result of exactly this many bytes.
     Huge(usize),
+    /// A text result with the process's `argv[0]` ([`Response::Argv0`]).
+    Argv0,
     /// `lines` on the process's stderr, then `then` ([`Response::Stderr`]).
     Stderr {
         /// What to write.
@@ -170,6 +180,10 @@ impl ResponseSpec {
         match self {
             ResponseSpec::Text(text) => Response::text(text.clone()),
             ResponseSpec::Json(value) => Response::json(value.clone()),
+            ResponseSpec::Result(value) => Response::Result(
+                serde_json::from_value(value.clone())
+                    .expect("a scenario's `result` is a tool result"),
+            ),
             ResponseSpec::Echo => Response::Echo,
             ResponseSpec::ToolError(message) => Response::tool_error(message.clone()),
             ResponseSpec::ProtocolError { code, message } => {
@@ -186,6 +200,7 @@ impl ResponseSpec {
             }
             ResponseSpec::Env(name) => Response::env(name.clone()),
             ResponseSpec::Huge(bytes) => Response::huge(*bytes),
+            ResponseSpec::Argv0 => Response::Argv0,
             ResponseSpec::Stderr { lines, then } => {
                 Response::stderr(lines.iter().cloned(), then.to_response())
             }
@@ -268,6 +283,11 @@ impl Scenario {
             .map_err(|e| format!("scenario: tools: {e}"))?;
         if self.legacy_only {
             builder = builder.legacy_only();
+        }
+        if let Some(revision) = &self.revision {
+            let revision = serde_json::from_value(Value::String(revision.clone()))
+                .map_err(|e| format!("scenario: revision: {e}"))?;
+            builder = builder.revision(revision);
         }
         if let Some(calls) = self.freeze_after_calls {
             builder = builder.freeze_after_calls(calls);

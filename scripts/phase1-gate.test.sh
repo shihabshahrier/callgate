@@ -84,6 +84,10 @@ bench_report() {
 import json, sys
 path, commit, dirty, verdict = sys.argv[1:]
 over = verdict == "over"
+# The verdicts telemetry and telemetry-over add a budgeted entry of a later phase,
+# within budget or over it.
+traced = verdict.startswith("telemetry")
+traced_over = verdict == "telemetry-over"
 report = {
     "schema": 1, "commit": commit, "dirty": dirty == "true", "at": "2026-11-02T02:41:00Z",
     "machine": {"host": "box", "os": "linux", "arch": "x86_64", "cpus": 8, "cpu": None},
@@ -94,9 +98,17 @@ report = {
          "budget": None, "pass": None, "measured": {}},
         {"name": "tier0_latency", "p50_ms": 1.2, "p99_ms": None,
          "budget": {"p50_ms": 50.0, "p99_ms": None}, "pass": True, "measured": {}},
+        {"name": "gate_check", "p50_ms": 0.012, "p99_ms": 0.03,
+         "budget": {"p50_ms": 0.1, "p99_ms": 0.1}, "pass": True, "measured": {}},
+        {"name": "label_resolution", "p50_ms": 0.008, "p99_ms": 0.011,
+         "budget": {"p50_ms": 0.05, "p99_ms": 0.05}, "pass": True, "measured": {}},
     ],
-    "pass": not over,
+    "pass": not over and not traced_over,
 }
+if traced:
+    report["benches"].append(
+        {"name": "gate_overhead_telemetry", "p50_ms": 0.7, "p99_ms": 6.5 if traced_over else 2.5,
+         "budget": {"p50_ms": 1.0, "p99_ms": 5.0}, "pass": not traced_over, "measured": {}})
 json.dump(report, open(path, "w"), indent=2)
 ' "$1/target/bench/phase1.json" "$2" "$3" "$4"
 }
@@ -179,7 +191,7 @@ bench_report "$d" "$(git -C "$d" rev-parse HEAD)" false within
 gate "$d"
 [[ $status == 0 ]] || fail "a run with G7 within budget exits $status: $(cat "$d.gate.out")"
 [[ $(item G7) == pass ]] || fail "G7 is $(item G7): $(evidence G7)"
-for part in gate_overhead 0.600 gate_overhead_fsync 10.100 "reported, no budget" tier0_latency 1.200 "$commit"; do
+for part in gate_overhead 0.600 gate_overhead_fsync 10.100 "reported, no budget" tier0_latency 1.200 gate_check 0.012 0.030 label_resolution 0.008 0.011 "$commit"; do
     [[ $(evidence G7) == *"$part"* ]] || fail "G7's evidence lacks '$part': $(evidence G7)"
 done
 grep -q '0 failed, 6 not run here.' "$out/report.md" || fail "the report's count: $(tail -1 "$out/report.md")"
@@ -229,5 +241,24 @@ for broken in \
     [[ $(item G7) != pass ]] || fail "($broken) G7 passes: $(evidence G7)"
     [[ $(item G8) == pass ]] || fail "($broken) G8 is $(item G8)"
 done
+
+# 11. A later phase's budgeted entry (JRN-006's gate_overhead_telemetry) is
+#     judged like G7's own: within budget it is in the evidence, and over
+#     budget it fails G7, as the report's pass says.
+d=$t/bench-telemetry
+repo "$d"
+bench_report "$d" "$(git -C "$d" rev-parse HEAD)" false telemetry
+gate "$d"
+[[ $status == 0 ]] || fail "a run with the telemetry entry within budget exits $status: $(cat "$d.gate.out")"
+[[ $(item G7) == pass ]] || fail "G7 with the telemetry entry is $(item G7): $(evidence G7)"
+[[ $(evidence G7) == *"gate_overhead_telemetry p50 0.700 ms (budget < 1 ms), p99 2.500 ms"* ]] ||
+    fail "G7's evidence lacks the telemetry entry: $(evidence G7)"
+d=$t/bench-telemetry-over
+repo "$d"
+bench_report "$d" "$(git -C "$d" rev-parse HEAD)" false telemetry-over
+gate "$d"
+[[ $status == 1 ]] || fail "a run with the telemetry entry over budget exits $status"
+[[ $(item G7) == fail ]] || fail "G7 with the telemetry entry over budget is $(item G7): $(evidence G7)"
+[[ $(evidence G7) == *6.500* ]] || fail "G7's evidence lacks the number over budget: $(evidence G7)"
 
 echo "phase1-gate.test: ok"

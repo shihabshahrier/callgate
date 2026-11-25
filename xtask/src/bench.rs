@@ -1,18 +1,21 @@
 //! `cargo xtask bench-check` (Phase 1 gate G7, #119): runs the criterion
-//! benches `gate_overhead` and `tier0_latency` of the `callgate` crate in
-//! release mode, compares them with overview.md's budgets, and writes
-//! `target/bench/phase1.json` for the gate script (`scripts/phase1-gate.sh`).
+//! benches `gate_overhead`, `tier0_latency` and `gate_check` (GAT-003) of
+//! the `callgate` crate in release mode, compares them with overview.md's
+//! budgets, and writes `target/bench/phase1.json` for the gate script
+//! (`scripts/phase1-gate.sh`).
 //!
 //! - p50 is criterion's median estimate (`estimates.json`). Criterion
 //!   reports no percentiles, so p99 comes from the calls each bench times one
 //!   by one after criterion's run (`CALLGATE_BENCH_OUT`).
 //! - The downstream server's own time is subtracted: gate overhead is
-//!   `calls_call` minus `mock_alone` (the median, for p50 and p99 alike), and
-//!   Tier 0 latency is `execute_code` minus `passthrough`.
+//!   `calls_call` minus `mock_alone` (the median, for p50 and p99 alike),
+//!   Tier 0 latency is `execute_code` minus `passthrough`, and `Gate::check`
+//!   with a 200-rule policy is `check` minus `noop`, the timing itself.
 //! - The gate's budget holds for the default `[journal] durability =
 //!   "process"`. `gate_overhead_fsync`, the same with `durability = "fsync"`,
 //!   is reported with no budget, so a disk sync's price stays visible
-//!   (decision on #122).
+//!   (decision on #122). `gate_overhead_telemetry`, the same with telemetry
+//!   on, has the gate's budget (JRN-006, criterion 6).
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -22,7 +25,9 @@
 //! {"schema": 1, "commit": "<40 hex>", "dirty": <bool>, "at": "<YYYY-mm-ddTHH:MM:SSZ>",
 //!  "machine": {"host": "...", "os": "...", "arch": "...", "cpus": <n>, "cpu": "..." | null,
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
-//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency",
+//!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
+//!               | "label_resolution" | "gate_overhead_budgeted" | "gate_overhead_budgeted_fsync"
+//!               | "gate_overhead_telemetry",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -94,6 +99,55 @@ pub const BUDGETS: &[Budget] = &[
         limits: Some(Limits {
             p50_ms: 50.0,
             p99_ms: None,
+        }),
+    },
+    // overview.md budgets only p99 (100 µs); p50 is held to the same.
+    Budget {
+        name: "gate_check",
+        group: "gate_check",
+        measured: "check",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 0.1,
+            p99_ms: Some(0.1),
+        }),
+    },
+    // A call's labels, resolved before the gate decides (proposed on #240).
+    Budget {
+        name: "label_resolution",
+        group: "gate_check",
+        measured: "labels",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 0.05,
+            p99_ms: Some(0.05),
+        }),
+    },
+    // A call a budget counts (GAT-007): its counters' store write, reported
+    // and not budgeted, as the fsync case is (#260, finding 7d).
+    Budget {
+        name: "gate_overhead_budgeted",
+        group: "gate_overhead",
+        measured: "calls_call_budgeted",
+        baseline: "mock_alone",
+        limits: None,
+    },
+    Budget {
+        name: "gate_overhead_budgeted_fsync",
+        group: "gate_overhead",
+        measured: "calls_call_budgeted_fsync",
+        baseline: "mock_alone",
+        limits: None,
+    },
+    // JRN-006, criterion 6: the gate's budget holds with telemetry on.
+    Budget {
+        name: "gate_overhead_telemetry",
+        group: "gate_overhead",
+        measured: "calls_call_telemetry",
+        baseline: "mock_alone",
+        limits: Some(Limits {
+            p50_ms: 1.0,
+            p99_ms: Some(5.0),
         }),
     },
 ];
@@ -482,7 +536,24 @@ mod tests {
         assert_eq!(reported.pass, None);
         assert!((reported.p50_ms - 10.0).abs() < 1e-9 && reported.p99_ms.is_some());
         assert!(line(&fsync, &reported).starts_with("info gate_overhead_fsync: p50 10.000 ms"));
-        assert_eq!(groups(), ["gate_overhead", "tier0_latency"]);
+        // `Gate::check` with 200 rules: p99, and p50 with it, under 100 µs;
+        // `noop` takes nanoseconds.
+        let check = BUDGETS[3];
+        let decided = |median_ms: f64, p99_ms: f64| Measured {
+            median_ms,
+            baseline_median_ms: 0.000_02,
+            p99_ms,
+            samples: 20_000,
+        };
+        assert_eq!(check.judge(&decided(0.016, 0.026)).pass, Some(true));
+        assert_eq!(check.judge(&decided(0.016, 0.12)).pass, Some(false));
+        assert_eq!(check.judge(&decided(0.11, 0.09)).pass, Some(false));
+        // Label resolution: p99, and p50 with it, under 50 µs.
+        let labels = BUDGETS[4];
+        assert_eq!(labels.name, "label_resolution");
+        assert_eq!(labels.judge(&decided(0.01, 0.02)).pass, Some(true));
+        assert_eq!(labels.judge(&decided(0.01, 0.06)).pass, Some(false));
+        assert_eq!(groups(), ["gate_overhead", "tier0_latency", "gate_check"]);
     }
 
     #[test]

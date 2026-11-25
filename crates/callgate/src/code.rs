@@ -19,17 +19,29 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use callgate_catalog::{Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub};
+use callgate_catalog::{
+    Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
+};
+use callgate_journal::SecretValues as _;
 use callgate_mcp::{CallContext, Surface, error_result};
+use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
 use rmcp::ErrorData;
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject, Tool};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject, Tool,
+};
 use serde_json::{Value, json};
 
-use crate::calls::{Calls, bare_name_next, dispatch_error, not_listed, quotable, unknown_tool};
+use crate::calls::{
+    Calls, bare_name_next, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    unknown_tool,
+};
+use crate::listing::Lookup;
+use crate::outputs::Scope;
 use crate::redaction::LoadedSecrets;
 use crate::script::Scripts;
+use crate::sizes::{Keep, Shaped, text_answer};
 
 /// The run mode of a `call_tool` call (#36).
 const MODE: &str = "direct";
@@ -51,7 +63,13 @@ const GET_TOOL: &str = "get_tool";
 const CALL_TOOL: &str = "call_tool";
 const EXECUTE_CODE: &str = "execute_code";
 
+/// Whether `name` is one of code mode's meta-tools (for `hybrid`, EXP-004).
+pub(crate) fn is_meta_tool(name: &str) -> bool {
+    matches!(name, SEARCH_TOOLS | GET_TOOL | CALL_TOOL | EXECUTE_CODE)
+}
+
 /// The code-mode surface.
+#[derive(Clone)]
 pub(crate) struct CodeMode {
     calls: Arc<Calls>,
     scripts: Arc<Scripts>,
@@ -75,40 +93,15 @@ impl CodeMode {
         }
     }
 
-    async fn search_tools(&self, arguments: &JsonObject) -> Result<CallToolResult, ModelError> {
-        let args = Args::of(
-            SEARCH_TOOLS,
-            arguments,
-            &["query", "servers", "detail", "limit"],
-        )?;
-        let query = args.string("query")?.ok_or_else(|| args.missing("query"))?;
-        if query.chars().count() > MAX_QUERY_CHARS {
-            return Err(args.invalid(&format!(
-                "`query` must be at most {MAX_QUERY_CHARS} characters; say what the tool does in a \
-                 few words."
-            )));
-        }
-        let servers = args.strings("servers")?;
-        let detail = match args.string("detail")? {
-            None => Detail::Signature,
-            Some(text) => Detail::parse(text)
-                .ok_or_else(|| args.invalid("`detail` must be `name`, `signature` or `full`."))?,
-        };
-        // Above MAX_RESULTS, the catalog caps it (DIS-001).
-        let limit = match arguments.get("limit") {
-            None => DEFAULT_LIMIT,
-            Some(value) => value
-                .as_u64()
-                .filter(|n| *n >= 1)
-                .ok_or_else(|| args.invalid("`limit` must be a positive integer."))?,
-        };
-        let limit = usize::try_from(limit).unwrap_or(MAX_RESULTS);
-
+    async fn search_tools(
+        &self,
+        query: &str,
+        servers: Option<&[&str]>,
+        detail: Detail,
+        limit: usize,
+    ) -> Result<CallToolResult, ModelError> {
         let catalog = self.calls.catalog().await;
-        let filter: Option<Vec<&str>> = servers
-            .as_ref()
-            .map(|names| names.iter().map(String::as_str).collect());
-        let hits = catalog.search(query, filter.as_deref(), limit);
+        let hits = catalog.search(query, servers, limit);
         if hits.is_empty() {
             // The model's text: redacted, then cut (#146).
             let shown =
@@ -121,10 +114,10 @@ impl CodeMode {
         Ok(text_result(catalog.describe(&names, detail)))
     }
 
-    async fn get_tool(&self, arguments: &JsonObject) -> Result<CallToolResult, ModelError> {
-        let args = Args::of(GET_TOOL, arguments, &["name", "language"])?;
-        let name = args.string("name")?.ok_or_else(|| args.missing("name"))?;
-        args.language()?;
+    async fn get_tool(&self, name: &str) -> Result<CallToolResult, ModelError> {
+        if let Some((server, why)) = self.excluded(name) {
+            return Err(not_allowed(name, server, why));
+        }
         let Some((server, tool)) = self.route(name) else {
             return Err(unknown_tool(
                 name,
@@ -133,39 +126,44 @@ impl CodeMode {
             ));
         };
         match self.calls.lookup(server, tool).await {
-            // The stub is written from the redacted tool (CRD-003).
-            Ok(Some(found)) => match self.calls.secrets().tools(vec![found]).pop() {
-                Some(shown) => Ok(text_result(python_tool_stub(server, &shown))),
+            // The stub is written from the redacted tool (CRD-003). It
+            // states the calling mode of the tool's real name (EXP-004), and
+            // its header carries the lock's hash (CON-004).
+            Ok(Lookup::Offered(found)) => match self.calls.secrets().tools(vec![found]).pop() {
+                Some(shown) => Ok(text_result(python_tool_stub_with(
+                    server,
+                    &shown,
+                    self.calls.note(server, tool).as_ref(),
+                    self.calls.lock_hash().as_deref(),
+                ))),
                 None => Err(unknown_tool(
                     name,
                     &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
                     NEXT,
                 )),
             },
-            Ok(None) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
 
-    async fn call_tool(&self, arguments: &JsonObject, from: &CallContext) -> CallToolResult {
-        let args = match Args::of(CALL_TOOL, arguments, &["tool", "arguments"]) {
-            Ok(args) => args,
-            Err(error) => return error_result(&error),
-        };
-        let name = match args.string("tool") {
-            Ok(Some(name)) => name,
-            Ok(None) => return error_result(&args.missing("tool")),
-            Err(error) => return error_result(&error),
-        };
-        let call_arguments = match arguments.get("arguments") {
-            None => Value::Object(JsonObject::new()),
-            Some(Value::Object(map)) => Value::Object(map.clone()),
-            Some(_) => return error_result(&args.invalid("`arguments` must be an object.")),
-        };
+    async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Option<&JsonObject>,
+        from: &CallContext,
+    ) -> CallToolResult {
+        let call_arguments = Value::Object(arguments.cloned().unwrap_or_default());
         let calls = &self.calls;
+        if let Some((server, why)) = self.excluded(name) {
+            // `[servers]` excludes it (CON-006): never started, nothing sent.
+            let error = not_allowed(name, server, why);
+            return calls.reject(MODE, name, call_arguments, &error, from).await;
+        }
         let Some((server, tool)) = self.route(name) else {
             // A bare tool name names the call it meant (the comments on #228).
-            let offering = calls.offering(name).await;
+            let offering = calls.offering(name, Caller::Direct).await;
             let next = bare_name_next(
                 name,
                 &offering,
@@ -180,8 +178,12 @@ impl CodeMode {
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
         let found = match calls.lookup(server, tool).await {
-            Ok(Some(found)) => found,
-            Ok(None) => {
+            Ok(Lookup::Offered(found)) => found,
+            Ok(Lookup::Quarantined(changed)) => {
+                let error = quarantined_tool(server, tool, &changed);
+                return calls.reject(MODE, name, call_arguments, &error, from).await;
+            }
+            Ok(Lookup::NotListed) => {
                 let error = unknown_tool(name, &not_listed(name, server, tool), NEXT);
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
@@ -190,11 +192,20 @@ impl CodeMode {
                 return calls.reject(MODE, name, call_arguments, &error, from).await;
             }
         };
+        // EXP-004: `call_tool` is a direct call, so `Calls::call` refuses a
+        // code-only tool before the gate. Only a tool the server lists gets
+        // there, so a name made up under a code-only pattern stays
+        // `unknown_tool`.
         let output_schema = found
             .output_schema
             .as_ref()
             .map(|schema| Value::Object((**schema).clone()));
         let secrets = calls.secrets();
+        // DAT-002: past `result_kb`, the rest is kept for a later script of
+        // the session, as EXE-004 keeps a script's output.
+        let max = calls.size_limits().result_bytes();
+        let outputs = self.scripts.outputs();
+        let scope = Scope::of(from);
         // Code mode forwards no server's progress (decision on #19).
         calls
             .run(
@@ -205,28 +216,27 @@ impl CodeMode {
                 call_arguments,
                 from,
                 None,
-                |result| normalized(name, &result, output_schema.as_ref(), secrets),
+                |run_id, result| {
+                    // A kept result carries its run's taint, this call's
+                    // labels, to a script that reads it (GAT-004).
+                    let taint = calls.run_why(run_id);
+                    let keep: Keep<'_> =
+                        Box::new(move |text| outputs.store(scope, run_id, text, &taint));
+                    normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
+                },
             )
             .await
     }
 
     async fn execute_code(
         &self,
-        arguments: &JsonObject,
+        code: &str,
+        conversation: Option<&str>,
         from: &CallContext,
-    ) -> Result<CallToolResult, ModelError> {
-        let args = Args::of(
-            EXECUTE_CODE,
-            arguments,
-            &["code", "language", "conversation_id"],
-        )?;
-        let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
-        args.language()?;
-        let conversation = args.string("conversation_id")?;
-        Ok(self
-            .scripts
+    ) -> CallToolResult {
+        self.scripts
             .run(&self.calls, code, conversation, from)
-            .await)
+            .await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -234,6 +244,13 @@ impl CodeMode {
         let (server, tool) = name.split_once('.')?;
         (!tool.is_empty() && self.calls.servers().iter().any(|known| known == server))
             .then_some((server, tool))
+    }
+
+    /// The server of `name` (`server.tool`) and why, when `[servers]`
+    /// excludes it (CON-006).
+    fn excluded<'n>(&self, name: &'n str) -> Option<(&'n str, &str)> {
+        let (server, _) = name.split_once('.')?;
+        self.calls.excluded(server).map(|why| (server, why))
     }
 }
 
@@ -247,24 +264,51 @@ impl Surface for CodeMode {
         &self,
         request: CallToolRequestParams,
         from: &CallContext,
-    ) -> Result<CallToolResult, ErrorData> {
+    ) -> Result<CallToolResponse, ErrorData> {
+        // A call can wait for its client's answer to an approval (APP-005).
+        match self.calls.approver() {
+            Some(approver) => {
+                let mode = self.clone();
+                approver
+                    .respond(from, move |from| async move {
+                        Ok(mode.answer(request, &from).await)
+                    })
+                    .await
+            }
+            None => Ok(self.answer(request, from).await.into()),
+        }
+    }
+}
+
+impl CodeMode {
+    /// The answer to one `tools/call`, redacted.
+    async fn answer(&self, request: CallToolRequestParams, from: &CallContext) -> CallToolResult {
         let arguments = request.arguments.clone().unwrap_or_default();
-        let answer = match request.name.as_ref() {
-            SEARCH_TOOLS => self.search_tools(&arguments).await,
-            GET_TOOL => self.get_tool(&arguments).await,
-            CALL_TOOL => Ok(self.call_tool(&arguments, from).await),
-            EXECUTE_CODE => self.execute_code(&arguments, from).await,
-            other => Err(unknown_tool(
-                other,
-                "In code mode, callgate offers only `search_tools`, `get_tool`, `call_tool` \
-                 and `execute_code`.",
-                "Call a server's tool through `call_tool`, or in a script with `execute_code`.",
-            )),
+        // The arguments are checked before any meta-tool acts.
+        let answer = match MetaToolCall::parse(request.name.as_ref(), &arguments) {
+            Err(error) => Err(error),
+            Ok(MetaToolCall::SearchTools {
+                query,
+                servers,
+                detail,
+                limit,
+            }) => {
+                self.search_tools(query, servers.as_deref(), detail, limit)
+                    .await
+            }
+            Ok(MetaToolCall::GetTool { name }) => self.get_tool(name).await,
+            Ok(MetaToolCall::CallTool { tool, arguments }) => {
+                Ok(self.call_tool(tool, arguments, from).await)
+            }
+            Ok(MetaToolCall::ExecuteCode {
+                code,
+                conversation_id,
+            }) => Ok(self.execute_code(code, conversation_id, from).await),
         };
         // Whatever the answer (search results, stubs, a tool's result or an
         // error), a loaded secret in it does not reach the model (CRD-003).
         let answer = answer.unwrap_or_else(|error| error_result(&error));
-        Ok(self.calls.secrets().result(answer))
+        self.calls.secrets().result(answer)
     }
 }
 
@@ -277,22 +321,154 @@ fn text_result(text: String) -> CallToolResult {
 /// (TYP-003), a string as it is and anything else as JSON; a tool's error as
 /// a DX-002 `tool_error`. The tool's message is redacted before each cut on
 /// its way (#146); the whole answer is redacted again before it is sent.
+/// The text is redacted before it is cut at `max` bytes, and `keep` keeps
+/// the whole of it (DAT-002).
 fn normalized(
     name: &str,
     result: &CallToolResult,
     output_schema: Option<&Value>,
     secrets: &LoadedSecrets,
-) -> CallToolResult {
+    max: usize,
+    keep: Keep<'_>,
+) -> Shaped {
     match normalize_redacted(result, output_schema, Some(secrets)) {
-        Normalized::Value(Value::String(text)) => text_result(text),
-        Normalized::Value(value) => text_result(value.to_string()),
-        Normalized::ToolError { message } => error_result(&ModelError::with_outside_reason(
-            ErrorCode::ToolError,
-            format!("`{name}` reported an error."),
-            &message,
-            "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
-            Some(secrets),
-        )),
+        Normalized::Value(Value::String(text)) => text_answer(secrets.text(&text), max, keep),
+        // The JSON pass redacts strings and keys, never numbers (#290): the
+        // text pass after it catches a numeric secret before the cut (B1 of
+        // the review of #271).
+        Normalized::Value(value) => {
+            text_answer(secrets.text(&secrets.redact(&value).to_string()), max, keep)
+        }
+        Normalized::ToolError { message } => {
+            Shaped::whole(error_result(&ModelError::with_outside_reason(
+                ErrorCode::ToolError,
+                format!("`{name}` reported an error."),
+                &message,
+                "Check the arguments against the tool's stub (`get_tool`), or try another tool.",
+                Some(secrets),
+            )))
+        }
+    }
+}
+
+/// A meta-tool's call, its arguments checked against the tool's closed
+/// input schema (EXP-002). The model writes the arguments, so
+/// [`MetaToolCall::parse`] runs before any meta-tool acts, and a mistake is
+/// the DX-002 error the model gets (TRU-003 fuzzes it).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetaToolCall<'a> {
+    /// `search_tools`.
+    SearchTools {
+        /// What to search for.
+        query: &'a str,
+        /// The servers to search; all when `None`.
+        servers: Option<Vec<&'a str>>,
+        /// How much to say of each hit.
+        detail: Detail,
+        /// At most how many hits.
+        limit: usize,
+    },
+    /// `get_tool`.
+    GetTool {
+        /// The tool's `server.tool` name.
+        name: &'a str,
+    },
+    /// `call_tool`.
+    CallTool {
+        /// The tool's `server.tool` name.
+        tool: &'a str,
+        /// Its arguments; `{}` when `None`.
+        arguments: Option<&'a JsonObject>,
+    },
+    /// `execute_code`.
+    ExecuteCode {
+        /// The script.
+        code: &'a str,
+        /// The conversation it belongs to, when the client says.
+        conversation_id: Option<&'a str>,
+    },
+}
+
+impl callgate_proto::UntrustedParser for MetaToolCall<'_> {}
+
+impl<'a> MetaToolCall<'a> {
+    /// The call of the meta-tool `tool` with `arguments`, or the error the
+    /// model gets: `invalid_arguments` for arguments the tool's schema does
+    /// not allow, and `unknown_tool` for a name that is no meta-tool.
+    pub fn parse(tool: &str, arguments: &'a JsonObject) -> Result<Self, ModelError> {
+        match tool {
+            SEARCH_TOOLS => {
+                let args = Args::of(
+                    SEARCH_TOOLS,
+                    arguments,
+                    &["query", "servers", "detail", "limit"],
+                )?;
+                let query = args.string("query")?.ok_or_else(|| args.missing("query"))?;
+                if query.chars().count() > MAX_QUERY_CHARS {
+                    return Err(args.invalid(&format!(
+                        "`query` must be at most {MAX_QUERY_CHARS} characters; say what the tool \
+                         does in a few words."
+                    )));
+                }
+                let servers = args.strings("servers")?;
+                let detail = match args.string("detail")? {
+                    None => Detail::Signature,
+                    Some(text) => Detail::parse(text).ok_or_else(|| {
+                        args.invalid("`detail` must be `name`, `signature` or `full`.")
+                    })?,
+                };
+                // Above MAX_RESULTS, the catalog caps it (DIS-001).
+                let limit = match arguments.get("limit") {
+                    None => DEFAULT_LIMIT,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|n| *n >= 1)
+                        .ok_or_else(|| args.invalid("`limit` must be a positive integer."))?,
+                };
+                Ok(Self::SearchTools {
+                    query,
+                    servers,
+                    detail,
+                    limit: usize::try_from(limit).unwrap_or(MAX_RESULTS),
+                })
+            }
+            GET_TOOL => {
+                let args = Args::of(GET_TOOL, arguments, &["name", "language"])?;
+                let name = args.string("name")?.ok_or_else(|| args.missing("name"))?;
+                args.language()?;
+                Ok(Self::GetTool { name })
+            }
+            CALL_TOOL => {
+                let args = Args::of(CALL_TOOL, arguments, &["tool", "arguments"])?;
+                let tool = args.string("tool")?.ok_or_else(|| args.missing("tool"))?;
+                let arguments = match arguments.get("arguments") {
+                    None => None,
+                    Some(Value::Object(map)) => Some(map),
+                    Some(_) => return Err(args.invalid("`arguments` must be an object.")),
+                };
+                Ok(Self::CallTool { tool, arguments })
+            }
+            EXECUTE_CODE => {
+                let args = Args::of(
+                    EXECUTE_CODE,
+                    arguments,
+                    &["code", "language", "conversation_id"],
+                )?;
+                let code = args.string("code")?.ok_or_else(|| args.missing("code"))?;
+                args.language()?;
+                let conversation_id = args.string("conversation_id")?;
+                Ok(Self::ExecuteCode {
+                    code,
+                    conversation_id,
+                })
+            }
+            other => Err(unknown_tool(
+                other,
+                "In code mode, callgate offers only `search_tools`, `get_tool`, `call_tool` \
+                 and `execute_code`.",
+                "Call a server's tool through `call_tool`, or in a script with `execute_code`.",
+            )),
+        }
     }
 }
 
@@ -352,12 +528,12 @@ impl<'a> Args<'a> {
     }
 
     /// The list-of-strings argument `key`, when given.
-    fn strings(&self, key: &str) -> Result<Option<Vec<String>>, ModelError> {
+    fn strings(&self, key: &str) -> Result<Option<Vec<&'a str>>, ModelError> {
         match self.map.get(key) {
             None => Ok(None),
             Some(Value::Array(items)) => items
                 .iter()
-                .map(|item| item.as_str().map(str::to_owned))
+                .map(Value::as_str)
                 .collect::<Option<Vec<_>>>()
                 .map(Some)
                 .ok_or_else(|| self.invalid(&format!("`{key}` must be a list of strings."))),

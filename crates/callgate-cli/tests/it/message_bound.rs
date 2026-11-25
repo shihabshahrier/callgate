@@ -82,13 +82,24 @@ fn result(id: &Value, result: Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
 }
 
+/// The one tool of [`small_listing`].
+fn big_tool() -> Value {
+    json!({"name": "big", "description": "Answers a lot.", "inputSchema": {"type": "object"}})
+}
+
 /// One tool, `big`, listed normally.
 fn small_listing(id: &Value) -> Reply {
-    Reply::Json(result(
-        id,
-        json!({"tools": [{"name": "big", "description": "Answers a lot.",
-                          "inputSchema": {"type": "object"}}]}),
-    ))
+    Reply::Json(result(id, json!({"tools": [big_tool()]})))
+}
+
+/// What [`small_listing`] lists, for the lock that pins it (CON-004): the
+/// test kit cannot read a server that is a test's own HTTP handler.
+struct SmallListing;
+
+impl callgate_testkit::home::Listing for SmallListing {
+    fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
+        vec![serde_json::from_value(big_tool()).expect("a tool")]
+    }
 }
 
 /// A `tools/list` answer for `id` whose JSON is exactly `total` bytes: tools
@@ -310,28 +321,41 @@ struct Project {
 }
 
 impl Project {
-    /// `servers` in `mode`, every listing limit at its largest, a journal,
-    /// and a rule allowing every tool.
+    /// `servers` in `mode`, every listing limit and `result_kb` at its
+    /// largest, a journal, and a rule allowing every tool.
     fn new(mode: &str, servers: &str) -> Project {
+        Project::pinning(mode, servers, &[])
+    }
+
+    /// [`new`](Self::new), the lock pinning what each of `listings` lists.
+    fn pinning(
+        mode: &str,
+        servers: &str,
+        listings: &[(&str, &dyn callgate_testkit::home::Listing)],
+    ) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
-        callgate_testkit::home::write_config(
+        callgate_testkit::home::write_config_with(
             &dir.path().join("callgate.toml"),
             &format!(
                 "version = 1\n\n[expose]\nmode = \"{mode}\"\n\n[journal]\nstore = {:?}\n\n\
                  [limits]\nlisting_mb = 256\nlisting_tools = 10000\ntool_description_kb = 1024\n\
-                 tool_schema_kb = 1024\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
+                 tool_schema_kb = 1024\nresult_kb = 16384\n\n{servers}\n[[rule]]\nid = \"all\"\ntools = [\"*\"]\n\
                  verdict = \"allow\"\n",
                 format!("sqlite:{}", dir.path().join("journal.db").display()),
             ),
+            listings,
         );
         Project { dir, home }
     }
 
+    /// The HTTP server at `url` as `web`, its lock pinning [`small_listing`]'s
+    /// tool.
     fn http(mode: &str, url: &str) -> Project {
-        Project::new(
+        Project::pinning(
             mode,
             &format!("[server.web]\nurl = {url:?}\ntimeout = \"60s\"\n"),
+            &[("web", &SmallListing)],
         )
     }
 

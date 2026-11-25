@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use callgate::config;
 use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
@@ -299,10 +299,11 @@ async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
     Ok(())
 }
 
+/// Now on the host's clock, in ms since the Unix epoch: the one time
+/// source `serve` dates runs with (#266), so `--since` and abandoned runs
+/// are judged on the time the runs were dated by, the test clock included.
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    callgate::clock::now_ms(callgate::clock::from_env().as_ref())
 }
 
 /// The text view of a listing: a header, then one aligned line per run.
@@ -496,11 +497,15 @@ fn show_text(detail: &Detail) -> String {
                     let _ = write!(line, " ({})", escape::line(code));
                 }
                 if !decision.labels.is_empty() {
-                    let _ = write!(
-                        line,
-                        ", labels {}",
-                        escape::line(&decision.labels.join(", "))
-                    );
+                    let labels: Vec<String> = decision
+                        .labels
+                        .iter()
+                        .map(|l| match &l.entry {
+                            Some(entry) => format!("{} ({}, {}: {entry})", l.label, l.kind, l.from),
+                            None => format!("{} ({}, {})", l.label, l.kind, l.from),
+                        })
+                        .collect();
+                    let _ = write!(line, ", labels {}", escape::line(&labels.join(", ")));
                 }
                 let _ = writeln!(out, "     decision   {line}");
             }
@@ -519,6 +524,19 @@ fn show_text(detail: &Detail) -> String {
                 }
                 if let Some(ms) = result.duration_ms {
                     let _ = write!(line, ", {}", took(ms));
+                }
+                // DAT-002: the client got only part of it.
+                if let Some(truncated) = &result.truncated {
+                    let returned = truncated["returned_bytes"].as_u64().unwrap_or(0);
+                    let total = truncated["total_bytes"].as_u64().unwrap_or(0);
+                    let _ = write!(line, ", cut to {returned} of {total} bytes for the client");
+                }
+                match result.replayed {
+                    0 => {}
+                    1 => line.push_str(", served once from the record"),
+                    n => {
+                        let _ = write!(line, ", served {n} times from the record");
+                    }
                 }
                 let _ = writeln!(out, "     result     {line}");
             }
@@ -545,6 +563,39 @@ fn show_text(detail: &Detail) -> String {
     }
     if let Some(code) = &detail.rejected {
         let _ = write!(status, " (rejected: {})", escape::line(code));
+    }
+    if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
+        let _ = writeln!(out, "\napprovals:");
+        let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
+        for approval in &detail.approvals {
+            let items = approval["items"].as_array().map_or(0, Vec::len);
+            let mut line = format!(
+                "  {}  {}, {} item{}: {}",
+                field(approval, "approval_id"),
+                field(approval, "kind"),
+                items,
+                if items == 1 { "" } else { "s" },
+                field(approval, "response"),
+            );
+            if approval["approver"].is_string() {
+                let _ = write!(line, " by {}", field(approval, "approver"));
+            }
+            if approval["channel"].is_string() {
+                let _ = write!(line, " via {}", field(approval, "channel"));
+            }
+            if let Some(latency) = approval["latency_ms"].as_u64() {
+                let _ = write!(line, ", after {latency} ms");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        for invalid in &detail.approvals_invalid {
+            let _ = writeln!(
+                out,
+                "  {}  an answer's token authorized nothing: {}",
+                field(invalid, "approval_id"),
+                field(invalid, "reason")
+            );
+        }
     }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {

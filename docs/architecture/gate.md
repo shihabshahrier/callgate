@@ -55,9 +55,11 @@ For each tool, in this order:
    | `readOnlyHint` true | no sink labels; `destructiveHint` does not count |
 
    So a trusted tool with no hints gets `untrusted`, `write`, `destructive` and `egress`, and a trusted `readOnlyHint: true` tool without `openWorldHint` gets `untrusted`.
-3. **Pessimistic default.** Otherwise the tool gets source `untrusted` and sinks `write`, `egress`, `destructive`: the same four as a trusted tool with no hints, since this matches the MCP spec's own pessimistic annotation defaults.
+3. **Pessimistic default.** Otherwise the tool gets all six built-in labels: sources `untrusted` and `private`, and sinks `write`, `egress`, `public` and `destructive` (R2 and R2.1 on #207). That is the worst case, since nothing says what the tool does. A Phase 1 rule that denies on `"private" in tool.sources` or `"public" in tool.sinks`, or allows on their absence, so still treats an unlabeled tool as private and as publishing. A trusted server's tool keeps the hint table above: MCP has no privacy or publishing hint, so mark a trusted server's private reads and public writes with an operator entry.
 
-Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5). Labels may depend on arguments: an entry with `when` adds its labels to each call whose arguments make the condition true, and to a call whose condition cannot be evaluated (a missing argument), so a label never loosens a decision. Its condition is CEL as a rule's, over `args`, `caller`, `tool.name` and `tool.server`: it cannot read labels or the run. In Phase 1, `callgate tools list` and `tools show` print each tool's labels as this resolves them, with `labels_in_effect: false`: the gate uses them from GAT-003 (Phase 2).
+A custom label is only as good as the operator's entries: no default gives it, so a tool no entry labels never has it. `check` warns when an `allow` rule's condition reads a custom label negated (`!("finance" in tool.sources)`), since that allows every tool the entries miss.
+
+Annotations from servers the operator has not marked trusted never change a tool's labels (threat-model invariant I5). Labels may depend on arguments: an entry with `when` adds its labels to each call whose arguments make the condition true, and to a call whose condition cannot be evaluated (a missing argument), so a label never loosens a decision. Its condition is CEL as a rule's, over `args`, `caller`, `tool.name` and `tool.server`: it cannot read labels or the run. `callgate tools list` and `tools show` print each tool's labels as this resolves them, and the gate decides each call with them (GAT-003).
 
 ```toml
 [[label]]
@@ -119,7 +121,7 @@ denials_per_conversation = 5       # APP-008, direct calls; integer 1 to 1000
 | `conv.seen(label)` | bool | Conversation taint contains the label |
 | `user.id`, `user.groups` | string, list | Caller identity, in team mode (Phase 4). A condition that uses `user` is a load error until then |
 
-No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
+No clock, randomness or I/O is available in expressions, which keeps decisions deterministic and replayable. The deciding crates (`callgate-policy`, `callgate-gate`) name no clock, I/O or randomness at all, which a test checks against an allowlist of standard library modules and dependencies. Their only I/O is through the host's trait objects, `DecisionLog` and `BudgetLedger`, by design, and what those return is recorded in the decision. `<string>.matches("<literal>")` (or `matches(s, "<literal>")`) is available with a **string-literal** pattern, compiled once at load by a linear-time regex engine (no backtracking, so no ReDoS), at most 1 MiB compiled and nested at most 64 deep; comprehensions (`exists`, `all`, `map`, `filter`) are refused until they can iterate deterministically. `callgate check` validates conditions with the same compiler the gate uses, so a file that passes `check` always loads.
 
 Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`, `uint`, `double`, `string`, `bool`, `type`, `dyn`), and `matches()`.
 - **`matches()`** (`s.matches("p")` or `matches(s, "p")`) takes a **string-literal** pattern in the syntax of Rust's `regex` crate. Matching is linear time, with no backtracking, so no ReDoS.
@@ -142,12 +144,12 @@ Functions: `size`, `contains`, `startsWith`, `endsWith`, the conversions (`int`,
   POSIX classes (`[[:digit:]]`, `[[:word:]]`, `[[:space:]]`) are ASCII in `regex` whatever the `u` flag, so they load. An escaped backslash before one of those letters (`\\d`: a backslash, then `d`) is not an escape and loads. The escapes are refused with the `u` flag off too (`(?-u)\w` is ASCII's), so a pattern reads the same whatever its flags.
 - **`(?i)` folds case by Unicode's simple case folding,** so `(?i)k` also matches `K` (U+212A, the Kelvin sign) and `(?i)s` matches `ſ` (U+017F, the long s). That widens what the pattern matches. Where the match denies, it only widens what is denied; where it allows, in an allow rule or under a negation in any rule (`!args.host.matches("(?i)^shop\\.test$")` in a deny rule bounds an allowed set too), it admits a few look-alike values. So do not rely on `(?i)` to bound an allowed set: to bound one exactly, write the cases out with classes, or compare `lowerAscii` output once that function exists. `callgate check` warns about every rule with a `matches()` pattern that sets the `i` flag (`(?i)` or `(?i:…)`), whatever its verdict, naming the rule and the pattern.
 - Comprehensions (`exists`, `all`, `map`, `filter`) are load errors for now, because map iteration order is not stable.
-- **Until taint and labels are tracked (Phase 2),** a condition that reads them evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask is enforced as a deny in Phase 1).
-  - Taint is `run.seen()` and `conv.seen()`, and any other read of `conv`, or of `run` other than `run.calls` (`"pii" in run.seen`, `has(run.seen)`).
-  - Labels are `tool.sources` and `tool.sinks`, or `tool` used other than as `tool.name` or `tool.server`.
-  - An index by a string literal reads as its field: `run["calls"]` is `run.calls`, and `tool["name"]` is `tool.name`. An index by anything else (`run[key]`) counts as another read.
-  - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each such rule.
-  - A label condition evaluates normally once the call gives its labels.
+- **`run.seen` is the run's taint (GAT-004),** a list of labels, in every form: `run.seen("pii")`, `"pii" in run.seen`, `run.seen.size()`, `run["seen"]`. `run` is known in every form.
+- **Until conversation taint is tracked (GAT-005),** a condition that reads it evaluates fail-closed, by the same rule as a condition that fails at run time: false for an `allow` rule, true for an `ask` or `deny` rule (and an ask with no approval channel is enforced as a deny). Conversation taint is `conv.seen()` and any other read of `conv`; `seen()` called on anything but `run` counts as one.
+  - An index by a string literal reads as its field: `tool["name"]` is `tool.name`. An index by anything else (`tool[key]`) counts as another read.
+  - Such conditions compile, so documented policies and presets load, and `callgate check` prints a warning for each rule whose condition reads conversation taint.
+- **Comparisons are typed (R1 on #207).** `==`, `!=`, `in` and the orderings between operands of different types are an evaluation error, not `false`: `args.repo == "secrets"` with `repo` set to `1`, `null`, a list or a map is an error, and so is `args.repo in ["internal", "secrets"]` with a list for `repo`. The check is recursive (R1.1): lists compare element types position by position, and maps compare their keys (all of one type across both maps) and the values under the keys both have, at every depth. So `args.tags == ["a"]` with `[1]`, `args.meta == {"repo": "secrets"}` with `{"repo": ["secrets"]}`, and `["secrets"] in args.lists` with `[[1]]` are errors. Lists of different lengths are unequal, not an error, and the types of the extra elements are not checked: `[1, "a"] == [1]` is `false`. Numbers (`int`, `uint`, `double`) compare with each other, and exactly (#261): a double equals an int or uint only when it is finite and integral, lies in that type's range, and is the same integer, so `args.id == 1234567890123456789` is false for `1.2345678901234568e18`, which is 1234567890123456768. The orderings (`<`, `<=`, `>`, `>=`) compare exact values too, and NaN orders against nothing (an error). This holds for `==`, `!=`, `in` and the orderings, at every depth. The one exception to typing is a comparison with the literal `null`, a null test: `args.x == null` holds when `x` is present and `null`, and a missing key is still an error; use `has()` for presence (`has(args.x)`). A rule condition that errors is handled as any evaluation error (false for an `allow` rule, true for an `ask` or `deny` rule), and a label's `when` that errors adds its labels.
+- **Labels evaluate normally (GAT-003):** `tool.sources` and `tool.sinks` are the call's labels, resolved as "Where labels come from" says, and the decision record lists them with where each came from.
 
 `callgate check` compiles every rule with the gate's own compiler (`Policy::new`): a policy it accepts is one the gate loads, and the reverse.
 
@@ -164,9 +166,15 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
    policies written for later phases fail closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow.
    Grants never override deny.
-5. Apply budgets (`[[budget]]`, GAT-007). The host works out, outside evaluation and with its own clock, whether this
-   call is over a budget, and the gate reads that fact. Over a budget → deny (`budget_exceeded`). `calls_per_run` is
-   not a budget: the executor enforces it as a hard limit (`limit_exceeded`).
+5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about. A rule's deny is not checked, and
+   keeps its own code and reason. The gate asks the host's `BudgetLedger`, which reads the host's clock, to check an
+   ask, or to check and take an allow, in one store transaction. A spent budget → deny (`budget_exceeded`), before
+   anyone is asked, and no approval or grant lifts it. An approved ask is an allowed call: its answer's decision
+   checks and takes from the budgets, so a budget spent while it waited refuses it (`budget_exceeded`). A ledger that
+   fails, or whose answer is not one use per budget
+   → deny (`decision_log_unavailable`, reason "the budget counters could not be read"), and the host logs its error at
+   `warn` with the budgets' ids. `calls_per_run` is not a budget: the executor enforces it as a hard limit
+   (`limit_exceeded`).
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
 
@@ -273,8 +281,13 @@ verdict = "deny"
 ## Taint tracking
 
 - **Run taint** (GAT-004) grows when the host receives a result: the tool's source labels are added. It never shrinks within a run.
+  - The host keeps it in the run's state in memory, and adds a result's labels before the result goes back to the worker, so the next call is decided with them. The gate takes it as an input of `Gate::check` (`RunState::taint`) and never reads it from the journal (ruling 3 on #208).
+  - The labels added are the call's source labels as resolved for its arguments: a `when` source label taints only where its condition holds. Declared custom sources taint like the built-in ones; sink labels never do.
+  - Each decision records the run taint it read (`run_taint`, sorted), and each result the labels it added (`labels_added`; data.md, "Phase 2 records").
+  - Each label keeps the call that first added it, so an approval request's `why` names it (ruling 5 on #215): "this run read untrusted content (github.get_issue)", or, for a label a read output carried in, the run that printed it.
+  - A kept output (EXE-004) carries its run's taint at the run's end. `callgate.read_output` adds that taint to the reading run, and its `read_output` record lists it as `labels_added`; a read of an unknown handle adds nothing (ruling 4 on #208).
 - **Conversation taint** (GAT-005) grows whenever data reaches the model: when a run returns output, the run's taint at that point is added to the conversation; when a direct call (`call_tool`, passthrough or an adapter) returns a result, the tool's source labels are added. It tracks every source label (`untrusted`, `private` and declared custom sources).
-- **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server), because error text can carry untrusted content. Errors produced by callgate itself (denials, limits, sandbox errors) add nothing.
+- **What taints.** Every result the host receives from a downstream tool adds the tool's source labels, including error results (`isError: true` or a JSON-RPC error with a message or data from the server, which callgate reports as `protocol_error`), because error text can carry untrusted content. Errors produced by callgate itself (denials, schema refusals, limits, `timeout`, `server_unavailable`, sandbox errors) add nothing.
 - **Direct calls are one-call runs.** In passthrough and `call_tool` modes, conversation taint is what connects a send to the data read before it, so the trifecta rules depend on it there.
 - The conversation id comes from the client, never from tool arguments: `_meta["io.callgate/conversation"]` on each request, which the client application sets and the model cannot write, or the `Callgate-Conversation` HTTP header. `execute_code` takes no conversation id, so a model cannot pick a fresh conversation to shed its taint (decision on #209). Without one, callgate uses the transport session (a stdio process, or a 2025-era HTTP session); a stateless request with no id gets a minted id returned in the result's `_meta`, and later requests send it back. A client that sends no id at all gets per-call isolation, and `callgate doctor` warns about it.
 - A client's id is 1 to 256 characters from `A–Z a–z 0–9 . _ : -`. Any other id is refused before any work is done: a JSON-RPC `-32602` error naming the `_meta` key, or HTTP 400 for the header. It is never cut, so two different ids never share a conversation, its grants or its denial counter. The store key is the id itself, or its MAC under the journal MAC key when redaction changed the id. A minted id is `conv_` and 128 random bits in Crockford base32, like an output handle (decisions on #209).
@@ -310,15 +323,24 @@ Approval needed · run r_8f2c · user shihab · expires in 10 min
   [approve] [deny] [grant: allow github.create_pull_request where owner=="acme" for this run]
 ```
 
+Each item has a fixed set of lines, whatever its arguments hold (`callgate_gate::approvals::render`):
+
+- **Characters (R7.3 on #241).** A character is shown raw only when it draws as itself, by the rule the CLI follows too (`callgate_proto::text::raw_chars`). That is a letter, mark, number, punctuation mark, symbol or U+0020, that is not a default-ignorable code point, and a mark only up to the third in a row. Every other character is shown as `\u{…}`, and `\\`, `\"`, `\n`, `\r` and `\t` are escaped too.
+- **Arguments (R7.4 on #241).**
+  - An item's line shows at most 50 arguments, in sorted key order, then `… N more arguments not shown`.
+  - Each key and each value is cut at 200 escaped characters, with `… (N more characters; callgate approvals show <id>)`.
+  - A string is bare only when it is a plain ASCII word (`A-Z`, `a-z`, `0-9` and `_-./:@`) that does not read as `true`, `false`, `null` or a number. Otherwise it is quoted.
+  - An object or array is shown as compact JSON, quoted like a string. A number, `true`, `false` or `null` is shown bare.
+
 ### Binding
 
-An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
+An approval authorizes exactly one (tool, arguments hash, run, user) before its expiry and is used at most once (invariant I3). When anything in the arguments is redacted, their MAC under the journal MAC key stands in for the hash everywhere, and the item's last line reads `arguments: mac <hex> (redacted)` (R7.2 on #241). Each item is sealed when the request is made, over its binding, the request text and its detail, so whoever can write the store cannot change what an approver sees without the request being refused as `tampered` (R7.1 on #241; data.md, "Approvals"). Grants are narrowing rules with a scope (`run` or `conversation`) and an expiry; they can turn `ask` into `allow`, never `deny` into anything.
 
 ### Channels
 
 | Channel | When | How |
 |---|---|---|
-| MCP elicitation | Client supports it (2026-07-28 `input_required`, or 2025-era elicitation) | The `execute_code` call returns `input_required` with the request and an authenticated `requestState`; the client retries with the answer and the run resumes |
+| MCP elicitation | Client declared elicitation (2026-07-28 `input_required`, or 2025-era elicitation) | The call (`execute_code`, `call_tool` or a passthrough call) returns `input_required` with the request and an authenticated `requestState`, and waits on; the client retries with the answer and gets the call's result. A 2025-era client is sent the elicitation during the call. The answer is a flat form of the callback's (interface.md, "Approval callback") |
 | Out of band + `resume_run` | Client has no elicitation | The tool result says the run is waiting and how to approve (`callgate approvals approve <approval id>`, the local callback, a webhook or the web inbox); after approval the model calls `resume_run(run_id)` |
 | Terminal | Owner runs `callgate approvals watch` in a terminal | Interactive prompt; works alongside a stdio client that owns the main terminal |
 | Local callback | Phase 2: the operator's own approval screen, such as BikroyBuddy's | callgate POSTs each request to `[approvals.callback] url`: `http` or `https` to a literal loopback address (`127.0.0.0/8` or `[::1]`). A host name is refused, `localhost` included, with a hint to write `127.0.0.1`, so nothing is resolved; redirects are not followed. The approver answers with a POST to `/approvals/<id>` on `[approvals.callback] listen`, a loopback listener of its own, or with `callgate approvals approve <id>`. Both directions are signed with `Callgate-Signature` under `[approvals.callback] secret`, bounded and parsed strictly (interface.md, "Approval callback"; decisions on #217). A URL on another host is Phase 4's webhook |
@@ -331,6 +353,8 @@ An approval authorizes exactly one (tool, arguments hash, run, user) before its 
 Pending approvals fail closed: at expiry the call is denied with `approval_expired` and the model is told.
 
 ### Suspension
+
+In Phase 2 a run waits live until an answer or `[approvals] timeout`: it keeps its worker, and its wall time does not count the wait (ruling 1 on #217; APP-005). Every answer is taken by compare-and-set in the store, so the first valid one, from any channel, decides; the answer is journaled once, by the process the run is in. An approval becomes a permit only through the approval engine, which verifies the item's token against the call and spends it (invariant I3), and the gate's second decision allows it with `allowed_by: "approval"`. Suspension and `resume_run` are APP-006's.
 
 Waiting for a person must not hold resources or break on restarts (APP-006). The run's state and its results so far are in the store before any approval request goes out. A short wait (`[approvals] short_wait`, `0s` to `5m`, default `30s`) keeps the worker blocked on its read, and an answer within it continues the live run. A longer wait releases the worker (see [runtime.md](runtime.md#suspend-and-resume)); resuming replays the run on any replica (decisions on #214 and #218).
 
@@ -364,6 +388,8 @@ pub struct Gate { /* compiled policy, label resolver, approvals, limits */ }
 impl Gate {
     /// Decide on a call. Writes the decision record before returning.
     pub async fn check(&self, call: &Call, run: &RunState) -> Outcome;
+    /// Decide an ask again with its answer (APP-005). Writes the decision record before returning.
+    pub async fn answer(&self, ticket: ApprovalTicket, answered: Answered) -> Outcome;
 }
 
 pub enum Outcome {
@@ -372,8 +398,22 @@ pub enum Outcome {
     NeedsApproval(ApprovalTicket),   // resolved later into Allowed or Denied
 }
 
+pub enum Answered {
+    Approved(approvals::Approval),   // the only answer that allows
+    Denied { approval_id: String },
+    Expired { approval_id: String },
+    Unavailable,
+}
+
 /// Proof that the gate allowed this exact call. Not Clone; cannot be built outside this crate.
 pub struct Permit { decision: DecisionId, run: RunId, tool: ToolName, args_hash: ArgsHash, _private: () }
+
+/// Proof that a person's approval of this exact call was verified and spent: only
+/// `approvals::approve` makes one, after the item's token verified for its binding,
+/// the binding matched the call, and the host spent the item. Not Clone; cannot be built
+/// outside this crate. `Gate::answer` allows an ask with it only for the call it proves
+/// (finding 11 of the review of #273).
+pub struct Approval { approval_id: String, tool: String, args_hash: ArgsHash, run_id: String }
 ```
 
 The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, call: Call)`, and it checks that the call's `args_hash` (SHA-256 of the [canonical arguments](data.md#canonical-arguments), exact for integers of any size) equals `permit.args_hash`.

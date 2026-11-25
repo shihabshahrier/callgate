@@ -26,13 +26,13 @@ Release mechanics, signing and supply-chain rules: [release.md](engineering/rele
 ### Before launch (Phases 0–2)
 
 - Reserve `callgate` on crates.io, PyPI and npm (Phase 0).
-- Run BikroyBuddy (our test product, separate repository) behind callgate; collect before-and-after numbers.
+- Collect before-and-after numbers on callgate's test kit and the benchmark suites. BikroyBuddy (our test product, separate repository) runs behind callgate only at the integration gate, after callgate is complete (roadmap D6).
 - Talk to outside teams; recruit 2–3 for the private alpha.
 - Join the MCP Progressive Disclosure working group; share the approach and the conformance check list early, so our conventions can feed the spec instead of competing with it.
 
-### Private alpha (start of Phase 3, two weeks)
+### Private alpha (two weeks, after Phase 5's features and before the public launch; D7)
 
-- BikroyBuddy plus any outside teams.
+- Any outside teams. BikroyBuddy joins at the integration gate (roadmap D6).
 - Weekly releases; every bug becomes a test first.
 - Exit: no open P0 bugs; quickstart under 60 seconds on clean machines.
 

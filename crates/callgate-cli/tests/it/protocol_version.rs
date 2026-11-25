@@ -1,7 +1,8 @@
 //! CON-001 (#139): callgate's MCP client checks the `protocolVersion` a
 //! downstream server answers `initialize` with. A revision callgate does not
-//! support (it supports 2025-11-25 and 2026-07-28), or a value that is not a
-//! revision at all, fails the connection with a DX-002 error. The error
+//! support (it supports 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28
+//! since #269), or a value that is not a revision at all, fails the
+//! connection with a DX-002 error. The error
 //! names the supported revisions and quotes the value escaped and cut to 64
 //! characters. The value never reaches output raw: `doctor` showed it as the
 //! negotiated revision.
@@ -58,10 +59,12 @@ fn server(path: &Path, version: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
-/// The versions under test: a revision callgate does not know, one carrying
-/// control and bidi characters, and a 10 KB string.
+/// The versions under test: a revision before 2025-03-26 (#269: still
+/// refused), a revision callgate does not know, one carrying control and
+/// bidi characters, and a 10 KB string.
 fn bad_versions() -> Vec<(&'static str, String)> {
     vec![
+        ("an earlier revision", "2024-11-05".to_owned()),
         ("an unknown revision", "2099-01-01".to_owned()),
         (
             "control characters",
@@ -72,11 +75,12 @@ fn bad_versions() -> Vec<(&'static str, String)> {
 }
 
 /// What is wrong with the text the model or the operator got about a
-/// refused version: it must name both revisions, carry no raw unsafe
-/// character, and quote at most 64 characters of the value.
+/// refused version: it must name every supported revision (all four since
+/// #269), carry no raw unsafe character, and quote at most 64 characters of
+/// the value.
 fn problems(what: &str, text: &str) -> Vec<String> {
     let mut wrong = Vec::new();
-    for revision in ["2025-11-25", "2026-07-28"] {
+    for revision in ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] {
         if !text.contains(revision) {
             wrong.push(format!(
                 "{what}: the supported revision {revision} is not named"
@@ -99,14 +103,28 @@ fn problems(what: &str, text: &str) -> Vec<String> {
     wrong
 }
 
+/// What the scripted server lists, for the lock that pins it (CON-004): the
+/// test kit cannot read a server that is a test's own script.
+struct Ping;
+
+impl callgate_testkit::home::Listing for Ping {
+    fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
+        vec![
+            serde_json::from_value(json!({"name": "ping", "inputSchema": {"type": "object"}}))
+                .expect("a tool"),
+        ]
+    }
+}
+
 fn config(dir: &Path, server: &Path) {
-    callgate_testkit::home::write_config(
+    callgate_testkit::home::write_config_with(
         &dir.join("callgate.toml"),
         &format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {:?}\n\n[server.svc]\ncommand = {:?}\ntimeout = \"5s\"\n\n[[rule]]\nid = \"svc\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             format!("sqlite:{}", dir.join("journal.db").display()),
             server.display().to_string()
         ),
+        &[("svc", &Ping)],
     );
 }
 

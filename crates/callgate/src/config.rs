@@ -19,8 +19,11 @@ use std::time::Duration;
 use callgate_mcp::ServerConfig;
 
 use crate::passthrough::SEPARATOR as PASSTHROUGH_SEPARATOR;
+use callgate_policy::budgets::{self, Budget, BudgetLimit, BudgetScope};
 use callgate_policy::labels::{self, LabelRule, Labels};
-use callgate_policy::{Needs, Policy, Rule, Verdict, check_tool_pattern};
+use callgate_policy::{
+    LabelTested, Needs, Policy, Rule, Verdict, check_tool_pattern, pattern_names_server,
+};
 use callgate_secrets::SecretName;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue};
@@ -41,12 +44,14 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "version",
     "include",
     "server",
+    "servers",
     "expose",
     "execute",
     "label",
     "label_kinds",
     "policy",
     "rule",
+    "budget",
     "taint",
     "limits",
     "approvals",
@@ -55,6 +60,8 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "secrets",
 ];
 const SECRETS_KEYS: &[&str] = &["backend", "file"];
+/// `[[budget]]` keys (GAT-007, rulings on #211).
+const BUDGET_KEYS: &[&str] = &["id", "scope", "tools", "max_calls", "per"];
 /// `[secrets] backend` (CRD-001, #32); `keychain` is the default.
 pub const SECRET_BACKENDS: &[&str] = &["keychain", "env", "file"];
 const SERVER_KEYS: &[&str] = &[
@@ -80,10 +87,13 @@ const RESERVED_HEADERS: &[&str] = &[
     "mcp-protocol-version",
     "origin",
 ];
-const EXPOSE_KEYS: &[&str] = &["mode", "direct"];
+/// Headers the telemetry exporter sets itself (JRN-006, #252), in lower
+/// case: the protobuf's `content-type`, and the HTTP client's framing.
+const TELEMETRY_RESERVED_HEADERS: &[&str] =
+    &["content-type", "host", "content-length", "connection"];
+const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
-/// `hybrid` is refused until EXP-004 (#181).
-const EXPOSE_MODES: &[&str] = &["code", "passthrough"];
+const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
 const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
@@ -162,11 +172,6 @@ pub struct NotInEffect {
     pub requirement: &'static str,
     /// That requirement's phase (requirements.md).
     pub phase: u8,
-    /// What it has no effect on yet, as the warning says it: empty for
-    /// anything, or ` on decisions` for what only `callgate tools` uses.
-    pub scope: &'static str,
-    /// The warning's last clause.
-    pub note: &'static str,
 }
 
 /// The last clause of the warning for a key accepted ahead of its phase.
@@ -186,22 +191,6 @@ const fn later(
         values,
         requirement,
         phase,
-        scope: "",
-        note: LATER_PHASES,
-    }
-}
-
-/// A label setting: until GAT-003 it shapes only what `callgate tools`
-/// shows (`labels_in_effect: false`), not a decision (the ruling on #177).
-const fn labels(table: &'static str, key: &'static str) -> NotInEffect {
-    NotInEffect {
-        table,
-        key,
-        values: &[],
-        requirement: "GAT-003",
-        phase: 2,
-        scope: " on decisions",
-        note: "`callgate tools` shows the labels it would give",
     }
 }
 
@@ -211,23 +200,12 @@ const PRESETS_NOT_IN_EFFECT: NotInEffect = later("policy", "presets", &[], "GAT-
 /// Every key, or value, that has no effect yet. Presets warn by name
 /// ([`Checker::presets`]); every other entry by [`Checker::not_in_effect`].
 pub const NOT_IN_EFFECT: &[NotInEffect] = &[
-    labels("", "label"),
-    labels("", "label_kinds"),
-    // `false` is the default and can change nothing: only `true` warns (#191).
-    NotInEffect {
-        values: &["true"],
-        ..labels("server.<name>", "trust_annotations")
-    },
-    later("expose", "direct", &[], "EXP-004", 2),
     later("execute", "tier", &["1"], "EXE-008", 5),
     later("execute", "tier", &["2"], "EXE-011", 5),
     PRESETS_NOT_IN_EFFECT,
     later("taint", "conversation_ttl", &[], "GAT-005", 2),
     later("limits", "denials_per_run", &[], "APP-008", 2),
     later("limits", "denials_per_conversation", &[], "APP-008", 2),
-    later("approvals", "channels", &[], "APP-005", 2),
-    later("approvals", "timeout", &[], "APP-005", 2),
-    later("telemetry", "otlp_endpoint", &[], "JRN-006", 2),
 ];
 
 /// `[taint] conversation_ttl`: 1 minute to 30 days.
@@ -286,6 +264,8 @@ const LIMITS_KEYS: &[&str] = &[
     "listing_tools",
     "tool_description_kb",
     "tool_schema_kb",
+    "result_kb",
+    "run_results_mb",
 ];
 /// The listing limits in `[limits]` (#162) and their largest values; each
 /// is at least 1.
@@ -295,19 +275,35 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
     ("tool_description_kb", 1_024),
     ("tool_schema_kb", 1_024),
 ];
+/// The size limits on tool results in `[limits]` (DAT-002; rulings on
+/// #231) and their largest values; each is at least 1.
+const SIZE_LIMITS: [(&str, i64); 2] = [("result_kb", 16_384), ("run_results_mb", 1_024)];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+/// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
+/// "Approval callback").
+const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
+/// The channels of later phases, which `check` refuses until then (ruling
+/// 3 on #217).
+const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
+/// `[approvals] timeout` when it is not set (gate.md, "Channels").
+pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
     "queue_capacity",
     "write_timeout",
     "durability",
+    "record_results",
 ];
 /// Bounds of `[journal] queue_capacity`, in records (data.md, "Journal").
 const QUEUE_CAPACITY_RANGE: (i64, i64) = (100, 1_000_000);
-const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint"];
+const TELEMETRY_KEYS: &[&str] = &["otlp_endpoint", "headers"];
+/// `[servers]`: the allow and deny lists (CON-006).
+const SERVERS_KEYS: &[&str] = &["allow", "deny"];
+/// The kinds of a `[servers]` entry; each entry has exactly one.
+const SERVER_ENTRY_KINDS: &[&str] = &["name", "command", "url"];
 
 /// What a valid config contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,7 +313,8 @@ pub struct Summary {
     /// `[[rule]]` entries in the main file and every included file.
     pub rules: usize,
     /// Problems that do not make the config invalid, such as a rule whose
-    /// condition evaluates fail-closed until taint and labels arrive.
+    /// condition reads taint, which evaluates fail-closed until taint
+    /// arrives.
     pub warnings: Vec<Diagnostic>,
 }
 
@@ -576,13 +573,20 @@ fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<Pat
 /// nobody writes to blocks forever, and a device such as `/dev/zero` never
 /// ends. The bound also covers a file that grows while it is read.
 pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    read_file(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads at most `max` + 1 bytes of the regular file `path`, as
+/// [`read_config`] reads the config (the lock is read this way too, with its
+/// own bound).
+pub(crate) fn read_file(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file (a directory, pipe or device)",
         ));
     }
-    let limit = u64::try_from(MAX_CONFIG_BYTES).unwrap_or(u64::MAX) + 1;
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
     File::open(path)?.take(limit).read_to_end(&mut bytes)?;
     Ok(bytes)
@@ -650,6 +654,8 @@ fn analyze(
         summary.rules += checker.included_file(table.get_ref());
     }
     checker.policy();
+    checker.budget_server_warnings();
+    checker.ask_without_channel();
     let warnings = checker.take_warnings();
     let policy = checker.compiled.take().unwrap_or_default();
     let labels = checker.compiled_labels.take().unwrap_or_default();
@@ -721,6 +727,18 @@ pub struct JournalSettings {
     pub write_timeout: Option<Duration>,
     /// `durability`: `process` (the default) or `fsync`.
     pub durability: callgate_journal::Durability,
+    /// `record_results`: record every code-mode run's results, not only
+    /// when approvals are in use (JRN-004; data.md, "Recorded results").
+    pub record_results: bool,
+}
+
+/// `[telemetry]` with an endpoint (JRN-006; data.md, "Telemetry").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelemetrySettings {
+    /// `otlp_endpoint`: spans go to `<endpoint>/v1/traces`.
+    pub endpoint: String,
+    /// `headers`: each name, and its literal value or `secret:<name>`.
+    pub headers: Vec<(String, String)>,
 }
 
 /// A config that [`check`] accepts, ready for `callgate serve`: what passes
@@ -732,7 +750,8 @@ pub struct Loaded {
     /// Every `[[rule]]`, of the main file and the included ones, compiled.
     pub policy: Policy,
     /// Every `[[label]]`, of the main file and the included ones, compiled
-    /// (GAT-003). The gate does not use them yet (Phase 2).
+    /// with the kinds `[label_kinds]` declares (GAT-003): each call's labels
+    /// are resolved with them before the gate decides.
     pub labels: Labels,
     /// The servers with `trust_annotations = true`, whose MCP annotations
     /// give their tools' labels when no operator entry does.
@@ -756,21 +775,111 @@ pub struct Loaded {
     /// `listing_tools`, `tool_description_kb` and `tool_schema_kb` in
     /// `[limits]`, each its default when not set (#162).
     pub listing: callgate_mcp::ListingLimits,
+    /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
+    /// result the client gets (DAT-002); `None` keeps the default, 64.
+    pub result_kb: Option<u64>,
+    /// `run_results_mb` in `[limits]`: most MiB all of a script's tool
+    /// results may add up to (DAT-002); `None` keeps the default, 64.
+    pub run_results_mb: Option<u64>,
     /// `[secrets]`.
     pub secrets: SecretsSettings,
-    /// Whether a server setting refers to a `secret:<name>`.
+    /// Whether a server setting, or a `[telemetry]` header, refers to a
+    /// `secret:<name>`.
     pub uses_secrets: bool,
+    /// `[telemetry]`, when `otlp_endpoint` is set (JRN-006).
+    pub telemetry: Option<TelemetrySettings>,
+    /// `[servers]`: which servers may start (CON-006).
+    pub server_lists: std::sync::Arc<callgate_mcp::ServerLists>,
+    /// `[expose] code_only`, `direct_only` and `direct` (EXP-004).
+    pub calling_modes: crate::calling::CallingModes,
+    /// `[approvals]` (APP-005).
+    pub approvals: ApprovalSettings,
+    /// `callgate.lock`, next to the main config file: the pins of the
+    /// servers' tools (CON-004).
+    pub lock_path: PathBuf,
     /// What `check` would warn about.
     pub warnings: Vec<Diagnostic>,
 }
 
 impl Loaded {
+    /// Whether approvals are in use: the policy can ask and `[approvals]
+    /// channels` names a channel (ruling 2 on #215). Static, so `serve`,
+    /// `doctor` and `check` agree without a listing (ruling 3 on #221).
+    pub fn approvals_in_use(&self) -> bool {
+        self.policy.can_ask() && !self.approvals.channels.is_empty()
+    }
+
+    /// Whether `serve` needs the approval binding key,
+    /// `callgate.approval-key`: exactly when approvals are in use, so a
+    /// config without them starts with the secrets it has today (#206
+    /// ruling 4). `doctor` checks the key by the same rule.
+    pub fn needs_approval_key(&self) -> bool {
+        self.approvals_in_use()
+    }
+
+    /// Whether results are recorded (data.md, "Recorded results"): only for
+    /// code-mode runs, so only when `[expose] mode` offers `execute_code`,
+    /// and then when approvals are in use or `[journal] record_results` is
+    /// set (rulings 2 on #221). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn records_results(&self) -> bool {
+        self.expose != ExposeMode::Passthrough
+            && (self.approvals_in_use() || self.journal.record_results)
+    }
+
+    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
+    /// when results are recorded, so a config that records none starts with
+    /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
+    /// the same rule.
+    pub fn needs_result_key(&self) -> bool {
+        self.records_results()
+    }
+
+    /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
+    /// server's whole listing within its `listing_mb` cap, four times over
+    /// for the lock's indented JSON, and 1 MiB for the pins and keys. A
+    /// longer file, like a pipe or a device, is refused, so reading the lock
+    /// never hangs or runs without end.
+    pub fn lock_bound(&self) -> usize {
+        self.servers
+            .len()
+            .max(1)
+            .saturating_mul(self.listing.listing_bytes)
+            .saturating_mul(4)
+            .saturating_add(MAX_CONFIG_BYTES)
+    }
+
     /// Whether `serve` needs the journal MAC key: when redaction can apply,
     /// that is, `[journal] redact` is set or a server refers to a secret
     /// (data.md, "Journal"). `doctor` checks the key by the same rule.
     pub fn needs_journal_mac(&self) -> bool {
         !self.journal.redact.is_empty() || self.uses_secrets
     }
+}
+
+/// `[approvals]`, as `check` accepted it (APP-005; gate.md, "Channels").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApprovalSettings {
+    /// `channels`: `terminal`, `mcp` and `callback`, in the order written;
+    /// none means every ask is `approval_unavailable` at once.
+    pub channels: Vec<String>,
+    /// `timeout`: how long a request waits for an answer, 10 minutes by
+    /// default.
+    pub timeout: Duration,
+    /// `[approvals.callback]`, when set.
+    pub callback: Option<CallbackSettings>,
+}
+
+/// `[approvals.callback]` (interface.md, "Approval callback"): where
+/// requests go, where answers come, and the secret both are signed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSettings {
+    /// `url`: `http` or `https` to a literal loopback address.
+    pub url: String,
+    /// `listen`: the loopback address and port answers come to.
+    pub listen: std::net::SocketAddr,
+    /// `secret`: the secret the HMAC key is read from.
+    pub secret: SecretName,
 }
 
 /// The values `serve` applies for the settings that have a default in
@@ -788,15 +897,18 @@ pub(crate) struct Resolved {
     pub(crate) queue_capacity: usize,
     /// `[journal] write_timeout`.
     pub(crate) write_timeout: Duration,
+    /// `[limits] result_kb` and `run_results_mb` (DAT-002).
+    pub(crate) sizes: crate::sizes::SizeLimits,
 }
 
 /// `loaded` with every default applied ([`Resolved`]).
 pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
+    let sizes = crate::sizes::SizeLimits::from_config(loaded.result_kb, loaded.run_results_mb);
     Resolved {
-        script: crate::script::ScriptLimits::from_config(
-            &loaded.execute_limits,
-            loaded.calls_per_run,
-        ),
+        script: crate::script::ScriptLimits {
+            run_results_mb: sizes.run_results_mb,
+            ..crate::script::ScriptLimits::from_config(&loaded.execute_limits, loaded.calls_per_run)
+        },
         output_store_mb: loaded
             .output_store_mb
             .unwrap_or(crate::outputs::DEFAULT_STORE_MB),
@@ -808,6 +920,7 @@ pub(crate) fn resolve(loaded: &Loaded) -> Resolved {
             .journal
             .write_timeout
             .unwrap_or(callgate_journal::DEFAULT_WRITE_TIMEOUT),
+        sizes,
     }
 }
 
@@ -836,6 +949,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         map.insert(key("timeout"), toml_duration(configured.timeout));
         map.insert(key("concurrency"), configured.concurrency.to_string());
     }
+    map.insert(
+        "label_kinds.sources".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Source)),
+    );
+    map.insert(
+        "label_kinds.sinks".into(),
+        toml_array(&loaded.labels.declared(labels::Kind::Sink)),
+    );
     map.insert("expose.mode".into(), toml_text(loaded.expose.as_str()));
     map.insert("execute.language".into(), toml_text(&loaded.language));
     map.insert("execute.tier".into(), toml_text(&loaded.tier));
@@ -857,6 +978,14 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "limits.calls_per_run".into(),
         script.calls_per_run.to_string(),
     );
+    map.insert(
+        "limits.result_kb".into(),
+        resolved.sizes.result_kb.to_string(),
+    );
+    map.insert(
+        "limits.run_results_mb".into(),
+        resolved.sizes.run_results_mb.to_string(),
+    );
     let listing = &loaded.listing;
     for (key, value) in [
         ("listing_mb", listing.listing_bytes / 1_048_576),
@@ -865,6 +994,22 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         ("tool_schema_kb", listing.schema_bytes / 1_024),
     ] {
         map.insert(format!("limits.{key}"), value.to_string());
+    }
+    let approvals = &loaded.approvals;
+    map.insert("approvals.channels".into(), toml_array(&approvals.channels));
+    map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    if let Some(callback) = &approvals.callback {
+        // The URL is the operator's own, to loopback, with no credential:
+        // `check` refuses one with a user name or password.
+        map.insert("approvals.callback.url".into(), toml_text(&callback.url));
+        map.insert(
+            "approvals.callback.listen".into(),
+            toml_text(&callback.listen.to_string()),
+        );
+        map.insert(
+            "approvals.callback.secret".into(),
+            toml_text(&format!("secret:{}", callback.secret)),
+        );
     }
     if let Some(path) = &loaded.journal.path {
         map.insert(
@@ -886,6 +1031,34 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
         "journal.durability".into(),
         toml_text(loaded.journal.durability.as_str()),
     );
+    map.insert(
+        "journal.record_results".into(),
+        loaded.journal.record_results.to_string(),
+    );
+    // `[telemetry]` (JRN-006): the endpoint when set; header names, and a
+    // secret's reference, never a literal value.
+    if let Some(telemetry) = &loaded.telemetry {
+        map.insert(
+            "telemetry.otlp_endpoint".into(),
+            toml_text(&telemetry.endpoint),
+        );
+    }
+    map.insert(
+        "telemetry.headers".into(),
+        toml_names(loaded.telemetry.as_ref().map_or(&[][..], |t| &t.headers)),
+    );
+    // `[servers]` (CON-006): each entry as an inline table.
+    let entries = |list: &[callgate_mcp::ServerEntry]| {
+        let shown: Vec<String> = list
+            .iter()
+            .map(|entry| format!("{{ {} = {} }}", entry.kind(), toml_text(&entry.value())))
+            .collect();
+        format!("[{}]", shown.join(", "))
+    };
+    if let Some(allow) = loaded.server_lists.allow() {
+        map.insert("servers.allow".into(), entries(allow));
+    }
+    map.insert("servers.deny".into(), entries(loaded.server_lists.deny()));
     map.insert("secrets.backend".into(), toml_text(&loaded.secrets.backend));
     if let Some(file) = &loaded.secrets.file {
         map.insert(
@@ -1073,6 +1246,15 @@ pub fn load_with(
         Some("hybrid") => ExposeMode::Hybrid,
         _ => ExposeMode::Code,
     };
+    let calling_modes = {
+        let expose = table(root, "expose");
+        let patterns = |key: &str| expose.map(|t| strings(t, key)).unwrap_or_default();
+        crate::calling::CallingModes::new(
+            &patterns("code_only"),
+            &patterns("direct_only"),
+            &patterns("direct"),
+        )
+    };
     let section = table(root, "journal");
     let store = section.and_then(|t| text(t, "store"));
     let path = match store.as_deref() {
@@ -1090,7 +1272,31 @@ pub fn load_with(
             .and_then(|t| text(t, "durability"))
             .and_then(|name| callgate_journal::Durability::parse(&name))
             .unwrap_or_default(),
+        record_results: section.is_some_and(|t| {
+            matches!(
+                t.get("record_results").map(|v| v.get_ref()),
+                Some(DeValue::Boolean(true))
+            )
+        }),
     };
+    // `[telemetry]` (JRN-006): on only with an endpoint.
+    let telemetry = table(root, "telemetry").and_then(|t| {
+        let endpoint = text(t, "otlp_endpoint").filter(|e| !e.is_empty())?;
+        let headers = table(t, "headers")
+            .map(|headers| {
+                headers
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        Some((
+                            name.get_ref().to_string(),
+                            value.get_ref().as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(TelemetrySettings { endpoint, headers })
+    });
     let limits = table(root, "execute").and_then(|t| table(t, "limits"));
     let limit = |key: &str| {
         limits
@@ -1110,6 +1316,11 @@ pub fn load_with(
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
+    let size_limit = |key: &str| {
+        table(root, "limits")
+            .and_then(|t| number(t, key))
+            .and_then(|n| u64::try_from(n).ok())
+    };
     let listing_key = |key: &str, default: usize| {
         table(root, "limits")
             .and_then(|t| number(t, key))
@@ -1140,10 +1351,135 @@ pub fn load_with(
             .unwrap_or_else(|| DEFAULT_TIER.to_owned()),
         calls_per_run,
         listing,
+        result_kb: size_limit("result_kb"),
+        run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
-        uses_secrets,
+        uses_secrets: uses_secrets
+            || telemetry
+                .as_ref()
+                .is_some_and(|t| t.headers.iter().any(|(_, v)| v.starts_with("secret:"))),
+        telemetry,
+        calling_modes,
+        approvals: ApprovalSettings {
+            channels: table(root, "approvals")
+                .map(|t| strings(t, "channels"))
+                .unwrap_or_default(),
+            timeout: table(root, "approvals")
+                .and_then(|t| duration(t, "timeout"))
+                .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            callback: table(root, "approvals")
+                .and_then(|t| table(t, "callback"))
+                .and_then(|t| {
+                    let listen = crate::approvals::listen_address(&text(t, "listen")?).ok()?;
+                    let secret = text(t, "secret")?;
+                    let secret = SecretName::parse(secret.strip_prefix("secret:")?).ok()?;
+                    Some(CallbackSettings {
+                        url: text(t, "url")?,
+                        listen,
+                        secret,
+                    })
+                }),
+        },
+        lock_path: main
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(callgate_catalog::lock::LOCK_FILE),
+        server_lists: std::sync::Arc::new(server_lists(root)),
         warnings: summary.warnings,
     })
+}
+
+/// Whether `endpoint` may receive spans (ruling 1 on #223): `https://` to
+/// any host, `http://` only to a loopback address; why not when it may not.
+///
+/// It is parsed with the exporter's own `Url` (finding 6 of the review of
+/// #252), so what passes is exactly what loads: a URL the exporter cannot
+/// parse, user info, a query or a fragment (where `/v1/traces` would land)
+/// are refused, and the loopback rule applies to the host the exporter
+/// would connect to. That host must also be written as itself, a literal
+/// address, not as a decimal or short form that `Url` reads as one.
+#[cfg(feature = "telemetry")]
+pub(crate) fn otlp_endpoint(endpoint: &str) -> Result<(), &'static str> {
+    use reqwest::Url;
+
+    let not_a_url = "must be an `https://` URL, or `http://` to a loopback address";
+    // Lower case only, as written; `Url` would also take `HTTP://`, and
+    // drop surrounding spaces and inner tabs and newlines.
+    let (secure, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(not_a_url);
+    };
+    if endpoint
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("must be a URL with a host and no user info");
+    }
+    let url = Url::parse(endpoint).map_err(|_| not_a_url)?;
+    if !url.username().is_empty() || url.password().is_some() || url.host().is_none() {
+        return Err("must be a URL with a host and no user info");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(
+            "must have no query (`?`) or fragment (`#`): spans go to `<endpoint>/v1/traces`",
+        );
+    }
+    if secure {
+        return Ok(());
+    }
+    // The host the exporter connects to: an IPv6 address in brackets.
+    let host = url.host_str().unwrap_or_default();
+    let written = rest.starts_with(host);
+    let address = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    let loopback = address
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback());
+    if written && loopback {
+        Ok(())
+    } else {
+        Err("sends spans in the clear: `http://` is only for a loopback address")
+    }
+}
+
+/// Without the `telemetry` feature a set endpoint is refused before this
+/// is asked.
+#[cfg(not(feature = "telemetry"))]
+pub(crate) fn otlp_endpoint(_endpoint: &str) -> Result<(), &'static str> {
+    Ok(())
+}
+
+/// `[servers]`' lists in `root`, which `check` accepted (CON-006): an
+/// entry it would refuse is left out.
+fn server_lists(root: &DeTable<'_>) -> callgate_mcp::ServerLists {
+    let Some(table) = root.get("servers").and_then(|v| v.get_ref().as_table()) else {
+        return callgate_mcp::ServerLists::default();
+    };
+    let entries = |key: &str| -> Option<Vec<callgate_mcp::ServerEntry>> {
+        let items = table.get(key)?.get_ref().as_array()?;
+        Some(
+            items
+                .iter()
+                .filter_map(|item| {
+                    let entry = item.get_ref().as_table()?;
+                    let (kind, value) = entry.iter().next()?;
+                    let text = value.get_ref().as_str()?;
+                    match kind.get_ref().as_ref() {
+                        "name" => callgate_mcp::ServerEntry::name(text).ok(),
+                        "command" => callgate_mcp::ServerEntry::command(text).ok(),
+                        "url" => callgate_mcp::ServerEntry::url(text).ok(),
+                        _ => None,
+                    }
+                })
+                .collect(),
+        )
+    };
+    callgate_mcp::ServerLists::new(entries("allow"), entries("deny").unwrap_or_default())
 }
 
 /// The file as text: within the size limit, not empty, valid UTF-8.
@@ -1229,12 +1565,33 @@ struct Checker {
     label_rules: Vec<LabelRule>,
     /// Every complete `[[rule]]`, across files, for the gate's compiler.
     policy_rules: Vec<Rule>,
+    /// Every complete `[[budget]]`, for the gate's compiler (GAT-007).
+    budgets: Vec<Budget>,
+    /// Every valid `[server.*]` name, for the budget-pattern warning.
+    server_names: Vec<String>,
+    /// Each budget tool pattern, checked against the servers once every file
+    /// is read: its file order, file, position, budget and text.
+    budget_patterns: Vec<(usize, Option<PathBuf>, Position, String, String)>,
+    /// Where each budget id is first defined.
+    budget_ids: HashMap<String, String>,
     /// The compiled policy, once [`Checker::policy`] has built it.
     compiled: Option<Policy>,
     /// The compiled labels, once [`Checker::policy`] has built them.
     compiled_labels: Option<Labels>,
     /// Warnings, by file order like the errors.
     warnings: Vec<(usize, Diagnostic)>,
+    /// The first rule whose verdict is `ask`, in file order.
+    first_ask: Option<FirstAsk>,
+    /// Whether `[approvals] channels` names a channel.
+    channels_listed: bool,
+}
+
+/// Where the first `ask` rule is, for the warning when no channel is listed.
+struct FirstAsk {
+    order: usize,
+    file: Option<PathBuf>,
+    position: Position,
+    ctx: String,
 }
 
 impl Checker {
@@ -1251,9 +1608,15 @@ impl Checker {
             label_entries: 0,
             label_rules: Vec::new(),
             policy_rules: Vec::new(),
+            budgets: Vec::new(),
+            server_names: Vec::new(),
+            budget_patterns: Vec::new(),
+            budget_ids: HashMap::new(),
             compiled: None,
             compiled_labels: None,
             warnings: Vec::new(),
+            first_ask: None,
+            channels_listed: false,
         }
     }
 
@@ -1444,28 +1807,23 @@ impl Checker {
             self.unknown_keys(table, "in [expose]", EXPOSE_KEYS);
             if let Some(mode) = table.get("mode")
                 && let Some(text) = self.string(mode, "`mode` in [expose]")
+                && !EXPOSE_MODES.contains(&text)
             {
-                if text == "hybrid" {
-                    // `serve` refuses it, so a config with it never starts
-                    // (#181, the ruling on #177).
-                    self.error(
-                        Some(mode.span()),
-                        "`mode = \"hybrid\"` in [expose] is not available yet; it arrives with \
-                         EXP-004 (Phase 2)"
-                            .to_owned(),
-                        Some(format!("use {} for now", either(EXPOSE_MODES))),
-                    );
-                } else if !EXPOSE_MODES.contains(&text) {
-                    self.error(
-                        Some(mode.span()),
-                        format!("unknown mode `{text}` in [expose]"),
-                        Some(format!("`mode` is one of {}", list(EXPOSE_MODES))),
-                    );
+                self.error(
+                    Some(mode.span()),
+                    format!("unknown mode `{text}` in [expose]"),
+                    Some(format!("`mode` is {}", either(EXPOSE_MODES))),
+                );
+            }
+            for key in ["direct", "code_only", "direct_only"] {
+                if let Some(patterns) = table.get(key) {
+                    self.tool_patterns(patterns, &format!("`{key}` in [expose]"));
                 }
             }
-            if let Some(direct) = table.get("direct") {
-                self.tool_patterns(direct, "`direct` in [expose]");
-            }
+            // EXP-004, ruling 1 on #227: no tool may have two modes, and a
+            // code-only tool is never one `hybrid` lists directly.
+            self.mode_conflicts(table, "code_only", "direct_only");
+            self.mode_conflicts(table, "direct", "code_only");
         }
         if let Some(value) = root.get("execute") {
             self.execute(value);
@@ -1483,6 +1841,9 @@ impl Checker {
         }
         if let Some(value) = root.get("rule") {
             summary.rules = self.rules(value);
+        }
+        if let Some(value) = root.get("budget") {
+            self.budgets(value);
         }
         if let Some(value) = root.get("taint")
             && let Some(table) = self.table(value, "`taint`")
@@ -1505,9 +1866,9 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [limits]"), min, max);
                 }
             }
-            for (key, max) in LISTING_LIMITS {
-                if let Some(v) = table.get(key) {
-                    self.bounded(v, &format!("`{key}` in [limits]"), 1, max);
+            for (key, max) in LISTING_LIMITS.iter().chain(SIZE_LIMITS.iter()) {
+                if let Some(v) = table.get(*key) {
+                    self.bounded(v, &format!("`{key}` in [limits]"), 1, *max);
                 }
             }
         }
@@ -1515,11 +1876,28 @@ impl Checker {
             && let Some(table) = self.table(value, "`approvals`")
         {
             self.unknown_keys(table, "in [approvals]", APPROVALS_KEYS);
-            if let Some(channels) = table.get("channels") {
-                self.strings(channels, "`channels` in [approvals]");
-            }
+            let channels = table
+                .get("channels")
+                .map(|channels| self.channels(channels))
+                .unwrap_or_default();
+            self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            match table.get("callback") {
+                Some(callback) => self.callback(callback),
+                None if channels.iter().any(|c| c == "callback") => self.error(
+                    table.get("channels").map(Value::span),
+                    "`channels` in [approvals] lists `callback`, and there is no \
+                     [approvals.callback] table"
+                        .into(),
+                    Some(
+                        "add [approvals.callback] with `url`, `listen` and `secret` \
+                         (interface.md, \"Approval callback\")"
+                            .into(),
+                    ),
+                ),
+                None => {}
             }
         }
         if let Some(value) = root.get("journal")
@@ -1548,6 +1926,11 @@ impl Checker {
             if let Some(v) = table.get("write_timeout") {
                 self.bounded_duration(v, "`write_timeout` in [journal]", &WRITE_TIMEOUT);
             }
+            if let Some(v) = table.get("record_results")
+                && !matches!(v.get_ref(), DeValue::Boolean(_))
+            {
+                self.wrong_type(v, "`record_results` in [journal]", "a boolean");
+            }
             if let Some(v) = table.get("durability")
                 && let Some(text) = self.string(v, "`durability` in [journal]")
                 && callgate_journal::Durability::parse(text).is_none()
@@ -1567,11 +1950,81 @@ impl Checker {
                 );
             }
         }
+        if let Some(value) = root.get("servers")
+            && let Some(table) = self.table(value, "`servers`")
+        {
+            let errors = self.diagnostics.len();
+            // `[servers.<name>]` is a server written in the wrong table.
+            let mut misplaced = false;
+            for (key, value) in table.iter() {
+                let name = key.get_ref();
+                if !SERVERS_KEYS.contains(&name.as_ref()) && value.get_ref().as_table().is_some() {
+                    misplaced = true;
+                    self.error(
+                        Some(key.span()),
+                        format!(
+                            "`[servers.{name}]` is not a server: [servers] holds only `allow` \
+                             and `deny`, and each server is `[server.<name>]`"
+                        ),
+                        Some(format!("did you mean `[server.{name}]`?")),
+                    );
+                }
+            }
+            if !misplaced {
+                self.unknown_keys(table, "in [servers]", SERVERS_KEYS);
+            }
+            let allow = table
+                .get("allow")
+                .map(|list| self.server_entries(list, "allow"));
+            let deny = table
+                .get("deny")
+                .map(|list| self.server_entries(list, "deny"));
+            // Only lists with no error say which servers they exclude.
+            if self.diagnostics.len() == errors {
+                let lists = std::sync::Arc::new(callgate_mcp::ServerLists::new(
+                    allow.map(|entries| entries.into_iter().flatten().collect()),
+                    deny.into_iter().flatten().flatten().collect(),
+                ));
+                self.excluded_servers(root, &lists);
+            }
+        }
         if let Some(value) = root.get("telemetry")
             && let Some(table) = self.table(value, "`telemetry`")
         {
             self.unknown_keys(table, "in [telemetry]", TELEMETRY_KEYS);
-            self.optional_string(table, "otlp_endpoint", "[telemetry]");
+            // Ruling 1 on #223: `https` to any host, `http` only to a
+            // loopback address, since spans carry tool names and run ids.
+            if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = self.string(endpoint, "`otlp_endpoint` in [telemetry]")
+                && !text.is_empty()
+                && !cfg!(feature = "telemetry")
+            {
+                // A key that would do nothing (OQ1 on #223).
+                self.error(
+                    Some(endpoint.span()),
+                    "`otlp_endpoint` in [telemetry] is set, but this callgate was built without \
+                     the `telemetry` feature"
+                        .into(),
+                    Some("leave it empty, or use a build with the `telemetry` feature".into()),
+                );
+            } else if let Some(endpoint) = table.get("otlp_endpoint")
+                && let Some(text) = endpoint.get_ref().as_str()
+                && !text.is_empty()
+                && let Err(why) = otlp_endpoint(text)
+            {
+                self.error(
+                    Some(endpoint.span()),
+                    format!("`otlp_endpoint` in [telemetry] {why}, not `{text}`"),
+                    Some(
+                        "use `https://<host>[:<port>]`, or `http://` to a loopback address such \
+                         as `http://127.0.0.1:4318`"
+                            .into(),
+                    ),
+                );
+            }
+            if let Some(headers) = table.get("headers") {
+                self.telemetry_headers(headers);
+            }
         }
         if let Some(value) = root.get("secrets")
             && let Some(table) = self.table(value, "`secrets`")
@@ -1658,8 +2111,8 @@ impl Checker {
                     file: self.file.clone(),
                     position: Some(position(self.source.as_bytes(), span.start)),
                     message: format!(
-                        "{setting} has no effect{} until {} (Phase {}); {}",
-                        entry.scope, entry.requirement, entry.phase, entry.note
+                        "{setting} has no effect until {} (Phase {}); {LATER_PHASES}",
+                        entry.requirement, entry.phase
                     ),
                     hint: None,
                 };
@@ -1676,6 +2129,9 @@ impl Checker {
         };
         self.script_names(servers);
         for (name, server) in servers.iter() {
+            if is_name(name.get_ref()) {
+                self.server_names.push(name.get_ref().to_string());
+            }
             let ctx = format!("[server.{}]", name.get_ref());
             if !is_name(name.get_ref()) {
                 self.error(
@@ -1989,6 +2445,188 @@ impl Checker {
                 );
             }
         }
+    }
+
+    /// `[approvals] channels`: each a channel of Phase 2, once (ruling 3 on
+    /// #217). The valid names, in order.
+    fn channels(&mut self, value: &Value<'_>) -> Vec<String> {
+        let Some(items) = self.array_of(value, "`channels` in [approvals]", "an array of strings")
+        else {
+            return Vec::new();
+        };
+        let mut channels: Vec<String> = Vec::new();
+        for item in items {
+            let Some(name) = self.string(item, "each entry of `channels` in [approvals]") else {
+                continue;
+            };
+            if let Some((_, phase)) = LATER_CHANNELS.iter().find(|(later, _)| *later == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("the `{name}` approval channel comes in {phase}"),
+                    Some(format!(
+                        "use one of {} until then",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if !crate::approvals::CHANNELS.contains(&name) {
+                self.error(
+                    Some(item.span()),
+                    format!("unknown approval channel `{name}` in [approvals]"),
+                    Some(format!(
+                        "`channels` lists {}",
+                        list(crate::approvals::CHANNELS)
+                    )),
+                );
+            } else if channels.iter().any(|seen| seen == name) {
+                self.error(
+                    Some(item.span()),
+                    format!("`{name}` is listed twice in `channels` in [approvals]"),
+                    None,
+                );
+            } else {
+                channels.push(name.to_owned());
+            }
+        }
+        channels
+    }
+
+    /// `[approvals.callback]`: `url`, a loopback literal; `listen`, a
+    /// loopback address and port; `secret`, a `secret:<name>` reference
+    /// (interface.md, "Approval callback"; gate.md, "Channels").
+    fn callback(&mut self, value: &Value<'_>) {
+        let Some(table) = self.table(value, "`callback` in [approvals]") else {
+            return;
+        };
+        self.unknown_keys(table, "in [approvals.callback]", CALLBACK_KEYS);
+        for key in CALLBACK_KEYS {
+            if !table.contains_key(*key) {
+                self.error(
+                    Some(value.span()),
+                    format!("[approvals.callback] has no `{key}`"),
+                    Some(
+                        "[approvals.callback] needs `url`, `listen` and `secret` (interface.md, \
+                         \"Approval callback\")"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        if let Some((url, span)) = self.optional_string(table, "url", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::callback_url(&url)
+        {
+            // Never repeated: a query may carry a token.
+            self.error(
+                Some(span),
+                format!("`url` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((listen, span)) = self.optional_string(table, "listen", "[approvals.callback]")
+            && let Err((message, hint)) = crate::approvals::listen_address(&listen)
+        {
+            self.error(
+                Some(span),
+                format!("`listen` in [approvals.callback] {message}"),
+                hint,
+            );
+        }
+        if let Some((secret, span)) = self.optional_string(table, "secret", "[approvals.callback]")
+        {
+            if secret.starts_with("secret:") {
+                self.secret_reference(&secret, span, "`secret` in [approvals.callback]");
+            } else {
+                // The value itself is never repeated: it may be the secret.
+                self.error(
+                    Some(span),
+                    "`secret` in [approvals.callback] must be a `secret:<name>` reference, \
+                     not a value"
+                        .into(),
+                    Some(
+                        "store the value with `callgate secrets set <name>` and write \
+                         `secret = \"secret:<name>\"`"
+                            .into(),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `headers` in `[telemetry]` (ruling 4 on #223): HTTP-token names,
+    /// none the exporter sets itself and none twice, each value a literal
+    /// with no line break, or `secret:<name>`.
+    fn telemetry_headers(&mut self, value: &Value<'_>) {
+        let what = "`headers` in [telemetry]";
+        let Some(headers) = self.table(value, what) else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in headers.iter() {
+            let header = name.get_ref();
+            let lower = header.to_ascii_lowercase();
+            if !is_http_token(header) {
+                self.error(
+                    Some(name.span()),
+                    format!("`{header}` in {what} is not an HTTP header name"),
+                    Some("header names use letters, digits and !#$%&'*+-.^_`|~".into()),
+                );
+                continue;
+            }
+            if TELEMETRY_RESERVED_HEADERS.contains(&lower.as_str()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} cannot set `{header}`: the exporter sets it"),
+                    None,
+                );
+                continue;
+            }
+            if !seen.insert(lower.clone()) {
+                self.error(
+                    Some(name.span()),
+                    format!("{what} sets `{lower}` twice (header names are compared without case)"),
+                    None,
+                );
+                continue;
+            }
+            let item = format!("`headers.{header}` in [telemetry]");
+            let Some(text) = self.string(value, &item) else {
+                continue;
+            };
+            if text.starts_with("secret:") {
+                self.secret_reference(text, value.span(), &item);
+            } else if text.chars().any(char::is_control) {
+                self.error(
+                    Some(value.span()),
+                    format!("{item} holds a control character, such as a line break"),
+                    None,
+                );
+            }
+        }
+    }
+
+    /// The warning when the policy can ask and `[approvals] channels`
+    /// names no channel (gate.md, "Channels"): every ask is then
+    /// `approval_unavailable` at once. At the first asking rule's verdict.
+    fn ask_without_channel(&mut self) {
+        if self.channels_listed {
+            return;
+        }
+        let Some(ask) = self.first_ask.take() else {
+            return;
+        };
+        let diagnostic = Diagnostic {
+            file: ask.file,
+            position: Some(ask.position),
+            message: format!(
+                "{} asks for approval, and `channels` in [approvals] names no channel: every \
+                 ask is refused at once with `approval_unavailable`",
+                ask.ctx
+            ),
+            hint: Some(
+                "list a channel in [approvals], for example `channels = [\"mcp\", \"terminal\"]`"
+                    .into(),
+            ),
+        };
+        self.warnings.push((ask.order, diagnostic));
     }
 
     fn secret_reference(&mut self, text: &str, span: Range<usize>, what: &str) {
@@ -2406,6 +3044,10 @@ impl Checker {
             let when = self.optional_string(table, "when", &ctx);
             // `matches()` patterns that set the `i` flag (#150).
             let mut case_insensitive = Vec::new();
+            // Labels the condition tests the absence of (R2 on #207).
+            let mut absent: Vec<String> = Vec::new();
+            // Every label test's literal (#261, ruling 1).
+            let mut tested: Vec<LabelTested> = Vec::new();
             if let Some((when, span)) = &when {
                 if when.trim().is_empty() {
                     self.error(
@@ -2425,10 +3067,12 @@ impl Checker {
                             );
                         }
                         Ok(policy) => {
-                            if let Some(needs) = policy.needs("check").filter(|n| n.any()) {
-                                self.fail_closed_warning(span.clone(), &ctx, needs);
+                            if policy.needs("check").is_some_and(Needs::any) {
+                                self.fail_closed_warning(span.clone(), &ctx);
                             }
                             case_insensitive = policy.case_insensitive_patterns("check").to_vec();
+                            absent = policy.labels_tested_absent("check").to_vec();
+                            tested = policy.labels_tested("check").to_vec();
                         }
                     }
                 }
@@ -2445,6 +3089,14 @@ impl Checker {
                     let what = format!("`verdict` in {ctx}");
                     if let Some(text) = self.string(value, &what) {
                         verdict = parse_verdict(text);
+                        if verdict == Some(Verdict::Ask) && self.first_ask.is_none() {
+                            self.first_ask = Some(FirstAsk {
+                                order: self.order,
+                                file: self.file.clone(),
+                                position: position(self.source.as_bytes(), value.span().start),
+                                ctx: ctx.clone(),
+                            });
+                        }
                         if verdict.is_none() {
                             self.error(
                                 Some(value.span()),
@@ -2453,6 +3105,27 @@ impl Checker {
                             );
                         }
                     }
+                }
+            }
+            // #261, ruling 1: a label test no tool can ever satisfy (a typo, a
+            // look-alike letter, or a label of the other kind) is refused,
+            // whatever the verdict: a deny on it would silently never apply.
+            let mut impossible = HashSet::new();
+            if let Some((_, span)) = &when {
+                for test in &tested {
+                    if !self.label_possible(test) {
+                        self.impossible_label_test(span.clone(), &ctx, test);
+                        impossible.insert(test.label.clone());
+                    }
+                }
+            }
+            // R2 on #207: no default gives a custom label, so an allow rule
+            // on its absence allows every tool the entries miss.
+            if let (Some(Verdict::Allow), Some((_, span))) = (verdict, &when) {
+                for label in absent.iter().filter(|label| {
+                    !BUILT_IN_LABELS.contains(&label.as_str()) && !impossible.contains(*label)
+                }) {
+                    self.custom_label_absent_warning(span.clone(), &ctx, label);
                 }
             }
             // Any verdict: under a negation, a deny rule bounds an allowed
@@ -2525,6 +3198,34 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
+    /// Ruling 8 on #260: a typo in a rule's tool fails closed, but one in a
+    /// budget's fails open (the budget counts nothing), so `check` warns when
+    /// the server part of a budget's tool pattern names no `[server.*]`.
+    fn budget_server_warnings(&mut self) {
+        for (order, file, at, ctx, pattern) in std::mem::take(&mut self.budget_patterns) {
+            if check_tool_pattern(&pattern).is_err()
+                || self
+                    .server_names
+                    .iter()
+                    .any(|server| pattern_names_server(&pattern, server))
+            {
+                continue;
+            }
+            let diagnostic = Diagnostic {
+                file,
+                position: Some(at),
+                message: format!(
+                    "`{pattern}` in {ctx} names no [server.*] in this config, so the budget \
+                     counts no call through it: a typo in a budget lets every call through"
+                ),
+                hint: Some(
+                    "use a server name from your [server.*] tables, or `*` for every tool".into(),
+                ),
+            };
+            self.warnings.push((order, diagnostic));
+        }
+    }
+
     /// Warns that rule `ctx`, whose condition is at `span`, has `matches()`
     /// patterns that fold case by Unicode's rules (#150).
     fn case_insensitive_warning(&mut self, span: Range<usize>, ctx: &str, patterns: &[String]) {
@@ -2548,22 +3249,225 @@ impl Checker {
         self.warnings.push((self.order, diagnostic));
     }
 
-    /// Warns that the condition at `span` reads what callgate does not track
-    /// yet, so the gate evaluates it fail-closed (#31).
-    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str, needs: Needs) {
-        let what = match (needs.taint, needs.labels) {
-            (true, true) => {
-                "taint (`run.seen`, `conv.seen`) and labels (`tool.sources`, `tool.sinks`)"
-            }
-            (true, false) => "taint (`run.seen`, `conv.seen`)",
-            _ => "labels (`tool.sources`, `tool.sinks`)",
+    /// An allow rule that reads a custom label negated (R2 on #207).
+    /// Whether a tool can carry `test.label` in the list it is tested in:
+    /// a built-in label of that kind, or one declared in `[label_kinds]` as
+    /// that kind (#261, ruling 1).
+    fn label_possible(&self, test: &LabelTested) -> bool {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        built_in.contains(&test.label.as_str())
+            || self
+                .label_kinds
+                .get(&test.label)
+                .is_some_and(|(declared, _, _)| *declared == kind)
+    }
+
+    /// The built-in labels of a list's kind, and its `[label_kinds]` key.
+    fn label_kind(sinks: bool) -> (&'static [&'static str], &'static str) {
+        if sinks {
+            (&labels::BUILT_IN_SINKS, "sinks")
+        } else {
+            (&labels::BUILT_IN_SOURCES, "sources")
+        }
+    }
+
+    /// The error for a label test that can never be true (#261, ruling 1):
+    /// it names the rule, the literal, and the nearest label of the right
+    /// kind.
+    fn impossible_label_test(&mut self, span: Range<usize>, ctx: &str, test: &LabelTested) {
+        let (built_in, kind) = Self::label_kind(test.sinks);
+        let other = if test.sinks { "sources" } else { "sinks" };
+        let mut candidates: Vec<&str> = built_in.to_vec();
+        let mut declared: Vec<&str> = self
+            .label_kinds
+            .iter()
+            .filter(|(_, (k, _, _))| *k == kind)
+            .map(|(label, _)| label.as_str())
+            .collect();
+        declared.sort_unstable();
+        candidates.extend(declared);
+        let label = &test.label;
+        let other_kind = labels::BUILT_IN_SOURCES
+            .iter()
+            .chain(labels::BUILT_IN_SINKS.iter())
+            .any(|l| l == label)
+            || self.label_kinds.contains_key(label);
+        let why = if other_kind {
+            format!("`{label}` is one of the {other}, never one of the {kind}")
+        } else {
+            format!("`{label}` is neither a built-in label nor declared in [label_kinds]")
         };
+        let hint = match closest(label, &candidates) {
+            Some(nearest) => format!("did you mean `{nearest}`, one of the {kind}?"),
+            None if other_kind => format!("test it in `tool.{other}`"),
+            None => format!(
+                "declare it under [label_kinds] as `{kind} = [\"{label}\"]`, or test a label \
+                 tools carry: one of {}",
+                list(&candidates)
+            ),
+        };
+        self.error(
+            Some(span),
+            format!(
+                "{ctx} tests `\"{label}\" in tool.{kind}`, which can never be true: {why}, so \
+                 no tool carries it there"
+            ),
+            Some(hint),
+        );
+    }
+
+    fn custom_label_absent_warning(&mut self, span: Range<usize>, ctx: &str, label: &str) {
         let diagnostic = Diagnostic {
             file: self.file.clone(),
             position: Some(position(self.source.as_bytes(), span.start)),
             message: format!(
-                "{ctx} uses {what}, which callgate does not track until taint and approvals \
-                 arrive (Phase 2): the condition is evaluated fail-closed until then"
+                "{ctx} allows a call when the custom label `{label}` is absent, but no default \
+                 gives a custom label: every tool your `[[label]]` entries do not label \
+                 `{label}` is allowed"
+            ),
+            hint: Some(format!(
+                "label every tool that has `{label}` with an entry, or deny on \
+                 `\"{label}\" in tool.sources` (or `tool.sinks`) instead"
+            )),
+        };
+        self.warnings.push((self.order, diagnostic));
+    }
+
+    /// The entries of `[servers]`' `key` list, each checked: `None` for one
+    /// refused, at its place.
+    fn server_entries(
+        &mut self,
+        list: &Value<'_>,
+        key: &str,
+    ) -> Vec<Option<callgate_mcp::ServerEntry>> {
+        let what = format!("`{key}` in [servers]");
+        let Some(items) = self.array_of(list, &what, "an array of inline tables") else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in items {
+            let Some(entry) = self.table(item, &format!("each entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let kinds: Vec<(&str, &Value<'_>)> = entry
+                .iter()
+                .map(|(name, value)| (name.get_ref().as_ref(), value))
+                .collect();
+            let known: Vec<&(&str, &Value<'_>)> = kinds
+                .iter()
+                .filter(|(name, _)| SERVER_ENTRY_KINDS.contains(name))
+                .collect();
+            if kinds.len() != 1 || known.len() != 1 {
+                self.error(
+                    Some(item.span()),
+                    format!(
+                        "each entry of {what} has exactly one of `name`, `command` and `url`, \
+                         found {}",
+                        if kinds.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            kinds
+                                .iter()
+                                .map(|(name, _)| format!("`{name}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        }
+                    ),
+                    Some(
+                        "write one entry per kind, such as `{ name = \"github*\" }` or \
+                         `{ command = \"/usr/bin/npx\" }`"
+                            .into(),
+                    ),
+                );
+                entries.push(None);
+                continue;
+            }
+            let (kind, value) = *known[0];
+            let Some(text) = self.string(value, &format!("`{kind}` of an entry of {what}")) else {
+                entries.push(None);
+                continue;
+            };
+            let parsed = match kind {
+                "name" => callgate_mcp::ServerEntry::name(text),
+                "command" => callgate_mcp::ServerEntry::command(text),
+                _ => callgate_mcp::ServerEntry::url(text),
+            };
+            match parsed {
+                Ok(entry) => entries.push(Some(entry)),
+                Err(message) => {
+                    self.error(Some(value.span()), format!("{message}, in {what}"), None);
+                    entries.push(None);
+                }
+            }
+        }
+        entries
+    }
+
+    /// Warns, for each configured server `lists` exclude, that it is never
+    /// started (CON-006).
+    fn excluded_servers(
+        &mut self,
+        root: &DeTable<'_>,
+        lists: &std::sync::Arc<callgate_mcp::ServerLists>,
+    ) {
+        let Some(DeValue::Table(servers)) = root.get("server").map(|v| v.get_ref()) else {
+            return;
+        };
+        let path = std::env::var_os("PATH");
+        for (name, entry) in servers.iter() {
+            let Some(table) = entry.get_ref().as_table() else {
+                continue;
+            };
+            let name = name.get_ref().to_string();
+            let text = |table: &DeTable<'_>, key: &str| {
+                table
+                    .get(key)
+                    .and_then(|v| v.get_ref().as_str())
+                    .map(str::to_owned)
+            };
+            let server = if let Some(command) = text(table, "command") {
+                let mut server = callgate_mcp::ServerConfig::stdio(&name, command);
+                if let Some(vars) = table.get("env").and_then(|v| v.get_ref().as_table())
+                    && let Some(value) = text(vars, "PATH")
+                {
+                    server = server.env("PATH", value);
+                }
+                server
+            } else if let Some(url) = text(table, "url") {
+                callgate_mcp::ServerConfig::http(&name, url)
+            } else {
+                continue;
+            };
+            if let callgate_mcp::Admission::Excluded { reason, .. } =
+                lists.admit(server, path.as_deref())
+            {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), entry.span().start)),
+                    message: format!(
+                        "server `{name}` is excluded: {reason}, so callgate never starts it"
+                    ),
+                    hint: Some(
+                        "change [servers] to allow it, or remove the server if it is not wanted"
+                            .into(),
+                    ),
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
+        }
+    }
+
+    /// Warns that the condition at `span` reads what callgate does not track
+    /// yet, so the gate evaluates it fail-closed (#31).
+    fn fail_closed_warning(&mut self, span: Range<usize>, ctx: &str) {
+        let diagnostic = Diagnostic {
+            file: self.file.clone(),
+            position: Some(position(self.source.as_bytes(), span.start)),
+            message: format!(
+                "{ctx} uses taint (`run.seen`, `conv.seen`), which callgate does not track until \
+                 taint and approvals arrive (Phase 2): the condition is evaluated fail-closed \
+                 until then"
             ),
             hint: Some("fail-closed: false for an allow rule, true for an ask or deny rule".into()),
         };
@@ -2573,18 +3477,221 @@ impl Checker {
     /// Compiles every rule together with the gate's `Policy::new`, so a
     /// config `check` accepts is one the gate loads (#31). Each rule already
     /// compiled on its own; this catches anything only the whole set shows.
+    /// `[[budget]]` (GAT-007, rulings on #211): a required, unique `id`; a
+    /// `scope` of `run`, `user` or `tool`; optional `tools` patterns (none:
+    /// every tool); and one limit of the scope's shape: `max_calls` for
+    /// `run`, `per` (`"<N>/<unit>"`) for `user` and `tool`.
+    fn budgets(&mut self, value: &Value<'_>) {
+        let Some(entries) = self.array(value, "`budget`") else {
+            return;
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            let number = index + 1;
+            let Some(table) = self.table(entry, &format!("[[budget]] number {number}")) else {
+                continue;
+            };
+            let ctx = match table.get("id").and_then(|v| v.get_ref().as_str()) {
+                Some(id) => format!("[[budget]] `{id}`"),
+                None => format!("[[budget]] number {number}"),
+            };
+            self.unknown_keys(table, &format!("in {ctx}"), BUDGET_KEYS);
+            let errors_before = self.diagnostics.len();
+            let id = self.optional_string(table, "id", &ctx);
+            match &id {
+                None if !table.contains_key("id") => self.error(
+                    Some(entry.span()),
+                    format!("{ctx} has no `id`"),
+                    Some("give every budget a unique `id`; a refusal names it".into()),
+                ),
+                Some((id, span)) => match self.budget_ids.get(id).cloned() {
+                    Some(first) => self.error(
+                        Some(span.clone()),
+                        format!("duplicate budget id `{id}`; it is first defined at {first}"),
+                        Some("budget ids must be unique".into()),
+                    ),
+                    None => {
+                        let at = self.location(span);
+                        self.budget_ids.insert(id.clone(), at);
+                    }
+                },
+                _ => {}
+            }
+            let scope = match table.get("scope") {
+                None => {
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `scope`"),
+                        Some("`scope` is one of `run`, `user` or `tool`".into()),
+                    );
+                    None
+                }
+                Some(value) => match self.string(value, &format!("`scope` in {ctx}")) {
+                    None => None,
+                    Some(text) => {
+                        let scope = BudgetScope::parse(text);
+                        if scope.is_none() {
+                            self.error(
+                                Some(value.span()),
+                                format!("unknown `scope` {text:?} in {ctx}"),
+                                Some("`scope` is one of `run`, `user` or `tool`".into()),
+                            );
+                        }
+                        scope
+                    }
+                },
+            };
+            let mut tools = Vec::new();
+            if let Some(value) = table.get("tools") {
+                let what = format!("`tools` in {ctx}");
+                if let Some(items) = self.array(value, &what) {
+                    if items.is_empty() {
+                        self.error(
+                            Some(value.span()),
+                            format!("{what} is empty, so the budget counts no call"),
+                            Some("leave `tools` out to count every tool".into()),
+                        );
+                    }
+                    tools = items
+                        .iter()
+                        .filter_map(|item| item.get_ref().as_str().map(str::to_owned))
+                        .collect();
+                    for item in items.iter() {
+                        if let Some(text) = item.get_ref().as_str() {
+                            self.budget_patterns.push((
+                                self.order,
+                                self.file.clone(),
+                                position(self.source.as_bytes(), item.span().start),
+                                ctx.clone(),
+                                text.to_owned(),
+                            ));
+                        }
+                    }
+                }
+                self.tool_patterns(value, &what);
+            }
+            let limit = self.budget_limit(entry, table, &ctx, scope);
+            if self.diagnostics.len() == errors_before
+                && let (Some((id, _)), Some(scope), Some(limit)) = (id, scope, limit)
+            {
+                match Budget::new(id, scope, tools, limit) {
+                    Ok(budget) => self.budgets.push(budget),
+                    Err(why) => self.error(Some(entry.span()), format!("{ctx}: {why}"), None),
+                }
+            }
+        }
+    }
+
+    /// The limit of a `[[budget]]`: `max_calls` for a `run` budget, `per`
+    /// for a `user` or `tool` one, and never both (rulings 2 and 3 on #211).
+    fn budget_limit(
+        &mut self,
+        entry: &Value<'_>,
+        table: &DeTable<'_>,
+        ctx: &str,
+        scope: Option<BudgetScope>,
+    ) -> Option<BudgetLimit> {
+        let max_calls = table.get("max_calls");
+        let per = table.get("per");
+        let wants_per = matches!(scope, Some(BudgetScope::User | BudgetScope::Tool));
+        let wants_max = matches!(scope, Some(BudgetScope::Run));
+        let shape = |scope: BudgetScope| {
+            if scope == BudgetScope::Run {
+                "a `run` budget takes `max_calls`, the calls one run may make".to_owned()
+            } else {
+                format!(
+                    "a `{}` budget takes `per`, a rate such as \"100/h\"",
+                    scope.as_str()
+                )
+            }
+        };
+        match (max_calls, per) {
+            (None, None) => {
+                if let Some(scope) = scope {
+                    let key = if wants_per { "per" } else { "max_calls" };
+                    self.error(
+                        Some(entry.span()),
+                        format!("{ctx} has no `{key}`"),
+                        Some(shape(scope)),
+                    );
+                }
+                None
+            }
+            (Some(_), Some(per)) => {
+                self.error(
+                    Some(per.span()),
+                    format!("{ctx} has both `max_calls` and `per`; one budget is one limit"),
+                    Some("write two budgets for two limits".into()),
+                );
+                None
+            }
+            (Some(max), None) => {
+                if wants_per {
+                    self.error(
+                        Some(max.span()),
+                        format!("`max_calls` in {ctx} is for `run` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let what = format!("`max_calls` in {ctx}");
+                let before = self.diagnostics.len();
+                self.bounded(max, &what, 1, budgets::MAX_CALLS as i64);
+                if self.diagnostics.len() != before {
+                    return None;
+                }
+                match max.get_ref() {
+                    DeValue::Integer(i) => integer(i)
+                        .and_then(|n| u64::try_from(n).ok())
+                        .map(BudgetLimit::MaxCalls),
+                    _ => None,
+                }
+            }
+            (None, Some(per)) => {
+                if wants_max {
+                    self.error(
+                        Some(per.span()),
+                        format!("`per` in {ctx} is for `user` and `tool` budgets only"),
+                        scope.map(shape),
+                    );
+                    return None;
+                }
+                let text = self.string(per, &format!("`per` in {ctx}"))?;
+                match budgets::parse_rate(text) {
+                    Ok((calls, seconds)) => Some(BudgetLimit::Per { calls, seconds }),
+                    Err(why) => {
+                        self.error(Some(per.span()), format!("`per` in {ctx}: {why}"), None);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn policy(&mut self) {
         if !self.diagnostics.is_empty() {
             return;
         }
-        match Policy::new(std::mem::take(&mut self.policy_rules)) {
+        let budgets = std::mem::take(&mut self.budgets);
+        match Policy::new(std::mem::take(&mut self.policy_rules))
+            .and_then(|policy| policy.with_budgets(budgets))
+        {
             Ok(policy) => self.compiled = Some(policy),
             Err(error) => self.policy_error(&error),
         }
         // Each entry was checked on its own, ties included; this catches
         // anything only the whole set shows.
         match Labels::new(std::mem::take(&mut self.label_rules)) {
-            Ok(labels) => self.compiled_labels = Some(labels),
+            Ok(labels) => {
+                let declared = |kind: &str| {
+                    self.label_kinds
+                        .iter()
+                        .filter(|(_, (declared, _, _))| *declared == kind)
+                        .map(|(label, _)| label.clone())
+                        .collect::<Vec<_>>()
+                };
+                let (sources, sinks) = (declared("sources"), declared("sinks"));
+                self.compiled_labels = Some(labels.with_kinds(sources, sinks));
+            }
             Err(error) => self.push(
                 0,
                 Diagnostic {
@@ -2625,6 +3732,50 @@ impl Checker {
                 Some(format!("this callgate reads version {CONFIG_VERSION}")),
             ),
             _ => self.wrong_type(value, what, "an integer"),
+        }
+    }
+
+    /// Refuses each pattern of `[expose] first` that some tool name matches
+    /// together with a pattern of `second`, naming both (EXP-004).
+    fn mode_conflicts(&mut self, table: &DeTable<'_>, first: &str, second: &str) {
+        let patterns = |key: &str| -> Vec<(String, Range<usize>)> {
+            table
+                .get(key)
+                .and_then(|v| v.get_ref().as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let text = item.get_ref().as_str()?;
+                            check_tool_pattern(text).ok()?;
+                            Some((text.to_owned(), item.span()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let others = patterns(second);
+        for (pattern, span) in patterns(first) {
+            for (other, _) in &others {
+                if callgate_policy::labels::patterns_overlap(&pattern, other) {
+                    let why = if first == "direct" {
+                        format!(
+                            "`{pattern}` in `direct` and `{other}` in `code_only` can match the \
+                             same tool, which `hybrid` would list directly though it is code only"
+                        )
+                    } else {
+                        format!(
+                            "`{pattern}` in `{first}` and `{other}` in `{second}` can match the \
+                             same tool, which would have two calling modes"
+                        )
+                    };
+                    self.error(
+                        Some(span.clone()),
+                        format!("{why} (in [expose])"),
+                        Some("narrow one of the patterns so that no tool name matches both".into()),
+                    );
+                }
+            }
         }
     }
 
@@ -3012,6 +4163,41 @@ fn edit_distance(a: &str, b: &str) -> usize {
 mod tests {
     use super::*;
 
+    /// Finding 6 of the review of #252: `check` parses the endpoint as the
+    /// exporter does, so what passes is exactly what loads.
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn jrn_006_check_parses_the_endpoint_as_the_exporter_does() {
+        for good in [
+            "http://127.0.0.1:4318",
+            "http://127.0.0.1:4318/otel/",
+            "http://[::1]:4318",
+            "https://collector.example:4318/v1",
+        ] {
+            assert_eq!(otlp_endpoint(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "http://[::1]evil.com",
+            "http://127.0.0.1:4318/v1?x#y",
+            "http://127.0.0.1:4318/v1#y",
+            "https://collector.example/v1?token=x",
+            "http://user@127.0.0.1:4318",
+            "http://127.0.0.1:4318@evil.com",
+            "https://user:pass@collector.example",
+            "http://2130706433:4318",
+            "http://127.1:4318",
+            "http://[::ffff:127.0.0.1]:4318",
+            "HTTP://127.0.0.1:4318",
+            "http://localhost:4318",
+            "http://10.0.0.5:4318",
+            "http:// 127.0.0.1:4318",
+            "http://127.0.0.1:4318\t",
+            "http://",
+        ] {
+            assert!(otlp_endpoint(bad).is_err(), "{bad} passed");
+        }
+    }
+
     /// The ruling on #199: `effective` shows an `env` or header value by
     /// name only: a `secret:<name>` reference as it is, any other value as
     /// `set`, never the value itself, which may be a credential written in
@@ -3120,9 +4306,10 @@ mod tests {
     fn dx_001_config_md_gives_every_key() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/config.md");
         let text = std::fs::read_to_string(&path).expect("config.md");
-        let tables: [(&str, &[&str]); 15] = [
+        let tables: [(&str, &[&str]); 17] = [
             ("Top level", TOP_LEVEL_KEYS),
             ("`[server.<name>]`", SERVER_KEYS),
+            ("`[servers]`", SERVERS_KEYS),
             ("`[expose]`", EXPOSE_KEYS),
             ("`[execute]`", EXECUTE_KEYS),
             ("`[execute.limits]`", EXECUTE_LIMITS_KEYS),
@@ -3133,6 +4320,7 @@ mod tests {
             ("`[taint]`", TAINT_KEYS),
             ("`[limits]`", LIMITS_KEYS),
             ("`[approvals]`", APPROVALS_KEYS),
+            ("`[approvals.callback]`", CALLBACK_KEYS),
             ("`[journal]`", JOURNAL_KEYS),
             ("`[telemetry]`", TELEMETRY_KEYS),
             ("`[secrets]`", SECRETS_KEYS),
@@ -3169,13 +4357,17 @@ mod tests {
             }
         }
         // Every bound the checker enforces is the one the rows give.
-        for (key, max) in EXECUTE_LIMITS.iter().chain(LISTING_LIMITS.iter()) {
+        for (key, max) in EXECUTE_LIMITS
+            .iter()
+            .chain(LISTING_LIMITS.iter())
+            .chain(SIZE_LIMITS.iter())
+        {
             let row = text
                 .lines()
                 .find(|line| line.starts_with(&format!("| `{key}` |")))
                 .unwrap_or_default();
             let max = max.to_string();
-            let grouped = if max.len() > 4 {
+            let grouped = if max.len() > 3 {
                 format!("{},{}", &max[..max.len() - 3], &max[max.len() - 3..])
             } else {
                 max.clone()
@@ -3376,7 +4568,19 @@ mod tests {
             for verdict in ["deny", "ask"] {
                 let text = config(verdict, pattern);
                 let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
-                assert_eq!(summary.warnings.len(), 1, "{verdict} {pattern}");
+                // An ask with no approval channel also warns (APP-005).
+                let flagged = summary
+                    .warnings
+                    .iter()
+                    .filter(|w| w.message.contains("`i` flag"))
+                    .count();
+                assert_eq!(flagged, 1, "{verdict} {pattern}");
+                assert_eq!(
+                    summary.warnings.len(),
+                    1 + usize::from(verdict == "ask"),
+                    "{verdict} {pattern}: {:?}",
+                    summary.warnings
+                );
             }
         }
         for pattern in ["^shop\\\\.test$", "(?-i)shop", "(?m)^shop$", "[(]?i[)]"] {
@@ -3435,8 +4639,9 @@ mod tests {
     }
 
     /// #163: `check` warns for every condition the gate evaluates
-    /// fail-closed in Phase 1, `run.seen` read as a field included, from
-    /// the gate's own analysis; tracked reads get no warning.
+    /// fail-closed, `run.seen` read as a field included, from the gate's
+    /// own analysis; tracked reads get no warning. Labels are tracked since
+    /// GAT-003 (criterion 7).
     #[test]
     fn gat_002_check_warns_for_every_fail_closed_condition() {
         let config = |when: &str| {
@@ -3444,15 +4649,13 @@ mod tests {
                 "version = 1\n\n[[rule]]\nid = \"r\"\ntools = [\"*\"]\nwhen = '{when}'\nverdict = \"deny\"\n"
             )
         };
+        // Conversation taint, until GAT-005. Run taint is tracked since
+        // GAT-004, so its conditions give no warning (#208 criterion 8).
         for when in [
-            r#""pii" in run.seen"#,
-            "run.seen.size() > 0",
-            "has(run.seen)",
-            r#"run.seen("pii")"#,
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
-            r#""write" in tool.sinks"#,
-            "has(tool.sources)",
+            "has(conv.seen)",
+            r#"conv.seen("pii")"#,
         ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
@@ -3463,7 +4666,16 @@ mod tests {
                 summary.warnings
             );
         }
-        for when in ["run.calls > 3", r#"tool.name == "x""#] {
+        for when in [
+            "run.calls > 3",
+            r#"tool.name == "x""#,
+            r#""write" in tool.sinks"#,
+            "has(tool.sources)",
+            r#""pii" in run.seen"#,
+            "run.seen.size() > 0",
+            "has(run.seen)",
+            r#"run.seen("pii")"#,
+        ] {
             let text = config(when);
             let summary = check(Path::new("callgate.toml"), text.as_bytes()).expect("valid");
             assert!(
@@ -3471,6 +4683,92 @@ mod tests {
                 "{when}: {:?}",
                 summary.warnings
             );
+        }
+    }
+
+    /// GAT-007, ruling 8 on #260: a typo in a rule fails closed, but a typo in
+    /// a budget fails open, so `check` warns when the server part of a
+    /// budget's tool pattern names no `[server.*]`. `*`, and a server part
+    /// whose `*` matches a server, give no warning.
+    #[test]
+    fn gat_007_check_warns_for_a_budget_that_names_no_server() {
+        let warnings = |tools: &str| {
+            let text = format!(
+                "version = 1\n\n[server.github]\ncommand = \"gh-mcp\"\n\n\
+                 [[budget]]\nid = \"b\"\nscope = \"run\"\ntools = [{tools}]\nmax_calls = 3\n"
+            );
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for tools in [r#""gihtub.*""#, r#""github.*", "gitlab.create_issue""#] {
+            let found = warnings(tools);
+            assert_eq!(found.len(), 1, "{tools}: {found:?}");
+            assert!(
+                found[0].message.contains("no [server.") && found[0].message.contains("[[budget]]"),
+                "{tools}: {found:?}"
+            );
+            assert_eq!(found[0].position.map(|p| p.line), Some(9), "{tools}");
+        }
+        for tools in [r#""*""#, r#""github.*""#, r#""git*.list_issues""#] {
+            let found = warnings(tools);
+            assert!(found.is_empty(), "{tools}: {found:?}");
+        }
+    }
+
+    /// R2 on #207: no default gives a custom label, so `check` warns when an
+    /// allow rule reads one negated. A built-in label (which the pessimistic
+    /// default covers), a deny rule, or a label read as present gives no
+    /// warning, and two negations cancel.
+    #[test]
+    fn gat_003_check_warns_for_an_allow_on_a_custom_labels_absence() {
+        let config = |verdict: &str, when: &str| {
+            format!(
+                "version = 1\n\n[label_kinds]\nsources = [\"finance\"]\n\n\
+                 [[rule]]\nid = \"r\"\nwhen = '{when}'\nverdict = \"{verdict}\"\n"
+            )
+        };
+        let warnings = |verdict: &str, when: &str| {
+            let text = config(verdict, when);
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        for when in [
+            r#"!("finance" in tool.sources)"#,
+            r#"args.x == 1 && !("finance" in tool.sources)"#,
+            r#"!("finance" in tool["sources"])"#,
+            // Fix 6 of the re-review of #240: other ways to read it negated.
+            r#"("finance" in tool.sources) == false"#,
+            r#"false == ("finance" in tool.sources)"#,
+            r#"("finance" in tool.sources) != true"#,
+            r#"!(("finance" in tool.sources) == true)"#,
+            r#"("finance" in tool.sources) == args.flag"#,
+            r#""finance" in tool.sources ? args.x == 1 : true"#,
+            r#""finance" in tool.sources ? false : args.x == 1"#,
+            r#"!("finance" in tool.sources ? true : false)"#,
+        ] {
+            let found = warnings("allow", when);
+            assert_eq!(found.len(), 1, "{when}: {found:?}");
+            assert!(found[0].message.contains("`finance`"), "{found:?}");
+        }
+        for (verdict, when) in [
+            ("deny", r#"!("finance" in tool.sources)"#),
+            ("allow", r#""finance" in tool.sources"#),
+            ("allow", r#"!!("finance" in tool.sources)"#),
+            ("allow", r#"!("private" in tool.sources)"#),
+            ("allow", r#"("finance" in tool.sources) == true"#),
+            ("allow", r#"("finance" in tool.sources) != false"#),
+            ("allow", r#"!(("finance" in tool.sources) == false)"#),
+            (
+                "allow",
+                r#""finance" in tool.sources ? args.x == 1 : false"#,
+            ),
+            ("allow", r#"!("finance" in tool.sources ? false : true)"#),
+            ("deny", r#""finance" in tool.sources ? false : true"#),
+        ] {
+            let found = warnings(verdict, when);
+            assert!(found.is_empty(), "{verdict} {when}: {found:?}");
         }
     }
 
@@ -3615,7 +4913,7 @@ mod tests {
     #[test]
     fn dx_001_typo_hints() {
         assert_eq!(closest("arg", SERVER_KEYS), Some("args"));
-        assert_eq!(closest("servers", TOP_LEVEL_KEYS), Some("server"));
+        assert_eq!(closest("sever", TOP_LEVEL_KEYS), Some("server"));
         assert_eq!(closest("comand", SERVER_KEYS), Some("command"));
         assert_eq!(closest("zzz", SERVER_KEYS), None);
     }
@@ -3732,6 +5030,7 @@ verdict = "allow"
                 queue_capacity: Some(500),
                 write_timeout: Some(Duration::from_secs(5)),
                 durability: callgate_journal::Durability::Fsync,
+                record_results: false,
             }
         );
         assert_eq!(loaded.policy.canonical(), {

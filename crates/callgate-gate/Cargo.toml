@@ -13,15 +13,30 @@ include = ["src/**/*", "README.md"]
 
 [dependencies]
 async-trait.workspace = true
+# Approval tokens (APP-003): a token's tag is base64url.
+base64.workspace = true
 callgate-policy.workspace = true
+# The request text escapes by `text::raw_chars`, as the CLI does.
+callgate-proto.workspace = true
+# Approval tokens and seals, and `args_mac`, are HMAC-SHA256 (data.md, "Keys
+# and cryptography").
+hmac.workspace = true
 # Integers of any size keep their exact digits, so `args_hash` never makes two
 # different ids collide (data.md, "Canonical arguments").
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
 
 [dev-dependencies]
+insta.workspace = true
+# The path test parses callgate-policy's and callgate-gate's sources (GAT-003
+# criterion 11), with a line for each path it refuses.
+proc-macro2.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
+# The clippy probe's scratch crate (GAT-003 criterion 11).
+tempfile.workspace = true
+# With proc-macro2, the path test (GAT-003 criterion 11).
+syn.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 trybuild.workspace = true
 

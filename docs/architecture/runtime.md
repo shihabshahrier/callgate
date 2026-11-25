@@ -13,7 +13,7 @@ Status: draft v0.1 · 2026-11-01 · requirements EXE-*, APP-006, JRN-004
 
 | Tier | Engine | Isolation | Platforms | Use | Phase |
 |---|---|---|---|---|---|
-| 0 Python | Monty 1.4 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
+| 0 Python | Monty 1.5 (Rust interpreter for a Python subset) | Worker process + OS sandbox | Linux, macOS (Windows in Phase 5) | Default: scripts that call tools and transform data | 1 |
 | 0 JavaScript | rquickjs 0.14 (quickjs-ng); TypeScript types stripped with oxc | Same worker process + OS sandbox | Same | JS/TS scripts | 5 |
 | 1 Python | Full CPython 3.14 on WASI via eryx 0.12 (wasmtime 50) | WASM sandbox inside the OS-sandboxed worker | Linux, macOS, Windows | Scripts Monty cannot run (generators, classes with inheritance, more stdlib) | 5 (earlier if decision D2 says so) |
 | 1 Linux servers | gVisor (`runsc`) | User-space kernel | Linux | Heavier stdlib work on shared servers | 5 |
@@ -110,7 +110,7 @@ pub struct RunStats { pub duration_ms, pub calls, pub peak_memory_bytes: Option<
 
 Failures: script problems (syntax, unsupported feature, runtime error, a limit) return `Ok(RunOutcome::Failed { kind })`; a worker that crashes or breaks the protocol returns `Ok(Failed { kind: Internal })`, and that worker is killed and never returned to the pool; `Err(ExecError)` means the executor could not run the script at all (no worker could start, the pool is closed).
 
-The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008).
+The executor enforces wall time, CPU time, memory, output size and the number of calls (`max_calls`, from `[limits] calls_per_run`); a `Failed` with kind `limit` names the limit in `limit` (`callgate_proto::LimitKind`). Time and randomness come from the host (`clock_ms`, `seed`) so a script replays identically (ADR-008). The executor reads no clock: `RunRequest::new` starts `clock_ms` at 0, and the host sets it from the same `Clock` that dates the run's id and its journal (#266).
 
 ## Worker pool
 
@@ -120,7 +120,7 @@ The executor enforces wall time, CPU time, memory, output size and the number of
 - **Nothing outside a run (#135).** A worker sends nothing between its `done` or `failed` for one run and the host's `start` of the next. When a run ends, the host checks the channel before the worker may go back to the pool, and checks it again at checkout, right before `start`. Neither check waits. Anything found, whole message or part of a frame, is a protocol violation (`malformed`, or `oversized`), with `after_end` or `before_start`. The worker is killed and never serves another run. The run keeps its outcome: an `after_end` is journaled in the run that just ended, and a `before_start` in the run being started, which takes another worker. So no message a worker sent for one run is read as another's.
   - Messages carry no run id, so a worker that holds a message back and sends it only after the next `start` cannot be told from that run's own traffic. Such a worker has escaped its interpreter, and it can then act in the next run anyway: it reads that run's `start` and makes its calls, each gated as that run's. What bounds it is the sandbox, the gate, and recycling every 50 runs.
 - The pool exposes metrics: size, busy, spawn latency, kills by reason.
-- Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails with the `wall_time` limit, with the output the worker had logged.
+- Wall time runs from checkout to the worker's `done` or `failed` and includes the tool calls, but not a call's wait for a person's approval (APP-005): the deadline moves on by the time the run has waited, and is read again when it passes. At the deadline a call in progress is abandoned and the worker killed; a worker that is computing gets 250 ms more to report the interpreter's own time limit before it is killed. Either way the run fails with the `wall_time` limit, with the output the worker had logged.
 
 ## Run lifecycle
 
@@ -160,6 +160,7 @@ The resume token handed to clients (MRTR `requestState`, or the `run_id` used wi
 | Tool calls per run | 100 | Host (`[limits] calls_per_run`) |
 | Output printed per run | 16 MiB, fixed | Worker and host |
 | Output returned to the model | 64 KB, then truncated with a handle | Host |
+| Tool results per run, added up | 64 MiB (`[limits] run_results_mb`, DAT-002) | Host |
 | Message size on the protocol | 8 MiB | Worker (refuses to send) and host parser |
 | Recursion depth | 1,000 | Monty (catchable, as in CPython; #126) |
 | Suspensions per run | `calls_per_run` + 1,000 | Worker |
@@ -171,11 +172,12 @@ How each limit ends a run:
 - **Wall time.** The host's deadline (the worker pool, above); the run fails with `wall_time`.
 - **CPU time.** At checkout the host reads the worker's used CPU time (`/proc/<pid>/stat`) and its hard `RLIMIT_CPU` (`/proc/<pid>/limits`), and sets the soft limit to the time used plus `cpu_ms`, rounded up to whole seconds and never above the hard limit (`prlimit`). Past it the kernel sends `SIGXCPU`, the worker dies, and the run fails with `cpu_time`. A worker whose CPU limit cannot be set is killed and the run does not start (fail closed). On macOS and Windows wall time bounds CPU time.
 - **Memory.** Monty's allocator raises `MemoryError` at `memory_mb` (`memory`). Past the allocator's hard ceiling the worker exits with code 65 (`OOM_EXIT_CODE`), which the host reads as `memory` too.
+- **Tool results.** The host counts each result it receives as its JSON, as the server sent it. The result that passes `[limits] run_results_mb` is not sent to the worker: the host ends the run (`ToolOutcome::Stop`), the worker is killed as after any limit, and the run fails with `limit_exceeded`, journaled as `results` (DAT-002).
 - **Tool calls.** The executor counts the worker's tool calls (`callgate.read_output` is none); the call past `max_calls` is never made, the worker is killed, and the run fails with `tool_calls`.
 - **Output.** The worker counts what the script prints; past 16 MiB the print raises an error, and at the script's next step the run fails with `output`, whether or not the script caught the error. The host counts the `log` bytes against the same cap, so a worker that ignores it is killed and the run fails the same way.
 - **Message size.** A tool call whose arguments, or a final value, would not fit in one 8 MiB protocol message is not sent; the worker ends the run with `message_size`. A larger frame from the worker is a protocol violation (threat model A3).
 - **Suspensions.** Every tool call, `callgate.read_output` and name lookup suspends the interpreter, and the worker counts them all. Past `calls_per_run` + 1,000 the run fails with `suspensions`, its own limit (decision on #109), not `tool_calls`: a script that stays within its tool calls can still loop on reads or lookups, and this bounds it. The worker is killed and replaced, as for every limit.
-- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty 1.4 makes it catchable on purpose, and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
+- **Recursion.** Monty raises `RecursionError` at `recursion` nested calls, and a script that does not catch it fails with `recursion`. Unlike the other limits, a script may catch it, as in CPython: Monty makes it catchable on purpose (1.4 and 1.5), and callgate has no hook to change that (decision on #107; #126 asks Monty for an option). A script that catches it and recurses again stays bounded by its wall time, CPU time and memory, so a caught `RecursionError` lets nothing escape (`exe_003_caught_recursion_stays_bounded`).
 
 The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`, and a handle to the rest (EXE-004, interface.md). The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 

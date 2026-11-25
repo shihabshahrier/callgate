@@ -222,7 +222,7 @@ async fn jrn_001_no_plain_hash_of_a_redacted_call_even_when_the_decision_comes_f
     journal.run_started(RunRecord::new("run_1", "python")).await;
     let outcome = gate
         .check(
-            &callgate_gate::Call::new("admin.login", login_args()),
+            &callgate_gate::Call::new("admin.login", login_args()).sequence(1),
             &callgate_gate::RunState::new("run_1"),
         )
         .await;

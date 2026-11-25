@@ -33,17 +33,33 @@ callgate-gate.workspace = true
 callgate-journal.workspace = true
 callgate-proto.workspace = true
 async-trait.workspace = true
+# The local approval callback's answer listener on loopback (APP-005).
+axum.workspace = true
+# The local approval callback's deliveries, to a loopback URL (APP-005).
+reqwest.workspace = true
+# `Callgate-Signature`, HMAC-SHA256 both ways (APP-005).
+hmac.workspace = true
+sha2.workspace = true
 # The journal MAC key is stored base64 (data.md, "Redaction").
 base64.workspace = true
 getrandom.workspace = true
 # `callgate runs` (JRN-002): run start times as RFC 3339 in UTC, and
 # `--since <time>` parsed strictly.
 jiff.workspace = true
+# OpenTelemetry export (JRN-006): OTLP/HTTP protobuf messages, encoded with
+# prost and sent with reqwest, which the approval callback needs in every
+# build (APP-005).
+opentelemetry-proto = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
 # The MCP types a passthrough surface lists and answers with; no features.
 rmcp.workspace = true
+# An answer's JSON is read once more, for a repeated key at any depth
+# (APP-005): a visitor of its own.
+serde.workspace = true
 serde_json.workspace = true
-# Listing every downstream server at once.
-tokio = { workspace = true, features = ["rt"] }
+# Listing every downstream server at once, one listing of a server at a
+# time (CON-004).
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 toml.workspace = true
 
@@ -60,6 +76,8 @@ callgate-testkit = { path = "../callgate-testkit" }
 jsonschema.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
+# Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [[bench]]
@@ -70,7 +88,15 @@ harness = false
 name = "tier0_latency"
 harness = false
 
+[[bench]]
+name = "gate_check"
+harness = false
+
 [features]
+# OpenTelemetry export (JRN-006), on in release builds (ruling OQ1 on #223).
+# Without it, `check` refuses a set `[telemetry] otlp_endpoint`.
+default = ["telemetry"]
+telemetry = ["dep:opentelemetry-proto", "dep:prost"]
 # The mock keychain for tests (#32), the protocol log (CRD-002) and the
 # group member count (#152); see callgate-secrets', callgate-exec's,
 # callgate-journal's and callgate-mcp's `test-hooks`.

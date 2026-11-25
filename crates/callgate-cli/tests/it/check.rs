@@ -22,8 +22,8 @@ use std::net::TcpListener;
 use std::path::Path;
 
 use crate::support::{
-    assert_invalid, assert_mentions, assert_valid, assert_valid_with_label_warnings,
-    assert_valid_with_warnings_saying, callgate, check_fixture, fixture_dir, names_position,
+    assert_invalid, assert_mentions, assert_valid, assert_valid_with_warnings_saying, callgate,
+    check_fixture, fixture_dir, names_position,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -47,34 +47,13 @@ fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
     // Its preset has no effect before Phase 2, which `check` warns about
     // (#149).
-    // So do `direct`, [approvals] and `[[label]]` (the rulings on #177).
-    // Its `trust_annotations = false` is the default and gives none (#191).
+    // `direct` is in effect since EXP-004, and [approvals] since APP-005
+    // (#217, criterion 7). Its `[[label]]` entries and `trust_annotations`
+    // give none: labels decide calls since GAT-003 (criterion 9).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "full.toml"),
         "full.toml",
-        &[
-            (
-                "full.toml",
-                29,
-                "`[[label]]` has no effect on decisions until GAT-003",
-            ),
-            (
-                "full.toml",
-                20,
-                "`direct` in [expose] has no effect until EXP-004",
-            ),
-            ("full.toml", 50, "`no-trifecta` has no effect yet"),
-            (
-                "full.toml",
-                54,
-                "`channels` in [approvals] has no effect until APP-005",
-            ),
-            (
-                "full.toml",
-                55,
-                "`timeout` in [approvals] has no effect until APP-005",
-            ),
-        ],
+        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
     );
 }
 
@@ -86,17 +65,17 @@ fn dx_001_check_accepts_minimal_config() {
 #[test]
 fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
-    // servers. Its label and taint conditions load, with a fail-closed
-    // warning each (#31): `read-anything`, `no-public-after-untrusted`,
-    // `never-delete-prod`. Its preset warns that it has no effect yet (#149).
+    // servers. Its run-taint condition (`no-public-after-untrusted`) gives
+    // no warning since GAT-004 (#208 criterion 8), as its label conditions
+    // give none since GAT-003 (criterion 7). Its preset warns that it has
+    // no effect yet (#149). Its ask rule, with no `[approvals] channels`,
+    // warns that every ask is refused at once (APP-005, #217).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
         &[
             ("policy.toml", 12, "`no-trifecta` has no effect yet"),
-            ("policy.toml", 17, "fail-closed"),
-            ("policy.toml", 28, "fail-closed"),
-            ("policy.toml", 35, "fail-closed"),
+            ("policy.toml", 29, "names no channel"),
             // Denial limits have no effect yet either (the ruling on #177).
             (
                 "policy.toml",
@@ -114,9 +93,9 @@ fn dx_001_check_accepts_policy_example() {
 
 #[test]
 fn dx_001_check_accepts_labels() {
-    // [[label]] with and without `when`, and custom label names. Labels
-    // have no effect on decisions yet, which `check` warns about (#177).
-    assert_valid_with_label_warnings(&check_fixture("valid", "labels.toml"), "labels.toml");
+    // [[label]] with and without `when`, and custom label names. They give
+    // no warning since GAT-003 (criterion 9).
+    assert_valid(&check_fixture("valid", "labels.toml"), "labels.toml");
 }
 
 #[test]
@@ -347,7 +326,7 @@ fn dx_001_check_label_empty_add_without_when_means_no_labels() {
         "[[label]]\ntools = [\"github.get_issue\"]\nadd   = []\n",
     ));
 
-    assert_valid_with_label_warnings(&result, "callgate.toml");
+    assert_valid(&result, "callgate.toml");
 }
 
 #[test]
@@ -535,16 +514,8 @@ fn dx_001_check_expose_direct_takes_tool_patterns() {
         "[expose]\nmode   = \"code\"\ndirect = [\"github.\"]\n",
     ));
 
-    // Valid, with the warning that it has no effect yet (the ruling on #177).
-    assert_valid_with_warnings_saying(
-        &valid,
-        "callgate.toml",
-        &[(
-            "callgate.toml",
-            8,
-            "`direct` in [expose] has no effect until EXP-004",
-        )],
-    );
+    // Valid, and in effect since EXP-004: no warning.
+    assert_valid(&valid, "callgate.toml");
     assert_invalid(&invalid, "callgate.toml", Some(8));
     assert_mentions(&invalid.stderr, &["direct"]);
 }
@@ -633,11 +604,7 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         &result,
         "callgate.toml",
         &[
-            (
-                "callgate.toml",
-                8,
-                "`direct` in [expose] has no effect until EXP-004 (Phase 2)",
-            ),
+            // `direct` is in effect since EXP-004: no warning for line 8.
             (
                 "callgate.toml",
                 11,
@@ -653,39 +620,28 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
                 15,
                 "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
             ),
-            (
-                "callgate.toml",
-                18,
-                "`channels` in [approvals] has no effect until APP-005 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                19,
-                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                22,
-                "`otlp_endpoint` in [telemetry] has no effect until JRN-006 (Phase 2)",
-            ),
+            // `channels` and `timeout` are in effect since APP-005 (no
+            // warning for lines 18 and 19), and `otlp_endpoint` since
+            // JRN-006 (line 22).
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 7, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 3, "{}", result.stderr);
 }
 
-/// The ruling on #177 (the tester's question): `[[label]]`, `[label_kinds]`
-/// and `trust_annotations` shape only what `callgate tools` shows until
-/// GAT-003, so each warns that it has no effect on decisions yet, at its
-/// line, in the main file and in an included one.
+/// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
+/// `trust_annotations` decide calls, so none of them warns any more, in the
+/// main file or in an included one (they warned until then, the ruling on
+/// #177).
 #[test]
-fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
+fn gat_003_check_does_not_warn_for_label_settings() {
     let dir = tempfile::tempdir().expect("temporary directory");
     write(
         dir.path(),
         "callgate.toml",
         "version = 1\ninclude = [\"labels.toml\"]\n\n[server.github]\ncommand = \"g\"\n\
-         trust_annotations = true\n\n[label_kinds]\nsinks = [\"webhook\"]\n\n[[label]]\n\
+         trust_annotations = true\n\n[server.linear]\ncommand = \"l\"\n\
+         trust_annotations = false\n\n[label_kinds]\nsinks = [\"webhook\"]\n\n[[label]]\n\
          tools = [\"github.create_issue\"]\nadd = [\"webhook\"]\n",
     );
     write(
@@ -696,55 +652,7 @@ fn dx_001_check_warns_that_labels_have_no_effect_on_decisions_yet() {
 
     let result = callgate(dir.path(), &["check", "callgate.toml"]);
 
-    let said = "has no effect on decisions until GAT-003 (Phase 2); `callgate tools` shows the \
-                labels it would give";
-    let trust = format!("`trust_annotations` in [server.github] {said}");
-    let kinds = format!("`[label_kinds]` {said}");
-    let label = format!("`[[label]]` {said}");
-    assert_valid_with_warnings_saying(
-        &result,
-        "callgate.toml",
-        &[
-            ("callgate.toml", 6, &trust),
-            ("callgate.toml", 8, &kinds),
-            ("callgate.toml", 11, &label),
-            ("labels.toml", 1, &label),
-        ],
-    );
-}
-
-/// The tester's look at `b119dd6` (#184): each server's `trust_annotations`
-/// is a key of its own, so each gets its warning, naming its server; the
-/// full example has only one such server.
-#[test]
-fn dx_001_check_warns_for_trust_annotations_on_each_server() {
-    let result = check_text(
-        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = true\n\n\
-         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
-    );
-
-    let said = "has no effect on decisions until GAT-003 (Phase 2)";
-    let github = format!("`trust_annotations` in [server.github] {said}");
-    let linear = format!("`trust_annotations` in [server.linear] {said}");
-    assert_valid_with_warnings_saying(
-        &result,
-        "callgate.toml",
-        &[("callgate.toml", 5, &github), ("callgate.toml", 9, &linear)],
-    );
-}
-
-/// The architect on #191: `trust_annotations = false` is the default, so it
-/// gives no warning; only `true` on a server does.
-#[test]
-fn dx_001_check_trust_annotations_false_gives_no_warning() {
-    let result = check_text(
-        "version = 1\n\n[server.github]\ncommand = \"g\"\ntrust_annotations = false\n\n\
-         [server.linear]\ncommand = \"l\"\ntrust_annotations = true\n",
-    );
-
-    let linear = "`trust_annotations` in [server.linear] has no effect on decisions until GAT-003 \
-                  (Phase 2)";
-    assert_valid_with_warnings_saying(&result, "callgate.toml", &[("callgate.toml", 9, linear)]);
+    assert_valid(&result, "callgate.toml");
 }
 
 /// The ruling on #182: a `tier` of `1` or `2` loads with a warning that it
@@ -793,15 +701,8 @@ fn dx_001_check_approvals_timeout_takes_1s_to_30d() {
             "[approvals]\ntimeout = \"{good}\"\n"
         )));
 
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[(
-                "callgate.toml",
-                7,
-                "`timeout` in [approvals] has no effect until APP-005 (Phase 2)",
-            )],
-        );
+        // In effect since APP-005: no warning.
+        assert_valid(&result, "callgate.toml");
     }
     for bad in ["721h", "43201m", "2592001s"] {
         let result = check_text(&config_with(&format!("[approvals]\ntimeout = \"{bad}\"\n")));
@@ -839,7 +740,7 @@ fn dx_001_check_prints_at_most_50_errors() {
 
 #[test]
 fn dx_001_check_label_kinds_accepts_declared_custom_labels() {
-    assert_valid_with_label_warnings(
+    assert_valid(
         &check_fixture("valid", "label-kinds.toml"),
         "label-kinds.toml",
     );
@@ -1113,25 +1014,14 @@ fn dx_001_check_include_accepts_a_split_config() {
         ("policy/shop.toml", POLICY),
     ]);
 
-    // `shop-reads` uses labels, so it loads with a fail-closed warning (#31),
-    // reported in the included file.
-    // Plus the label settings' warnings (the ruling on #177).
+    // `shop-reads` reads labels, and the included files set label settings:
+    // neither warns since GAT-003 (criteria 7 and 9). `shop-replies` asks,
+    // and the main file lists no approval channel: that warns, in the
+    // included file, at its verdict (APP-005, #217).
     assert_valid_with_warnings_saying(
         &result,
         "callgate.toml",
-        &[
-            ("policy/shop.toml", 4, "fail-closed"),
-            (
-                "labels/shop.toml",
-                1,
-                "`[label_kinds]` has no effect on decisions",
-            ),
-            (
-                "labels/shop.toml",
-                4,
-                "`[[label]]` has no effect on decisions",
-            ),
-        ],
+        &[("policy/shop.toml", 10, "names no channel")],
     );
     // The two rules from the included policy count as the config's rules.
     assert!(result.stdout.contains("2 rules"), "{}", result.stdout);
@@ -1151,23 +1041,13 @@ fn dx_001_check_include_paths_are_relative_to_the_main_file() {
     // Run from the parent directory, not the main file's directory.
     let result = callgate(dir.path(), &["check", "conf/callgate.toml"]);
 
-    // Plus the label settings' warnings (the ruling on #177).
+    // No label warning since GAT-003 (criteria 7 and 9), so a path problem
+    // would show as an error. The one warning is the ask rule's with no
+    // approval channel (APP-005, #217), at its place in the included file.
     assert_valid_with_warnings_saying(
         &result,
         "conf/callgate.toml",
-        &[
-            ("policy/shop.toml", 4, "fail-closed"),
-            (
-                "labels/shop.toml",
-                1,
-                "`[label_kinds]` has no effect on decisions",
-            ),
-            (
-                "labels/shop.toml",
-                4,
-                "`[[label]]` has no effect on decisions",
-            ),
-        ],
+        &[("conf/policy/shop.toml", 10, "names no channel")],
     );
 }
 
@@ -1322,7 +1202,7 @@ fn dx_001_check_include_conditional_labels_may_repeat_a_pattern() {
         "[[label]]\ntools = [\"github.x\"]\nadd   = [\"untrusted\"]\n\n[[label]]\ntools = [\"github.x\"]\nwhen  = 'args.private'\nadd   = [\"private\"]\n",
     ));
 
-    assert_valid_with_label_warnings(&result, "callgate.toml");
+    assert_valid(&result, "callgate.toml");
 }
 
 #[test]
@@ -2018,35 +1898,28 @@ fn dx_001_check_refuses_oauth_until_crd_004() {
     );
 }
 
-/// The fresh docs walk on #177: the hint for `hybrid` reads as a sentence,
-/// naming the modes there are with "or".
+/// The fresh docs walk on #177: the hint for an unknown mode reads as a
+/// sentence, naming the modes there are with "or".
 #[test]
-fn dx_001_check_hybrid_hint_names_the_modes_there_are() {
-    let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
+fn dx_001_check_mode_hint_names_the_modes_there_are() {
+    let result = check_text(&config_with("[expose]\nmode = \"hybird\"\n"));
 
     assert_invalid(&result, "callgate.toml", Some(7));
     assert!(
         result
             .stderr
-            .contains("hint: use `code` or `passthrough` for now"),
+            .contains("hint: `mode` is `code`, `passthrough` or `hybrid`"),
         "{}",
         result.stderr
     );
 }
 
-/// #181 and the ruling on #177: `serve` refuses `hybrid` until EXP-004, so
-/// `check` refuses it too, naming the modes there are.
+/// EXP-004 criterion 5: `hybrid` loads (#181 refused it until EXP-004).
 #[test]
-fn dx_001_check_refuses_hybrid_until_exp_004() {
+fn exp_004_check_accepts_hybrid() {
     let result = check_text(&config_with("[expose]\nmode = \"hybrid\"\n"));
 
-    assert_invalid(&result, "callgate.toml", Some(7));
-    assert_mentions(&result.stderr, &["code", "passthrough"]);
-    assert!(
-        result.stderr.contains("EXP-004 (Phase 2)"),
-        "the requirement and its phase are not named: {}",
-        result.stderr
-    );
+    assert_valid(&result, "callgate.toml");
 }
 
 #[test]

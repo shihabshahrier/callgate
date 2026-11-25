@@ -1,0 +1,41 @@
+---
+source: crates/callgate-cli/tests/it/telemetry.rs
+expression: "tree(run, &calls, &run_id)"
+---
+[
+  {
+    "attributes": {
+      "callgate.run.id": "[run id]",
+      "callgate.run.mode": "code",
+      "callgate.tier": 0
+    },
+    "name": "callgate.run",
+    "parent": null
+  },
+  {
+    "attributes": {
+      "callgate.call.seq": 1,
+      "callgate.decision.rules": [
+        "svc"
+      ],
+      "callgate.decision.verdict": "allow",
+      "callgate.result.bytes": "[size]",
+      "gen_ai.tool.name": "svc.echo"
+    },
+    "name": "callgate.call",
+    "parent": "callgate.run"
+  },
+  {
+    "attributes": {
+      "callgate.call.seq": 2,
+      "callgate.decision.rules": [
+        "svc"
+      ],
+      "callgate.decision.verdict": "allow",
+      "callgate.result.bytes": "[size]",
+      "gen_ai.tool.name": "svc.fixed"
+    },
+    "name": "callgate.call",
+    "parent": "callgate.run"
+  }
+]

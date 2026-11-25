@@ -13,10 +13,15 @@ include = ["src/**/*", "README.md"]
 
 [dependencies]
 base64.workspace = true
+# The canonical JSON a tool's pin hashes (CON-004; data.md, "Canonical
+# arguments").
+callgate-gate.workspace = true
 # Python identifiers, the rule the worker binds names by.
 callgate-proto.workspace = true
 jsonschema.workspace = true
 rmcp.workspace = true
+# `callgate.lock`, parsed strictly (CON-004).
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

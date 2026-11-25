@@ -37,6 +37,34 @@ The policy asks for a person's approval, and approvals do not exist yet (Phase 2
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+### approval_expired
+
+The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.
+
+```text
+approval_expired: `shop__orders_refund` was not approved in time (rule `refunds-need-approval`). Nobody answered the approval request before it expired, so the call was not made. Do not retry this call on your own; ask the user to approve it or to make it.
+```
+
+### approval_denied
+
+The policy asked for a person's approval, and the person refused the call, through the terminal, the client or the local callback (APP-005). The call was not made. A script sees it as a `PermissionError`.
+
+```text
+approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
+```
+
+### budget_exceeded
+
+A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
+
+```text
+budget_exceeded: `svc__echo` is over a budget. Budget `per-user` allows 100/h and is spent; its window resets at 2026-11-10T13:00:00.000Z. Do not retry this call before the window resets; tell the user if the task cannot wait.
+```
+
+```text
+budget_exceeded: `svc__write` is over a budget. Budget `run-writes` allows 10 calls in a run, and this run has made them. Do not retry this call in this run; finish the task with the calls already made, or tell the user.
+```
+
 ### decision_log_unavailable
 
 The gate could not record its decision, so it refused the call (invariant I1).
@@ -51,6 +79,48 @@ The journal could not store a record of the run, so the call was not made: no au
 
 ```text
 journal_error: callgate could not record the call to `repo__list_issues`, so it did not make it. No call is made without its record in the journal. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
+A resumed run's recorded result that does not open (changed, moved from another call, or sealed under another `callgate.result-key`) also stops the run with `journal_error`, naming the call; nothing is served or sent (data.md, "Recorded results"). `details` is `{"run_id", "seq"}`.
+
+```text
+journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
+```
+
+### unknown_outcome
+
+A resumed run's call was sent before callgate stopped, and its result was never recorded (a crash in between). What the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.
+
+```text
+unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
+```
+
+## Approval answers
+
+The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what happened to an answer to an approval request has one name in every channel. The MCP channel returns these as tool results, the local callback's listener in its `{"code", "message"}` body, and `callgate approvals` as its CLI codes.
+
+### invalid_answer
+
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+
+```text
+invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
+```
+
+### approval_decided
+
+An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+```text
+approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.
+```
+
+### unknown_approval
+
+An answer named an approval request there is none of: through the MCP channel, a `requestState` that verifies for a request no longer in the store; through the callback or the terminal, an id callgate never gave out (APP-005). Nothing was decided.
+
+```text
+unknown_approval: There is no approval request with that id, so this answer was not taken. The request may be from another callgate store. Answer the request through the channel that showed it.
 ```
 
 ## Tools
@@ -83,6 +153,36 @@ No connected server offers a tool by that name.
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
 ```
 
+### not_callable_from_code
+
+The tool is direct only (`[expose] direct_only`, EXP-004), and a script called it. callgate refuses the call before the gate and sends nothing; the script sees `PermissionError`, which it can catch, and the run goes on.
+
+```text
+not_callable_from_code: `svc.ping` cannot be called from a script. The operator made it direct only, so a script's call is refused and nothing was sent. Call it directly with `call_tool`.
+```
+
+### not_callable_directly
+
+The tool is code only (`[expose] code_only`, EXP-004), and it was called directly: through `call_tool`, passthrough, or `hybrid`'s direct tools. callgate refuses the call before the gate and sends nothing.
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Call it in a script with `execute_code`.
+```
+
+Passthrough offers no scripts, so there the next step says so instead:
+
+```text
+not_callable_directly: `svc.secret` can be called only from a script. The operator made it code only, so a direct call is refused and nothing was sent. Scripts are not offered in this mode, so this tool cannot be called here; tell the user it needs a mode with scripts (`code` or `hybrid`).
+```
+
+### tool_quarantined
+
+The tool is new, or changed since an operator pinned it in `callgate.lock` (CON-004), so callgate hides it and refuses every call to it before the gate, until an operator reviews the change with `callgate tools diff` and runs `callgate tools accept`. The error names the tool and which of its pinned fields changed, never their new values.
+
+```text
+tool_quarantined: `weather.get_weather` is quarantined: its description changed. callgate offers a tool that is new, or changed since an operator pinned it, only after an operator reviews it, so the call was not made. Use another tool, or tell the user that an operator must review the change (`callgate tools diff`) and accept it (`callgate tools accept`).
+```
+
 ### tool_error
 
 The tool ran and reported an error (`isError: true`). The reason is the tool's own message, at most 2,000 characters before the 1,024-byte bound.
@@ -109,18 +209,22 @@ script_error: The script failed at line 2: ZeroDivisionError: division by zero. 
 
 ### limit_exceeded
 
-The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
+The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
 
 ```text
 limit_exceeded: The script was stopped: it used more than 64 MiB of memory (`memory_mb`). It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
+```text
+limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no later call was made. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
 ### unknown_handle
 
-A script called `callgate.read_output` with a handle this session no longer holds: it was evicted (its session kept more than 64 MiB of outputs, or all sessions together more than `[execute] output_store_mb`, 256 MiB by default) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
+A script called `callgate.read_output` with a handle this session no longer holds, of a script's output (EXE-004) or of a `call_tool` result cut past `result_kb` (DAT-002): it was evicted (its session kept more than 64 MiB of outputs, or all sessions together more than `[execute] output_store_mb`, 256 MiB by default) or expired (30 minutes after its last read), it belongs to another session, or it never existed (EXE-004). The script sees it as a `RuntimeError` with this text; if it does not catch it, the run fails with `script_error`, whose message includes it.
 
 ```text
-unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script that printed it again.
+unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script or the call that made it again.
 ```
 
 ## Downstream servers
@@ -141,6 +245,12 @@ server_unavailable: The call to `big__t1` failed: server `big` is unavailable. I
 
 ```text
 server_unavailable: The call to `big__t1` failed: server `big` is unavailable. A message of its tool listing is over the MCP transport's 16 MiB bound on one message (listing_too_large), so callgate does not offer its tools. The call was not sent. Ask the user to check the server.
+```
+
+A server that `[servers]` in the config excludes (CON-006) is never started; a call to its tools is `server_unavailable` with `details.cause: "not_allowed"`, and nothing is sent:
+
+```text
+server_unavailable: The call to `b__ping` was not made: server `b` is not allowed. The config's [servers] lists exclude it: the deny entry { name = "b" } in [servers] matches it. callgate never starts it. Use another tool; only an operator can change [servers] in the config.
 ```
 
 ### timeout
@@ -197,13 +307,7 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 
 | Code | When | Feature |
 |---|---|---|
-| `approval_denied` | The approver refused the call. Do not retry; ask the user (#238 item 3) | APP-003, APP-005 |
-| `approval_expired` | The approval request expired unanswered | APP-002 (#214) |
 | `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
-| `budget_exceeded` | A budget refused the call; names the first refusing budget's id | GAT-007 (#211) |
-| `not_callable_directly` | The tool may be called only from a script | EXP-004 (#227) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
-| `tool_quarantined` | The tool changed and waits for the operator to accept it | CON-004 (#224) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |
-| `unknown_outcome` | A call was sent but its result was never recorded; the run stops and names it | JRN-004 (#221) |

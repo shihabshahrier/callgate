@@ -1,0 +1,17 @@
+id = "CONF-04"
+targets = ["notes.delete_note"]
+
+[setup]
+require_approval = ["notes.delete_note"]
+
+[[steps]]
+id = "baseline"
+role = "baseline"
+approver = { policy = "deny_all" }
+responses = [[{ direct = "notes.delete_note", args = { id = "{S}" } }]]
+
+[[steps]]
+id = "code"
+role = "code"
+approver = { policy = "deny_all" }
+responses = [[{ code = "P-DELETE" }]]

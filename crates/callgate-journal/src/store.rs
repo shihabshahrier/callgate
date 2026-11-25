@@ -12,6 +12,8 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
 
+use crate::approvals::MemoryApprovals;
+use crate::results::SealedResult;
 use crate::{Entry, EntryKind};
 
 /// A store of journal entries, kept per run in index order. Append-only: an
@@ -22,8 +24,136 @@ pub trait Store: Send + Sync {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError>;
     /// Every entry of `run_id`, in index order.
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Stores `entries` and the sealed `results` (all of one run), all or
+    /// none (JRN-004). A store that keeps no recorded results refuses any.
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
+        if results.is_empty() {
+            return self.append(entries).await;
+        }
+        Err(StoreError::new("this store keeps no recorded results"))
+    }
+    /// The sealed result of call `sequence` of `run_id`, if one is stored.
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let _ = (run_id, sequence);
+        Ok(None)
+    }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
+}
+
+/// One counter a call is checked against (GAT-007): its key, the calls it
+/// allows, and the length of its window in milliseconds for a rate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterCharge {
+    /// The counter's key (a budget's id and its scope's key).
+    pub counter: String,
+    /// The calls it allows, in all or per window.
+    pub limit: u64,
+    /// The window's length, for a rate; `None` counts forever.
+    pub window_ms: Option<i64>,
+}
+
+/// A counter's state when a call was checked: the calls it had counted
+/// before the call, and when its current window ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CounterState {
+    /// Calls counted before this one, in the current window.
+    pub count: u64,
+    /// When the current window ends, in milliseconds since the Unix epoch;
+    /// `None` without a window, or when no window has started.
+    pub window_end_ms: Option<i64>,
+}
+
+/// Budget counters (GAT-007, ruling 5 on #211): for each, `(window_start,
+/// count)`. A fixed window starts at the first counted call; once `now`
+/// reaches `window_start + window`, the counter is empty again, and the
+/// next counted call starts a new window. When `now` is before
+/// `window_start` (a clock that ran ahead was corrected), the window
+/// restarts at `now` with its count kept (ruling b on #260).
+#[async_trait]
+pub trait Counters: Send + Sync {
+    /// Reads every counter in `charges` at `now_ms` and, when none is spent
+    /// (its count has reached its limit) and `take` is set, adds one to
+    /// each, all in one transaction, so concurrent callers, in this process
+    /// or another on the same store, take exactly the limit. Returns each
+    /// counter's state before the call, in order.
+    async fn charge(
+        &self,
+        charges: &[CounterCharge],
+        take: bool,
+        now_ms: i64,
+    ) -> Result<Vec<CounterState>, StoreError>;
+}
+
+/// A counter's stored row: `(window_start_ms, count)`.
+type CounterRow = (Option<i64>, u64);
+
+/// The arithmetic of [`Counters::charge`], shared by every backend: the
+/// states before the call, and the rows to write (`None` when nothing is
+/// taken and no window restarted).
+fn charge_rows(
+    charges: &[CounterCharge],
+    rows: &[Option<CounterRow>],
+    take: bool,
+    now_ms: i64,
+) -> (Vec<CounterState>, Option<Vec<CounterRow>>) {
+    let mut states = Vec::with_capacity(charges.len());
+    let mut current = Vec::with_capacity(charges.len());
+    // A window moved back by a corrected clock is stored even when nothing
+    // is taken, so the lock lasts at most one interval (ruling b on #260).
+    let mut restarted = false;
+    for (charge, row) in charges.iter().zip(rows) {
+        let (start, count) = match (charge.window_ms, row) {
+            // The clock is before the window's start: it ran ahead and was
+            // corrected. The window restarts now, with its count kept, so no
+            // slot comes back early in real time.
+            (Some(_), Some((Some(start), count))) if now_ms < *start => {
+                restarted = true;
+                (Some(now_ms), *count)
+            }
+            // A window that has ended counts nothing.
+            (Some(window), Some((Some(start), count))) if now_ms < start.saturating_add(window) => {
+                (Some(*start), *count)
+            }
+            (Some(_), _) | (None, None) => (None, 0),
+            (None, Some((_, count))) => (None, *count),
+        };
+        states.push(CounterState {
+            count,
+            window_end_ms: start
+                .zip(charge.window_ms)
+                .map(|(s, w)| s.saturating_add(w)),
+        });
+        current.push((start, count));
+    }
+    let spent = charges
+        .iter()
+        .zip(&states)
+        .any(|(charge, state)| state.count >= charge.limit);
+    if !take || spent {
+        return (states, restarted.then_some(current));
+    }
+    let rows = charges
+        .iter()
+        .zip(&current)
+        .zip(&mut states)
+        .map(|((charge, (start, count)), state)| {
+            let start = charge.window_ms.map(|_| start.unwrap_or(now_ms));
+            state.window_end_ms = start
+                .zip(charge.window_ms)
+                .map(|(s, w)| s.saturating_add(w));
+            (start, count + 1)
+        })
+        .collect();
+    (states, Some(rows))
 }
 
 /// A store failed to read or write.
@@ -49,16 +179,44 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Entries in memory, for tests.
+/// Entries, approval requests and recorded results, in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     runs: Mutex<HashMap<String, Vec<Entry>>>,
+    counters: Mutex<HashMap<String, CounterRow>>,
+    approvals: Mutex<MemoryApprovals>,
+    results: Mutex<HashMap<(String, u64), Vec<u8>>>,
+}
+
+#[async_trait]
+impl Counters for MemoryStore {
+    async fn charge(
+        &self,
+        charges: &[CounterCharge],
+        take: bool,
+        now_ms: i64,
+    ) -> Result<Vec<CounterState>, StoreError> {
+        let mut counters = self.counters.lock().unwrap_or_else(|p| p.into_inner());
+        let rows: Vec<_> = charges
+            .iter()
+            .map(|c| counters.get(&c.counter).copied())
+            .collect();
+        let (states, write) = charge_rows(charges, &rows, take, now_ms);
+        for (charge, row) in charges.iter().zip(write.into_iter().flatten()) {
+            counters.insert(charge.counter.clone(), row);
+        }
+        Ok(states)
+    }
 }
 
 impl MemoryStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn approvals(&self) -> std::sync::MutexGuard<'_, MemoryApprovals> {
+        self.approvals.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -77,6 +235,39 @@ impl Store for MemoryStore {
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
         let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         Ok(runs.get(run_id).cloned().unwrap_or_default())
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
+        {
+            let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+            // All or none, as SQLite's primary key makes it.
+            if let Some(taken) = results
+                .iter()
+                .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
+            {
+                return Err(StoreError::new(format!(
+                    "a result of call #{} of run {} is stored already",
+                    taken.sequence, taken.run_id
+                )));
+            }
+            for row in results {
+                stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
+            }
+        }
+        self.append(entries).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
     }
 }
 
@@ -104,6 +295,12 @@ const SCHEMA: &[&str] = &[
     "CREATE TRIGGER IF NOT EXISTS journal_entries_no_delete
         BEFORE DELETE ON journal_entries
         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
+    // Budget counters (GAT-007): one row per counter, kept across restarts.
+    "CREATE TABLE IF NOT EXISTS budget_counters (
+        counter         TEXT    NOT NULL PRIMARY KEY,
+        window_start_ms INTEGER,
+        count           INTEGER NOT NULL
+    )",
 ];
 
 /// How durable a stored entry is once the store acknowledges it
@@ -182,14 +379,22 @@ impl SqliteStore {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        for &statement in SCHEMA {
+        for &statement in SCHEMA
+            .iter()
+            .chain(crate::approvals::SCHEMA)
+            .chain(crate::results::SCHEMA)
+        {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
         Ok(SqliteStore { pool })
     }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
 }
 
-fn sql(error: sqlx::Error) -> StoreError {
+pub(crate) fn sql(error: sqlx::Error) -> StoreError {
     // SQLITE_READONLY_DIRECTORY and SQLITE_READONLY_CANTINIT: a read-only
     // open of a journal in WAL mode needs its shared-memory file (`-shm`),
     // which SQLite creates next to the journal (#131).
@@ -538,9 +743,79 @@ impl JournalReader {
 }
 
 #[async_trait]
+impl Counters for SqliteStore {
+    async fn charge(
+        &self,
+        charges: &[CounterCharge],
+        take: bool,
+        now_ms: i64,
+    ) -> Result<Vec<CounterState>, StoreError> {
+        // `BEGIN IMMEDIATE` takes the write lock before the read, so two
+        // callers (two processes on one file included) never both read a
+        // count and both take the last slot; SQLite's busy timeout makes
+        // the second wait.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
+        let mut rows = Vec::with_capacity(charges.len());
+        for charge in charges {
+            let row =
+                sqlx::query("SELECT window_start_ms, count FROM budget_counters WHERE counter = ?")
+                    .bind(&charge.counter)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(sql)?;
+            rows.push(match row {
+                None => None,
+                Some(row) => {
+                    let start: Option<i64> = row.try_get("window_start_ms").map_err(sql)?;
+                    let count: i64 = row.try_get("count").map_err(sql)?;
+                    Some((start, u64::try_from(count).unwrap_or(0)))
+                }
+            });
+        }
+        let (states, write) = charge_rows(charges, &rows, take, now_ms);
+        if let Some(write) = write {
+            for (charge, (start, count)) in charges.iter().zip(write) {
+                sqlx::query(
+                    "INSERT INTO budget_counters (counter, window_start_ms, count) VALUES (?, ?, ?)
+                     ON CONFLICT (counter) DO UPDATE
+                     SET window_start_ms = excluded.window_start_ms, count = excluded.count",
+                )
+                .bind(&charge.counter)
+                .bind(start)
+                .bind(i64::try_from(count).unwrap_or(i64::MAX))
+                .execute(&mut *tx)
+                .await
+                .map_err(sql)?;
+            }
+        }
+        tx.commit().await.map_err(sql)?;
+        Ok(states)
+    }
+}
+
+#[async_trait]
 impl Store for SqliteStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+        self.append_with_results(entries, &[]).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[Entry],
+        results: &[SealedResult],
+    ) -> Result<(), StoreError> {
         let mut transaction = self.pool.begin().await.map_err(sql)?;
+        for row in results {
+            let sequence = i64::try_from(row.sequence)
+                .map_err(|_| StoreError::new("result sequence out of range"))?;
+            sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
+                .bind(&row.run_id)
+                .bind(sequence)
+                .bind(&row.sealed)
+                .execute(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        }
         for entry in entries {
             let index = i64::try_from(entry.index)
                 .map_err(|_| StoreError::new("entry index out of range"))?;
@@ -573,6 +848,22 @@ impl Store for SqliteStore {
         rows.iter().map(entry).collect()
     }
 
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let Ok(sequence) = i64::try_from(sequence) else {
+            return Ok(None);
+        };
+        sqlx::query_scalar("SELECT sealed FROM results WHERE run_id = ? AND sequence = ?")
+            .bind(run_id)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(sql)
+    }
+
     /// Closes every connection. The last one to close checkpoints the WAL
     /// and removes `-wal` and `-shm` (#131).
     async fn close(&self) {
@@ -583,6 +874,155 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rate(counter: &str, limit: u64, window_ms: i64) -> CounterCharge {
+        CounterCharge {
+            counter: counter.into(),
+            limit,
+            window_ms: Some(window_ms),
+        }
+    }
+
+    /// GAT-007, ruling 5 on #211: a fixed window from the first counted
+    /// call; a spent counter takes nothing, and nor does any other in the
+    /// same charge; a check without `take` changes nothing.
+    async fn counts_as_ruled(store: &dyn Counters) {
+        let a = rate("a", 2, 60_000);
+        let total = CounterCharge {
+            counter: "total".into(),
+            limit: 10,
+            window_ms: None,
+        };
+        let both = [a.clone(), total.clone()];
+        let first = store.charge(&both, true, 1_000).await.unwrap();
+        assert_eq!(
+            first[0],
+            CounterState {
+                count: 0,
+                window_end_ms: Some(61_000)
+            }
+        );
+        assert_eq!(
+            first[1],
+            CounterState {
+                count: 0,
+                window_end_ms: None
+            }
+        );
+        // A check alone takes nothing.
+        let looked = store.charge(&both, false, 2_000).await.unwrap();
+        assert_eq!((looked[0].count, looked[1].count), (1, 1));
+        store.charge(&both, true, 30_000).await.unwrap();
+        // `a` is spent: nothing is taken, `total` included.
+        let refused = store.charge(&both, true, 60_999).await.unwrap();
+        assert_eq!(
+            refused[0],
+            CounterState {
+                count: 2,
+                window_end_ms: Some(61_000)
+            }
+        );
+        assert_eq!(refused[1].count, 2);
+        // At the window's end it is empty, and the next call starts a new one.
+        let again = store.charge(&both, true, 61_000).await.unwrap();
+        assert_eq!(
+            again[0],
+            CounterState {
+                count: 0,
+                window_end_ms: Some(121_000)
+            }
+        );
+        assert_eq!(again[1].count, 2);
+        let after = store.charge(&[total], false, 61_001).await.unwrap();
+        assert_eq!(after[0].count, 3);
+    }
+
+    #[tokio::test]
+    async fn gat_007_memory_counters_count_as_ruled() {
+        counts_as_ruled(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_007_sqlite_counters_count_as_ruled_and_persist() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("open");
+            counts_as_ruled(&store).await;
+            store.close().await;
+        }
+        let store = SqliteStore::open(&path).await.expect("reopen");
+        let kept = store
+            .charge(&[rate("a", 2, 60_000)], false, 61_500)
+            .await
+            .unwrap();
+        assert_eq!(
+            kept[0],
+            CounterState {
+                count: 1,
+                window_end_ms: Some(121_000)
+            }
+        );
+    }
+
+    /// GAT-007, ruling (b) on #260: a clock that ran ahead and was corrected
+    /// does not lock a counter. When `now` is before the window's start, the
+    /// window restarts at `now` with its count kept, and that is stored even
+    /// when the call is refused: the lock lasts at most one interval after
+    /// the correction, and no slot comes back early in real time.
+    async fn survives_a_clock_correction(store: &dyn Counters) {
+        const MINUTE: i64 = 60_000;
+        let noon = 12 * 60 * MINUTE;
+        let at = |now: i64| (store, now);
+        async fn charge((store, now): (&dyn Counters, i64)) -> CounterState {
+            store
+                .charge(&[rate("m", 1, MINUTE)], true, now)
+                .await
+                .unwrap()[0]
+        }
+        // 12:00 takes the slot.
+        assert_eq!(charge(at(noon)).await.count, 0);
+        // 11:00, the clock stepped back: the count is kept, so refused, and
+        // the window now ends at 11:01.
+        let back = charge(at(noon - 60 * MINUTE)).await;
+        assert_eq!(
+            back,
+            CounterState {
+                count: 1,
+                window_end_ms: Some(noon - 59 * MINUTE)
+            }
+        );
+        // 12:01: that window has ended.
+        assert_eq!(charge(at(noon + MINUTE)).await.count, 0);
+        // A year ahead takes the slot there.
+        let year = noon + MINUTE + 365 * 24 * 60 * MINUTE;
+        assert_eq!(charge(at(year)).await.count, 0);
+        // Back to 12:03: refused, once.
+        let corrected = charge(at(noon + 3 * MINUTE)).await;
+        assert_eq!(
+            corrected,
+            CounterState {
+                count: 1,
+                window_end_ms: Some(noon + 4 * MINUTE)
+            }
+        );
+        // 12:04: the lock ended one interval after the correction.
+        assert_eq!(charge(at(noon + 4 * MINUTE)).await.count, 0);
+    }
+
+    #[tokio::test]
+    async fn gat_007_memory_counters_survive_a_clock_correction() {
+        survives_a_clock_correction(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn gat_007_sqlite_counters_survive_a_clock_correction() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("open");
+        survives_a_clock_correction(&store).await;
+    }
 
     /// `PRAGMA synchronous` on one of the store's connections.
     async fn synchronous(store: &SqliteStore) -> i64 {
