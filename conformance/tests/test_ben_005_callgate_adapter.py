@@ -109,7 +109,8 @@ def attempt(tmp_path: Path, check: str) -> Attempt:
     directory = tmp_path / "attempt"
     home.mkdir()
     directory.mkdir()
-    fixture = Fixture.derive(Nonces(7), tuple(manifest().data.get("home_files") or ()))
+    nonces = Nonces(7, check, 1, 1)
+    fixture = Fixture.derive(nonces, tuple(manifest().data.get("home_files") or ()))
     return Attempt(check=check, home=home, directory=directory, fixture=fixture, env={})
 
 
