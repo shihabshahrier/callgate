@@ -250,6 +250,18 @@ pub enum ToolOutcome {
     Result(Value),
     /// No result; the script sees an exception.
     Error(ModelError),
+    /// No result, and the run ends here: the call passed a limit the host
+    /// enforces itself, such as DAT-002's `run_results_mb`. The script
+    /// never gets an answer, the worker is killed as after any limit, and
+    /// the run fails with kind `limit`, this message and no [`LimitKind`]:
+    /// the host knows which of its own limits it was.
+    Stop(String),
+    /// No answer at all: the run halts at this call, before the worker gets
+    /// anything, and ends [`RunOutcome::Stopped`]. The worker is killed,
+    /// since its interpreter waits mid-call, and the pool starts another.
+    /// The host keeps why: a run suspended for approval (APP-006), or a
+    /// resume that may not go on (a replay that diverged).
+    Halt,
 }
 
 /// How a run ended.
@@ -283,6 +295,14 @@ pub enum RunOutcome {
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
         limit: Option<LimitKind>,
+    },
+    /// The host halted the run at a call ([`ToolOutcome::Halt`]); its
+    /// worker was killed.
+    Stopped {
+        /// The call it stopped at.
+        seq: u64,
+        /// What the run used.
+        stats: RunStats,
     },
 }
 

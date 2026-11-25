@@ -872,26 +872,17 @@ impl ServerHandler for FrontEnd {
         // Its session and conversation; a conversation id outside its form
         // refuses the call before any work (GAT-005).
         let mut from = self.request(&context.meta.0, &context.extensions).await?;
-        // A 2025-11-25 client named itself in `initialize`; a 2026-07-28
-        // client names itself in each request's `_meta` (#36), and declares
-        // its capabilities there too. A client that declared elicitation can
-        // be asked for an approval (APP-005).
-        if let Some(info) = context.peer.peer_info() {
-            from = from.with_client(&info.client_info.name);
-            if info.capabilities.elicitation.is_some() {
-                from = from.with_ask(ClientAsk::Elicit(context.peer.clone()));
-            }
-        } else {
-            if let Some(info) = context.meta.client_info() {
-                from = from.with_client(&info.name);
-            }
-            if context
-                .meta
-                .client_capabilities()
-                .is_some_and(|capabilities| capabilities.elicitation.is_some())
-            {
-                from = from.with_ask(ClientAsk::InputRequired);
-            }
+        // Who the client is, and whether it can be asked for an approval
+        // (APP-005), by one rule for every transport and revision (#301).
+        let peer_info = context.peer.peer_info();
+        let client = resolve_client(peer_info.as_deref(), &context.meta);
+        if let Some(name) = &client.name {
+            from = from.with_client(name);
+        }
+        match client.ask {
+            Asking::Elicit => from = from.with_ask(ClientAsk::Elicit(context.peer.clone())),
+            Asking::InputRequired => from = from.with_ask(ClientAsk::InputRequired),
+            Asking::No => {}
         }
         if let Some(state) = &request.request_state {
             from = from.with_retry(Retry {
@@ -909,6 +900,79 @@ impl ServerHandler for FrontEnd {
         self.surface.call_tool(request, &from).await
     }
 }
+
+/// A request's client as [`resolve_client`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Client {
+    /// The name it gave itself, if any.
+    name: Option<String>,
+    /// How it can be asked for input while a call waits.
+    ask: Asking,
+}
+
+/// How a request's client can be asked, before the handle to ask it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asking {
+    /// A 2025-era session's client that declared `elicitation` in
+    /// `initialize`: sent `elicitation/create`.
+    Elicit,
+    /// A 2026-07-28 client that declared `elicitation` in the request's
+    /// `_meta`: answered `input_required`.
+    InputRequired,
+    /// It declared no `elicitation`: never asked in the protocol.
+    No,
+}
+
+/// A request's client (#301; interface.md, "Client capabilities"), by one
+/// rule for every transport and revision:
+/// - **Whether it can be asked:** the `elicitation` capability, from the
+///   request's `_meta` when it carries capabilities (a 2026-07-28 client
+///   declares them per request, statelessly, #36), else from a 2025-era
+///   session's `initialize`.
+/// - **How it is asked** follows the protocol revision in force for the
+///   request (`_meta`'s `protocolVersion`, else `initialize`'s), not where
+///   the capability came from (the architect's design point on #303):
+///   `input_required` from 2026-07-28 on, which only those revisions can
+///   answer, and `elicitation/create` before it. A request with no
+///   revision anywhere and no session is taken as 2026-07-28, the only
+///   revision without one.
+///
+/// rmcp gives a stateless Streamable HTTP request an `initialize` it made
+/// up, with no capabilities and a default name, so `_meta` is read first,
+/// and a made-up name is not taken for the client's.
+fn resolve_client(
+    peer: Option<&rmcp::model::InitializeRequestParams>,
+    meta: &rmcp::model::RequestMetaObject,
+) -> Client {
+    let made_up = peer.is_some_and(|peer| peer.client_info == Implementation::default());
+    let name = meta
+        .client_info()
+        .map(|info| info.name.clone())
+        .or_else(|| {
+            peer.filter(|_| !made_up)
+                .map(|peer| peer.client_info.name.clone())
+        });
+    let elicits = match meta.client_capabilities() {
+        Some(capabilities) => capabilities.elicitation.is_some(),
+        None => peer.is_some_and(|peer| peer.capabilities.elicitation.is_some()),
+    };
+    let input_required = match meta
+        .protocol_version()
+        .or_else(|| peer.map(|peer| peer.protocol_version.clone()))
+    {
+        Some(revision) => revision.to_string().as_str() >= INPUT_REQUIRED_SINCE,
+        None => true,
+    };
+    let ask = match (elicits, input_required) {
+        (false, _) => Asking::No,
+        (true, true) => Asking::InputRequired,
+        (true, false) => Asking::Elicit,
+    };
+    Client { name, ask }
+}
+
+/// The first protocol revision whose clients answer `input_required`.
+const INPUT_REQUIRED_SINCE: &str = "2026-07-28";
 
 /// A running Streamable HTTP front end.
 #[derive(Debug)]
@@ -1050,6 +1114,155 @@ mod tests {
                     .all(|c| c.is_ascii_digit() || (c.is_ascii_uppercase() && !"ILOU".contains(c))),
                 "{id}"
             );
+        }
+    }
+
+    /// A 2025-era client's `initialize`, with `capabilities`, named `name`.
+    fn initialize(
+        name: &str,
+        capabilities: serde_json::Value,
+    ) -> rmcp::model::InitializeRequestParams {
+        serde_json::from_value(serde_json::json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": capabilities,
+            "clientInfo": {"name": name, "version": "1"},
+        }))
+        .expect("initialize params")
+    }
+
+    /// The `initialize` rmcp makes up for a stateless Streamable HTTP
+    /// request, at the revision its `MCP-Protocol-Version` header names.
+    fn made_up(revision: &str) -> rmcp::model::InitializeRequestParams {
+        let mut made_up = initialize("", serde_json::json!({}));
+        made_up.client_info = Implementation::default();
+        made_up.protocol_version =
+            serde_json::from_value(serde_json::json!(revision)).expect("revision");
+        made_up
+    }
+
+    /// A request's `_meta`: its client named `name`, with `capabilities`,
+    /// at `revision` (2026-07-28 sends all three); no client when
+    /// `capabilities` is `None`.
+    fn meta(
+        name: &str,
+        capabilities: Option<serde_json::Value>,
+        revision: Option<&str>,
+    ) -> rmcp::model::RequestMetaObject {
+        let mut meta = rmcp::model::RequestMetaObject::default();
+        if let Some(capabilities) = capabilities {
+            meta.set_client_info(
+                serde_json::from_value(serde_json::json!({"name": name, "version": "1"}))
+                    .expect("client info"),
+            );
+            meta.set_client_capabilities(
+                serde_json::from_value(capabilities).expect("capabilities"),
+            );
+        }
+        if let Some(revision) = revision {
+            meta.set_protocol_version(
+                serde_json::from_value(serde_json::json!(revision)).expect("revision"),
+            );
+        }
+        meta
+    }
+
+    /// #301, criteria 2 to 4, with the design point on #303: whether a
+    /// request's client can be asked comes from its `_meta` capabilities
+    /// first, else a 2025-era session's `initialize`; how it is asked
+    /// follows the request's revision. Over stdio (no `initialize` for
+    /// 2026-07-28) and Streamable HTTP (where rmcp makes one up with no
+    /// capabilities) alike; a client that declares no `elicitation` is never
+    /// asked in the protocol.
+    #[test]
+    fn app_005_a_requests_client_resolves_by_one_rule_for_every_transport() {
+        const V2026: Option<&str> = Some("2026-07-28");
+        let elicits = || Some(serde_json::json!({"elicitation": {}}));
+        let plain = || Some(serde_json::json!({}));
+        let session = initialize("claude", serde_json::json!({"elicitation": {}}));
+        let plain_session = initialize("claude", serde_json::json!({}));
+        let http_2026 = made_up("2026-07-28");
+        let http_2025 = made_up("2025-03-26");
+        for (case, peer, meta, name, ask) in [
+            // 2025-era, stdio or an HTTP session: `initialize`.
+            (
+                "2025 session, elicits",
+                Some(&session),
+                meta("", None, None),
+                Some("claude"),
+                Asking::Elicit,
+            ),
+            (
+                "2025 session, plain",
+                Some(&plain_session),
+                meta("", None, None),
+                Some("claude"),
+                Asking::No,
+            ),
+            // 2026-07-28 over stdio: no `initialize`, `_meta` only.
+            (
+                "2026 stdio, elicits",
+                None,
+                meta("cursor", elicits(), V2026),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+            (
+                "2026 stdio, plain",
+                None,
+                meta("cursor", plain(), V2026),
+                Some("cursor"),
+                Asking::No,
+            ),
+            // 2026-07-28 over Streamable HTTP: rmcp's made-up `initialize`.
+            (
+                "2026 http, elicits",
+                Some(&http_2026),
+                meta("cursor", elicits(), V2026),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+            (
+                "2026 http, plain",
+                Some(&http_2026),
+                meta("cursor", plain(), V2026),
+                Some("cursor"),
+                Asking::No,
+            ),
+            // A stateless request with no `_meta`: nobody to ask, no name.
+            (
+                "http, no _meta",
+                Some(&http_2025),
+                meta("", None, None),
+                None,
+                Asking::No,
+            ),
+            // `_meta` capabilities win over a session's `initialize`; the
+            // mechanism stays the session's revision's.
+            (
+                "2025 session, plain _meta",
+                Some(&session),
+                meta("cursor", plain(), None),
+                Some("cursor"),
+                Asking::No,
+            ),
+            (
+                "2025 plain session, eliciting _meta",
+                Some(&plain_session),
+                meta("cursor", elicits(), None),
+                Some("cursor"),
+                Asking::Elicit,
+            ),
+            // A request with no revision anywhere and no session.
+            (
+                "no revision, elicits",
+                None,
+                meta("cursor", elicits(), None),
+                Some("cursor"),
+                Asking::InputRequired,
+            ),
+        ] {
+            let client = resolve_client(peer, &meta);
+            assert_eq!((client.name.as_deref(), client.ask), (name, ask), "{case}");
         }
     }
 

@@ -43,6 +43,10 @@ pub enum ErrorCode {
     /// The policy asked for a person's approval, and the person refused
     /// the call (APP-005).
     ApprovalDenied,
+    /// The policy asked for a person's approval, and nobody has answered
+    /// yet: the run is stored and waits without its worker, and is resumed
+    /// once the request is answered (APP-006; the shape is #214's ruling).
+    ApprovalPending,
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
@@ -66,6 +70,13 @@ pub enum ErrorCode {
     /// An answer named an approval request there is none of (APP-005; an
     /// answer code).
     UnknownApproval,
+    /// `resume_run` named no run of the caller suspended for approval
+    /// (APP-006): a made-up, malformed or finished run, alike.
+    UnknownRun,
+    /// `resume_run` named a run another callgate process is resuming now
+    /// (APP-006): retryable once the claim's lease passes, which
+    /// `details.retry_after_ms` gives (A2 of the review of #280).
+    RunResuming,
     /// A resumed run's call was sent before callgate stopped, and its
     /// result was never recorded: it is never sent again, and the run stops
     /// (JRN-004).
@@ -123,6 +134,7 @@ impl ErrorCode {
         ErrorCode::ApprovalUnavailable,
         ErrorCode::ApprovalExpired,
         ErrorCode::ApprovalDenied,
+        ErrorCode::ApprovalPending,
         ErrorCode::BudgetExceeded,
         ErrorCode::TaintUnavailable,
         ErrorCode::DecisionLogUnavailable,
@@ -131,6 +143,8 @@ impl ErrorCode {
         ErrorCode::InvalidAnswer,
         ErrorCode::ApprovalDecided,
         ErrorCode::UnknownApproval,
+        ErrorCode::UnknownRun,
+        ErrorCode::RunResuming,
         ErrorCode::InvalidArguments,
         ErrorCode::ToolSchemaInvalid,
         ErrorCode::UnknownTool,
@@ -157,11 +171,14 @@ impl ErrorCode {
             ErrorCode::ApprovalUnavailable => "approval_unavailable",
             ErrorCode::ApprovalExpired => "approval_expired",
             ErrorCode::ApprovalDenied => "approval_denied",
+            ErrorCode::ApprovalPending => "approval_pending",
             ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::TaintUnavailable => "taint_unavailable",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
+            ErrorCode::UnknownRun => "unknown_run",
+            ErrorCode::RunResuming => "run_resuming",
             ErrorCode::DecisionLogUnavailable => "decision_log_unavailable",
             ErrorCode::JournalError => "journal_error",
             ErrorCode::UnknownOutcome => "unknown_outcome",

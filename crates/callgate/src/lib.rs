@@ -58,6 +58,8 @@ mod pins;
 mod recorded;
 mod redaction;
 mod script;
+mod sizes;
+mod suspend;
 mod telemetry;
 #[cfg(feature = "test-hooks")]
 mod test_store;

@@ -752,85 +752,160 @@ async fn jrn_006_telemetry_is_off_unless_an_endpoint_is_set() {
     );
 }
 
+/// The most spans one export takes (`BATCH_SPANS` in callgate's
+/// `telemetry/export.rs`).
+const BATCH_SPANS: usize = 512;
+/// How long the hung-collector test waits for a long script, or for the
+/// exporter, on a loaded box (#304). Each wait ends as soon as its
+/// condition holds, so an unloaded run takes about 30 s in all.
+const LOADED: Duration = Duration::from_secs(150);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jrn_006_a_hung_collector_never_blocks_a_call_and_drops_are_warned() {
-    // Criterion 6 and ruling 3: a collector that takes each export and never
-    // answers. A script of 5,000 calls (more spans than the 2,048 the queue
-    // holds) runs to the end, later calls answer as quickly as ever, serve
-    // warns once that it dropped spans, giving the count, and it still
-    // exits when its session ends. The calls make spans faster than an
-    // exporter that waits out its timeout on each batch can send them, for
-    // any timeout of a few seconds (OTLP's default is 10 s).
+    // Criterion 6 and ruling 3: a collector that takes each export and
+    // never answers, so every export waits out its timeout and fails.
+    // - A script whose calls make more spans than one export takes runs to
+    //   the end, and later calls each answer within 5 s.
+    // - serve warns that it dropped spans, with a count, and not again
+    //   within the minute, however many more exports fail; once the test
+    //   clock has moved a minute on, it warns again.
+    // - serve still exits when its session ends.
+    //
+    // That the queue drops what does not fit is proven in
+    // `telemetry::export::tests::jrn_006_drops_are_warned_while_a_collector_falls_behind`,
+    // where spans are queued directly. It cannot be proven here at any
+    // load: each hung export times out after 5 s and frees a batch, so the
+    // exporter drains about 100 spans a second, and on a loaded box calls
+    // make spans more slowly than that (#304).
     let collector = Collector::hanging().await;
     let setup = Setup::new();
-    setup.config("code", &telemetry(&collector, ""));
+    // The script's own wall-time limit, sized for a loaded box.
+    setup.config_with_wall_ms("code", &telemetry(&collector, ""), 120_000);
+    let clock = setup.path().join("clock");
+    std::fs::write(&clock, "2026-11-10T12:00:00Z").expect("clock");
+    let clock_env = clock.display().to_string();
     let log = setup.path().join("serve.log");
-    let serve = setup.serve(&[], &[], Some(&log)).await;
-    let started = Instant::now();
-    let run_id = script(
-        &serve.client,
-        "for i in range(5000):\n    svc.echo(text='a')\nprint('all done')\n",
-    )
-    .await;
-    assert!(!run_id.is_empty());
-    for n in 0..20 {
-        let start = Instant::now();
-        let answer = call(
-            &serve.client,
-            "call_tool",
-            json!({"tool": "svc.echo", "arguments": {"text": "b"}}),
+    let serve = setup
+        .serve(
+            &[],
+            &[("CALLGATE_TEST_CLOCK", clock_env.as_str())],
+            Some(&log),
         )
         .await;
-        assert_ne!(answer["isError"], json!(true), "call {n}: {answer}");
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "call {n} took {:?} with the collector hung",
-            start.elapsed()
-        );
-    }
-    assert!(
-        !collector.exports().is_empty(),
-        "the collector was never sent anything, so it never hung an export"
-    );
-
-    let warned = |log: &str| -> Vec<String> {
-        log.lines()
+    let warned = || -> Vec<String> {
+        String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default())
+            .lines()
             .filter(|l| l.contains("WARN") && l.contains("dropped") && l.contains("span"))
             .map(str::to_owned)
             .collect()
     };
-    let deadline = Instant::now() + LIMIT;
-    let lines = loop {
-        let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
-        let lines = warned(&text);
-        if !lines.is_empty() || Instant::now() > deadline {
-            break lines;
+    let calls = BATCH_SPANS + 1;
+    let ran = tokio::time::timeout(
+        LOADED,
+        serve.client.call_tool(
+            CallToolRequestParams::new("execute_code").with_arguments(
+                json!({"code": format!(
+                    "for i in range({calls}):\n    svc.echo(text='a')\nprint('all done')\n"
+                )})
+                .as_object()
+                .expect("object")
+                .clone(),
+            ),
+        ),
+    )
+    .await
+    .expect("the script ends in time")
+    .expect("an answer");
+    let ran = serde_json::to_value(ran).expect("json");
+    assert_ne!(ran["isError"], json!(true), "the script failed: {ran}");
+    assert!(ran.to_string().contains("all done"), "{ran}");
+
+    // Calls made while the collector hangs answer as quickly as ever.
+    let mut made = 0;
+    let prompt = |made: usize| {
+        let client = &serve.client;
+        async move {
+            let start = Instant::now();
+            let answer = call(
+                client,
+                "call_tool",
+                json!({"tool": "svc.echo", "arguments": {"text": "b"}}),
+            )
+            .await;
+            assert_ne!(answer["isError"], json!(true), "call {made}: {answer}");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "call {made} took {:?} with the collector hung",
+                start.elapsed()
+            );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
     };
+    let deadline = Instant::now() + LOADED;
+    while warned().is_empty() && Instant::now() < deadline {
+        prompt(made).await;
+        made += 1;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let first = warned();
+    assert_eq!(
+        first.len(),
+        1,
+        "not one warning of dropped spans:\n{}",
+        String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default())
+    );
+    assert_counts(&first[0]);
+
+    // More exports fail, two after the warning at least; the clock has not
+    // moved, so there is no second warning.
+    let seen = collector.export_count();
+    let deadline = Instant::now() + LOADED;
+    while (made < 20 || collector.export_count() < seen + 2) && Instant::now() < deadline {
+        prompt(made).await;
+        made += 1;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(
+        collector.export_count() >= seen + 2,
+        "no more exports to fail: {} after {seen}",
+        collector.export_count()
+    );
+    assert_eq!(
+        warned(),
+        first,
+        "warned again within the minute of the test clock"
+    );
+
+    // A minute on, the spans lost since are warned of.
+    std::fs::write(&clock, "2026-11-10T12:01:01Z").expect("clock");
+    let deadline = Instant::now() + LOADED;
+    while warned().len() < 2 && Instant::now() < deadline {
+        prompt(made).await;
+        made += 1;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let all = warned();
+    assert_eq!(all.len(), 2, "{all:#?}");
+    assert_counts(&all[1]);
+
     let took = serve.stop().await;
-    let elapsed = started.elapsed();
-    let text = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
-    assert!(!lines.is_empty(), "no warning of dropped spans:\n{text}");
-    let message = lines[0].split_once("WARN").map_or("", |(_, m)| m);
-    assert!(
-        message
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|n| n.parse::<u64>().is_ok_and(|n| n > 0)),
-        "the warning gives no count: {}",
-        lines[0]
-    );
-    let all = warned(&text);
-    let allowed = 1 + elapsed.as_secs() / 60;
-    assert!(
-        all.len() as u64 <= allowed,
-        "{} warnings in {elapsed:?}, more than one a minute:\n{}",
-        all.len(),
-        all.join("\n")
-    );
+    assert_eq!(warned().len(), 2, "{:#?}", warned());
     assert!(
         took < Duration::from_secs(30),
         "serve took {took:?} to exit with the collector hung"
+    );
+}
+
+/// `warning` gives the spans it dropped as a count above 0 ("dropped N
+/// spans"; the queue's size, also in it, is no count).
+#[track_caller]
+fn assert_counts(warning: &str) {
+    let dropped = warning
+        .split_once("dropped ")
+        .and_then(|(_, rest)| rest.split_once(" spans"))
+        .and_then(|(n, _)| n.parse::<u64>().ok());
+    assert!(
+        dropped.is_some_and(|n| n > 0),
+        "the warning gives no count: {warning}"
     );
 }
 

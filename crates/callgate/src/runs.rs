@@ -66,7 +66,9 @@ pub enum Status {
     Ok,
     /// It failed, or its only call was refused before the gate.
     Error,
-    /// The gate denied it (a direct or passthrough call).
+    /// The gate denied it (a direct or passthrough call), or a person
+    /// denied the request a stored run waits for (derived until `serve`
+    /// ends the run; Q6 on #280).
     Denied,
     /// It waits for an approval (Phase 2).
     Waiting,
@@ -77,6 +79,15 @@ pub enum Status {
     /// passed: callgate stopped (a crash, a kill) before it could record
     /// its end. Derived when the journal is read, never written.
     Abandoned,
+    /// A stored run whose request expired with nobody answering: ended, or
+    /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
+    /// Derived when the journal is read.
+    Expired,
+    /// A stored run that went on after its approval (live, or resumed),
+    /// past its claim's lease with no end: callgate stopped mid-way, and
+    /// `resume_run` continues it (APP-006; A2 of the review of #280).
+    /// Derived when the journal is read, never written.
+    Interrupted,
 }
 
 impl Status {
@@ -88,9 +99,12 @@ impl Status {
         Status::Waiting,
         Status::Running,
         Status::Abandoned,
+        Status::Interrupted,
+        Status::Expired,
     ];
 
-    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned`.
+    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
+    /// `interrupted` or `expired`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -99,6 +113,8 @@ impl Status {
             Self::Waiting => "waiting",
             Self::Running => "running",
             Self::Abandoned => "abandoned",
+            Self::Interrupted => "interrupted",
+            Self::Expired => "expired",
         }
     }
 
@@ -330,6 +346,10 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// Its changes of state while people decided (APP-006): each
+    /// `run_state` record, its time as RFC 3339. None for a run that never
+    /// asked.
+    pub states: Vec<Value>,
 }
 
 /// One call of a run.
@@ -407,6 +427,9 @@ pub struct ResultView {
     /// How many times a resume served it from the recorded results
     /// (`replayed` records; JRN-004).
     pub replayed: u64,
+    /// How the result was cut before the client got it (DAT-002):
+    /// `{"handle", "total_bytes", "returned_bytes"}`, when it was.
+    pub truncated: Option<Value>,
 }
 
 impl Detail {
@@ -419,6 +442,11 @@ impl Detail {
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
+            // cli.md, "runs show": each `run_state` record, for a run that
+            // waited for a person (APP-006).
+            if !self.states.is_empty() {
+                fields.insert("states".into(), json!(self.states));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
@@ -491,6 +519,9 @@ impl CallView {
                 result.insert("duration_ms".into(), json!(r.duration_ms));
                 result.insert("error_code".into(), json!(r.error_code));
                 result.insert("replayed".into(), json!(r.replayed));
+                if let Some(truncated) = &r.truncated {
+                    result.insert("truncated".into(), truncated.clone());
+                }
                 Value::Object(result)
             }),
         );
@@ -561,6 +592,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -615,6 +647,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
@@ -646,6 +679,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        states,
     }
 }
 
@@ -696,6 +730,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             duration_ms: None,
             error_code: text(&data["code"]),
             replayed: 0,
+            truncated: None,
         }),
     }
 }
@@ -714,6 +749,7 @@ fn result_view(data: &Value) -> ResultView {
         duration_ms: data["duration_ms"].as_u64(),
         error_code: text(&data["error_code"]),
         replayed: 0,
+        truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }
 }
 

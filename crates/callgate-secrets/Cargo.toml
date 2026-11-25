@@ -15,6 +15,8 @@ include = ["src/**/*", "README.md"]
 aho-corasick.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+# The marker of a parser of untrusted input (`PlainNumber`, TRU-003).
+callgate-proto.workspace = true
 keyring-core.workspace = true
 secrecy.workspace = true
 serde_json.workspace = true
@@ -39,7 +41,10 @@ test-hooks = []
 
 [dev-dependencies]
 rstest.workspace = true
-serde_json.workspace = true
+# #290: numbers held exactly, as the workspace's serde_json holds them (the
+# feature callgate-proto turns on), so the redaction tests see the numbers
+# `serve` sees, byte for byte.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
