@@ -5,10 +5,12 @@
 //! refused when any reader a server might use opens a protected path with
 //! it. The oracle models the readers the review's differential ran for
 //! real (`fuzz/rv309b/`): the kernel from the working directory,
-//! lossy percent-decoding, WHATWG and Python URL parsing (tab and newlines
-//! dropped, controls trimmed, a scheme and host removed, `?` and `#` cut),
-//! trimming (Unicode spaces, controls, U+FEFF), quotes, JSON, `~`, a C
-//! string's NUL, and Linux's `/proc` and `/dev` links. Any text must be
+//! lossy percent-decoding, Node's WHATWG URL parser (`fileURLToPath(new
+//! URL(…))`) and Python's `urlparse` (tab and newlines dropped, controls
+//! trimmed, a scheme and host removed, `?` and `#` cut), Node's `trim()`,
+//! `JSON.parse` and `path.resolve`, Python's `strip()` (Unicode spaces,
+//! controls, U+FEFF), quotes, `~`, a C string's NUL, and Linux's `/proc`
+//! and `/dev` links. Any text must be
 //! judged without a panic, the same way twice; whenever a reader reaches a
 //! protected file, a protected directory or a process file, the gate
 //! refuses. Through JSON arguments, what `named_in` reports is a string

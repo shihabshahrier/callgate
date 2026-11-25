@@ -500,11 +500,18 @@ fn gat_002_check_warns_of_a_short_protected_name() {
     let setup = Setup::new("code", "allow", None);
     let run = setup.callgate(&["check"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(
-        !run.stderr.contains("has a short name"),
-        "warned about a distinctive name: {}",
+    let warned = |name: &str| {
         run.stderr
-    );
+            .lines()
+            .any(|line| line.contains("has a short name") && line.contains(name))
+    };
+    // The setup's `rules.toml` and `state/journal.db` are short.
+    for name in ["`rulestoml`", "`journaldb`"] {
+        assert!(warned(name), "{name} not warned: {}", run.stderr);
+    }
+    for name in ["`callgatetoml`", "`callgatelock`", "`secretstoml`"] {
+        assert!(!warned(name), "{name} warned: {}", run.stderr);
+    }
     let short = setup.path().join("cg.toml");
     std::fs::copy(setup.path().join("callgate.toml"), &short).expect("copy the config");
     let run = setup.callgate(&["check", "cg.toml"]);
