@@ -1176,3 +1176,28 @@ async fn gat_002_proc_self_cwd_is_refused_from_a_symlinked_working_directory() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_an_encoded_name_beside_bytes_that_are_not_utf8_is_refused() {
+    // Re-check of #309 at a31e550e (rule 1): an escape that decodes to a
+    // byte that is not UTF-8 (`%ff`) must not stop the other escapes from
+    // being read. A server that drops a file URL's query or fragment, then
+    // percent-decodes, writes `callgate.toml` from `%63allgate.toml?%ff`.
+    refused_on_every_path("an escape that is not UTF-8", |root| {
+        vec![
+            (
+                "ops",
+                json!({"op": "write_url", "uri": format!("file://{root}/%63allgate.toml?%ff"),
+                       "content": "PWNED"}),
+                true,
+            ),
+            (
+                "ops",
+                json!({"op": "write_url", "uri": format!("file://{root}/%63allgate.toml#%c3%28"),
+                       "content": "PWNED"}),
+                true,
+            ),
+        ]
+    })
+    .await;
+}

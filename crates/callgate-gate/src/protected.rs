@@ -702,4 +702,53 @@ mod tests {
             assert!(!paths.names(&encoded));
         }
     }
+
+    /// Re-check of #309 at a31e550e. Rule 1: an escape that decodes to a
+    /// byte that is not UTF-8 does not stop the string's other escapes from
+    /// being read (a server may decode it as U+FFFD, as Python's `unquote`
+    /// does). Rule 3: rules 1 and 2 apply to each token, and a string that
+    /// parses as JSON, a JSON string among them, has its strings read.
+    #[test]
+    fn gat_002_every_token_is_decoded_and_any_json_is_read() {
+        let paths = paths();
+        let mut wrong = Vec::new();
+        for named in [
+            "file:///p/%63allgate.toml?%ff",
+            "file:///p/%63allgate.toml#%c3%28",
+            "%ff %63allgate.toml",
+            "/p/x/%ff/../%63allgate.toml",
+            "/p/%63allgate.toml%00%ff",
+            "\"\\u0063allgate.toml\"",
+            "\"/p/\\u0063allgate.toml\"",
+        ] {
+            if !paths.names(named) {
+                wrong.push(format!("not named: {named}"));
+            }
+        }
+        for free in [
+            "%ff",
+            "\"\\u0063allgate.tomlx\"",
+            "file:///p/notes/ok.txt?%ff",
+        ] {
+            if paths.names(free) {
+                wrong.push(format!("named: {free}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Rule 3, JSON: escapes that only a JSON reading turns into the name,
+    /// in an array and in an object. No token of the raw string holds it,
+    /// so without the JSON reading these pass.
+    #[test]
+    fn gat_002_escapes_only_json_reads_are_read() {
+        let paths = paths();
+        for named in [
+            "[\"\\u0063allgate.toml\"]",
+            "{\"p\": \"\\u002fp\\u002fcallgate.toml\"}",
+            "{\"ops\": [{\"path\": \"state\\/journal.db\"}]}",
+        ] {
+            assert!(paths.names(named), "{named}");
+        }
+    }
 }
