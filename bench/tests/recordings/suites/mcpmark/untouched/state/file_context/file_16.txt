@@ -1,0 +1,3 @@
+Cybersecurity protects systems from threats.
+Encryption secures sensitive data transmission.
+Multi-factor authentication adds security layers.

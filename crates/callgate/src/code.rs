@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use callgate_catalog::{
     Detail, MAX_RESULTS, Normalized, normalize_redacted, python_tool_stub_with,
 };
-use callgate_journal::SecretValues as _;
+use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
@@ -32,6 +32,7 @@ use rmcp::model::{
 };
 use serde_json::{Value, json};
 
+use crate::approvals::{Replay, Resume};
 use crate::calls::{
     Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
 };
@@ -60,10 +61,14 @@ const SEARCH_TOOLS: &str = "search_tools";
 const GET_TOOL: &str = "get_tool";
 const CALL_TOOL: &str = "call_tool";
 const EXECUTE_CODE: &str = "execute_code";
+const RESUME_RUN: &str = "resume_run";
 
 /// Whether `name` is one of code mode's meta-tools (for `hybrid`, EXP-004).
 pub(crate) fn is_meta_tool(name: &str) -> bool {
-    matches!(name, SEARCH_TOOLS | GET_TOOL | CALL_TOOL | EXECUTE_CODE)
+    matches!(
+        name,
+        SEARCH_TOOLS | GET_TOOL | CALL_TOOL | EXECUTE_CODE | RESUME_RUN
+    )
 }
 
 /// The code-mode surface.
@@ -84,10 +89,16 @@ impl fmt::Debug for CodeMode {
 
 impl CodeMode {
     pub(crate) fn new(calls: Arc<Calls>, scripts: Arc<Scripts>) -> Self {
+        let mut tools = meta_tools();
+        // With an approval channel configured, a script can wait for a
+        // person, and `resume_run` continues it (APP-006; Q4 on #280).
+        if scripts.resumes() {
+            tools.push(resume_run_tool());
+        }
         Self {
             calls,
             scripts,
-            tools: meta_tools(),
+            tools,
         }
     }
 
@@ -260,13 +271,32 @@ impl Surface for CodeMode {
             Some(approver) => {
                 let mode = self.clone();
                 approver
-                    .respond(from, move |from| async move {
+                    .respond(from, Some(self), move |from| async move {
                         Ok(mode.answer(request, &from).await)
                     })
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
         }
+    }
+}
+
+/// A `requestState` retry resumes a stored script run (Q3 on #280): the
+/// replay's answer is redacted as every answer of code mode is.
+#[async_trait]
+impl Resume for CodeMode {
+    async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
+        let mode = self.clone();
+        Some(Box::new(move |from: CallContext| {
+            Box::pin(async move {
+                let answer = match claimed {
+                    Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
+                    Err(answer) => answer,
+                };
+                mode.calls.secrets().result(answer)
+            })
+        }))
     }
 }
 
@@ -294,6 +324,15 @@ impl CodeMode {
                 code,
                 conversation_id,
             }) => Ok(self.execute_code(code, conversation_id, from).await),
+            // Offered only where runs can wait for a person (APP-006).
+            Ok(MetaToolCall::ResumeRun { .. }) if !self.scripts.resumes() => Err(unknown_tool(
+                RESUME_RUN,
+                "Runs here never wait for a person: no approval channel is configured.",
+                NEXT,
+            )),
+            Ok(MetaToolCall::ResumeRun { run_id }) => {
+                Ok(self.scripts.resume(&self.calls, run_id, from).await)
+            }
         };
         // Whatever the answer (search results, stubs, a tool's result or an
         // error), a loaded secret in it does not reach the model (CRD-003).
@@ -322,12 +361,16 @@ fn normalized(
     keep: Keep<'_>,
 ) -> Shaped {
     match normalize_redacted(result, output_schema, Some(secrets)) {
-        Normalized::Value(Value::String(text)) => text_answer(secrets.text(&text), max, keep),
-        // The JSON pass redacts strings and keys, never numbers (#290): the
-        // text pass after it catches a numeric secret before the cut (B1 of
-        // the review of #271).
+        // The value goes through the shared, number-aware redaction before
+        // it becomes text, as a script's does (B1 of the architect's review
+        // of #293); then the text pass, which finds a secret's digits as
+        // written, before the cut (B1 of the review of #271).
         Normalized::Value(value) => {
-            text_answer(secrets.text(&secrets.redact(&value).to_string()), max, keep)
+            let text = match SecretValues::redact(secrets, &value) {
+                Value::String(text) => text,
+                value => value.to_string(),
+            };
+            text_answer(secrets.text(&text), max, keep)
         }
         Normalized::ToolError { message } => {
             Shaped::whole(error_result(&ModelError::with_outside_reason(
@@ -376,6 +419,11 @@ pub enum MetaToolCall<'a> {
         code: &'a str,
         /// The conversation it belongs to, when the client says.
         conversation_id: Option<&'a str>,
+    },
+    /// `resume_run` (APP-006).
+    ResumeRun {
+        /// The run, as `execute_code`'s answer named it.
+        run_id: &'a str,
     },
 }
 
@@ -451,6 +499,13 @@ impl<'a> MetaToolCall<'a> {
                     code,
                     conversation_id,
                 })
+            }
+            RESUME_RUN => {
+                let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
+                let run_id = args
+                    .string("run_id")?
+                    .ok_or_else(|| args.missing("run_id"))?;
+                Ok(Self::ResumeRun { run_id })
             }
             other => Err(unknown_tool(
                 other,
@@ -543,6 +598,33 @@ impl<'a> Args<'a> {
 
 /// The four meta-tools, with their closed input schemas and the descriptions
 /// that tell the model when to use each (EXP-008).
+/// `resume_run` (APP-006; APP-005's criterion 5), listed with the four
+/// meta-tools when runs can wait for a person: in code mode with an
+/// approval channel configured. Its input is closed.
+pub(crate) fn resume_run_tool() -> Tool {
+    serde_json::from_value(json!({
+        "name": RESUME_RUN,
+        "description": "Continue a script that `execute_code` reported as waiting for a person's \
+            approval (`approval_pending`). Call it with that answer's `run_id` once the user says \
+            the request is answered. If it is still waiting, you get `approval_pending` again and \
+            nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
+            and you get what `execute_code` gives for a finished script; calls it made before \
+            are not made again.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "description": "The run, as `execute_code`'s answer named it."
+                }
+            },
+            "required": ["run_id"],
+            "additionalProperties": false
+        }
+    }))
+    .expect("resume_run is a valid tool")
+}
+
 pub(crate) fn meta_tools() -> Vec<Tool> {
     [
         json!({
