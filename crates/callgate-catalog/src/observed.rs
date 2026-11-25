@@ -6,8 +6,11 @@
 //!
 //! - **Types, names and counts only** (ADR-012). No value is kept: no
 //!   literal, no enum. A key enters the type only once it is in 2 samples
-//!   (ruling 2). Until then it is kept only as a salted hash of its text,
-//!   with the type of its values, so a key seen once is written nowhere.
+//!   (ruling 2): 2 different results, so a key repeated in the items of one
+//!   list, or in the values of one map, stays pending (H1 in the review of
+//!   #278). Until then it is kept only as a salted hash of its text, with
+//!   the type of its values, so a key seen in one result is written nowhere
+//!   as text.
 //! - **Required or not** (criterion 1, as ruled). A field in every sample
 //!   of its object is required, one in 2 or more is `NotRequired`, and one
 //!   in a single sample is left out.
@@ -110,6 +113,11 @@ struct Object {
 struct Field {
     count: u64,
     node: Node,
+    /// A pending key the sample being added put there: seen again in the
+    /// same sample, it stays pending. Never stored, and cleared when the
+    /// sample is in, so the stored type does not depend on sample order.
+    #[serde(skip)]
+    fresh: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -153,6 +161,7 @@ impl Observed {
             salt,
         };
         self.root.absorb(value, 0, &mut budget);
+        self.root.settle();
     }
 
     /// The type as a JSON Schema, which the stub writer maps as it maps an
@@ -258,8 +267,28 @@ impl Node {
         }
     }
 
-    /// The fields this node tracks, at every level below it.
-    #[cfg(test)]
+    /// Ends a sample: no pending key is fresh any more.
+    fn settle(&mut self) {
+        if let Some(item) = &mut self.list {
+            item.settle();
+        }
+        if let Some(object) = &mut self.object {
+            for field in object.fields.values_mut() {
+                field.node.settle();
+            }
+            for field in object.pending.values_mut() {
+                field.fresh = false;
+                field.node.settle();
+            }
+            if let Some(values) = &mut object.dict {
+                values.settle();
+            }
+        }
+    }
+
+    /// The fields this node tracks, at every level below it. Its depth is
+    /// at most [`MAX_DEPTH`], and its fields are counted in the budget, so
+    /// this is bounded.
     fn fields(&self) -> u64 {
         let list = self.list.as_ref().map_or(0, |item| item.fields());
         let object = self.object.as_ref().map_or(0, |object| {
@@ -306,11 +335,17 @@ impl Object {
                 continue;
             }
             let hashed = hash(budget.salt, key);
-            if let Some(mut field) = self.pending.remove(&hashed) {
-                // Its second sample: it enters the type by name.
+            if let Some(field) = self.pending.get_mut(&hashed) {
                 field.count = field.count.saturating_add(1);
                 field.node.absorb(value, depth + 1, budget);
-                self.fields.insert(key.clone(), field);
+                // In an earlier sample too: it enters the type by name. A
+                // key this sample put there (another item of the same list,
+                // another value of the same map) stays pending.
+                if !field.fresh
+                    && let Some(field) = self.pending.remove(&hashed)
+                {
+                    self.fields.insert(key.clone(), field);
+                }
                 continue;
             }
             if *budget.fields >= MAX_FIELDS {
@@ -321,6 +356,7 @@ impl Object {
             let mut field = Field {
                 count: 1,
                 node: Node::default(),
+                fresh: true,
             };
             field.node.absorb(value, depth + 1, budget);
             self.pending.insert(hashed, field);
@@ -328,18 +364,23 @@ impl Object {
     }
 
     /// Turns the level into `dict[str, T]`: its fields' types merge into
-    /// the type of its values, and its keys are dropped.
+    /// the type of its values, and its keys are dropped. The budget is
+    /// recounted: the keys and every field below them leave it, and the
+    /// fields of the merged type of the values enter it (H2 in the review
+    /// of #278), so a map of records keeps one record's fields counted.
     fn collapse(&mut self, budget: &mut Budget<'_>) {
         let mut values = Node::default();
         let fields = std::mem::take(&mut self.fields);
         let pending = std::mem::take(&mut self.pending);
-        let dropped = fields.len() + pending.len();
+        let mut before = 0u64;
         for field in fields.into_values().chain(pending.into_values()) {
+            before = before.saturating_add(1).saturating_add(field.node.fields());
             values.merge(field.node);
         }
         *budget.fields = budget
             .fields
-            .saturating_sub(u64::try_from(dropped).unwrap_or(u64::MAX));
+            .saturating_sub(before)
+            .saturating_add(values.fields());
         self.dict = Some(Box::new(values));
     }
 
@@ -353,6 +394,7 @@ impl Object {
         for (key, field) in other.pending {
             let mine = self.pending.entry(key).or_default();
             mine.count = mine.count.saturating_add(field.count);
+            mine.fresh |= field.fresh;
             mine.node.merge(field.node);
         }
         if let Some(values) = other.dict {
@@ -608,5 +650,70 @@ mod tests {
         observed.sample(&json!({"a": keys(30, "y")}), &SALT);
         assert_eq!(observed.root.fields(), 1, "collapsed: only `a` is a field");
         assert_eq!(observed.fields, observed.root.fields());
+    }
+
+    /// H2 in the review of #278: a map of records collapses to one record
+    /// type, and the budget counts that record's fields once, not once per
+    /// former key, so later fields still fit under the bound.
+    #[test]
+    fn typ_004_collapsing_a_map_of_records_frees_their_fields() {
+        let users = |prefix: &str| {
+            Value::Object(
+                (0..45)
+                    .map(|i| {
+                        let record: Map<String, Value> =
+                            (0..9).map(|j| (format!("f{j}"), json!(j))).collect();
+                        (format!("{prefix}{i:02}"), Value::Object(record))
+                    })
+                    .collect(),
+            )
+        };
+        let mut observed = Observed::new();
+        observed.sample(&json!({"users": users("a")}), &SALT);
+        observed.sample(&json!({"users": users("b")}), &SALT);
+        assert_eq!(observed.fields, observed.root.fields());
+        assert_eq!(
+            observed.root.fields(),
+            10,
+            "`users` and one record's 9 fields"
+        );
+        let more = |n: usize| {
+            Value::Object(
+                (0..49)
+                    .map(|i| (format!("o{n}_{i:02}"), json!(i)))
+                    .collect(),
+            )
+        };
+        let extra = json!({"o1": more(1), "o2": more(2)});
+        observed.sample(&extra, &SALT);
+        observed.sample(&extra, &SALT);
+        assert_eq!(observed.fields, observed.root.fields());
+        assert!(!observed.past_bound());
+        assert_eq!(observed.root.fields(), 10 + 2 + 98);
+    }
+
+    /// H1 in the review of #278: a key repeated in the items of one list,
+    /// or in the values of one map, is in one result: it stays pending,
+    /// and is in neither the type nor the stored text.
+    #[test]
+    fn typ_004_a_key_from_one_result_stays_pending() {
+        const PRIVATE: &str = "alice.CANARY@corp.example";
+        let pivot = json!([{"date": "d1", PRIVATE: 3}, {"date": "d2", PRIVATE: 4}]);
+        let once = observed(std::slice::from_ref(&pivot));
+        let schema = once.schema().expect("schema").to_string();
+        assert!(!schema.contains(PRIVATE), "{schema}");
+        assert!(!once.text().contains(PRIVATE), "{}", once.text());
+        // Under a map that collapses, too.
+        let map = Value::Object(
+            (0..60)
+                .map(|i| (format!("u{i:02}"), json!({PRIVATE: i})))
+                .collect(),
+        );
+        let collapsed = observed(&[json!({"by_user": map})]);
+        assert!(!collapsed.text().contains(PRIVATE), "{}", collapsed.text());
+        // A second result is a second sample: then it enters the type.
+        let twice = observed(&[pivot.clone(), pivot]);
+        let schema = twice.schema().expect("schema").to_string();
+        assert!(schema.contains(PRIVATE), "{schema}");
     }
 }
