@@ -53,6 +53,14 @@ The policy asked for a person's approval, and the person refused the call, throu
 approval_denied: `shop__orders_refund` was refused by the person asked to approve it (rule `refunds-need-approval`). The approver denied the call, so it was not made. Do not retry this call; ask the user.
 ```
 
+### approval_pending
+
+The policy asked for a person's approval, and nobody answered it within the short wait (`[approvals] short_wait`, 30 seconds by default). The run is stored and gives its worker back (APP-006). Once the request is answered, `resume_run(run_id)` continues the run, and calls it already made are not made again. Before the answer, `resume_run` returns this error again, with the same `approval_id`, and nothing is sent. `details` is always `{"approval_id", "run_id", "expires_at"}`, with `expires_at` in RFC 3339, so a client never parses the text. A direct call gets it with APP-002 (#214); until then a direct call waits for its answer.
+
+```text
+approval_pending: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is waiting for a person to approve a call (approval apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P), and nothing more was sent. The policy asks a person before this call and nobody has answered yet, so the run is stored without its worker until the request is answered or expires. Ask the user to answer it (`callgate approvals approve apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P` or `callgate approvals deny apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P`), then call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8"; calls the run already made are not made again.
+```
+
 ### budget_exceeded
 
 A budget or rate limit (`[[budget]]`, GAT-007) refused the call: the first refusing budget, by id, has counted all the calls it allows. For a rate, the message says when its window resets, and a call after that time can run; for a run's budget, no later call in the run can. The call was not made, and a retry before the reset is refused too. No approval or grant lifts a budget.
@@ -227,6 +235,22 @@ A script called `callgate.read_output` with a handle this session no longer hold
 unknown_handle: This output is no longer available. Outputs are kept for 30 minutes after their last read, up to 64 MiB a session and 256 MiB for all sessions together, and only for the session that made them. Run the script or the call that made it again.
 ```
 
+### unknown_run
+
+`resume_run` named no run of the caller that waited for a person's approval (APP-006): an id that was never given out, a malformed one, a run that never waited, or another user's run. Every case gets the same text, so the answer says nothing about whether a run with that id exists. Nothing was sent. A run that waited and has finished is not one of these: `resume_run` returns its final answer.
+
+```text
+unknown_run: There is no run waiting for approval with that id that you can resume. `resume_run` continues only a run of yours that `execute_code` reported as waiting for a person's approval. Use the `run_id` from that answer; to run a script again, submit it with `execute_code`.
+```
+
+### run_resuming
+
+`resume_run`, or a `requestState` retry, named a run that another callgate process is resuming now: its request was answered, and the run is claimed in one place at a time, under a lease of the run's wall-time limit plus 30 seconds (A2 of the review of #280). Nothing was sent from here. It is retryable: `details` is `{"run_id", "retry_after_ms"}`, the time left on the claim's lease. After it, a `resume_run` gets the run's final answer, or, if that process stopped before the run ended, claims the run again and resumes it. A live run whose answer came while another process claimed it answers this too.
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is being resumed by another callgate process. Its request was answered, and a run is resumed in one place at a time; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 31 seconds to get its result.
+```
+
 ## Downstream servers
 
 ### server_unavailable
@@ -307,7 +331,6 @@ Codes the Phase 2 rulings add. Each gets its section, its examples and its golde
 
 | Code | When | Feature |
 |---|---|---|
-| `approval_pending` | A direct call waits for an approval; names the approval id and `callgate approvals approve <id>` | APP-002 (#214 item 4) |
 | `taint_unavailable` | The store could not return the conversation's taint, so the call is refused | GAT-005 (#209 item 7) |
 | `too_many_denials` | The run's or the conversation's denial limit was reached | APP-008 (#219) |
 | `type_error` | The script does not type-check against the stubs, so it did not run | EXE-005 (#228) |

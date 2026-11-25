@@ -100,6 +100,8 @@ impl Bench {
             progress: None,
             pause: None,
             client: None,
+            suspend: None,
+            resume: None,
         };
         let begun = Instant::now();
         let end = self.calls.call(dispatch, arguments, Shaped::whole).await;
@@ -108,7 +110,13 @@ impl Bench {
             CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (callgate_mcp::error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (callgate_mcp::error_result(&error), RunEnd::Denied),
-            CallEnd::Failed(error) => (callgate_mcp::error_result(&error), RunEnd::Failed),
+            CallEnd::Failed(error) | CallEnd::Stopped(error) => {
+                (callgate_mcp::error_result(&error), RunEnd::Failed)
+            }
+            // A direct call waits live: it never suspends.
+            CallEnd::Suspended { approval_id, .. } => {
+                return Err(format!("{name}: suspended waiting for {approval_id}"));
+            }
         };
         self.calls.finish(&run_id, end, &answer).await;
         answered(&name, &answer)?;
@@ -248,6 +256,8 @@ mod tests {
             progress: None,
             pause: None,
             client: None,
+            suspend: None,
+            resume: None,
         };
         match bench.calls.call(dispatch, json!({}), Shaped::whole).await {
             CallEnd::Rejected(error) => {

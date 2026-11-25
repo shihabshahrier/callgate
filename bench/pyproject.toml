@@ -10,6 +10,11 @@ dependencies = [
     # The providers' HTTP client; it comes with mcp, and the harness uses it
     # directly, so it is pinned here too.
     "httpx2==2.16.0",
+    "yfinance==0.2.61",
+    # MCPMark's postgres graders (vendored verify.py) connect with psycopg2,
+    # and the harness creates, restores and drops each attempt's database
+    # with it (#259).
+    "psycopg2-binary==2.9.13",
 ]
 
 [project.scripts]
@@ -29,10 +34,17 @@ dev = [
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
+# A failed test's temporary directory (its results, records and kept
+# attempt files) survives 30 later sessions; a passed test's is removed at
+# the end of its session (#295).
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 30
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# The vendored suites are the suites' own code, kept as pinned (#259).
+extend-exclude = ["suites", "containers"]
 
 [tool.ruff.lint]
 extend-select = ["I", "B", "UP", "RUF"]

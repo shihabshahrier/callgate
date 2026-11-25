@@ -828,6 +828,7 @@ dependencies = [
  "apple-native-keyring-store",
  "async-trait",
  "base64 0.23.1",
+ "callgate-proto",
  "keyring-core",
  "rstest",
  "secrecy",

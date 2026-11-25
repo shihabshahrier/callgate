@@ -25,7 +25,7 @@ use crate::config::{self, Diagnostic, Loaded};
 use crate::redaction::LoadedSecrets;
 use crate::script::ScriptLimits;
 use crate::secrets::{ExposeSecret, SecretError, SecretName, SecretStore, SecretString, UserId};
-use crate::serve::{APPROVAL_KEY, HostKey, JOURNAL_MAC, RESULT_KEY};
+use crate::serve::{HostKey, JOURNAL_MAC, RESULT_KEY, RESUME_KEY, host_keys};
 
 /// How long each server has to start and answer, unless `--timeout` says.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -157,6 +157,15 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox_check(&limits, backend.as_deref()).await);
     match config {
         Config::Loaded { loaded, bytes } => {
+            // Runs left suspended with nothing to resume them (Q4 on #280).
+            if let Some(stranded) = stranded_runs(&loaded).await {
+                warn_stranded(&mut checks[0], stranded);
+            }
+            // Runs whose replay stopped mid-way (A2 of the review of #280).
+            let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+            if let Some(interrupted) = interrupted_runs(&loaded, now).await {
+                warn_interrupted(&mut checks[0], interrupted);
+            }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
             // that never answers must not hold doctor. What is read starts
@@ -276,6 +285,95 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
                 )),
             )
         }
+    }
+}
+
+/// Runs suspended for approval that the config leaves no way to resume
+/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
+/// `serve` would not offer `resume_run`, because `[approvals] channels`
+/// names no channel or `[expose] mode` is passthrough. Their count and
+/// why; `None` when there are none, or when the journal does not exist yet
+/// or cannot be read, which `serve` reports itself.
+async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
+    if loaded.keeps_suspended_runs() {
+        return None;
+    }
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+    let count = reader.suspended_runs(now).await.ok()?;
+    let why = if loaded.approvals.channels.is_empty() {
+        "no approval channel configured"
+    } else {
+        "`[expose] mode` is passthrough, which offers no `resume_run`"
+    };
+    (count > 0).then_some((count, why))
+}
+
+/// How many stored runs went on after their approval and stopped mid-way,
+/// past their claim's lease at `now_ms` (A2 of the review of #280): a
+/// `resume_run` continues each. `None` when there are none, or when the
+/// journal does not exist yet or cannot be read.
+async fn interrupted_runs(loaded: &Loaded, now_ms: u64) -> Option<u64> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    let count = reader.interrupted_runs(now_ms).await.ok()?;
+    (count > 0).then_some(count)
+}
+
+/// `check`, the config check, with `count` interrupted runs: a warning (a
+/// failure stays one), the fix, and their count in
+/// `details.interrupted_runs`.
+fn warn_interrupted(check: &mut Check, count: u64) {
+    let runs = if count == 1 {
+        "1 interrupted run".to_owned()
+    } else {
+        format!("{count} interrupted runs")
+    };
+    let _ = write!(
+        check.message,
+        "; {runs}: callgate stopped while they went on after their approval"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "call `resume_run` with each run's id to continue it; `callgate runs list --status \
+               interrupted` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("interrupted_runs".into(), json!(count));
+    }
+}
+
+/// `check`, the config check, with `stranded` runs: a warning (a failure
+/// stays one), the fix, and their count in `details.suspended_runs`.
+fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
+    let runs = if count == 1 {
+        "1 suspended run".to_owned()
+    } else {
+        format!("{count} suspended runs")
+    };
+    let _ = write!(check.message, "; {runs}, and {why}");
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "configure an approval channel in `[approvals] channels`, in code mode, to \
+               resume them with `resume_run`; `callgate runs list --status waiting` lists them";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("suspended_runs".into(), json!(count));
     }
 }
 
@@ -939,6 +1037,18 @@ fn secrets_check(
     }
     let mut missing = Vec::new();
     let mut reports = Vec::new();
+    // R2 of the architect's review of #293: a short all-digit secret is
+    // redacted from every number that holds it. Named, never shown.
+    let short: Vec<&String> = wanted
+        .iter()
+        .filter(|name| {
+            read.found.get(*name).is_some_and(|found| {
+                found
+                    .as_ref()
+                    .is_ok_and(|(_, value)| short_numeric(value.expose_secret()))
+            })
+        })
+        .collect();
     for name in &wanted {
         let found = match read.found.get(name) {
             Some(Ok(_)) => Ok(()),
@@ -948,6 +1058,9 @@ fn secrets_check(
             ))),
         };
         match found {
+            Ok(()) if short.contains(&name) => {
+                reports.push(json!({"name": name, "status": "ok", "short_numeric": true}));
+            }
             Ok(()) => reports.push(json!({"name": name, "status": "ok"})),
             Err(error) => {
                 missing.push(format!("{name} ({})", error.code()));
@@ -988,6 +1101,11 @@ fn secrets_check(
             };
             let _ = write!(message, "; {said}");
         }
+        if let Some(note) = short_note(&short) {
+            return Check::new("secrets", Status::Warn, format!("{message}; {note}"))
+                .fix(SHORT_FIX)
+                .details(details);
+        }
         return Check::new("secrets", Status::Ok, message).details(details);
     }
     let mut problems = Vec::new();
@@ -1012,26 +1130,44 @@ fn secrets_check(
         problems.push(problem);
         fixes.push(format!("create the {}: {}", key.noun, key.how_to(&backend)));
     }
+    if let Some(note) = short_note(&short) {
+        problems.push(note);
+        fixes.push(SHORT_FIX.to_owned());
+    }
     Check::new("secrets", Status::Fail, problems.join("; "))
         .fix(fixes.join("; "))
         .details(details)
 }
 
-/// The keys `serve` needs for `loaded`: the journal MAC key when
-/// redaction can apply, the approval key when approvals are in use, the
-/// result key when results are recorded.
-fn host_keys(loaded: &Loaded) -> Vec<HostKey> {
-    let mut keys = Vec::new();
-    if loaded.needs_journal_mac() {
-        keys.push(JOURNAL_MAC);
+/// An all-digit secret shorter than this is warned about (R2 of the
+/// architect's review of #293).
+const SHORT_NUMERIC_DIGITS: usize = 8;
+
+const SHORT_FIX: &str = "use a longer secret where the service allows one";
+
+/// Whether `value` is all digits and shorter than [`SHORT_NUMERIC_DIGITS`].
+fn short_numeric(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() < SHORT_NUMERIC_DIGITS
+        && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What the secrets check says of the short all-digit secrets `names`.
+fn short_note(names: &[&String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
     }
-    if loaded.needs_approval_key() {
-        keys.push(APPROVAL_KEY);
-    }
-    if loaded.needs_result_key() {
-        keys.push(RESULT_KEY);
-    }
-    keys
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    Some(format!(
+        "{} all digits and shorter than {SHORT_NUMERIC_DIGITS}: every number in an answer \
+         that holds it is redacted, which can turn a number the protocol needs into a string \
+         or fail the answer with an error (data.md, \"Redaction\")",
+        if names.len() == 1 {
+            format!("secret {} is", names[0])
+        } else {
+            format!("secrets {} are", names.join(", "))
+        }
+    ))
 }
 
 /// What the `secrets` check found for one of `serve`'s own keys.
@@ -1060,6 +1196,8 @@ fn key_finding(key: HostKey, backend: &str, read: &Read) -> KeyFinding {
         "not_a_journal_mac_key"
     } else if key == RESULT_KEY {
         "not_a_result_key"
+    } else if key == RESUME_KEY {
+        "not_a_resume_key_ring"
     } else {
         "not_an_approval_key_ring"
     };
@@ -1154,7 +1292,165 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
 
 #[cfg(test)]
 mod tests {
+    use callgate_journal::{SqliteStore, SuspendedRow, SuspendedStore};
+
     use super::*;
+
+    /// A config at `dir` whose journal is `dir/journal.db`, with `more`
+    /// appended.
+    fn stranded_config(dir: &Path, more: &str) -> Loaded {
+        let text = format!(
+            "version = 1\n\n[journal]\nstore = {store:?}\n\n[[rule]]\nid      = \"all\"\n\
+             verdict = \"allow\"\n\n{more}",
+            store = format!("sqlite:{}", dir.join("journal.db").display()),
+        );
+        let path = dir.join("callgate.toml");
+        std::fs::write(&path, &text).expect("config");
+        config::load(&path, text.as_bytes()).unwrap_or_else(|problems| panic!("{problems:?}"))
+    }
+
+    async fn suspend(dir: &Path, run_id: &str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let row = SuspendedRow {
+            run_id: run_id.to_owned(),
+            user: "local".to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 1,
+            taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
+            sealed: vec![1],
+            answer: None,
+        };
+        store.put_suspended(&row).await.expect("stored");
+    }
+
+    /// A2 of the review of #280: a stored run claimed to go on, with no
+    /// answer kept past its lease, is an interrupted run, which the config
+    /// check names, with `resume_run` as the fix.
+    #[tokio::test]
+    async fn app_006_doctor_names_interrupted_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease - 1).await, None);
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_interrupted(&mut check, 1);
+        assert_eq!(check.status, Status::Warn);
+        assert!(
+            check.message.ends_with(
+                "; 1 interrupted run: callgate stopped while they went on after their approval"
+            ),
+            "{}",
+            check.message
+        );
+        assert!(check.fix.as_deref().expect("fix").contains("resume_run"));
+        assert_eq!(check.details["interrupted_runs"], 1);
+    }
+
+    /// Q4 on #280: runs suspended while a channel was configured, and a
+    /// config that no longer has one, are named by the config check, with
+    /// the fix; a config that keeps them resumable is not warned.
+    #[tokio::test]
+    async fn app_006_doctor_warns_of_suspended_runs_nothing_can_resume() {
+        let dir = tempfile::tempdir().expect("dir");
+        // No journal yet: nothing to say.
+        let none = stranded_config(dir.path(), "");
+        assert_eq!(stranded_runs(&none).await, None);
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+
+        let stranded = stranded_runs(&none).await;
+        assert_eq!(stranded, Some((2, "no approval channel configured")));
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 2 suspended runs, and no approval channel \
+             configured"
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        for part in [
+            "[approvals] channels",
+            "callgate runs list --status waiting",
+        ] {
+            assert!(fix.contains(part), "{part}: {fix}");
+        }
+        assert_eq!(check.details["suspended_runs"], 2);
+
+        // A failure stays one, and keeps its fix.
+        let mut failed = Check::new("config", Status::Fail, "lock").fix("restore the lock");
+        warn_stranded(&mut failed, (1, "no approval channel configured"));
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .message
+                .ends_with("; 1 suspended run, and no approval channel configured")
+        );
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("restore the lock; ")
+        );
+
+        // A channel in code mode resumes them: no warning.
+        let channel = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        assert_eq!(stranded_runs(&channel).await, None);
+        // Passthrough offers no `resume_run`, channel or not.
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        assert_eq!(
+            stranded_runs(&passthrough).await,
+            Some((
+                2,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+    }
+
+    /// R2 of the architect's review of #293: a short all-digit secret is
+    /// named, never shown.
+    #[test]
+    fn crd_003_a_short_all_digit_secret_is_named_never_shown() {
+        for value in ["1234", "0042", "1234567"] {
+            assert!(short_numeric(value), "{value}");
+        }
+        for value in ["12345678", "12a4", "", "-123"] {
+            assert!(!short_numeric(value), "{value}");
+        }
+        assert_eq!(short_note(&[]), None);
+        let pin = "pin".to_owned();
+        let note = short_note(&[&pin]).expect("a note");
+        assert!(note.starts_with("secret `pin` is all digits"), "{note}");
+        let other = "code".to_owned();
+        let both = short_note(&[&pin, &other]).expect("a note");
+        assert!(both.starts_with("secrets `pin`, `code` are"), "{both}");
+    }
 
     #[test]
     fn dx_005_paths_are_shown_relative_to_the_current_directory() {
