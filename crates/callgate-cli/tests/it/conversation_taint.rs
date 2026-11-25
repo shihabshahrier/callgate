@@ -1438,3 +1438,209 @@ async fn gat_005_a_stateless_request_without_an_id_joins_its_principals_conversa
     assert_eq!(setup.received("send", "stateless"), 0, "sent unapproved");
     assert_ne!(again["isError"], json!(true), "{again}");
 }
+
+// --- GAT-005 x APP-006: the interplay (the architect's ruling on #281) -----------------------
+//
+// - Any answer that carries run output to the model joins the run's taint to
+//   the conversation before it is sent, `approval_pending` with printed
+//   output included.
+// - A suspended run persists its conversation key: a resume after a restart
+//   decides each call with that conversation's current taint.
+// - A resume from another conversation decides with the union of both
+//   conversations' taint, and joins both.
+//
+// The terminal channel, `short_wait = "0s"` (a run that asks suspends at
+// once and answers `approval_pending`), and `svc.probe` asked about, so a
+// script can wait for a person without reading anything.
+
+/// `[approvals]` for the interplay tests, and a rule that asks for
+/// `svc.probe`.
+const INTERPLAY: &str = "[approvals]\nchannels = [\"terminal\"]\nshort_wait = \"0s\"\n\n\
+                         [[rule]]\nid = \"probe-asks\"\ntools = [\"svc.probe\"]\nverdict = \"ask\"\n";
+
+/// The keys approvals and suspended runs need, on top of [`Setup::env`].
+fn interplay_env() -> Vec<(&'static str, &'static str)> {
+    crate::approval_flows::Setup::env()
+        .into_iter()
+        .filter(|(key, _)| {
+            [
+                "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY",
+                "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+                "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+            ]
+            .contains(key)
+        })
+        .collect()
+}
+
+/// `callgate approvals <args>` with the interplay keys.
+fn approvals(setup: &Setup, args: &[&str]) -> Run {
+    let mut env = Setup::env();
+    env.extend(interplay_env());
+    let mut all = vec!["approvals"];
+    all.extend_from_slice(args);
+    callgate_with_env(setup.path(), setup.path(), &env, &all)
+}
+
+/// The one pending request: its id and run id.
+async fn one_pending(setup: &Setup) -> (String, String) {
+    for _ in 0..300 {
+        let listed = approvals(setup, &["list", "--json"]);
+        assert_eq!(listed.code, Some(0), "approvals list: {}", listed.stderr);
+        let pending: Value = serde_json::from_str(&listed.stdout).expect("JSON");
+        if let Some([one]) = pending.as_array().map(Vec::as_slice) {
+            return (
+                one["id"].as_str().expect("id").to_owned(),
+                one["run_id"].as_str().expect("run_id").to_owned(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no single pending request");
+}
+
+fn approve(setup: &Setup, id: &str) {
+    let run = approvals(setup, &["approve", id]);
+    assert_eq!(run.code, Some(0), "approve: {}", run.stderr);
+}
+
+/// Whether `answer` is `approval_pending`.
+fn waits(answer: &Value) -> bool {
+    answer["isError"] == json!(true) && code_of(answer) == "approval_pending"
+}
+
+/// The decision on `svc.send` to `to` asked under `conv-egress`, with
+/// `untrusted` among the conversation taint it read.
+async fn assert_send_asked(setup: &Setup, to: &str) {
+    let decided = decision(setup.path(), "svc.send", &json!({"to": to})).await;
+    assert_eq!(decided["verdict"], "ask", "send to {to}: {decided}");
+    assert!(
+        decided["rules"]
+            .as_array()
+            .is_some_and(|rules| rules.contains(&json!("conv-egress"))),
+        "send to {to}: {decided}"
+    );
+    assert!(
+        decided["conversation_taint"]
+            .as_array()
+            .is_some_and(|taint| taint.contains(&json!("untrusted"))),
+        "send to {to}: {decided}"
+    );
+    assert_eq!(setup.received("send", to), 0, "send to {to} reached svc");
+}
+
+/// Reads and prints untrusted content, then waits for a person.
+const READ_THEN_WAIT: &str = "print(svc.read())\nsvc.probe()\nprint('approved')\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_approval_pending_with_printed_output_taints_the_conversation() {
+    // A run prints untrusted content, then suspends with `approval_pending`.
+    // The run's taint joins the conversation before that answer goes out
+    // (the one place taint joins, whatever the answer shows), so an egress
+    // in the same conversation, before any resume, asks.
+    let setup = Setup::new("code", INTERPLAY);
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let waiting = call(
+        &client,
+        Some("conv-pending"),
+        "execute_code",
+        json!({"code": READ_THEN_WAIT}),
+    )
+    .await;
+    let egress = call(
+        &client,
+        Some("conv-pending"),
+        "execute_code",
+        json!({"code": send_script("after-pending")}),
+    )
+    .await;
+    stop(child, client).await;
+    assert!(waits(&waiting), "{waiting}");
+    let _ = egress;
+    assert_send_asked(&setup, "after-pending").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_run_resumed_after_a_restart_decides_with_its_conversations_taint() {
+    // A run in a conversation reads untrusted content and suspends. `serve`
+    // restarts, the request is approved, and the run is resumed: its next
+    // egress is decided with the conversation's taint (the run persisted
+    // its conversation key), so it asks.
+    let setup = Setup::new("code", INTERPLAY);
+    let code = format!("{READ_THEN_WAIT}{}", send_script("resumed"));
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let waiting = call(
+        &client,
+        Some("conv-restart"),
+        "execute_code",
+        json!({"code": code}),
+    )
+    .await;
+    assert!(waits(&waiting), "{waiting}");
+    let (probe, run_id) = one_pending(&setup).await;
+    stop(child, client).await;
+
+    approve(&setup, &probe);
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let resumed = call(
+        &client,
+        Some("conv-restart"),
+        "resume_run",
+        json!({"run_id": run_id}),
+    )
+    .await;
+    stop(child, client).await;
+    let _ = resumed;
+    assert_eq!(
+        setup.received("probe", ""),
+        1,
+        "the approved probe was not made"
+    );
+    assert_send_asked(&setup, "resumed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_005_a_resume_from_another_conversation_joins_both() {
+    // A run in conversation A reads untrusted content and suspends. It is
+    // resumed from conversation B, which read nothing: the resumed run
+    // decides with both conversations' taint (its egress asks), and B
+    // holds A's labels afterwards (a later egress in B asks). Before the
+    // resume, B's egress is allowed.
+    let setup = Setup::new("code", INTERPLAY);
+    let code = format!("{READ_THEN_WAIT}{}", send_script("union"));
+    let (child, client) = setup.serve(&interplay_env()).await;
+    let waiting = call(
+        &client,
+        Some("conv-a"),
+        "execute_code",
+        json!({"code": code}),
+    )
+    .await;
+    assert!(waits(&waiting), "{waiting}");
+    let (probe, run_id) = one_pending(&setup).await;
+    let before = script(&client, Some("conv-b"), &send_script("b-before")).await;
+    approve(&setup, &probe);
+    let resumed = call(
+        &client,
+        Some("conv-b"),
+        "resume_run",
+        json!({"run_id": run_id}),
+    )
+    .await;
+    let after = call(
+        &client,
+        Some("conv-b"),
+        "execute_code",
+        json!({"code": send_script("b-after")}),
+    )
+    .await;
+    stop(child, client).await;
+
+    assert_eq!(
+        before, "sent\n",
+        "conversation B was tainted before the resume"
+    );
+    let _ = (resumed, after);
+    assert_send_asked(&setup, "union").await;
+    assert_send_asked(&setup, "b-after").await;
+}
