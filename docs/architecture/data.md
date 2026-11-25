@@ -306,13 +306,12 @@ pub trait Store: Send + Sync {
 **The SQLite store's files are private (#299).** One database holds the journal, the approvals, the sealed results, the pending tools, the budget counters and the observed types, so it is the user's alone, as the `file` secrets backend's file is. On Unix:
 - whichever process opens the store first (`serve`, `callgate tools`) creates `journal.db` at mode 600, and SQLite gives its `-wal` and `-shm` files the database file's mode;
 - the journal's directory is made at mode 700;
-- every command that opens the store refuses it, the read-only ones too (`runs`, `tools diff`, `approvals list`), when `journal.db`, `-wal` or `-shm` is wider than 600, as one an earlier callgate wrote, naming it and `chmod 600 <file>`. A file is never tightened silently, which would hide that it was readable;
+- every command that opens the store refuses it, the read-only ones too (`runs`, `tools diff`, `approvals list`), when `journal.db`, `-wal`, `-shm` or `-journal` is wider than 600, as one an earlier callgate wrote, naming it and `chmod 600 <file>`. A file is never tightened silently, which would hide that it was readable;
 - when the journal's directory is callgate's own (not shared, by ruling (B) on #297: the default `callgate/` data directory, or a directory of its own such as `state/`), every such command also refuses it when group or world can reach it (any of mode 077), naming it and `chmod 700 <dir>`;
-- `callgate doctor` fails its config check for the same reasons (rulings on #299).
+- `callgate doctor` fails its config check for the same reasons (rulings on #299);
+- on Windows none of this applies, as for the `file` secrets backend's file: its ACLs are Phase 5's.
 
 **Residual: a journal kept in a shared directory.** A journal beside the project's config sits in the project's directory, which is shared and is not checked: the store's files are 600 there too, and they hold the data. Others who can read that directory still see the files' names, and if it is group- or world-writable they can replace or remove the files. `callgate doctor` warns about a journal in a shared directory and recommends a directory of its own (#297).
-
-On Windows none of this applies, as for the `file` secrets backend's file.
 
 **Approvals (APP-003).** Approval requests are rows of the `approvals` table, in the same store as the journal, one per request. Each row holds the request text, every item's binding (tool, arguments, run, user, expiry) and detail (its arguments redacted, labels, rules, `why`), each item's seal, and the request's state: `pending`, `approved`, `denied` or `expired`.
 - **Binding the arguments (R7.2 on #241).** An item binds its call's arguments as the call's record does: by `args_hash` when nothing in them is redacted, else by `args_mac` under the journal MAC key. The request text, the row, the `approval` record and the token all use that one value, and a permit binds the real call's arguments again the same way. So no plain hash of a redacted value is shown, stored or journaled. Without a MAC key, a call with anything to redact gets no request.
