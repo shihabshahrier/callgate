@@ -504,7 +504,7 @@ impl Calls {
             client: Some(from),
         };
         let shape = |result| answer(&run_id, result);
-        let (shown, end) = match self.call_shaped(call, arguments, shape).await {
+        let (shown, end) = match self.call(call, arguments, shape).await {
             CallEnd::Answered(result) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
             CallEnd::Denied(error) => (error_result(&error), RunEnd::Denied),
@@ -564,16 +564,12 @@ impl Calls {
     /// journaled, decided by the gate, made with the gate's permit (the only
     /// way to the dispatcher), and its result journaled. Arguments the
     /// schema refuses, or a schema that does not compile, end it before the
-    /// gate: a rejected call with reason `schema` (#113).
-    pub(crate) async fn call(&self, call: Dispatch<'_>, arguments: Value) -> CallEnd {
-        self.call_shaped(call, arguments, Shaped::whole).await
-    }
-
-    /// [`call`](Self::call), with `shape` turning the tool's result into
-    /// what the caller gets before the result is journaled, so the record
-    /// says how it was cut (DAT-002). The record's size and hash are of the
-    /// server's own result.
-    pub(crate) async fn call_shaped(
+    /// gate: a rejected call with reason `schema` (#113). `shape` turns
+    /// the tool's result into what the caller gets before the result is
+    /// journaled, so the record says how it was cut (DAT-002;
+    /// [`Shaped::whole`] for all of it). The record's size and hash are of
+    /// the server's own result.
+    pub(crate) async fn call(
         &self,
         call: Dispatch<'_>,
         arguments: Value,
@@ -724,7 +720,7 @@ impl Calls {
     }
 
     /// [`complete`](Self::complete), with `shape` as
-    /// [`call_shaped`](Self::call_shaped) takes it (DAT-002).
+    /// [`call`](Self::call) takes it (DAT-002).
     pub(crate) async fn complete_shaped(
         &self,
         begun: Begun<'_>,
