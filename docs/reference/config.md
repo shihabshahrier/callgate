@@ -145,7 +145,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 | `id` | string | required | non-empty, unique across files | Names the rule in decisions, the journal and errors. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004). A condition that reads conversation taint (`conv`) is evaluated fail-closed until GAT-005 (Phase 2), and `check` warns for it. |
-| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` is enforced as `deny` until approvals (Phase 2). |
+| `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
 | `reason` | string | none | non-empty | Shown to the model with a denial. |
 
 ## `[[budget]]`

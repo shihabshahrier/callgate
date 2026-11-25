@@ -71,15 +71,15 @@ A test enumerates every public path to the dispatcher (GAT-001), and a compile-f
 ## Lifecycle of one `execute_code` call
 
 1. **Receive.** The front end receives `execute_code(code, language)` with the caller's identity and conversation id. The run manager creates a run in the journal.
-2. **Analyze.** The script is parsed and type-checked against the generated stubs (EXE-005). The plan extractor lists its call sites.
-3. **Plan decision.** The gate evaluates each call site. If any needs approval, the approvals engine raises one plan request. The run is suspended until a decision arrives (see step 6 for how suspension works).
+2. **Analyze** (planned: EXE-005, APP-001). The script is parsed and type-checked against the generated stubs. The plan extractor lists its call sites.
+3. **Plan decision** (planned: APP-001). The gate evaluates each call site. If any needs approval, the approvals engine raises one plan request. The run is suspended until a decision arrives (see step 6 for how suspension works).
 4. **Execute.** The run manager takes a warm worker from the pool for the chosen tier and sends the script, stubs and limits.
 5. **Each tool call.** The worker sends a `call` message and blocks. The host validates the arguments against the tool's input schema, then asks the gate:
    - **allow:** the gate journals the decision and mints a permit; the dispatcher makes the downstream call with the user's credentials; the result is normalized, redacted, labeled (updating the run's taint), journaled, and sent back to the worker.
    - **deny:** the worker receives a `denied` error, which the script sees as an exception.
    - **ask:** if an approved plan already covers this exact call, it proceeds as allow. Otherwise the run suspends for approval.
-6. **Suspend and resume.** A short wait keeps the worker blocked. A long wait (or a restart) stores the run: a signed interpreter snapshot where the tier supports it, otherwise only the journal and the run's sealed recorded results, and on resume the script re-runs with recorded results served for calls already made (JRN-004). Any replica can resume.
-7. **Finish.** The worker sends `done` with printed output and the final value. The host truncates and redacts it and returns it to the model, with a short summary of the calls made. On failure, the model gets the partial-failure report (JRN-003).
+6. **Suspend and resume.** A short wait keeps the worker blocked; that is what is in effect (APP-005). Planned (APP-006): a long wait, or a restart, stores the run: a signed interpreter snapshot where the tier supports it, otherwise only the journal and the run's sealed recorded results, and on resume the script re-runs with recorded results served for calls already made (JRN-004). Any replica can resume.
+7. **Finish.** The worker sends `done` with printed output and the final value. The host truncates and redacts it and returns it to the model, with a short summary of the calls made. On failure, the model gets the partial-failure report (JRN-003, planned).
 
 Direct `call_tool` and passthrough calls skip steps 2–4 and 6's worker handling; they go straight to step 5.
 
