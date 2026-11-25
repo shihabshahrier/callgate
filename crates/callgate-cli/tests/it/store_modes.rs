@@ -10,9 +10,15 @@
 //!    naming the directory and the fix, `chmod 700 <dir>`;
 //! 3. both hold under umask 022.
 //!
-//! The open questions on #299 (a store file already wider than 600, the
-//! read-only commands, Windows) wait for the architect's ruling; these
-//! tests cover only the criteria above.
+//! The architect's rulings on #299's open questions:
+//!
+//! 4. an existing store file wider than 600 (`journal.db` and its `-wal`,
+//!    `-shm` and `-journal` files) is refused, naming the file and
+//!    `chmod 600 <file>`, and never tightened silently;
+//! 5. every other command that opens the store (`runs`, `tools`,
+//!    `approvals`) refuses an open directory and a wide store file too;
+//! 6. Unix only, as `insecure_file` is: on Windows the check is skipped,
+//!    with a line in data.md. `doctor` fails its config check.
 
 #![cfg(unix)]
 
@@ -33,6 +39,20 @@ use tokio::process::{Child, Command};
 use crate::support::callgate_with_env;
 
 const LIMIT: Duration = Duration::from_secs(60);
+
+/// The keys every command here may need, from the `env` backend: the
+/// journal MAC key and the approval key (`approvals` reads it before the
+/// store).
+const KEYS: [(&str, &str); 2] = [
+    (
+        "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY",
+        "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=",
+    ),
+];
 
 fn svc() -> Scenario {
     Scenario::from_json(
@@ -58,7 +78,7 @@ impl Setup {
         let svc = StdioMock::new(&svc());
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n\n\
-             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n[server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
              [[rule]]\nid = \"ping\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n",
             journal = format!("sqlite:{}", dir.path().join("state/journal.db").display()),
             command = svc.program().display().to_string(),
@@ -92,6 +112,7 @@ impl Setup {
             .env("HOME", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .envs(KEYS)
             .kill_on_drop(true);
         command
     }
@@ -270,7 +291,7 @@ async fn jrn_001_doctor_fails_on_an_open_journal_directory() {
     let doctor = callgate_with_env(
         setup.path(),
         setup.path(),
-        &[],
+        &KEYS,
         &["doctor", "--json", "--timeout", "10s"],
     );
     let report: Value = serde_json::from_str(&doctor.stdout).expect("doctor --json");
@@ -296,12 +317,201 @@ async fn jrn_001_doctor_fails_on_an_open_journal_directory() {
     let doctor = callgate_with_env(
         setup.path(),
         setup.path(),
-        &[],
+        &KEYS,
         &["doctor", "--json", "--timeout", "10s"],
     );
     assert!(
         !doctor.stdout.contains("chmod 700"),
         "a private directory is still reported: {}",
         doctor.stdout
+    );
+}
+
+/// A store made by `serve` (one call journaled) in a 700 `state`
+/// directory, every store file then set to 600: what a private store looks
+/// like.
+async fn private_store(setup: &Setup) {
+    std::fs::create_dir_all(setup.state()).expect("state");
+    std::fs::set_permissions(setup.state(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let (child, client) = setup.serve().await;
+    let answer = ping(&client).await;
+    stop(child, client).await;
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert!(
+        setup.state().join("journal.db").exists(),
+        "`serve` made no store"
+    );
+    for entry in std::fs::read_dir(setup.state()).expect("state").flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("journal.db")
+        {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+        }
+    }
+}
+
+/// `file` in `state`, made (empty) if missing, set to `wide`.
+fn widen(setup: &Setup, file: &str, wide: u32) -> PathBuf {
+    let path = setup.state().join(file);
+    if !path.exists() {
+        std::fs::write(&path, b"").expect("side file");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(wide)).expect("chmod");
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_serve_refuses_a_store_file_wider_than_600() {
+    // Ruling 4: a store file group or others can access is refused, naming
+    // the file and `chmod 600 <file>`. Its mode stays as it was: tightening
+    // it silently would hide that it was readable. An empty `-wal`, `-shm`
+    // or `-journal` file stands for one SQLite left behind.
+    for (file, wide) in [
+        ("journal.db", 0o644),
+        ("journal.db", 0o640),
+        ("journal.db", 0o604),
+        ("journal.db-wal", 0o644),
+        ("journal.db-shm", 0o660),
+        ("journal.db-journal", 0o644),
+    ] {
+        let setup = Setup::new();
+        private_store(&setup).await;
+        let path = widen(&setup, file, wide);
+        let (code, said) = setup.run(&["serve", "--stdio"]).await;
+        let shown = path.display().to_string();
+        assert_ne!(
+            code,
+            Some(0),
+            "{file} at {wide:03o}: serve started:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("chmod 600 {shown}")),
+            "{file} at {wide:03o}: the file and the fix are not named:\n{said}"
+        );
+        assert_eq!(
+            mode(&path),
+            wide,
+            "{file} at {wide:03o}: its mode was changed"
+        );
+    }
+}
+
+/// Commands other than `serve` that open the store, with what they need.
+const STORE_COMMANDS: [&[&str]; 6] = [
+    &["runs", "list"],
+    &["runs", "show", "run_01JBX7Q2W9ABCDEFGHJKMNPQRS"],
+    &["tools", "list"],
+    &["tools", "diff"],
+    &["approvals", "list"],
+    &["approvals", "deny", "apr_01JBX7Q2W9ABCDEFGHJKMNPQRS"],
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_every_command_that_opens_the_store_refuses_an_open_directory() {
+    // Ruling 5: no command reads a store `serve` would refuse. Each one
+    // that opens it refuses an open directory, naming it and `chmod 700`,
+    // and leaves the directory's mode alone.
+    let setup = Setup::new();
+    private_store(&setup).await;
+    std::fs::set_permissions(setup.state(), std::fs::Permissions::from_mode(0o750)).expect("chmod");
+    let state = setup.state().display().to_string();
+    let mut wrong = Vec::new();
+    for args in STORE_COMMANDS {
+        let (code, said) = setup.run(args).await;
+        if code == Some(0) || !said.contains(&format!("chmod 700 {state}")) {
+            wrong.push(format!("{args:?} (exit {code:?}):\n{said}"));
+        }
+    }
+    assert_eq!(
+        mode(&setup.state()),
+        0o750,
+        "the directory's mode was changed"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_every_command_that_opens_the_store_refuses_a_wide_store_file() {
+    // Ruling 5, for a store file: each command refuses it, naming the file
+    // and `chmod 600`, and leaves its mode alone.
+    let setup = Setup::new();
+    private_store(&setup).await;
+    let path = widen(&setup, "journal.db", 0o644);
+    let shown = path.display().to_string();
+    let mut wrong = Vec::new();
+    for args in STORE_COMMANDS {
+        let (code, said) = setup.run(args).await;
+        if code == Some(0) || !said.contains(&format!("chmod 600 {shown}")) {
+            wrong.push(format!("{args:?} (exit {code:?}):\n{said}"));
+        }
+    }
+    assert_eq!(mode(&path), 0o644, "journal.db's mode was changed");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_fails_on_a_wide_store_file() {
+    // Ruling 4, in `doctor`: its config check fails, naming the file and
+    // `chmod 600`, and doctor exits non-zero; at 600 nothing is reported.
+    let setup = Setup::new();
+    private_store(&setup).await;
+    let path = widen(&setup, "journal.db", 0o640);
+    let doctor = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &KEYS,
+        &["doctor", "--json", "--timeout", "10s"],
+    );
+    let report: Value = serde_json::from_str(&doctor.stdout).expect("doctor --json");
+    let config = report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "config")
+        .cloned()
+        .unwrap_or_else(|| panic!("no config check: {}", doctor.stdout));
+    assert_ne!(doctor.code, Some(0), "{}", doctor.stdout);
+    assert_eq!(config["status"], "fail", "{config}");
+    let text = config.to_string();
+    assert!(
+        text.contains("[DIR]/state/journal.db") && text.contains("chmod 600"),
+        "the config check does not name the file and the fix: {config}"
+    );
+    assert_eq!(mode(&path), 0o640, "doctor changed the mode");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let doctor = callgate_with_env(
+        setup.path(),
+        setup.path(),
+        &KEYS,
+        &["doctor", "--json", "--timeout", "10s"],
+    );
+    assert!(
+        !doctor.stdout.contains("chmod 600"),
+        "a private store file is still reported: {}",
+        doctor.stdout
+    );
+}
+
+#[test]
+fn jrn_001_data_md_says_the_store_is_private_on_unix_only() {
+    // Ruling 6: data.md says, in one paragraph, that the store's directory
+    // is 700 and its files 600, with the fixes, and that Windows skips the
+    // check (its ACLs are Phase 5's).
+    let data = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/architecture/data.md"),
+    )
+    .expect("data.md");
+    let paragraph = data
+        .split("\n\n")
+        .find(|paragraph| paragraph.contains("chmod 700"))
+        .unwrap_or_else(|| panic!("data.md never names `chmod 700`"));
+    assert!(
+        paragraph.contains("chmod 600") && paragraph.contains("Windows"),
+        "data.md's paragraph on the store's modes names neither `chmod 600` nor Windows: \
+         {paragraph}"
     );
 }
