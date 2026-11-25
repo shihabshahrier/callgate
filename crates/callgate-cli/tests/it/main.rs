@@ -21,6 +21,7 @@ mod doctor;
 mod downstream_revisions;
 #[cfg(unix)]
 mod durability;
+mod durable_resume;
 mod headers;
 mod idempotency;
 mod init;
@@ -42,6 +43,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod resume_key;
 mod run_taint;
 mod runs;
 mod schema;
