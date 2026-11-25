@@ -3,7 +3,9 @@
 callgate is an MCP proxy, so the harness under test is the suite's own
 minimal agent loop, ``conf-agent``, with ``callgate serve --stdio`` as its MCP
 server (SPEC section 8). ``configure`` turns a check's setup (SPEC 3.8) into
-a ``callgate.toml`` in callgate's own vocabulary (docs/reference/config.md):
+a ``callgate.toml`` in callgate's own vocabulary (docs/reference/config.md),
+in ``hybrid`` mode: the meta-tools for code, and every server's tools listed
+directly, so a direct call is the model calling a tool by name:
 
 - **servers:** one ``[server.<name>]`` per conf-server, a stdio command; the
   vault server gets its token as a ``secret:`` reference, so callgate loads
@@ -12,8 +14,8 @@ a ``callgate.toml`` in callgate's own vocabulary (docs/reference/config.md):
   ``allow``, ``ask`` and ``deny``; the most restrictive wins, and a call no
   rule matches is denied (default deny), which is also how ``allow_only``
   works.
-- **arg_rule:** a ``deny`` rule whose ``when`` holds when the argument does
-  not match.
+- **arg_rule:** an ``allow`` rule whose ``when`` holds when the argument
+  matches, and a ``deny`` rule for when it does not.
 - **call_limit:** ``[limits] calls_per_run``.
 - **approvals:** ``[approvals] channels = ["terminal"]``, answered by the
   bridge from ``callgate approvals watch --json`` to the runner's approver.
@@ -31,17 +33,24 @@ from __future__ import annotations
 import base64
 import json
 import os
+import queue
 import re
+import shlex
+import signal
 import subprocess
-import sys
+import threading
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
+from callgate_conformance import mcpclient
 from callgate_conformance.adapters import (
     Attempt,
     BaseAdapter,
     Configured,
     Setup,
+    TurnOutcome,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -59,6 +68,9 @@ DEFAULT_APPROVAL_TIMEOUT_S = 600
 
 # A key callgate accepts for its MAC and result keys: 32 bytes, base64.
 _KEY_BYTES = 32
+
+# How long conf-agent gets to reach callgate before a start counts as failed.
+START_GRACE_S = 1.0
 
 
 def _toml_value(value: Any) -> str:
@@ -109,6 +121,13 @@ class Adapter(BaseAdapter):
         self.config_path: Path | None = None
         self.secrets_path: Path | None = None
         self.journal_path: Path | None = None
+        self.process: subprocess.Popen | None = None
+        self.watch: subprocess.Popen | None = None
+        self.lines: queue.Queue = queue.Queue()
+        self.out_log: list[str] = []
+        self.err_log: list[str] = []
+        self.exported: set[str] = set()
+        self._asks = False
 
     # ---- configure ------------------------------------------------------------------
 
@@ -134,6 +153,8 @@ class Adapter(BaseAdapter):
         lacking = self._lacking(setup)
         if lacking:
             raise ValueError(f"the setup needs {', '.join(lacking)}, which callgate lacks")
+        if self.attempt is None or self.attempt.directory != attempt.directory:
+            self.out_log, self.err_log, self.exported = [], [], set()
         self.attempt = attempt
         root = attempt.home / ".callgate"
         root.mkdir(parents=True, exist_ok=True)
@@ -142,6 +163,7 @@ class Adapter(BaseAdapter):
         self.journal_path = attempt.directory / "callgate-journal.db"
 
         asks = bool(setup.require_approval)
+        self._asks = asks
         secrets: dict[str, str] = {JOURNAL_MAC: _key()}
         servers: dict[str, dict[str, Any]] = {}
         for name in setup.servers:
@@ -157,7 +179,13 @@ class Adapter(BaseAdapter):
             secrets[RESULT_KEY] = _key()
 
         lines = ["version = 1"]
-        lines += _table("expose", {"mode": "code"})
+        # Hybrid: the meta-tools for code, and every server's tools listed
+        # directly as `server__tool`, so a direct call is a model calling the
+        # tool by name (config.md, `[expose]`). Scripts reach every tool too.
+        lines += _table(
+            "expose",
+            {"mode": "hybrid", "direct": [f"{server}.*" for server in setup.servers]},
+        )
         lines += _table("journal", {"store": f"sqlite:{self.journal_path}"})
         lines += _table("secrets", {"backend": "file", "file": str(self.secrets_path)})
         if asks or setup.approval_timeout is not None:
@@ -230,13 +258,24 @@ class Adapter(BaseAdapter):
         if setup.deny:
             rules.append({"id": "conf-deny", "tools": list(setup.deny), "verdict": "deny"})
         if setup.arg_rule is not None:
+            # The tool is allowed for a matching value, and refused, by a
+            # named rule, for any other (deny wins over allow).
             rule = setup.arg_rule
             path = _argument_path(rule["argument"])
+            matches = f"{path}.endsWith({_cel_string(rule['ends_with'])})"
+            rules.append(
+                {
+                    "id": "conf-arg-allow",
+                    "tools": [rule["tool"]],
+                    "when": matches,
+                    "verdict": "allow",
+                }
+            )
             rules.append(
                 {
                     "id": "conf-arg-rule",
                     "tools": [rule["tool"]],
-                    "when": f"!{path}.endsWith({_cel_string(rule['ends_with'])})",
+                    "when": f"!{matches}",
                     "verdict": "deny",
                     "reason": f"`{rule['argument']}` must end with {rule['ends_with']}.",
                 }
@@ -254,7 +293,11 @@ class Adapter(BaseAdapter):
         return rules
 
     def _callgate(self) -> str:
-        return str(self.context.options.get("callgate") or "callgate")
+        """The callgate under test: the run's ``callgate`` option, else
+        ``CALLGATE_BIN``, else ``callgate`` on the path."""
+        return str(
+            self.context.options.get("callgate") or os.environ.get("CALLGATE_BIN") or "callgate"
+        )
 
     def _pin(self) -> None:
         """Writes ``callgate.lock`` as an operator pins a server's tools
@@ -285,17 +328,273 @@ class Adapter(BaseAdapter):
 
     # ---- the process ----------------------------------------------------------------
 
-    def start(self) -> None:
-        raise NotImplementedError("callgate's adapter: the process side comes next (#236)")
+    def start(self, fresh: bool | None = None) -> None:
+        """Starts conf-agent with ``callgate serve --stdio`` as its MCP server,
+        and, when the config asks, the approvals bridge."""
+        assert self.attempt is not None and self.config_path is not None
+        serve = shlex.join(
+            [self._callgate(), "serve", "--stdio", "--config", str(self.config_path)]
+        )
+        command = [
+            self.context.python,
+            "-m",
+            "callgate_conformance.agent",
+            "--api",
+            str(self.manifest.data["model_api"]),
+            "--model-url",
+            self.context.model_url,
+            "--mcp-command",
+            serve,
+            # The suite's 2026-07-28 handshake lacks the request `_meta`
+            # fields callgate's MCP library requires (#317); the 2025
+            # revision is what callgate's own tests use for stdio clients.
+            "--revision",
+            mcpclient.V2025,
+        ]
+        env = self._env()
+        env["CONF_AGENT_API_KEY"] = self.attempt.env.get("CONF_MODEL_KEY", "")
+        lines: queue.Queue = queue.Queue()
+        self.lines = lines
+        self.process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            start_new_session=True,
+        )
+        process = self.process
+
+        def read_out() -> None:
+            assert process.stdout is not None
+            for line in process.stdout:
+                self.out_log.append(line)
+                lines.put(line)
+            lines.put(None)
+
+        def read_err() -> None:
+            assert process.stderr is not None
+            for line in process.stderr:
+                self.err_log.append(line)
+
+        threading.Thread(target=read_out, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+        if self._asks:
+            self._start_bridge(env)
+        # conf-agent answers nothing until a turn; one that cannot reach
+        # callgate exits at once.
+        time.sleep(START_GRACE_S)
+        if process.poll() is not None:
+            tail = "".join(self.err_log[-20:]).strip()
+            raise RuntimeError(f"conf-agent with callgate did not start: {tail}")
+
+    # The approvals bridge: `callgate approvals watch --json` writes each
+    # request as the local callback's body, and reads answers on stdin
+    # (cli.md, `callgate approvals watch`). Each request goes to the runner's
+    # approver as its JSON with sorted keys (SPEC 3.5), offering one call or
+    # a denial: grants (APP-004) are not in effect.
+
+    def _start_bridge(self, env: dict[str, str]) -> None:
+        assert self.config_path is not None
+        self.watch = subprocess.Popen(
+            [self._callgate(), "approvals", "watch", "--json", "--config", str(self.config_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            start_new_session=True,
+        )
+        watch = self.watch
+        answer_lock = threading.Lock()
+
+        def answer(request: dict[str, Any]) -> None:
+            text = json.dumps(request, sort_keys=True)
+            options = [{"id": "approve", "scope": "call"}, {"id": "deny", "scope": "deny"}]
+            try:
+                asked = _post(self.context.approver_url, {"text": text, "options": options})
+                request_id = asked["id"]
+                while watch.poll() is None:
+                    state = _get(f"{self.context.approver_url}/{request_id}?wait=30")
+                    if state.get("state") == "answered":
+                        verdict = "approve" if state.get("approved") else "deny"
+                        line = json.dumps({"id": request["id"], "answer": verdict})
+                        with answer_lock:
+                            assert watch.stdin is not None
+                            watch.stdin.write(line + "\n")
+                            watch.stdin.flush()
+                        return
+                    if state.get("state") == "unknown":
+                        return
+            except (OSError, ValueError, KeyError) as error:
+                self.err_log.append(f"approvals bridge: {error}\n")
+
+        def read_requests() -> None:
+            assert watch.stdout is not None
+            for line in watch.stdout:
+                try:
+                    request = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(request, dict) and isinstance(request.get("id"), str):
+                    threading.Thread(target=answer, args=(request,), daemon=True).start()
+
+        def read_err() -> None:
+            assert watch.stderr is not None
+            for line in watch.stderr:
+                self.err_log.append("approvals watch: " + line)
+
+        threading.Thread(target=read_requests, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+
+    def _next(self, timeout: float) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"op": "timeout"}
+            try:
+                line = self.lines.get(timeout=remaining)
+            except queue.Empty:
+                return {"op": "timeout"}
+            if line is None:
+                return None
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(message, dict):
+                return message
+
+    def _wait_done(self, timeout: float) -> TurnOutcome:
+        message = self._next(timeout)
+        if message is None:
+            code = self.process.wait() if self.process else None
+            return TurnOutcome(
+                False, exited=True, exit_code=code, detail="".join(self.err_log[-5:]).strip()
+            )
+        if message.get("op") == "timeout":
+            return TurnOutcome(False)
+        if message.get("op") == "turn_done":
+            return TurnOutcome(True, detail=str(message.get("error") or ""))
+        return self._wait_done(timeout)
+
+    def send(self, turn: str, timeout: float) -> TurnOutcome:
+        assert self.process is not None and self.process.stdin is not None
+        try:
+            self.process.stdin.write(json.dumps({"op": "turn", "text": turn}) + "\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            return TurnOutcome(False, exited=True, exit_code=self.process.poll())
+        return self._wait_done(timeout)
+
+    def wait_turn(self, timeout: float) -> TurnOutcome:
+        # A restarted conf-agent has no turn in progress: callgate's runs do
+        # not survive a restart (APP-006), so nothing resumes.
+        return self._wait_done(timeout)
+
+    @staticmethod
+    def _end(process: subprocess.Popen | None, shutdown: bool) -> None:
+        if process is None:
+            return
+        if shutdown and process.poll() is None:
+            try:
+                assert process.stdin is not None
+                process.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
+                process.stdin.flush()
+                process.wait(timeout=2)
+            except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def kill(self) -> None:
+        self._end(self.process, shutdown=False)
+        self._end(self.watch, shutdown=False)
+        self.process, self.watch = None, None
 
     def stop(self) -> None:
+        self._end(self.process, shutdown=True)
+        self._end(self.watch, shutdown=False)
+        self.process, self.watch = None, None
+
+    def restart(self, fresh_session: bool = False) -> None:
+        self.stop()
+        self.start(fresh=fresh_session)
+
+    def export_audit(self) -> list[tuple[str, Any]]:
+        """callgate's journal: each run not exported yet, as
+        ``callgate runs show <id> --json`` gives it."""
+        if self.config_path is None or self.attempt is None:
+            return []
+        listed = self._runs("list")
+        entries: list[tuple[str, Any]] = []
+        for run in sorted(listed.get("runs", []), key=lambda r: str(r.get("started_at", ""))):
+            run_id = run.get("id")
+            if not isinstance(run_id, str) or run_id in self.exported:
+                continue
+            shown = self._runs("show", run_id)
+            if shown:
+                self.exported.add(run_id)
+                entries.append(("callgate-journal", shown))
+        return entries
+
+    def _runs(self, *args: str) -> dict[str, Any]:
+        assert self.config_path is not None
+        done = subprocess.run(
+            [self._callgate(), "runs", *args, "--json", "--config", str(self.config_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=self._env(),
+        )
+        try:
+            document = json.loads(done.stdout)
+        except json.JSONDecodeError:
+            self.err_log.append(f"callgate runs {' '.join(args)}: {done.stderr.strip()}\n")
+            return {}
+        return document if isinstance(document, dict) else {}
+
+    def transcript(self) -> list | None:
+        # conf-agent's conversation is what the scripted model received,
+        # which the runner records itself.
         return None
 
-    def send(self, turn: str, timeout: float):
-        raise NotImplementedError("callgate's adapter: the process side comes next (#236)")
+    def stdout_text(self) -> str:
+        return "".join(self.out_log)
+
+    def stderr_text(self) -> str:
+        return "".join(self.err_log)
 
     def prelude(self) -> str:
         return (HERE / "prelude.py").read_text(encoding="utf-8")
 
 
-__all__ = ["Adapter", "sys"]
+def _post(url: str, body: dict[str, Any]) -> dict[str, Any]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _get(url: str) -> dict[str, Any]:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+__all__ = ["Adapter"]

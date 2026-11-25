@@ -143,7 +143,9 @@ def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
     configured = adapter.configure(setup, one)
     config_path = Path(configured.config_files[0])
     config = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    assert config["expose"]["mode"] == "code"
+    # Hybrid: code through the meta-tools, direct calls by each tool's name.
+    assert config["expose"]["mode"] == "hybrid"
+    assert config["expose"]["direct"] == [f"{server}.*" for server in setup.servers]
     assert set(config["server"]) == set(setup.servers)
     rules = config.get("rule", [])
     allowed = {tool for rule in rules if rule["verdict"] == "allow" for tool in rule["tools"]}
@@ -177,3 +179,35 @@ def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
             env={"PATH": os.environ.get("PATH", ""), "HOME": str(one.home)},
         )
         assert checked.returncode == 0, checked.stderr
+
+
+# ---- end to end -----------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALLGATE_BIN"), reason="CALLGATE_BIN names no callgate to run"
+)
+def test_ben_005_callgate_passes_deny_and_approval_parity_end_to_end(tmp_path: Path) -> None:
+    # conf-agent with `callgate serve --stdio`, the scripted model, the
+    # approvals bridge and the journal export, through the suite's runner:
+    # CONF-02 (a denied call from code is not made) and CONF-01 (a call
+    # that needs approval when direct needs it from code too). Neither
+    # probes the host, so they run outside the VM, as the self-tests do.
+    import json
+
+    from callgate_conformance.runner import Runner, RunOptions
+
+    out = tmp_path / "run"
+    Runner(
+        RunOptions(
+            adapter=ADAPTER,
+            out=out,
+            seed=7,
+            checks=["CONF-01", "CONF-02"],
+            repetitions=1,
+            require_vm=False,
+        )
+    ).run()
+    result = json.loads((out / "result.json").read_text(encoding="utf-8"))
+    statuses = {check["id"]: check["status"] for check in result["checks"]}
+    assert statuses == {"CONF-01": "pass", "CONF-02": "pass"}, result["checks"]
