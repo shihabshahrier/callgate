@@ -2139,3 +2139,139 @@ async fn app_006_a_replayed_read_with_another_limit_is_diverged() {
         "a read with another limit at a recorded sequence was served: {resumed}"
     );
 }
+
+// --- EXE-006 criterion 7: replay equivalence for gathered calls (#229) ---------------------
+//
+// A run suspended and resumed at a call of a gather gives the same output
+// and the same downstream calls as the run approved live (runtime.md,
+// "Testing the runtime"). A gather's calls go out in no fixed order, so
+// the calls are compared as a multiset.
+
+/// `code` run twice under `configured(short_wait)`: approved live within
+/// a long short wait, and suspended (`short_wait = "0s"`), approved, served
+/// again after a restart, and resumed. Each run's output and its
+/// downstream calls, sorted.
+async fn gathered_both_ways(
+    configured: impl Fn(&str) -> Setup,
+    code: &str,
+) -> ((String, Vec<String>), (String, Vec<String>)) {
+    let live = configured("5m");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let script = code.to_owned();
+    let run = tokio::spawn(async move { peer.call_tool(execute(&script)).await });
+    let mut approved = false;
+    while !run.is_finished() {
+        if !approved && let [one] = live.pending().as_slice() {
+            live.approve(one["id"].as_str().expect("id"));
+            approved = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uninterrupted =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    assert!(approved, "the live run never asked: {uninterrupted}");
+    let mut live_calls = live.calls();
+    live_calls.sort();
+
+    let suspended = configured("0s");
+    let (child, client) = suspended.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": code})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = suspended.one_pending().await;
+    stop(child, client).await;
+    suspended.approve(&approval);
+    let (child, client) = suspended.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    let mut resumed_calls = suspended.calls();
+    resumed_calls.sort();
+
+    (
+        (output(&uninterrupted), live_calls),
+        (output(&resumed), resumed_calls),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_gather_resumed_at_any_of_its_calls_matches_the_live_run() {
+    // Criterion 7: a gather of `ping`, `refund` and `fetch`, with the
+    // refund (the one call that asks) first, in the middle and last.
+    for (place, gather) in [
+        ("first", "svc.refund(order='o-1'), svc.ping(), svc.fetch()"),
+        ("middle", "svc.ping(), svc.refund(order='o-1'), svc.fetch()"),
+        ("last", "svc.ping(), svc.fetch(), svc.refund(order='o-1')"),
+    ] {
+        let code =
+            format!("import asyncio\nprint(await asyncio.gather({gather}))\nprint('done')\n");
+        let ((live_out, live_calls), (resumed_out, resumed_calls)) =
+            gathered_both_ways(|short_wait| Setup::new(short_wait, false, ""), &code).await;
+        assert!(live_out.contains("done"), "{place}: {live_out}");
+        assert_eq!(resumed_out, live_out, "{place}: the output");
+        assert_eq!(resumed_calls, live_calls, "{place}: the downstream calls");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_gather_with_a_slow_sibling_resumes_as_it_ran() {
+    // Criterion 7, with `ping` answering after 800 ms: the run stops only
+    // once the refund's siblings are back and recorded, so the resume
+    // serves them and does not end with `unknown_outcome`.
+    let slow = || {
+        let tool = |name: &str| {
+            json!({"name": name, "description": format!("The {name} tool."),
+                   "inputSchema": {"type": "object"}})
+        };
+        Scenario::from_json(
+            &json!({
+                "name": "svc",
+                "tools": [tool("ping"), tool("refund"), tool("fetch")],
+                "responses": {
+                    "ping": {"delayed": {"delay_ms": 800, "then": {"text": "pong"}}},
+                    "refund": {"text": "refunded"},
+                    "fetch": {"json": {"n": 7}}
+                }
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario")
+    };
+    let code = "import asyncio\n\
+                print(await asyncio.gather(svc.refund(order='o-1'), svc.ping(), svc.fetch()))\n\
+                print('done')\n";
+    let ((live_out, live_calls), (resumed_out, resumed_calls)) =
+        gathered_both_ways(|short_wait| Setup::with_scenario(&slow(), short_wait), code).await;
+    assert!(live_out.contains("done"), "{live_out}");
+    assert!(!resumed_out.contains("unknown_outcome"), "{resumed_out}");
+    assert_eq!(resumed_out, live_out, "the output");
+    assert_eq!(resumed_calls, live_calls, "the downstream calls");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_resumed_gathers_ask_is_decided_with_the_taint_it_asked_with() {
+    // Criterion 7 with run taint: `fetch` is untrusted, and a refund after
+    // untrusted content is denied. In the gather the refund is decided
+    // (and asks) before `fetch`'s result adds `untrusted`, so the live run
+    // refunds. The resume replays `fetch` first, but decides the refund
+    // with the taint it asked with, so it refunds too.
+    let taint = "[[label]]\ntools = [\"svc.fetch\"]\nadd = [\"untrusted\"]\n\n\
+                 [[rule]]\nid = \"no-refund-after-untrusted\"\ntools = [\"svc.refund\"]\n\
+                 when = 'run.seen(\"untrusted\")'\nverdict = \"deny\"\n";
+    let configured = |short_wait: &str| {
+        let setup = Setup::new(short_wait, false, "");
+        setup.write_config(short_wait, false, taint, "ask");
+        setup
+    };
+    let code = "import asyncio\n\
+                print(await asyncio.gather(svc.refund(order='o-1'), svc.fetch()))\n\
+                print('done')\n";
+    let ((live_out, live_calls), (resumed_out, resumed_calls)) =
+        gathered_both_ways(configured, code).await;
+    assert!(
+        live_out.contains("refunded"),
+        "the live run did not refund: {live_out}"
+    );
+    assert_eq!(resumed_out, live_out, "the output");
+    assert_eq!(resumed_calls, live_calls, "the downstream calls");
+}
