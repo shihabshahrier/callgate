@@ -1175,9 +1175,10 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
     if !inside.is_empty() {
         fixes.push("move the server's program out of callgate's own directories".to_owned());
     }
-    // Ruling (B) on #297: a journal or secrets file kept in a shared
-    // directory (the project's, the home, an ancestor) has only its own
-    // files protected, not a directory of its own.
+    // Ruling (B) on #297 and the ruling on #309: a config, journal or
+    // secrets file kept in a shared directory (the project's, the home, an
+    // ancestor) has only callgate's own files protected there, not the
+    // directory; a server with file access can move them about (#313).
     for shared in protected
         .shared
         .iter()
@@ -1189,10 +1190,19 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
             shared.what,
             shown(&shared.dir, &cwd)
         ));
-        fixes.push(format!(
-            "give the {} a directory of its own, such as the default in the user data directory",
-            shared.what
-        ));
+        fixes.push(match shared.what {
+            "config" => "keep the config in callgate's own config directory \
+                         (`callgate/callgate.toml` in the user config directory), which is \
+                         protected whole"
+                .to_owned(),
+            "secrets file" => "give the secrets file a directory of its own, such as the \
+                               default in the user config directory (`callgate/secrets.toml`)"
+                .to_owned(),
+            what => format!(
+                "give the {what} a directory of its own, such as the default in the user \
+                 data directory (`callgate/journal.db`)"
+            ),
+        });
     }
     if warnings.is_empty() {
         return Check::new(

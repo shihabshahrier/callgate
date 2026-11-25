@@ -52,7 +52,8 @@ pub struct Protected {
 /// One of callgate's directories that is shared with the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shared {
-    /// What callgate keeps there: `journal`, `secrets file` or `state`.
+    /// What callgate keeps there: `config`, `journal`, `secrets file` or
+    /// `state`.
     pub what: &'static str,
     /// The directory, absolute, as configured.
     pub dir: PathBuf,
@@ -160,6 +161,16 @@ impl Protected {
         };
         let mut dirs = Vec::new();
         let mut shared = Vec::new();
+        // The config's own directory is shared unless it is callgate's
+        // default one (the ruling on #309): `doctor` says so.
+        if let Some(dir) = config.parent()
+            && is_shared(dir)
+        {
+            shared.push(Shared {
+                what: "config",
+                dir: dir.to_path_buf(),
+            });
+        }
         for (what, dir) in own {
             if is_shared(&dir) {
                 shared.push(Shared { what, dir });
@@ -327,7 +338,14 @@ mod tests {
                 PathBuf::from("/p/state")
             ]
         );
-        assert!(own.shared.is_empty());
+        // The config beside the project is shared (the ruling on #309).
+        assert_eq!(
+            own.shared,
+            [Shared {
+                what: "config",
+                dir: PathBuf::from("/p")
+            }]
+        );
 
         let beside = Protected::from_parts(&parts(
             Path::new("journal.db"),
@@ -339,6 +357,10 @@ mod tests {
         assert_eq!(
             beside.shared,
             [
+                Shared {
+                    what: "config",
+                    dir: PathBuf::from("/p")
+                },
                 Shared {
                     what: "journal",
                     dir: PathBuf::from("/p")
@@ -408,7 +430,7 @@ mod tests {
                     .iter()
                     .map(|shared| shared.what)
                     .collect::<Vec<_>>(),
-                ["journal"],
+                ["config", "journal"],
                 "{journal}"
             );
             assert!(protected.dirs.contains(&PathBuf::from("/vault")));
