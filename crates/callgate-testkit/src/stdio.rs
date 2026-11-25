@@ -160,6 +160,8 @@ pub enum ResponseSpec {
     Argv0,
     /// Writes the call's `content` to its `path` ([`Response::WriteFile`]).
     WriteFile,
+    /// File operations by `op` ([`Response::FsOps`]).
+    FsOps,
     /// `lines` on the process's stderr, then `then` ([`Response::Stderr`]).
     Stderr {
         /// What to write.
@@ -204,6 +206,7 @@ impl ResponseSpec {
             ResponseSpec::Huge(bytes) => Response::huge(*bytes),
             ResponseSpec::Argv0 => Response::Argv0,
             ResponseSpec::WriteFile => Response::WriteFile,
+            ResponseSpec::FsOps => Response::FsOps,
             ResponseSpec::Stderr { lines, then } => {
                 Response::stderr(lines.iter().cloned(), then.to_response())
             }
