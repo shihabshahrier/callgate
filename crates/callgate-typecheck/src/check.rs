@@ -142,12 +142,15 @@ fn checked(mut findings: Vec<Finding>) -> CheckerMessage {
 
 // --- the stubs ------------------------------------------------------------------------
 
+/// A function's parameters, in order, each with its annotation as written.
+type Parameters = Vec<(String, Option<String>)>;
+
 /// A run's stubs, as the checker reads them.
 struct Stubs {
     sections: Vec<StubSection>,
     /// Each module's functions: their parameters, in order, and each one's
     /// annotation as written.
-    functions: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
+    functions: BTreeMap<String, BTreeMap<String, Parameters>>,
 }
 
 impl Stubs {
@@ -170,7 +173,7 @@ impl Stubs {
         self.functions.contains_key(module)
     }
 
-    fn parameters(&self, module: &str, function: &str) -> Option<&Vec<(String, Option<String>)>> {
+    fn parameters(&self, module: &str, function: &str) -> Option<&Parameters> {
         self.functions.get(module)?.get(function)
     }
 
@@ -220,7 +223,7 @@ impl Stubs {
 
 /// The functions a stub section defines at its top level: each one's
 /// parameters, in order, with their annotations as written.
-fn signatures(source: &str) -> BTreeMap<String, Vec<(String, Option<String>)>> {
+fn signatures(source: &str) -> BTreeMap<String, Parameters> {
     let mut functions = BTreeMap::new();
     let Ok(parsed) = ruff_python_parser::parse_module(source) else {
         return functions;
