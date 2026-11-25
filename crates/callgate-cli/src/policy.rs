@@ -478,6 +478,11 @@ fn explain(path: &Path, flag: Option<&Path>, output: Output) -> ExitCode {
         ),
         None => {}
     }
+    // The approval the deciding record carries: the gate's own answer to
+    // the fixture's approval (I4 in the review of #276).
+    if let Some(approval) = decided.approval_id.as_deref() {
+        row("approval", &escape::line(approval));
+    }
     row("policy", &escape::line(&policy));
     row("policy hash", &decided.policy_hash);
     ExitCode::SUCCESS
