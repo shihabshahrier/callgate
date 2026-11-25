@@ -90,6 +90,14 @@ impl Kind {
     }
 }
 
+/// What a plan item adds to its call, kept in its sealed detail (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+struct PlanItemSite {
+    site: PlanSite,
+    literal: bool,
+    dynamic: Vec<String>,
+}
+
 /// One call site of a plan request (APP-001).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlanItem {
@@ -438,7 +446,11 @@ impl Approvals {
         let mut sites = Vec::with_capacity(items.len());
         for item in items {
             asked.push(item.asked);
-            sites.push((item.site, item.literal, item.dynamic));
+            sites.push(PlanItemSite {
+                site: item.site,
+                literal: item.literal,
+                dynamic: item.dynamic,
+            });
         }
         let pending =
             self.prepare_with(run_id, Kind::Plan, asked, Some((sites, summary)), now_ms)?;
@@ -451,7 +463,7 @@ impl Approvals {
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
-        plan: Option<(Vec<(PlanSite, bool, Vec<String>)>, PlanSummary)>,
+        plan: Option<(Vec<PlanItemSite>, PlanSummary)>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
         let journal = self.journal()?;
@@ -493,7 +505,7 @@ impl Approvals {
                 &request,
                 &PlanView {
                     summary: *summary,
-                    sites: sites.iter().map(|(site, ..)| site.clone()).collect(),
+                    sites: sites.iter().map(|shown| shown.site.clone()).collect(),
                 },
                 now_ms,
             ),
@@ -519,7 +531,11 @@ impl Approvals {
             let mut detail = detail(asked, &arguments);
             // A plan's item: its site, sealed with the rest (APP-001).
             if let (Some((sites, summary)), Value::Object(fields)) = (&plan, &mut detail)
-                && let Some((site, literal, dynamic)) = sites.get(index)
+                && let Some(PlanItemSite {
+                    site,
+                    literal,
+                    dynamic,
+                }) = sites.get(index)
             {
                 fields.insert(
                     "site".into(),
