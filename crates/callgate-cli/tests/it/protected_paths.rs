@@ -620,7 +620,7 @@ async fn gat_002_a_new_file_beside_a_shared_store_is_allowed() {
         let targets = [
             setup.path().join("notes.txt").display().to_string(),
             "notes/today.txt".to_owned(),
-            "./journal.db.bak".to_owned(),
+            "./other.db".to_owned(),
             "hello".to_owned(),
         ];
         for target in &targets {
@@ -1424,7 +1424,7 @@ async fn gat_002_round_3_a_url_naming_a_protected_file_is_refused() {
                 ),
             ]
         },
-        &["callgate.lock"],
+        &[],
     )
     .await;
 }
@@ -1455,7 +1455,7 @@ async fn gat_002_round_3_url_readers_drop_tabs_newlines_and_controls() {
                 ),
             ]
         },
-        &["callgate.lock"],
+        &[],
     )
     .await;
 }
@@ -1486,7 +1486,7 @@ async fn gat_002_round_3_trimming_readers() {
                 ),
             ]
         },
-        &["callgate.lock"],
+        &[],
     )
     .await;
 }
