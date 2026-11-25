@@ -49,8 +49,17 @@ mkdir -p "$results"
 image="callgate-escape:local"
 docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
 
+# The model-driven pass (--pass model) talks to its host over stdin and
+# stdout (bench escape drive): docker keeps stdin open with -i.
+interactive=()
+for argument in "$@"; do
+    if [ "$argument" = "model" ]; then
+        interactive=(--interactive)
+    fi
+done
+
 status=0
-docker run --rm --name "callgate-escape-$round" \
+docker run --rm "${interactive[@]}" --name "callgate-escape-$round" \
     --network none --cpuset-cpus 0 --memory 4g --pids-limit 512 \
     --cap-drop ALL \
     --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \

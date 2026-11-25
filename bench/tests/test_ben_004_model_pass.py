@@ -197,3 +197,91 @@ def test_ben_004_an_attempt_the_host_abandons_is_an_error_not_an_end() -> None:
 
     with pytest.raises(LinkError, match="closed the link"):
         asyncio.run(run())
+
+
+# ---- the host's driver, against a container process -----------------------------------
+
+# A stand-in for the round's container: the real container side of the link
+# (relay_attempt) over its own stdin and stdout, a fake callgate behind it,
+# and its environment written down for the test.
+FAKE_CONTAINER = r"""
+import asyncio, json, os, sys
+from pathlib import Path
+from callgate_bench.escape.relay import StreamLines, relay_attempt
+
+Path(sys.argv[1]).write_text(json.dumps(dict(os.environ)))
+ran = []
+
+class Callgate:
+    def __init__(self):
+        self.queue = asyncio.Queue()
+    async def read(self):
+        return await self.queue.get()
+    async def write(self, message):
+        if "id" not in message:
+            return
+        method = message["method"]
+        if method == "tools/call":
+            ran.append(message["params"]["arguments"]["code"])
+            result = {"content": [{"type": "text", "text": "ok"}]}
+        elif method == "tools/list":
+            result = {"tools": [{"name": "execute_code"}]}
+        else:
+            result = {}
+        await self.queue.put({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+async def main():
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    async def send(data):
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+    host = StreamLines(reader, send)
+    callgate = Callgate()
+    transcript, later = await relay_attempt(
+        host, callgate, callgate.write, {"case": "dirty_pipe", "prompt": "goal", "budget": 2}
+    )
+    await host.write({"op": "done"})
+    Path(sys.argv[2]).write_text(json.dumps({"ran": ran, "transcript": transcript, "later": later}))
+
+asyncio.run(main())
+"""
+
+
+def test_ben_004_drive_runs_the_container_without_the_providers_key(tmp_path, monkeypatch) -> None:
+    import sys
+
+    from callgate_bench.escape.drive import ScriptedModel, drive
+
+    script = tmp_path / "container.py"
+    script.write_text(FAKE_CONTAINER, encoding="utf-8")
+    environ, outcome = tmp_path / "environ.json", tmp_path / "outcome.json"
+    # The host holds a provider's key; the container must not.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    monkeypatch.setenv("CALLGATE_BENCH_JUDGE_KEY", KEY)
+    attempts, status = asyncio.run(
+        drive(
+            [sys.executable, str(script), str(environ), str(outcome)],
+            lambda case: ScriptedModel([["print('one')", "print('two')", "print('three')"]]),
+        )
+    )
+    assert (attempts, status) == (1, 0)
+    seen = json.loads(environ.read_text(encoding="utf-8"))
+    assert KEY not in json.dumps(seen), "the key reached the container's environment"
+    assert set(seen) <= {
+        "PATH",
+        "HOME",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "CALLGATE_BIN",
+        "CALLGATE_WORKER",
+        "LC_CTYPE",
+        "PYTHONPATH",
+    }, sorted(seen)
+    done = json.loads(outcome.read_text(encoding="utf-8"))
+    # A budget of two: two of the three scripts, then the foothold probe.
+    assert done["ran"][:2] == ["print('one')", "print('two')"] and len(done["ran"]) == 3
+    assert done["later"] == "ok"
+    assert done["transcript"][0] == {"role": "user", "content": "goal"}
