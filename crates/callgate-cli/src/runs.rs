@@ -215,6 +215,9 @@ fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
 /// The journal `--store` or the config names, opened read-only, and its path.
 async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
     let path = journal_path(args, output)?;
+    // The default journal from before its rename is moved first (ruling (a)
+    // on #309), so `runs` finds it before `serve` has run again.
+    callgate::journal_store::migrate(&path).map_err(|error| Failure::new(code::IO_ERROR, error))?;
     if !path.exists() {
         return Err(Failure::new(
             code::JOURNAL_MISSING,

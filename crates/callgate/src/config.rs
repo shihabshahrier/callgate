@@ -537,10 +537,14 @@ fn store_path(
     })
 }
 
-/// `callgate/journal.db` in the user data directory: the journal when the
-/// config names none.
+/// `callgate/callgate-journal.db` in the user data directory: the journal
+/// when the config names none (`callgate/journal.db` before ruling (a) on
+/// #309; [`crate::journal_store::migrate`] moves one).
 fn default_journal(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    user_data_dir(env).map(|dir| dir.join("callgate").join("journal.db"))
+    user_data_dir(env).map(|dir| {
+        dir.join("callgate")
+            .join(crate::journal_store::DEFAULT_NAME)
+    })
 }
 
 /// The journal `store` names (`[journal] store`, or `callgate runs --store`):
@@ -551,8 +555,8 @@ pub fn journal_path(store: &str, base: &Path) -> Option<PathBuf> {
     store_path(store, base, &|name| std::env::var_os(name))
 }
 
-/// The journal when no config names one: `callgate/journal.db` in the user
-/// data directory, if that is known.
+/// The journal when no config names one: `callgate/callgate-journal.db` in
+/// the user data directory, if that is known.
 pub fn default_journal_path() -> Option<PathBuf> {
     default_journal(&|name| std::env::var_os(name))
 }
@@ -732,8 +736,8 @@ pub struct ExecuteLimits {
 pub struct JournalSettings {
     /// The SQLite database: the path of `store = "sqlite:<path>"`, where a
     /// leading `~/` is the home directory and a relative path is relative to
-    /// the main config file's directory; by default `callgate/journal.db` in
-    /// the user data directory. `None` when neither is known.
+    /// the main config file's directory; by default
+    /// `callgate/callgate-journal.db` in the user data directory. `None` when neither is known.
     pub path: Option<PathBuf>,
     /// `redact`: argument paths kept out of the journal.
     pub redact: Vec<String>,
@@ -1934,7 +1938,7 @@ impl Checker {
                     Some(span),
                     format!("`store` in [journal] must be `sqlite:<path>`, not `{store}`"),
                     Some(
-                        "for example `store = \"sqlite:~/.local/share/callgate/journal.db\"`"
+                        "for example `store = \"sqlite:~/.local/share/callgate/callgate-journal.db\"`"
                             .into(),
                     ),
                 );

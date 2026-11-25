@@ -180,6 +180,9 @@ impl Review {
 
     /// The store's pending tools; none when there is no store yet.
     async fn pending(&self) -> Result<(Option<PendingTools>, Vec<PendingTool>), ReviewError> {
+        if let Some(path) = &self.journal {
+            crate::journal_store::migrate(path).map_err(ReviewError::Io)?;
+        }
         let Some(path) = self.journal.as_ref().filter(|path| path.exists()) else {
             return Ok((None, Vec::new()));
         };

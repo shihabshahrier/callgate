@@ -19,3 +19,13 @@
   protected file with a short name, and `callgate doctor` warns of a stdio
   server run from inside a protected directory and of a config, journal or
   secrets file kept in the project.
+
+### Changed
+
+- The default journal is now `callgate/callgate-journal.db` in the user
+  data directory, not `callgate/journal.db`, whose short name made the gate
+  refuse every call that mentioned a journal DB. The first command that
+  opens the default journal moves an old one, with its `-wal`, `-shm` and
+  `-journal` files, to the new name. If a journal exists under both names,
+  callgate refuses to start and names both. A journal the config names
+  keeps its name.

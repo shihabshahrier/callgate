@@ -535,6 +535,94 @@ fn gat_002_check_warns_of_a_short_protected_name() {
     assert!(warned, "no JSON warning: {document}");
 }
 
+/// Two runs written through the journal API to the journal at `path`, which
+/// is closed when this returns.
+async fn two_runs(path: &Path) -> [&'static str; 2] {
+    use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, RunRecord, SqliteStore};
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+    let store = SqliteStore::open(path).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), JournalConfig::default());
+    let ids = ["run_RENAMED1", "run_RENAMED2"];
+    for id in ids {
+        journal
+            .run_started(RunRecord::without_script(id).mode("direct"))
+            .await;
+        journal
+            .run_finished(RunFinished::new(id, RunEnd::Done))
+            .await;
+    }
+    journal.flush().await.expect("flush");
+    ids
+}
+
+/// Ruling (a) on #309: the default journal is `callgate/callgate-journal.db`.
+/// One from before the rename (`callgate/journal.db`) is moved by the first
+/// command that opens it, `runs` too, with its runs intact; `check` gives no
+/// short-name warning for the default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_the_default_journal_from_before_the_rename_is_moved() {
+    let home = tempfile::tempdir().expect("home");
+    let elsewhere = tempfile::tempdir().expect("dir");
+    let data = home.path().join(".local/share/callgate");
+    let (old, new) = (data.join("journal.db"), data.join("callgate-journal.db"));
+    let ids = two_runs(&old).await;
+
+    let run = callgate_with_env(
+        elsewhere.path(),
+        home.path(),
+        &[],
+        &["runs", "list", "--json"],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for id in ids {
+        assert!(run.stdout.contains(id), "{id} not listed: {}", run.stdout);
+    }
+    assert!(!old.exists(), "the old journal is left");
+    assert!(new.exists(), "the journal was not moved");
+
+    std::fs::write(
+        elsewhere.path().join("callgate.toml"),
+        "version = 1\n\n[server.echo]\ncommand = \"echo-mcp-server\"\n",
+    )
+    .expect("config");
+    let check = callgate_with_env(elsewhere.path(), home.path(), &[], &["check"]);
+    assert_eq!(check.code, Some(0), "{}", check.stderr);
+    assert!(
+        !check.stderr.contains("has a short name"),
+        "the default journal is warned about: {}",
+        check.stderr
+    );
+}
+
+/// Ruling (a) on #309: with a default journal under both names, nothing
+/// starts, nothing is moved, and the refusal names both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gat_002_a_default_journal_under_both_names_is_refused() {
+    let home = tempfile::tempdir().expect("home");
+    let elsewhere = tempfile::tempdir().expect("dir");
+    let data = home.path().join(".local/share/callgate");
+    let (old, new) = (data.join("journal.db"), data.join("callgate-journal.db"));
+    two_runs(&old).await;
+    two_runs(&new).await;
+
+    let run = callgate_with_env(
+        elsewhere.path(),
+        home.path(),
+        &[],
+        &["runs", "list", "--json"],
+    );
+    assert_ne!(run.code, Some(0), "both journals were read: {}", run.stdout);
+    let said = format!("{}{}", run.stdout, run.stderr);
+    for path in [&old, &new] {
+        assert!(
+            said.contains(&path.display().to_string()),
+            "{} not named: {said}",
+            path.display()
+        );
+        assert!(path.exists(), "{} was moved", path.display());
+    }
+}
+
 #[test]
 fn gat_002_doctor_warns_of_a_server_inside_a_protected_directory() {
     // Criterion 5: a stdio server whose command is in the journal

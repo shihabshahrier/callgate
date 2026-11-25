@@ -25,6 +25,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod journal_store;
+
 pub mod protected;
 
 pub mod review;

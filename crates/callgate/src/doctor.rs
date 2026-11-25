@@ -1200,7 +1200,7 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
                 .to_owned(),
             what => format!(
                 "give the {what} a directory of its own, such as the default in the user \
-                 data directory (`callgate/journal.db`)"
+                 data directory (`callgate/callgate-journal.db`)"
             ),
         });
     }

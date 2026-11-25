@@ -609,12 +609,14 @@ pub(crate) fn worker_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-/// Opens the journal database at `path`. Missing directories are created,
+/// Opens the journal database at `path`, the default one moved to its new
+/// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
+    crate::journal_store::migrate(path).map_err(ServeError)?;
     journal_dir(path).map_err(ServeError)?;
     SqliteStore::open_with(path, durability)
         .await

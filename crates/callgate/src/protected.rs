@@ -490,7 +490,7 @@ mod tests {
         let protected = Protected::from_parts(&Parts {
             config: Path::new("/home/u/.config/callgate/callgate.toml"),
             ..parts(
-                Path::new("/data/callgate/journal.db"),
+                Path::new("/data/callgate/callgate-journal.db"),
                 Path::new("/home/u/.config/callgate/secrets.toml"),
                 Path::new("/home/u/.config/callgate"),
                 Path::new("/home/u"),
