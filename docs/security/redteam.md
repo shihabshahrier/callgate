@@ -73,6 +73,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
 | `lock_parse` | I4 (CON-004): a `callgate.lock` edited by hand or by a merge, which `serve` reads before it offers any tool |
 | `approval_answer` | B4, I3 (APP-005): an approval answer from the local callback, `approvals watch --json` or an MCP client, which decides whether a call is made |
+| `redact_json` | A2, "Secret exfiltration" (CRD-003): an all-digit secret written as a JSON number in any notation, or as a number string, anywhere in a JSON value the redactor reads |
 | `traceparent` | A client's `_meta.traceparent`, which becomes the parent of a run's exported span (JRN-006) |
 | `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 

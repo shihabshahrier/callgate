@@ -939,6 +939,18 @@ fn secrets_check(
     }
     let mut missing = Vec::new();
     let mut reports = Vec::new();
+    // R2 of the architect's review of #293: a short all-digit secret is
+    // redacted from every number that holds it. Named, never shown.
+    let short: Vec<&String> = wanted
+        .iter()
+        .filter(|name| {
+            read.found.get(*name).is_some_and(|found| {
+                found
+                    .as_ref()
+                    .is_ok_and(|(_, value)| short_numeric(value.expose_secret()))
+            })
+        })
+        .collect();
     for name in &wanted {
         let found = match read.found.get(name) {
             Some(Ok(_)) => Ok(()),
@@ -948,6 +960,9 @@ fn secrets_check(
             ))),
         };
         match found {
+            Ok(()) if short.contains(&name) => {
+                reports.push(json!({"name": name, "status": "ok", "short_numeric": true}));
+            }
             Ok(()) => reports.push(json!({"name": name, "status": "ok"})),
             Err(error) => {
                 missing.push(format!("{name} ({})", error.code()));
@@ -988,6 +1003,11 @@ fn secrets_check(
             };
             let _ = write!(message, "; {said}");
         }
+        if let Some(note) = short_note(&short) {
+            return Check::new("secrets", Status::Warn, format!("{message}; {note}"))
+                .fix(SHORT_FIX)
+                .details(details);
+        }
         return Check::new("secrets", Status::Ok, message).details(details);
     }
     let mut problems = Vec::new();
@@ -1012,9 +1032,44 @@ fn secrets_check(
         problems.push(problem);
         fixes.push(format!("create the {}: {}", key.noun, key.how_to(&backend)));
     }
+    if let Some(note) = short_note(&short) {
+        problems.push(note);
+        fixes.push(SHORT_FIX.to_owned());
+    }
     Check::new("secrets", Status::Fail, problems.join("; "))
         .fix(fixes.join("; "))
         .details(details)
+}
+
+/// An all-digit secret shorter than this is warned about (R2 of the
+/// architect's review of #293).
+const SHORT_NUMERIC_DIGITS: usize = 8;
+
+const SHORT_FIX: &str = "use a longer secret where the service allows one";
+
+/// Whether `value` is all digits and shorter than [`SHORT_NUMERIC_DIGITS`].
+fn short_numeric(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() < SHORT_NUMERIC_DIGITS
+        && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What the secrets check says of the short all-digit secrets `names`.
+fn short_note(names: &[&String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    Some(format!(
+        "{} all digits and shorter than {SHORT_NUMERIC_DIGITS}: every number in an answer \
+         that holds it is redacted, which can turn a number the protocol needs into a string \
+         or fail the answer with an error (data.md, \"Redaction\")",
+        if names.len() == 1 {
+            format!("secret {} is", names[0])
+        } else {
+            format!("secrets {} are", names.join(", "))
+        }
+    ))
 }
 
 /// The keys `serve` needs for `loaded`: the journal MAC key when
@@ -1223,6 +1278,25 @@ fn policy_check(loaded: &Loaded, bytes: &[u8]) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R2 of the architect's review of #293: a short all-digit secret is
+    /// named, never shown.
+    #[test]
+    fn crd_003_a_short_all_digit_secret_is_named_never_shown() {
+        for value in ["1234", "0042", "1234567"] {
+            assert!(short_numeric(value), "{value}");
+        }
+        for value in ["12345678", "12a4", "", "-123"] {
+            assert!(!short_numeric(value), "{value}");
+        }
+        assert_eq!(short_note(&[]), None);
+        let pin = "pin".to_owned();
+        let note = short_note(&[&pin]).expect("a note");
+        assert!(note.starts_with("secret `pin` is all digits"), "{note}");
+        let other = "code".to_owned();
+        let both = short_note(&[&pin, &other]).expect("a note");
+        assert!(both.starts_with("secrets `pin`, `code` are"), "{both}");
+    }
 
     #[test]
     fn dx_005_paths_are_shown_relative_to_the_current_directory() {

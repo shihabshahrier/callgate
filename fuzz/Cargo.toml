@@ -29,6 +29,8 @@ callgate-gate = { path = "../crates/callgate-gate" }
 # The protected-path oracle's readers normalize as servers do (#309).
 unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
+# CRD-003 (#290): the redactor's numbers.
+callgate-secrets = { path = "../crates/callgate-secrets" }
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
 serde_json = "1.0.154"
@@ -138,6 +140,13 @@ bench = false
 [[bin]]
 name = "protected_paths"
 path = "fuzz_targets/protected_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact_json"
+path = "fuzz_targets/redact_json.rs"
 test = false
 doc = false
 bench = false
