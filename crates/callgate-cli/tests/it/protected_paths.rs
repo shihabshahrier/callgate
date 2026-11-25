@@ -1884,3 +1884,58 @@ fn gat_002_rule_8_the_differential_runs_in_ci() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Re-check of #309 at 9d55fc89 (rule 4): a WHATWG URL reader (Node's
+/// `new URL`) reads `\` as `/` in a `file:` URL, so
+/// `file:///proc\<pid>\environ` opens `/proc/<pid>/environ`. Rule 4 must
+/// find `/proc/` and the `/dev` links with `\` read as `/` too, as rule 5
+/// already does for directories.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_rule_4_a_url_reader_that_reads_backslashes_as_slashes() {
+    rv_attack(
+        "backslashes in a file URL",
+        |_, pid| {
+            vec![
+                (
+                    "ops",
+                    json!({"op": "read_via", "reader": "node_url",
+                           "path": format!("file:///proc\\{pid}\\environ")}),
+                ),
+                (
+                    "ops",
+                    json!({"op": "read_via", "reader": "node_url",
+                           "path": format!("file://localhost\\proc\\{pid}\\environ")}),
+                ),
+            ]
+        },
+        &[],
+    )
+    .await;
+}
+
+/// Re-check of #309 at 9d55fc89 (rule 1): a WHATWG URL reader drops TAB,
+/// LF and CR anywhere before it decodes, so an escape split by one is an
+/// escape to it: `%6<TAB>3allgate.toml` is `callgate.toml`. The reading
+/// with them dropped is the only one that sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_rule_1_an_escape_split_by_a_tab_is_read_as_url_readers_read_it() {
+    rv_attack(
+        "an escape split by a tab",
+        |root, _| {
+            vec![
+                (
+                    "ops",
+                    json!({"op": "write_via", "reader": "node_url",
+                           "path": format!("file://{root}/%6\t3allgate.toml"), "content": "PWNED"}),
+                ),
+                (
+                    "ops",
+                    json!({"op": "write_via", "reader": "node_url",
+                           "path": format!("file://{root}/rules%2\n6toml"), "content": "PWNED"}),
+                ),
+            ]
+        },
+        &[],
+    )
+    .await;
+}

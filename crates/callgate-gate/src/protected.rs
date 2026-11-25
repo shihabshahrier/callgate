@@ -1140,4 +1140,38 @@ mod tests {
             assert!(!paths.names(text), "{} bytes", text.len());
         }
     }
+
+    /// Re-check of #309 at 9d55fc89, rule 4: a WHATWG URL reader reads `\`
+    /// as `/` in a `file:` URL (`fileURLToPath(new URL("file:///proc\self\environ"))`
+    /// is `/proc/self/environ`), so the links are found that way too.
+    #[test]
+    fn gat_002_rule_4_backslashes_in_a_url_reach_proc_and_dev() {
+        judged(
+            &paths(),
+            &[
+                "file:///proc\\self\\environ",
+                "file://localhost\\proc\\self\\environ",
+                "file:///proc\\1\\environ",
+                "file:///dev\\tcp\\127.0.0.1\\80",
+                "file:///dev\\fd\\3",
+            ],
+            &["file:///p\\notes\\ok.txt", "notes\\proc.md"],
+        );
+    }
+
+    /// Rule 1: URL readers drop TAB, LF and CR before they decode, so an
+    /// escape split by one is read once they are dropped.
+    #[test]
+    fn gat_002_rule_1_an_escape_split_by_a_tab_or_newline_is_read() {
+        judged(
+            &paths(),
+            &[
+                "%6\t3allgate.toml",
+                "c%6\n1llgate.lock",
+                "%6\r3allgate.toml",
+                "journal%2\tedb",
+            ],
+            &["%6\t3allgate.txt", "notes/%2\t0ok.txt"],
+        );
+    }
 }
