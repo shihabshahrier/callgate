@@ -875,14 +875,17 @@ impl Calls {
         if let Some(canonical) = canonical {
             record = record.canonical(canonical);
         }
+        let was_cut = truncated.is_some();
         if let Some(truncated) = truncated {
             record = record.truncated(truncated);
         }
         self.journal.result(record).await;
         // TYP-004: a successful result of a tool without an `outputSchema`
-        // is a sample; queued, never waited for.
+        // is a sample; queued, never waited for. One that DAT-002 cut is
+        // not what the tool returns, so it is none.
         if let (Some(observations), CallEnd::Answered(result)) = (&self.observations, &end)
             && status == CallStatus::Ok
+            && !was_cut
             && tool.output_schema.is_none()
             && result_bytes <= MAX_SAMPLE_BYTES
             && let Some(pinned) = self.listings.pins().lock().get(&namespaced)
