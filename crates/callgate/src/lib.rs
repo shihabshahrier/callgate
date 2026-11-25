@@ -61,6 +61,7 @@ mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod suspend;
 mod telemetry;
 mod tool_labels;
 

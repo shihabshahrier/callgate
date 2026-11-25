@@ -68,14 +68,14 @@ For 2025-era sessions in stateless deployments, the session state is encrypted i
 | `get_tool` | `name` (`server.tool`), `language` (default `python`) | Stub with input and output types, description, labels |
 | `call_tool` | `tool` (`server.tool`), `arguments` (object) | The tool's normalized result |
 | `execute_code` | `code` (string), `language` (default `python`) | `output` (printed text and final value), `run_id`, `calls` (id, tool, status for each call), `truncated` |
-| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or the current wait status |
+| `resume_run` | `run_id` of a run suspended for approval | Same as `execute_code`, or, while the request is pending, the `approval_pending` error again: `details` holds `approval_id`, `run_id` and `expires_at`. While another process resumes the run, `run_resuming`, with `details.retry_after_ms`. A run that waited and finished gives its final answer (errors.md) |
 
 No meta-tool takes a conversation id: the conversation comes from the client, never from arguments the model writes. gate.md ("Taint tracking") lists where callgate reads it (decision on #209). `resume_run` continues only a run suspended for approval (APP-006), without repeating the calls it made. A failed run cannot be resumed: submitting its script again starts a new run, which repeats every call (decision on #220).
 
 Descriptions tell the model to use `call_tool` for a single call and `execute_code` for loops, filtering, joining results or more than two calls (EXP-008). Descriptions are golden-file tested.
 
 In Phase 1, code mode (EXP-002) works like this:
-- `tools/list` shows exactly these four meta-tools; `resume_run` comes in Phase 2.
+- `tools/list` shows exactly these four meta-tools. From Phase 2, when runs can wait for a person (an `[approvals] channels` entry, whether or not the policy can ask now; Q4 on #280), it shows `resume_run` beside them (APP-006).
 - Each input schema is closed (`additionalProperties: false`). callgate checks the arguments itself, so a mistake comes back as an `invalid_arguments` result, not a protocol error.
 - `search_tools` lists every server the first time it is used.
 - `get_tool` and `call_tool` look a tool up in the last listing of its server, and list the server again when the tool is not there.
@@ -401,6 +401,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 - MCP allows an elicitation schema only flat, primitive properties, so `requestedSchema` is the answer form flattened: `answer` (required: `approve`, `deny` or `grant`), and for a grant `scope` (`run` or `conversation`), `expires`, and a `keep.<key>` boolean per offered constraint whose key is a plain word, true by default. A grant is for the request's first item. Several grants in one answer (`grants`) are the terminal's and the callback's.
 - `accept` with content is the answer, `decline` a denial, and `cancel` leaves the request to the other channels until its timeout: a 2026-07-28 retry with `cancel` waits live, as a call from a client that cannot answer does.
 - The `requestState` is the request's id and expiry, signed under the approval key ring's signing key for this purpose alone. One that does not verify gets a tool result with `isError` and `invalid_answer`, and the request stays pending.
+- **A stored run's `requestState`** (APP-006, Q3 on #280) also names the run and its user, and is signed under `callgate.resume-key` instead (data.md, "Keys and cryptography"). When its call no longer runs in the `serve` that takes the retry, because the run was suspended after the short wait or callgate restarted, the retry's answer decides the request and the retry resumes the run by replay, on any `serve` of the store, and gets its result, or the next `input_required`. The run is claimed once: the same state again replays nothing and gets `approval_decided`. A `cancel` leaves the run stored, and the retry gets `approval_pending`.
 - One that verifies gets its call's result while callgate keeps the call: a call that has ended is kept until the later of its request's expiry and one minute after it ended. That holds whoever decided the request (another channel, or the timeout), and after the expiry the retry's answer is not read: a request that expired before anyone answered gives the call's result, `approval_expired` (ruling (a) of the review of #273).
 - Once a retry has had the result, or when no call is kept, a decided or expired request gets `approval_decided`, saying how it was decided (it expired, or approved or denied through a channel).
 - A call waiting in another `serve` process: an unexpired retry's answer is stored, and that process takes it from the store; the retry gets a text result saying so.

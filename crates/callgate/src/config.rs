@@ -94,7 +94,9 @@ const TELEMETRY_RESERVED_HEADERS: &[&str] =
 const EXPOSE_KEYS: &[&str] = &["mode", "direct", "code_only", "direct_only"];
 /// `[expose] mode` (interface.md, "Modes"); `code` is the default.
 const EXPOSE_MODES: &[&str] = &["code", "passthrough", "hybrid"];
-const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb"];
+const EXECUTE_KEYS: &[&str] = &["language", "tier", "limits", "output_store_mb", "pool_size"];
+/// Bounds of `[execute] pool_size`, in workers (APP-006; ruling 7 on #218).
+const POOL_SIZE_RANGE: (i64, i64) = (1, 256);
 /// `[execute] tier` (interface.md); Tier 0 is the only one so far (#182).
 const EXECUTE_TIERS: &[&str] = &["auto", "0", "1", "2"];
 /// `[execute] tier` when the config sets none.
@@ -227,6 +229,16 @@ const APPROVAL_TIMEOUT: DurationRule = DurationRule {
     example: "timeout = \"10m\"",
 };
 
+/// `[approvals] short_wait`: 0 seconds to 5 minutes, no `ms` (APP-006;
+/// ruling 1 on #214).
+const SHORT_WAIT: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 0,
+    max_ms: 5 * 60 * 1000,
+    range: "0s to 5m",
+    example: "short_wait = \"30s\"",
+};
+
 /// `[journal] write_timeout`: 1 second to 10 minutes (data.md, "Journal").
 const WRITE_TIMEOUT: DurationRule = DurationRule {
     millis: true,
@@ -280,7 +292,7 @@ const LISTING_LIMITS: [(&str, i64); 4] = [
 const SIZE_LIMITS: [(&str, i64); 2] = [("result_kb", 16_384), ("run_results_mb", 1_024)];
 /// Bounds of the denial limits in `[limits]` (APP-008).
 const DENIALS_RANGE: (i64, i64) = (1, 1000);
-const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "callback"];
+const APPROVALS_KEYS: &[&str] = &["channels", "timeout", "short_wait", "callback"];
 /// The keys of `[approvals.callback]`, each required (APP-005; interface.md,
 /// "Approval callback").
 const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
@@ -289,6 +301,8 @@ const CALLBACK_KEYS: &[&str] = &["url", "listen", "secret"];
 const LATER_CHANNELS: &[(&str, &str)] = &[("webhook", "Phase 4"), ("web", "Phase 5")];
 /// `[approvals] timeout` when it is not set (gate.md, "Channels").
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// `[approvals] short_wait` when it is not set (gate.md, "Suspension").
+pub const DEFAULT_SHORT_WAIT: Duration = Duration::from_secs(30);
 const JOURNAL_KEYS: &[&str] = &[
     "store",
     "redact",
@@ -762,6 +776,9 @@ pub struct Loaded {
     pub journal: JournalSettings,
     /// `[execute.limits]`: what is not set keeps the executor's default.
     pub execute_limits: ExecuteLimits,
+    /// `pool_size` in `[execute]`: the warm workers; one per CPU when unset
+    /// (APP-006).
+    pub pool_size: Option<usize>,
     /// `output_store_mb` in `[execute]`: most MiB of outputs kept for all
     /// sessions together; `None` keeps the default, 256.
     pub output_store_mb: Option<u64>,
@@ -809,12 +826,32 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
+    /// Whether `serve` keeps the store of runs suspended for approval and
+    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
+    /// channels` names a channel, whether or not the policy can ask now. A
+    /// run stored while the policy asked is then resumed after a change
+    /// that stops it asking, and gets the new verdict (Q4 on #280, which
+    /// amends ruling 2 on #215 for this case). Static, as
+    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    pub fn keeps_suspended_runs(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+    }
+
     /// Whether `serve` needs the approval binding key,
-    /// `callgate.approval-key`: exactly when approvals are in use, so a
-    /// config without them starts with the secrets it has today (#206
-    /// ruling 4). `doctor` checks the key by the same rule.
+    /// `callgate.approval-key`: when approvals are in use, or it keeps
+    /// suspended runs, whose requests it reads; so a config without either
+    /// starts with the secrets it has today (#206 ruling 4). `doctor` checks
+    /// the key by the same rule.
     pub fn needs_approval_key(&self) -> bool {
-        self.approvals_in_use()
+        self.approvals_in_use() || self.keeps_suspended_runs()
+    }
+
+    /// Whether `serve` needs the resume key, `callgate.resume-key`, which
+    /// signs the `requestState` that resumes a suspended run: by the
+    /// approval key's rule (OQ3 on #218). `doctor` checks it by the same
+    /// rule.
+    pub fn needs_resume_key(&self) -> bool {
+        self.needs_approval_key()
     }
 
     /// Whether results are recorded (data.md, "Recorded results"): only for
@@ -827,12 +864,13 @@ impl Loaded {
             && (self.approvals_in_use() || self.journal.record_results)
     }
 
-    /// Whether `serve` needs the result key, `callgate.result-key`: exactly
-    /// when results are recorded, so a config that records none starts with
+    /// Whether `serve` needs the result key, `callgate.result-key`: when
+    /// results are recorded, or it keeps suspended runs, which are sealed
+    /// under it with their results; so a config with neither starts with
     /// the secrets it has today (#206 ruling 4). `doctor` checks the key by
     /// the same rule.
     pub fn needs_result_key(&self) -> bool {
-        self.records_results()
+        self.records_results() || self.keeps_suspended_runs()
     }
 
     /// The most bytes `callgate.lock` may hold (CON-004; #243 review): every
@@ -866,6 +904,9 @@ pub struct ApprovalSettings {
     /// `timeout`: how long a request waits for an answer, 10 minutes by
     /// default.
     pub timeout: Duration,
+    /// `short_wait`: how long a run waiting for an answer keeps its worker
+    /// before it is suspended, 30 seconds by default (APP-006).
+    pub short_wait: Duration,
     /// `[approvals.callback]`, when set.
     pub callback: Option<CallbackSettings>,
 }
@@ -998,6 +1039,10 @@ pub fn effective(loaded: &Loaded) -> BTreeMap<String, String> {
     let approvals = &loaded.approvals;
     map.insert("approvals.channels".into(), toml_array(&approvals.channels));
     map.insert("approvals.timeout".into(), toml_duration(approvals.timeout));
+    map.insert(
+        "approvals.short_wait".into(),
+        toml_duration(approvals.short_wait),
+    );
     if let Some(callback) = &approvals.callback {
         // The URL is the operator's own, to loopback, with no credential:
         // `check` refuses one with a user name or password.
@@ -1313,6 +1358,9 @@ pub fn load_with(
     let output_store_mb = table(root, "execute")
         .and_then(|t| number(t, "output_store_mb"))
         .and_then(|n| u64::try_from(n).ok());
+    let pool_size = table(root, "execute")
+        .and_then(|t| number(t, "pool_size"))
+        .and_then(|n| usize::try_from(n).ok());
     let calls_per_run = table(root, "limits")
         .and_then(|t| number(t, "calls_per_run"))
         .and_then(|n| u64::try_from(n).ok());
@@ -1343,6 +1391,7 @@ pub fn load_with(
         journal,
         execute_limits,
         output_store_mb,
+        pool_size,
         language: table(root, "execute")
             .and_then(|t| text(t, "language"))
             .unwrap_or_else(|| DEFAULT_LANGUAGE.to_owned()),
@@ -1367,6 +1416,10 @@ pub fn load_with(
             timeout: table(root, "approvals")
                 .and_then(|t| duration(t, "timeout"))
                 .unwrap_or(DEFAULT_APPROVAL_TIMEOUT),
+            short_wait: table(root, "approvals")
+                .and_then(|t| text(t, "short_wait"))
+                .and_then(|value| zero_or_duration_ms(&value, &SHORT_WAIT))
+                .map_or(DEFAULT_SHORT_WAIT, Duration::from_millis),
             callback: table(root, "approvals")
                 .and_then(|t| table(t, "callback"))
                 .and_then(|t| {
@@ -1883,6 +1936,9 @@ impl Checker {
             self.channels_listed = !channels.is_empty();
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, "`timeout` in [approvals]", &APPROVAL_TIMEOUT);
+            }
+            if let Some(short_wait) = table.get("short_wait") {
+                self.bounded_duration(short_wait, "`short_wait` in [approvals]", &SHORT_WAIT);
             }
             match table.get("callback") {
                 Some(callback) => self.callback(callback),
@@ -2670,6 +2726,10 @@ impl Checker {
                 1,
                 OUTPUT_STORE_MB_MAX,
             );
+        }
+        if let Some(value) = table.get("pool_size") {
+            let (min, max) = POOL_SIZE_RANGE;
+            self.bounded(value, "`pool_size` in [execute]", min, max);
         }
         if let Some(limits) = table.get("limits")
             && let Some(limits) = self.table(limits, "`limits` in [execute]")
@@ -3812,7 +3872,7 @@ impl Checker {
         } else {
             "`s`, `m`, `h` or `d`"
         };
-        match duration_ms(text, rule.millis) {
+        match zero_or_duration_ms(text, rule) {
             None => self.error(
                 Some(value.span()),
                 format!(
@@ -4083,6 +4143,21 @@ fn duration_ms(text: &str, millis: bool) -> Option<u64> {
         return None;
     }
     digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
+/// [`duration_ms`] for a key whose bounds start at zero (`[approvals]
+/// short_wait`), which also takes zero: `"0"` and a unit. Every other key
+/// refuses zero, as the parser does.
+fn zero_or_duration_ms(text: &str, rule: &DurationRule) -> Option<u64> {
+    let zero = rule.min_ms == 0
+        && text
+            .strip_prefix('0')
+            .is_some_and(|unit| ["s", "m", "h", "d"].contains(&unit));
+    if zero {
+        Some(0)
+    } else {
+        duration_ms(text, rule.millis)
+    }
 }
 
 /// `allow`, `ask` or `deny` ([`VERDICTS`]).
