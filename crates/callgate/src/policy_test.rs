@@ -239,7 +239,7 @@ impl Fixtures {
             position: Some(config::position(bytes, error.valid_up_to())),
             message: "the file is not valid UTF-8".to_owned(),
         })?;
-        let reader = Reader { file, text };
+        let reader = Reader::new(file, text);
         let root = DeTable::parse(text).map_err(|error| reader.syntax(&error))?;
         let mut policy = None;
         let mut fixtures = Vec::new();
@@ -294,6 +294,28 @@ fn sorted<'a, 'i>(
 struct Reader<'t> {
     file: &'t str,
     text: &'t str,
+    /// The byte offset each line starts at, built once, so a place is
+    /// found by a binary search, not a scan of the file before it (I1 in
+    /// the review of #276).
+    lines: Vec<usize>,
+    /// The last place found: offset, line index, column. Places are asked
+    /// for mostly in file order, so the next column counts on from it, and
+    /// even one very long line is read once.
+    last: std::cell::Cell<(usize, usize, usize)>,
+}
+
+impl<'t> Reader<'t> {
+    fn new(file: &'t str, text: &'t str) -> Self {
+        let lines = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        Self {
+            file,
+            text,
+            lines,
+            last: std::cell::Cell::new((0, 0, 1)),
+        }
+    }
 }
 
 impl Reader<'_> {
@@ -305,8 +327,26 @@ impl Reader<'_> {
         }
     }
 
+    /// The line and column (in characters, both from 1) of `span`'s start,
+    /// as `config::position` gives them.
     fn position(&self, span: Range<usize>) -> Position {
-        config::position(self.text.as_bytes(), span.start.min(self.text.len()))
+        let mut offset = span.start.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        let line = self.lines.partition_point(|&start| start <= offset) - 1;
+        let start = self.lines[line];
+        let (last_offset, last_line, last_column) = self.last.get();
+        let column = if last_line == line && (start..=offset).contains(&last_offset) {
+            last_column + self.text[last_offset..offset].chars().count()
+        } else {
+            self.text[start..offset].chars().count() + 1
+        };
+        self.last.set((offset, line, column));
+        Position {
+            line: line + 1,
+            column,
+        }
     }
 
     fn syntax(&self, error: &toml::de::Error) -> FixtureError {
@@ -1286,6 +1326,11 @@ pub struct Decided {
     pub allowed_by: Option<String>,
     /// What the fixture's `approved` did, when it gave one.
     pub approved: Option<Approved>,
+    /// The approval the deciding record carries: the fixture's own
+    /// (`apr_fixture`) when `Gate::answer` allowed it, so the record is
+    /// the gate's answer, not one made up beside it (I4 in the review of
+    /// #276).
+    pub approval_id: Option<String>,
     /// The policy's hash, 64 hex characters.
     pub policy_hash: String,
 }
@@ -1337,6 +1382,7 @@ impl Decided {
                 .collect(),
             allowed_by: decision.allowed_by,
             approved,
+            approval_id: decision.approval_id,
             policy_hash,
         }
     }
@@ -1371,6 +1417,7 @@ impl Decided {
                 Approved::Used => json!({"used": true}),
                 Approved::NotUsed(verdict) => json!({"used": false, "verdict": verdict.as_str()}),
             }),
+            "approval_id": self.approval_id,
             "policy_hash": self.policy_hash,
         })
     }
@@ -1423,6 +1470,71 @@ mod tests {
 
     const ONE: &str = "[[fixture]]\nname = \"a\"\ntool = \"svc.a\"\narguments = {}\n\
                        [fixture.expect]\nverdict = \"allow\"\n";
+
+    /// I1 in the review of #276: the line index gives every place exactly
+    /// as `config::position` does, in any order, across multi-byte
+    /// characters and very long lines.
+    #[test]
+    fn gat_008_the_line_index_gives_the_same_places() {
+        let text = format!(
+            "a = 1\n\n# é ü 中文 🙂\nb = \"{}\"\n{}\nend",
+            "x".repeat(300),
+            "é".repeat(500)
+        );
+        let reader = Reader::new("f.toml", &text);
+        let offsets: Vec<usize> = (0..=text.len()).collect();
+        // In order, backwards, and jumping about.
+        let mut orders = vec![offsets.clone(), offsets.iter().rev().copied().collect()];
+        orders.push(
+            offsets
+                .iter()
+                .map(|&o| (o * 7919) % (text.len() + 1))
+                .collect(),
+        );
+        for order in orders {
+            for offset in order {
+                let mut boundary = offset;
+                while !text.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                assert_eq!(
+                    reader.position(offset..offset),
+                    config::position(text.as_bytes(), boundary),
+                    "offset {offset}"
+                );
+            }
+        }
+    }
+
+    /// I1: a fixture file near the 4 MiB bound parses in linear time (it
+    /// took minutes when each place scanned the file before it), with
+    /// every fixture's and label's place right.
+    #[test]
+    fn gat_008_a_large_fixture_file_parses_in_linear_time() {
+        let one = |n: usize| {
+            format!(
+                "[[fixture]]\nname = \"f{n}\"\ntool = \"svc.a\"\narguments = {{}}\n\
+                 labels = [\"read\", \"write\", \"pii\"]\n[fixture.expect]\nverdict = \"allow\"\n"
+            )
+        };
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() + one(n).len() < MAX_FIXTURES_BYTES - 1024 {
+            text.push_str(&one(n));
+            n += 1;
+        }
+        let parsed = fixtures(&text).expect("parses");
+        assert_eq!(parsed.fixtures.len(), n);
+        let last = parsed.fixtures.last().expect("a fixture");
+        let lines_before = text.lines().count() - 7;
+        assert_eq!(
+            last.position,
+            Some(Position {
+                line: lines_before + 1,
+                column: 1
+            })
+        );
+    }
 
     #[test]
     fn gat_008_a_fixture_parses_with_its_defaults() {
@@ -1696,6 +1808,10 @@ per   = "20/h"
         assert_eq!(approved.allowed_by.as_deref(), Some("approval"));
         assert_eq!(approved.approved, Some(Approved::Used));
         assert_eq!(approved.rules, ["sends"]);
+        // The record is the gate's answer to the fixture's own approval,
+        // not one made up beside it (I4 in the review of #276).
+        assert_eq!(approved.approval_id.as_deref(), Some("apr_fixture"));
+        assert_eq!(asked.approval_id, None);
 
         let read = r#"{"tool": "svc.get", "arguments": {}, "labels": [], "approved": true}"#;
         let allowed = decider

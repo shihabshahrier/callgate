@@ -441,9 +441,13 @@ fn explain(path: &Path, flag: Option<&Path>, output: Output) -> ExitCode {
     }
     row("run calls", &decided.run_calls.to_string());
     row("run taint", &or_dash(&list(&decided.run_taint)));
+    // GAT-005 (#281) has not landed: the gate does not read it yet.
     row(
         "conversation taint",
-        &or_dash(&list(&decided.conversation_taint)),
+        &format!(
+            "{} (not read until GAT-005)",
+            or_dash(&list(&decided.conversation_taint))
+        ),
     );
     if !decided.budgets.is_empty() {
         let budgets: Vec<String> = decided

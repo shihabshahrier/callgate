@@ -420,7 +420,7 @@ rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching 
 | `trust_annotations` | no | Whether the tool's server is trusted, so its annotations give the tool's labels (`false` by default, as in `[server.<name>]`) |
 | `run_taint` | no | The source labels the run has read so far (`run.seen`) |
 | `run_calls` | no | The calls the run has made so far (`run.calls`), 0 by default |
-| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says |
+| `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`). Until GAT-005 tracks conversation taint, a condition that reads `conv` is fail-closed, as in the gate, whatever this says, and `explain` marks the line `(not read until GAT-005)` |
 | `over_budget` | no | The budgets that are spent, by `[[budget]]` id (GAT-007). One that applies to the call refuses an allow or an ask with `budget_exceeded`, before anyone is asked; its reason leaves out a rate's reset time, since a fixture has no clock. Every other budget has counted no call. An id that names no `[[budget]]` is refused |
 | `approved` | no | `true`: a person's approval of this exact call is at hand (APP-005). An `ask` becomes an `allow` (`allowed_by: "approval"`), decided by the gate's own answer to an approval of the call. Any other verdict is left as it is, and `explain` says the approval was not used |
 
@@ -456,13 +456,13 @@ Shows why the gate decides one call as it does: the verdict and its code, the de
  "verdict": "ask", "code": "approval_unavailable", "rule": "no-public-after-untrusted",
  "reason": "This run read untrusted content and is about to publish.", "rules": ["no-public-after-untrusted", "publish"],
  "labels": [{"label": "public", "kind": "sink", "from": "fixture", "entry": null}, {"label": "write", "kind": "sink", "from": "fixture", "entry": null}],
- "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "policy_hash": "<64 hex>"}
+ "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "approval_id": null, "policy_hash": "<64 hex>"}
 ```
 
 - `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
 - `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
 - `budgets` lists each budget that applied, with its `limit`, its `count` (its limit when `over_budget` names it, else 0) and whether it is `spent`. Text output says a spent rate's reset time is not shown in fixtures.
-- `allowed_by` is `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask.
+- `allowed_by` is `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`.
 
 ### Failures
 
