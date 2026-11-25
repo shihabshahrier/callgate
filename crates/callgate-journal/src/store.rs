@@ -1180,6 +1180,8 @@ mod tests {
             "DROP TABLE approvals",
             "DROP TABLE approval_spends",
             "DROP TABLE results",
+            "DROP TABLE observed_types",
+            "DROP TABLE observed_salt",
         ] {
             sqlx::query(statement)
                 .execute(&store.pool)
