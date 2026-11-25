@@ -630,7 +630,7 @@ impl Modules {
     /// What the worker answers for an operation Monty hands to the host.
     ///
     /// An import is answered from the host modules only, by its module name:
-    /// Monty 1.5 also sends a search path for a `.py` file, which the worker
+    /// since Monty 1.5 it also sends a search path for a `.py` file, which the worker
     /// never reads (scripts have no files), so any other module is not found.
     fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
         match call {
@@ -641,7 +641,7 @@ impl Modules {
                 Some(module) => ExtFunctionResult::Return(module),
                 None => ExtFunctionResult::NotFound(import.module.clone()),
             },
-            // `typing.get_type_hints()` of a tool function (Monty 1.5): no
+            // `typing.get_type_hints()` of a tool function (Monty 1.5 on): no
             // hints, as Monty gives when a host does not handle it. A tool's
             // types are in its stub, which `get_tool` shows.
             OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
@@ -834,7 +834,7 @@ def get_customer(*, id: str) -> Any: ...
         );
     }
 
-    /// Monty 1.5 (#228 step 2): an import is answered from the host modules
+    /// Monty 1.5 and later (#228 step 2): an import is answered from the host modules
     /// by its module name, and its file search path is never read, so a
     /// module that is not a server's, `tools` or `callgate` is not found,
     /// even with a search path; `typing.get_type_hints()` of a tool function
