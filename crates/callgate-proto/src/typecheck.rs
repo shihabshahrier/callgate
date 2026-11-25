@@ -1,0 +1,356 @@
+//! The type checker's protocol (EXE-005; the rulings on #228). `serve`
+//! starts `callgate-typecheck` beside the workers; it confines itself as a
+//! worker does, says [`CheckerMessage::Ready`], then answers one
+//! [`CheckRequest`] at a time with a [`CheckerMessage::Checked`] or a
+//! [`CheckerMessage::Unchecked`]. Frames are the worker protocol's: a 4-byte
+//! big-endian length, then one JSON value, parsed strictly.
+//!
+//! The checker parses untrusted text (the model's script), so the host reads
+//! its answers as untrusted too: [`decode_checker_message`] checks every
+//! bound the types cannot say.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{PROTOCOL_VERSION, ProtocolError, UntrustedParser};
+
+/// Most findings one answer holds; `findings_total` counts the rest.
+pub const MAX_FINDINGS: usize = 200;
+
+/// Longest name a finding holds (a tool, an argument, a type), in bytes: a
+/// stub's names are bounded well below this, and a script's are cut.
+pub const MAX_NAME_BYTES: usize = 512;
+
+/// Most parameters a finding names; a tool's stub has far fewer.
+pub const MAX_EXPECTED: usize = 256;
+
+/// Most servers a bare name's finding names (the comments on #228).
+pub const MAX_CANDIDATES: usize = 5;
+
+/// What the host asks: check `script` against `stubs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRequest {
+    /// The script, as the model sent it.
+    pub script: String,
+    /// The stubs the worker gets for the run (TYP-001/002), so what the
+    /// check accepts binds in the worker (criterion 3).
+    pub stubs: String,
+    /// The tools a script may call, as it names them (`module.function`):
+    /// what a bare name's finding may suggest. A quarantined tool, or one
+    /// whose calling mode refuses scripts, is not among them.
+    pub callable: Vec<String>,
+}
+
+/// The checker parses the request's script: untrusted text.
+impl UntrustedParser for CheckRequest {}
+
+impl CheckRequest {
+    /// This request as one frame.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        crate::encode(self)
+    }
+}
+
+/// Decodes one request from the start of `buf` (the checker's side):
+/// `Ok(None)` while the frame is incomplete.
+pub fn decode_check_request(buf: &[u8]) -> Result<Option<(CheckRequest, usize)>, ProtocolError> {
+    crate::decode(buf)
+}
+
+/// A message from the checker to the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CheckerMessage {
+    /// The checker's first message, once confined.
+    Ready {
+        /// Must equal [`PROTOCOL_VERSION`].
+        protocol: u32,
+    },
+    /// The script was checked: its mistakes at tool call sites, by line,
+    /// at most [`MAX_FINDINGS`]; none when it may run.
+    Checked {
+        findings: Vec<Finding>,
+        /// Every finding, those not sent included.
+        findings_total: u32,
+    },
+    /// The script was not checked; it runs unchecked (the rulings on #228).
+    Unchecked {
+        /// Why.
+        cause: Unchecked,
+    },
+}
+
+/// The checker's answers are read by the host as untrusted input.
+impl UntrustedParser for CheckerMessage {}
+
+impl CheckerMessage {
+    /// This message as one frame.
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        crate::encode(self)
+    }
+
+    /// What the types cannot say, checked on what the host receives.
+    fn check(&self) -> Result<(), ProtocolError> {
+        let bad = |reason: &str| {
+            Err(ProtocolError::Malformed {
+                reason: reason.to_owned(),
+            })
+        };
+        let CheckerMessage::Checked {
+            findings,
+            findings_total,
+        } = self
+        else {
+            return Ok(());
+        };
+        if findings.len() > MAX_FINDINGS {
+            return bad("more findings than one answer holds");
+        }
+        if usize::try_from(*findings_total).unwrap_or(usize::MAX) < findings.len() {
+            return bad("`findings_total` is less than the findings sent");
+        }
+        for finding in findings {
+            finding.check().map_err(|reason| ProtocolError::Malformed {
+                reason: reason.to_owned(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodes one checker message from the start of `buf` (the host's side):
+/// `Ok(None)` while the frame is incomplete.
+pub fn decode_checker_message(
+    buf: &[u8],
+) -> Result<Option<(CheckerMessage, usize)>, ProtocolError> {
+    let decoded: Option<(CheckerMessage, usize)> = crate::decode(buf)?;
+    if let Some((message, _)) = &decoded {
+        message.check()?;
+    }
+    Ok(decoded)
+}
+
+/// Checks the checker's first message: a `ready` of this protocol version.
+pub fn check_checker_ready(first: &CheckerMessage) -> Result<(), ProtocolError> {
+    match first {
+        CheckerMessage::Ready { protocol } if *protocol == PROTOCOL_VERSION => Ok(()),
+        CheckerMessage::Ready { protocol } => Err(ProtocolError::VersionMismatch {
+            expected: PROTOCOL_VERSION,
+            found: *protocol,
+        }),
+        CheckerMessage::Checked { .. } => Err(ProtocolError::UnexpectedMessage {
+            expected: "ready",
+            found: "checked",
+        }),
+        CheckerMessage::Unchecked { .. } => Err(ProtocolError::UnexpectedMessage {
+            expected: "ready",
+            found: "unchecked",
+        }),
+    }
+}
+
+/// Why a script was not checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Unchecked {
+    /// It nests or chains past the pre-scan's bounds (`prescan`).
+    Bounds,
+    /// The checker failed on it, for a reason of its own.
+    Error,
+}
+
+/// One mistake at a tool call site (OQ2): what refuses a script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    /// 1-based, from line 1 of the script as sent (criterion 6).
+    pub line: u32,
+    /// 1-based, in characters.
+    pub column: u32,
+    pub kind: FindingKind,
+    /// The tool as the script names it (`repo.list_issues`), or the bare
+    /// name for [`FindingKind::BareName`].
+    pub tool: String,
+    /// The argument at fault, when one is.
+    pub argument: Option<String>,
+    /// The tool's parameters, in its stub's order.
+    pub expected: Vec<String>,
+    /// The type the stub declares for the argument at fault, for
+    /// [`FindingKind::ArgumentType`].
+    pub expected_type: Option<String>,
+    /// For a bare name: the calls it could mean (`repo.list_issues`), at most
+    /// [`MAX_CANDIDATES`].
+    pub candidates: Vec<String>,
+}
+
+impl Finding {
+    fn check(&self) -> Result<(), &'static str> {
+        let long = |text: &str| text.len() > MAX_NAME_BYTES;
+        if self.line == 0 || self.column == 0 {
+            return Err("a finding's line and column count from 1");
+        }
+        if long(&self.tool)
+            || self.argument.as_deref().is_some_and(long)
+            || self.expected_type.as_deref().is_some_and(long)
+            || self.expected.iter().any(|name| long(name))
+            || self.candidates.iter().any(|name| long(name))
+        {
+            return Err("a finding holds a name over its bound");
+        }
+        if self.expected.len() > MAX_EXPECTED || self.candidates.len() > MAX_CANDIDATES {
+            return Err("a finding names more than it may");
+        }
+        let needs_argument = matches!(
+            self.kind,
+            FindingKind::UnknownArgument | FindingKind::MissingArgument | FindingKind::ArgumentType
+        );
+        if needs_argument != self.argument.is_some() {
+            return Err("a finding's argument does not fit its kind");
+        }
+        if (self.kind == FindingKind::BareName) == self.candidates.is_empty() {
+            return Err("a finding's candidates do not fit its kind");
+        }
+        Ok(())
+    }
+}
+
+/// What is wrong at a tool call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    /// The tool's server has no such tool (`repo.list_isues`).
+    UnknownTool,
+    /// An argument the tool does not take.
+    UnknownArgument,
+    /// A required argument left out.
+    MissingArgument,
+    /// A literal of the wrong type for its parameter.
+    ArgumentType,
+    /// A positional argument: tools take keyword arguments only.
+    PositionalArgument,
+    /// A tool called by its bare name (`list_issues(...)`), which a server
+    /// offers (the comments on #228).
+    BareName,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(kind: FindingKind) -> Finding {
+        Finding {
+            line: 4,
+            column: 1,
+            kind,
+            tool: "repo.create_pull_request".into(),
+            argument: Some("repository".into()),
+            expected: vec!["owner".into(), "repo".into()],
+            expected_type: None,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn roundtrip(message: &CheckerMessage) -> Result<CheckerMessage, ProtocolError> {
+        let frame = message.encode()?;
+        decode_checker_message(&frame).map(|decoded| decoded.expect("whole frame").0)
+    }
+
+    /// A request and each answer survive the frames as they were.
+    #[test]
+    fn exe_005_messages_roundtrip() {
+        let request = CheckRequest {
+            script: "repo.list_issues(owner='a')\n".into(),
+            stubs: "# server: repo\n".into(),
+            callable: vec!["repo.list_issues".into()],
+        };
+        let frame = request.encode().expect("encode");
+        let (back, used) = decode_check_request(&frame)
+            .expect("decode")
+            .expect("whole");
+        assert_eq!((back, used), (request, frame.len()));
+        for message in [
+            CheckerMessage::Ready {
+                protocol: PROTOCOL_VERSION,
+            },
+            CheckerMessage::Checked {
+                findings: vec![finding(FindingKind::UnknownArgument)],
+                findings_total: 3,
+            },
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds,
+            },
+        ] {
+            assert_eq!(roundtrip(&message), Ok(message));
+        }
+    }
+
+    /// The host refuses an answer that breaks a bound the types cannot say.
+    #[test]
+    fn exe_005_the_host_refuses_an_answer_past_its_bounds() {
+        let mut no_line = finding(FindingKind::UnknownArgument);
+        no_line.line = 0;
+        let mut long = finding(FindingKind::UnknownArgument);
+        long.tool = "x".repeat(MAX_NAME_BYTES + 1);
+        let mut unknown_tool_with_argument = finding(FindingKind::UnknownTool);
+        unknown_tool_with_argument.argument = Some("x".into());
+        let mut bare_without_candidates = finding(FindingKind::BareName);
+        bare_without_candidates.argument = None;
+        for (name, findings, total) in [
+            ("line 0", vec![no_line], 1),
+            ("a long name", vec![long], 1),
+            (
+                "an argument on an unknown tool",
+                vec![unknown_tool_with_argument],
+                1,
+            ),
+            (
+                "a bare name with no candidates",
+                vec![bare_without_candidates],
+                1,
+            ),
+            (
+                "too many findings",
+                vec![finding(FindingKind::UnknownArgument); MAX_FINDINGS + 1],
+                u32::MAX,
+            ),
+            (
+                "a total below the findings",
+                vec![finding(FindingKind::UnknownArgument)],
+                0,
+            ),
+        ] {
+            let message = CheckerMessage::Checked {
+                findings,
+                findings_total: total,
+            };
+            assert!(
+                matches!(roundtrip(&message), Err(ProtocolError::Malformed { .. })),
+                "{name}"
+            );
+        }
+    }
+
+    /// Only a `ready` of this version starts a checker.
+    #[test]
+    fn exe_005_a_checker_starts_with_ready() {
+        assert_eq!(
+            check_checker_ready(&CheckerMessage::Ready {
+                protocol: PROTOCOL_VERSION
+            }),
+            Ok(())
+        );
+        assert!(
+            check_checker_ready(&CheckerMessage::Ready {
+                protocol: PROTOCOL_VERSION + 1
+            })
+            .is_err()
+        );
+        assert!(
+            check_checker_ready(&CheckerMessage::Unchecked {
+                cause: Unchecked::Error
+            })
+            .is_err()
+        );
+    }
+}

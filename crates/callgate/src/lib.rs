@@ -61,6 +61,7 @@ mod script;
 mod sizes;
 mod telemetry;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {

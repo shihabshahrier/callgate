@@ -289,6 +289,27 @@ impl Calls {
         offering
     }
 
+    /// Of the functions a run's stubs name (`names`: each `module.function`
+    /// with its `server.tool`), those a script can call, in order: offered,
+    /// and not direct only (EXP-004). What the type check's bare-name hint
+    /// may suggest (EXE-005), as the comments on #228 rule for hints.
+    pub(crate) async fn callable_from_code(&self, names: &[(String, String)]) -> Vec<String> {
+        let mut callable = Vec::new();
+        for (function, tool) in names {
+            let Some((server, name)) = tool.split_once('.') else {
+                continue;
+            };
+            if self.excluded(server).is_some()
+                || self.mode(tool) == CallingMode::DirectOnly
+                || !matches!(self.lookup(server, name).await, Ok(Lookup::Offered(_)))
+            {
+                continue;
+            }
+            callable.push(function.clone());
+        }
+        callable
+    }
+
     /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
     pub(crate) fn lock_hash(&self) -> Option<String> {
         self.listings.pins().hash()
@@ -911,6 +932,24 @@ impl Calls {
         self.journal
             .run_finished(finished(run_id, end, answer))
             .await;
+        self.telemetry.run_finished(run_id, answer_code(answer));
+    }
+
+    /// Records that run `run_id`'s script runs without its type check, and
+    /// why (EXE-005).
+    pub(crate) async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
+        self.journal.type_check_skipped(run_id, cause).await;
+    }
+
+    /// Ends a script's run that was refused before any worker ran it
+    /// (EXE-005): failed, with `answer`'s code and its text as the output.
+    pub(crate) async fn refuse_script(&self, run_id: &str, answer: &CallToolResult, text: &str) {
+        self.forget_taint(run_id);
+        let mut record = finished(run_id, RunEnd::Failed, answer).output(text);
+        if let Some(code) = answer_code(answer) {
+            record = record.code(code);
+        }
+        self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
     }
 

@@ -28,6 +28,44 @@ pub const KEYWORDS: &[&str] = &[
     "with", "yield",
 ];
 
+/// One server's section of a run's stubs: its module name in scripts, and
+/// its stub source, a Python module of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubSection {
+    /// The server's identifier ([`identifier`]).
+    pub module: String,
+    /// The section's text, from its `# server:` line to the next one.
+    pub source: String,
+}
+
+/// The server sections of `stubs`, a run's stubs as the worker gets them, in
+/// order: each starts at a `# server: <name> · …` line, the rule the worker
+/// binds its modules by. A section for [`HOST_MODULE`] is dropped, as the
+/// worker drops it, and so is a server named a second time.
+pub fn stub_sections(stubs: &str) -> Vec<StubSection> {
+    let mut sections: Vec<StubSection> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in stubs.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("# server: ") {
+            let server = header.split(" · ").next().unwrap_or(header).trim();
+            let module = identifier(server);
+            current = if module == HOST_MODULE || sections.iter().any(|s| s.module == module) {
+                None
+            } else {
+                sections.push(StubSection {
+                    module,
+                    source: String::new(),
+                });
+                Some(sections.len() - 1)
+            };
+        }
+        if let Some(index) = current {
+            sections[index].source.push_str(line);
+        }
+    }
+    sections
+}
+
 /// A Python identifier for `name`: ASCII letters, digits and `_` (anything
 /// else becomes `_`), not starting with a digit, at most 64 characters, and
 /// not a keyword (`from` → `from_`).
@@ -50,4 +88,25 @@ pub fn identifier(name: &str) -> String {
         out.push('_');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EXE-005 criterion 3: the type checker splits a run's stubs into
+    /// modules by the rule the worker binds them by.
+    #[test]
+    fn exe_005_stubs_split_into_their_server_sections() {
+        let stubs = "# server: repo · 2 tools\ndef a(*, x: str) -> Any: ...\n\
+                     # server: my-crm · 1 tool\ndef b() -> Any: ...\n\
+                     # server: callgate · 1 tool\ndef c() -> Any: ...\n";
+        let sections = stub_sections(stubs);
+        let modules: Vec<&str> = sections.iter().map(|s| s.module.as_str()).collect();
+        assert_eq!(modules, ["repo", "my_crm"]);
+        assert_eq!(
+            sections[1].source,
+            "# server: my-crm · 1 tool\ndef b() -> Any: ...\n"
+        );
+    }
 }

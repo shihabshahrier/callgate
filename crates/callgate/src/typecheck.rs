@@ -1,0 +1,468 @@
+//! The type check in `serve` (EXE-005; runtime.md, "Type checking"; the
+//! rulings on #228): before a worker runs a script, `callgate-typecheck`
+//! checks it against the stubs the worker gets.
+//!
+//! - **Processes.** A checker is a process of its own, started as a worker
+//!   is (`callgate_exec::Sandbox::start`) and confined as one. At most one
+//!   per worker of the pool runs a check at a time; an idle one is reused,
+//!   with one script in its database at a time, and a new one is started
+//!   after [`CHECKS_PER_PROCESS`] checks or past [`MEMORY_MARK_BYTES`], as
+//!   workers are.
+//! - **Fail open.** A check that passes its bounds, its wall time
+//!   ([`CHECK_WALL`], with the checker's `RLIMIT_CPU` behind it) or whose
+//!   checker crashes leaves the script unchecked: it runs, and the journal
+//!   says why (`type_check`). The gate still checks every call, so it is a
+//!   skipped convenience, not a bypass. A session that keeps hitting it
+//!   gets one warning in the log.
+//! - **Untrusted answers.** The checker parses the model's text, so the
+//!   host reads its answers strictly
+//!   (`callgate_proto::typecheck::decode_checker_message`) and builds every
+//!   word of a `type_error` itself, redacted before it is cut.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use callgate_exec::Sandbox;
+use callgate_proto::MAX_MESSAGE_BYTES;
+use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, ModelError};
+use callgate_proto::typecheck::{
+    CheckRequest, CheckerMessage, Finding, FindingKind, Unchecked, check_checker_ready,
+    decode_checker_message,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Semaphore;
+
+use crate::outputs::Scope;
+use crate::redaction::LoadedSecrets;
+
+/// The longest one check may take (the rulings on #228: a wall-time limit
+/// per script). The corpus's scripts take a few milliseconds, and its
+/// largest well under a second on a loaded box; past this the checker is
+/// stopped and the script runs unchecked.
+pub(crate) const CHECK_WALL: Duration = Duration::from_secs(10);
+
+/// How long a new checker has to say `ready`: it builds its database and
+/// reads its built-in typeshed first.
+const READY_LIMIT: Duration = Duration::from_secs(30);
+
+/// Checks one checker makes before a new one replaces it.
+pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
+
+/// A checker whose resident memory passes this is replaced after its check
+/// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies). The spike's
+/// largest scripts needed 40 MB.
+pub(crate) const MEMORY_MARK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Unchecked scripts in one session before the log warns, once.
+const WARN_AFTER: u32 = 3;
+
+/// What a check gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Checked {
+    /// No mistake at a tool call site: the script runs.
+    Clean,
+    /// Mistakes at tool call sites: the script is refused, `type_error`.
+    Refused { findings: Vec<Finding>, total: u32 },
+    /// The script was not checked, and runs unchecked.
+    Unchecked(Cause),
+}
+
+/// Why a script was not checked, as the journal's `type_check` record
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// It nests or chains past the pre-scan's bounds.
+    Bounds,
+    /// The check took longer than [`CHECK_WALL`].
+    Timeout,
+    /// The checker could not start, or stopped mid-check.
+    Crash,
+    /// The checker failed on it, for a reason of its own.
+    Error,
+}
+
+impl Cause {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Bounds => "bounds",
+            Self::Timeout => "timeout",
+            Self::Crash => "crash",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// A started checker.
+struct Process {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    /// Its working directory, removed when it goes.
+    _scratch: TempDir,
+    checks: u32,
+}
+
+/// `serve`'s checkers.
+pub(crate) struct TypeChecks {
+    sandbox: Sandbox,
+    idle: Mutex<Vec<Process>>,
+    permits: Semaphore,
+    wall: Duration,
+    /// Unchecked scripts per session, for the one warning.
+    unchecked: Mutex<HashMap<Scope, u32>>,
+}
+
+impl std::fmt::Debug for TypeChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeChecks").finish_non_exhaustive()
+    }
+}
+
+impl TypeChecks {
+    /// Checkers started from `program`, at most `size` checking at once.
+    pub(crate) fn new(program: impl Into<PathBuf>, size: usize) -> Self {
+        Self::with_wall(program, size, CHECK_WALL)
+    }
+
+    /// [`new`](Self::new), with `wall` for each check.
+    pub(crate) fn with_wall(program: impl Into<PathBuf>, size: usize, wall: Duration) -> Self {
+        Self {
+            sandbox: Sandbox::new(program),
+            idle: Mutex::new(Vec::new()),
+            permits: Semaphore::new(size.max(1)),
+            wall,
+            unchecked: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Starts one checker in the background, so the first script does not
+    /// wait for it (`serve`'s start-up). A failure is left to the first
+    /// check, which says why.
+    pub(crate) async fn warm(&self) {
+        if let Ok(process) = self.start().await {
+            lock(&self.idle).push(process);
+        }
+    }
+
+    /// The check of `request`.
+    pub(crate) async fn check(&self, request: &CheckRequest) -> Checked {
+        let Ok(_permit) = self.permits.acquire().await else {
+            return Checked::Unchecked(Cause::Error);
+        };
+        let idle = lock(&self.idle).pop();
+        let process = match idle {
+            Some(process) => process,
+            None => match self.start().await {
+                Ok(process) => process,
+                Err(error) => {
+                    tracing::warn!(error = %error, "the type checker could not start");
+                    return Checked::Unchecked(Cause::Crash);
+                }
+            },
+        };
+        let (checked, kept) = exchange(process, request, self.wall).await;
+        if let Some(process) = kept
+            && process.checks < CHECKS_PER_PROCESS
+            && !over_mark(&process)
+        {
+            lock(&self.idle).push(process);
+        }
+        checked
+    }
+
+    /// Counts an unchecked script of `scope`'s session, and warns once when
+    /// the session keeps hitting it.
+    pub(crate) fn note_unchecked(&self, scope: &Scope, cause: Cause) {
+        let mut unchecked = lock(&self.unchecked);
+        let count = unchecked.entry(scope.clone()).or_default();
+        *count = count.saturating_add(1);
+        if *count == WARN_AFTER {
+            tracing::warn!(
+                cause = cause.as_str(),
+                "the type check is unavailable for this session's scripts again and again; they run \
+                 unchecked (the gate still checks every call)"
+            );
+        }
+    }
+
+    async fn start(&self) -> Result<Process, String> {
+        let (mut child, scratch) = self.sandbox.start().map_err(|error| error.to_string())?;
+        let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("the type checker's pipes were not set up".into());
+        };
+        // Its stderr is its own: a confinement failure is all it writes.
+        drop(child.stderr.take());
+        let ready = tokio::time::timeout(READY_LIMIT, read_message(&mut stdout))
+            .await
+            .map_err(|_| format!("it was not ready within {READY_LIMIT:?}"))??;
+        check_checker_ready(&ready).map_err(|error| error.to_string())?;
+        Ok(Process {
+            child,
+            stdin,
+            stdout,
+            _scratch: scratch,
+            checks: 0,
+        })
+    }
+}
+
+/// One check by `process`, and the process when it can check again.
+async fn exchange(
+    mut process: Process,
+    request: &CheckRequest,
+    wall: Duration,
+) -> (Checked, Option<Process>) {
+    let Ok(frame) = request.encode() else {
+        // Too large for one frame: never sent, and the checker is fine.
+        return (Checked::Unchecked(Cause::Error), Some(process));
+    };
+    let answered = tokio::time::timeout(wall, async {
+        process
+            .stdin
+            .write_all(&frame)
+            .await
+            .map_err(|error| error.to_string())?;
+        process
+            .stdin
+            .flush()
+            .await
+            .map_err(|error| error.to_string())?;
+        read_message(&mut process.stdout).await
+    })
+    .await;
+    let message = match answered {
+        Err(_) => {
+            stop(process).await;
+            return (Checked::Unchecked(Cause::Timeout), None);
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "the type checker stopped mid-check");
+            stop(process).await;
+            return (Checked::Unchecked(Cause::Crash), None);
+        }
+        Ok(Ok(message)) => message,
+    };
+    process.checks += 1;
+    match message {
+        CheckerMessage::Checked {
+            findings,
+            findings_total,
+        } if findings.is_empty() && findings_total == 0 => (Checked::Clean, Some(process)),
+        CheckerMessage::Checked {
+            findings,
+            findings_total,
+        } => (
+            Checked::Refused {
+                findings,
+                total: findings_total,
+            },
+            Some(process),
+        ),
+        CheckerMessage::Unchecked {
+            cause: Unchecked::Bounds,
+        } => (Checked::Unchecked(Cause::Bounds), Some(process)),
+        // Its own failure: a new checker for the next script.
+        CheckerMessage::Unchecked {
+            cause: Unchecked::Error,
+        } => {
+            stop(process).await;
+            (Checked::Unchecked(Cause::Error), None)
+        }
+        CheckerMessage::Ready { .. } => {
+            tracing::warn!("the type checker sent `ready` mid-check");
+            stop(process).await;
+            (Checked::Unchecked(Cause::Crash), None)
+        }
+    }
+}
+
+/// The next message on `stdout`, parsed strictly.
+async fn read_message(stdout: &mut ChildStdout) -> Result<CheckerMessage, String> {
+    let mut header = [0u8; 4];
+    stdout
+        .read_exact(&mut header)
+        .await
+        .map_err(|error| format!("it closed its output: {error}"))?;
+    let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
+    if length > MAX_MESSAGE_BYTES {
+        return Err(format!(
+            "a frame of {length} bytes, over {MAX_MESSAGE_BYTES}"
+        ));
+    }
+    let mut frame = Vec::with_capacity(header.len() + length);
+    frame.extend_from_slice(&header);
+    frame.resize(header.len() + length, 0);
+    stdout
+        .read_exact(&mut frame[header.len()..])
+        .await
+        .map_err(|error| format!("it closed its output mid-frame: {error}"))?;
+    match decode_checker_message(&frame).map_err(|error| error.to_string())? {
+        Some((message, used)) if used == frame.len() => Ok(message),
+        _ => Err("an incomplete frame".into()),
+    }
+}
+
+async fn stop(mut process: Process) {
+    let _ = process.child.start_kill();
+    let _ = process.child.wait().await;
+}
+
+/// Whether `process`'s resident memory is past [`MEMORY_MARK_BYTES`]
+/// (Linux, from `/proc`; never elsewhere).
+fn over_mark(process: &Process) -> bool {
+    let Some(pid) = process.child.id() else {
+        return true;
+    };
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .is_some_and(|kb| kb.saturating_mul(1024) > MEMORY_MARK_BYTES)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// --- the answer ---------------------------------------------------------------------------
+
+/// The `type_error` of run `run_id` for `findings`, `total` of them in all
+/// (criteria 1, 6 and 7; ruling 5 of the testability review): the first by
+/// line in the text, every one that fits in `details.errors`. Each name is
+/// redacted with `secrets` before anything is cut.
+pub(crate) fn type_error(
+    run_id: &str,
+    findings: &[Finding],
+    total: u32,
+    secrets: &LoadedSecrets,
+) -> ModelError {
+    let messages: Vec<(u32, u32, String)> = findings
+        .iter()
+        .map(|finding| (finding.line, finding.column, describe(finding, secrets)))
+        .collect();
+    let (message, first) = match messages.first() {
+        Some((line, column, text)) => (format!("Line {line}: {text}."), Some((*line, *column))),
+        None => (
+            "The script's calls to tools do not match their stubs.".to_owned(),
+            None,
+        ),
+    };
+    let mut details = json!({
+        "run_id": run_id,
+        "line": first.map(|(line, _)| line),
+        "column": first.map(|(_, column)| column),
+        "tool": findings.first().map(|finding| shown(&finding.tool, secrets)),
+        "errors": [],
+        "errors_total": total,
+    });
+    // As many errors as fit in the details' bound, in order.
+    let mut errors = Vec::new();
+    for (line, column, text) in &messages {
+        errors.push(json!({"line": line, "column": column, "message": text}));
+        details["errors"] = Value::Array(errors.clone());
+        if details.to_string().len() > MAX_DETAILS_BYTES {
+            errors.pop();
+            details["errors"] = Value::Array(errors.clone());
+            break;
+        }
+    }
+    ModelError::new(
+        ErrorCode::TypeError,
+        message,
+        "The script's calls to tools were checked against the tools' stubs before it ran, and \
+         this one does not match, so nothing ran.",
+        "Fix the call and run the script again; `get_tool` shows the tool's stub.",
+    )
+    .details(details)
+}
+
+/// One finding, in words: names from the script redacted, every name in
+/// the checker's answer quoted as a name.
+fn describe(finding: &Finding, secrets: &LoadedSecrets) -> String {
+    let tool = shown(&finding.tool, secrets);
+    let argument = finding
+        .argument
+        .as_deref()
+        .map(|argument| shown(argument, secrets))
+        .unwrap_or_default();
+    let expected = if finding.expected.is_empty() {
+        "no arguments".to_owned()
+    } else {
+        finding
+            .expected
+            .iter()
+            .map(|name| shown(name, secrets))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match finding.kind {
+        FindingKind::UnknownArgument => {
+            format!("{tool}() got unexpected argument \"{argument}\"; expected {expected}")
+        }
+        FindingKind::MissingArgument => {
+            format!("{tool}() is missing its required argument \"{argument}\"; expected {expected}")
+        }
+        FindingKind::ArgumentType => match &finding.expected_type {
+            Some(wanted) => format!(
+                "{tool}() got the wrong type for argument \"{argument}\"; it takes {}",
+                shown(wanted, secrets)
+            ),
+            None => format!("{tool}() got the wrong type for argument \"{argument}\""),
+        },
+        FindingKind::PositionalArgument => {
+            format!("{tool}() takes keyword arguments only; expected {expected}")
+        }
+        FindingKind::UnknownTool => match tool.split_once('.') {
+            Some((server, name)) => {
+                format!("{tool} is no tool: server `{server}` has no tool `{name}`")
+            }
+            None => format!("{tool} is no tool"),
+        },
+        FindingKind::BareName => {
+            let calls: Vec<String> = finding
+                .candidates
+                .iter()
+                .map(|candidate| format!("`{}(...)`", shown(candidate, secrets)))
+                .collect();
+            match calls.as_slice() {
+                [one] => format!("`{tool}` is not defined; call it as {one}"),
+                several => format!(
+                    "`{tool}` is not defined; call it as one of {}",
+                    several.join(", ")
+                ),
+            }
+        }
+    }
+}
+
+/// `name`, redacted, with any control character escaped: a name from the
+/// script is the model's text.
+fn shown(name: &str, secrets: &LoadedSecrets) -> String {
+    secrets
+        .text(name)
+        .chars()
+        .flat_map(|c| -> Vec<char> {
+            if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}

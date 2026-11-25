@@ -1,0 +1,115 @@
+//! The checker's side of its protocol (`callgate_proto::typecheck`): warm
+//! up, confine, say `ready`, then one answer per request until stdin ends.
+
+use std::fmt;
+use std::io::{self, Read as _, Write as _};
+use std::process::ExitCode;
+
+use callgate_proto::typecheck::{CheckRequest, CheckerMessage, decode_check_request};
+use callgate_proto::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ProtocolError};
+
+use crate::check::Checker;
+
+/// Exit codes, as the worker's: confinement failed (the checker never said
+/// `ready`), the host broke the protocol, or stdin or stdout failed.
+const EXIT_CONFINE: u8 = 3;
+const EXIT_PROTOCOL: u8 = 4;
+const EXIT_IO: u8 = 5;
+
+/// What ends the checker.
+#[derive(Debug)]
+enum Fatal {
+    Protocol(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for Fatal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(reason) => write!(f, "type-check protocol: {reason}"),
+            Self::Io(error) => write!(f, "type checker I/O: {error}"),
+        }
+    }
+}
+
+impl From<io::Error> for Fatal {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ProtocolError> for Fatal {
+    fn from(error: ProtocolError) -> Self {
+        Self::Protocol(error.to_string())
+    }
+}
+
+pub(crate) fn main() -> ExitCode {
+    // The checker's first database, and its built-in typeshed, before the
+    // sandbox: the first script is checked as fast as the next ones.
+    let mut checker = Checker::default();
+    let _ = checker.check(&CheckRequest {
+        script: "x = 1\n".into(),
+        stubs: String::new(),
+        callable: Vec::new(),
+    });
+    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
+        eprintln!("callgate-typecheck: {error}");
+        return ExitCode::from(EXIT_CONFINE);
+    }
+    match serve(&mut checker) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(fatal) => {
+            eprintln!("callgate-typecheck: {fatal}");
+            ExitCode::from(match fatal {
+                Fatal::Protocol(_) => EXIT_PROTOCOL,
+                Fatal::Io(_) => EXIT_IO,
+            })
+        }
+    }
+}
+
+fn serve(checker: &mut Checker) -> Result<(), Fatal> {
+    send(&CheckerMessage::Ready {
+        protocol: PROTOCOL_VERSION,
+    })?;
+    while let Some(request) = recv()? {
+        send(&checker.check(&request))?;
+    }
+    Ok(())
+}
+
+fn send(message: &CheckerMessage) -> Result<(), Fatal> {
+    let mut out = io::stdout().lock();
+    out.write_all(&message.encode()?)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// The next request, or `None` once stdin ends between requests.
+fn recv() -> Result<Option<CheckRequest>, Fatal> {
+    let mut input = io::stdin().lock();
+    let mut header = [0u8; 4];
+    let mut read = 0;
+    while read < header.len() {
+        match input.read(&mut header[read..])? {
+            0 if read == 0 => return Ok(None),
+            0 => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+            n => read += n,
+        }
+    }
+    let length = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
+    if length > MAX_MESSAGE_BYTES {
+        return Err(Fatal::Protocol(format!(
+            "a frame of {length} bytes, over {MAX_MESSAGE_BYTES}"
+        )));
+    }
+    let mut frame = Vec::with_capacity(header.len() + length);
+    frame.extend_from_slice(&header);
+    frame.resize(header.len() + length, 0);
+    input.read_exact(&mut frame[header.len()..])?;
+    match decode_check_request(&frame)? {
+        Some((request, used)) if used == frame.len() => Ok(Some(request)),
+        _ => Err(Fatal::Protocol("an incomplete frame".into())),
+    }
+}

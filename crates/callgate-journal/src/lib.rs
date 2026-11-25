@@ -743,12 +743,14 @@ pub enum EntryKind {
     ApprovalDeliveryFailed,
     /// A call of a resumed run served from its recorded result (JRN-004).
     Replayed,
+    /// A script that ran without its type check, and why (EXE-005).
+    TypeCheck,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed` or `replayed`.
+    /// `approval_delivery_failed`, `replayed` or `type_check`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -761,6 +763,7 @@ impl EntryKind {
             Self::ApprovalInvalid => "approval_invalid",
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
+            Self::TypeCheck => "type_check",
         }
     }
 }
@@ -780,6 +783,7 @@ impl FromStr for EntryKind {
             "approval_invalid" => Self::ApprovalInvalid,
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
+            "type_check" => Self::TypeCheck,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1010,6 +1014,8 @@ enum Body {
     /// A call's outcome, sealed, for `results`: a row, not an entry.
     Recorded(SealedResult),
     Replayed(Box<Replayed>),
+    /// A script left unchecked, with why (EXE-005).
+    Unchecked(&'static str),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1131,6 +1137,15 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// (EXE-005; the rulings on #228), and why: `bounds`, `timeout`, `crash`
+    /// or `error`. Does not wait for the store; waits only while the queue
+    /// is full.
+    pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
+        self.enqueue(run_id.to_owned(), Body::Unchecked(cause))
+            .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
@@ -1805,6 +1820,11 @@ impl Writer {
                     "error": self.shown(&failed.error, MAX_DELIVERY_ERROR_CHARS),
                     "at_ms": at_ms,
                 }),
+                None,
+            ),
+            Body::Unchecked(cause) => (
+                EntryKind::TypeCheck,
+                json!({"state": "unchecked", "cause": cause, "at_ms": at_ms}),
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.

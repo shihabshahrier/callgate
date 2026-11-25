@@ -330,6 +330,9 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// Its `type_check` record, its time as RFC 3339, when its script ran
+    /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
+    pub type_check: Option<Value>,
 }
 
 /// One call of a run.
@@ -420,6 +423,10 @@ impl Detail {
             fields.insert("script_hash".into(), json!(self.script_hash));
             fields.insert("script".into(), json!(self.script));
             fields.insert("output_size".into(), json!(self.output_size));
+            // EXE-005: a script that ran without its type check says why.
+            if let Some(type_check) = &self.type_check {
+                fields.insert("type_check".into(), type_check.clone());
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
@@ -564,6 +571,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut type_check = None;
     for entry in entries {
         let data = &entry.data;
         match entry.kind {
@@ -617,6 +625,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::TypeCheck => type_check = Some(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
@@ -648,6 +657,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        type_check,
     }
 }
 

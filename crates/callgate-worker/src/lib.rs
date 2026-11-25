@@ -15,7 +15,6 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-mod confine;
 #[cfg(unix)]
 mod probe;
 mod script;
@@ -28,6 +27,16 @@ mod value;
 /// only the worker's binary links this crate.
 #[global_allocator]
 static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
+
+/// The worker's resource limits (callgate-confine): the address space
+/// bounds everything the interpreter's allocator does not (its memory limit
+/// is well below this), and the CPU seconds cover its life (it serves at
+/// most a few dozen runs, and the host kills a run that outlives its
+/// wall-clock limit).
+pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
+    address_space_bytes: 4 * 1024 * 1024 * 1024,
+    cpu_seconds: 3600,
+};
 
 /// The worker's entry point: what the `callgate-worker` binary runs, with
 /// its command-line arguments.

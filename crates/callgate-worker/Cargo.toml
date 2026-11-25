@@ -13,6 +13,8 @@ readme = "README.md"
 include = ["src/**/*", "README.md"]
 
 [dependencies]
+# Self-confinement before any input (ADR-007), shared with the type checker.
+callgate-confine.workspace = true
 callgate-proto.workspace = true
 # The Tier 0 Python interpreter (EXE-002; runtime.md).
 monty.workspace = true
@@ -32,11 +34,6 @@ nix = { workspace = true, features = ["fs", "ptrace", "process", "resource", "si
 # sysctl of the parent_env probe (macOS).
 libc.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Self-confinement before any input (ADR-007): Landlock deny-all and a seccomp
-# allowlist.
-landlock.workspace = true
-seccompiler.workspace = true
 
 [lints]
 workspace = true

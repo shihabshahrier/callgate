@@ -108,6 +108,22 @@ impl Sandbox {
         report(probe, &output)
     }
 
+    /// Starts the program this sandbox runs as it starts a worker: under the
+    /// worker's Seatbelt profile on macOS (on Linux the program confines
+    /// itself), with an empty environment, in a fresh scratch directory, its
+    /// stdin, stdout and stderr piped. `serve` starts its type checker
+    /// (`callgate-typecheck`, EXE-005) so, and speaks its protocol itself.
+    /// The directory lives as long as the returned guard.
+    pub fn start(&self) -> Result<(tokio::process::Child, TempDir), ExecError> {
+        let scratch = self.scratch()?;
+        let mut command = self.command(scratch.path())?;
+        command.stdin(Stdio::piped());
+        let child = command
+            .spawn()
+            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        Ok((child, scratch))
+    }
+
     /// A worker, started, confined and ready.
     pub(crate) async fn spawn(&self) -> Result<Worker, ExecError> {
         let scratch = self.scratch()?;

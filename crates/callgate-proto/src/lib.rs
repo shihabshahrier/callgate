@@ -16,9 +16,11 @@
 
 pub mod clock;
 pub mod errors;
+pub mod prescan;
 pub mod python;
 pub mod text;
 pub mod trace;
+pub mod typecheck;
 
 use std::fmt;
 
@@ -549,7 +551,7 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     })
 }
 
-fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_vec(message).map_err(malformed)?;
     if payload.len() > MAX_MESSAGE_BYTES {
         return Err(ProtocolError::TooLarge {
@@ -564,7 +566,7 @@ fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
     Ok(frame)
 }
 
-fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+pub(crate) fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
     let Some(header) = buf.first_chunk::<HEADER_BYTES>() else {
         return Ok(None);
     };

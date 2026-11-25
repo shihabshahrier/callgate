@@ -12,9 +12,10 @@ rust-version = "1.99"
 [workspace.dependencies]
 # Workspace crates. Dependency direction (docs/architecture/overview.md):
 # proto <- policy <- gate <- (catalog, journal, secrets, exec, mcp) <- callgate <- cli.
-# The worker depends only on proto.
+# The worker depends only on proto and confine; so does the type checker.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
+callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
 callgate-exec = { path = "crates/callgate-exec", version = "0.0.1" }
 callgate-gate = { path = "crates/callgate-gate", version = "0.0.1" }
 callgate-journal = { path = "crates/callgate-journal", version = "0.0.1" }
@@ -22,6 +23,7 @@ callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.1" }
 callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
+callgate-typecheck = { path = "crates/callgate-typecheck", version = "0.0.1" }
 callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
@@ -118,6 +120,15 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 # against 0.28.5 or 0.28.6. A Monty upgrade moves all of them together.
 monty = { version = "=1.5.0", default-features = false }
 monty-types = { version = "=1.5.0", default-features = false }
+# EXE-005's type checker (`callgate-typecheck`; #228): `ty`, as Monty embeds
+# it, at Monty's version, with its typeshed built in.
+monty-type-checking = { version = "=1.5.0", default-features = false }
+# `monty-type-checking` 1.5.0 builds only against salsa 0.28.2 (0.28.5 and
+# 0.28.6 break it; the #228 spike), so the three salsa crates are pinned
+# here, for the checker alone. A Monty upgrade moves them with it.
+salsa = { version = "=0.28.2", default-features = false }
+salsa-macros = "=0.28.2"
+salsa-macro-rules = "=0.28.2"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).

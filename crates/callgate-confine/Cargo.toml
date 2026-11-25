@@ -1,0 +1,27 @@
+[package]
+name = "callgate-confine"
+description = "The start-up confinement of callgate's sandboxed processes: the worker and the type checker."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# Published with `callgate-cli`, which ships the worker and type-checker
+# binaries that use it (decisions.md: each release publishes the dependency
+# closure of `callgate` and `callgate-cli`).
+readme = "README.md"
+include = ["src/**/*", "README.md"]
+
+[target.'cfg(unix)'.dependencies]
+# Closing inherited descriptors and the rlimits, without unsafe code.
+nix = { workspace = true, features = ["fs", "process", "resource"] }
+# Syscall numbers for the seccomp allowlist (Linux).
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Landlock deny-all and a seccomp allowlist (ADR-007).
+landlock.workspace = true
+seccompiler.workspace = true
+
+[lints]
+workspace = true

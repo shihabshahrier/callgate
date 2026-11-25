@@ -40,6 +40,7 @@ use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
+use callgate_proto::typecheck::CheckRequest;
 use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde_json::{Map, Value, json};
@@ -51,6 +52,7 @@ use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope, floor_boundary};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
+use crate::typecheck::{Checked, TypeChecks, type_error};
 
 /// How a script names a tool in messages: `server.tool`.
 const NEXT_TOOL: &str = "Call the tools the script's servers offer; `search_tools` finds them.";
@@ -74,6 +76,9 @@ pub(crate) struct Scripts {
     outputs: Arc<Outputs>,
     /// What workers' stderr is redacted with before an error quotes it.
     redact: Option<Arc<dyn callgate_proto::text::Redact>>,
+    /// The type checker each script is checked with before a worker runs it
+    /// (EXE-005), when `serve` has one.
+    type_checks: Option<Arc<TypeChecks>>,
 }
 
 /// Where the pool is.
@@ -114,7 +119,15 @@ impl Scripts {
             state: tokio::sync::Mutex::new(PoolState::Idle),
             outputs: Arc::new(outputs),
             redact: None,
+            type_checks: None,
         }
+    }
+
+    /// Checks each script with `checks` before a worker runs it (EXE-005).
+    #[must_use]
+    pub(crate) fn type_checking(mut self, checks: Arc<TypeChecks>) -> Self {
+        self.type_checks = Some(checks);
+        self
     }
 
     /// Redacts what the workers write on stderr with `secrets` (the values
@@ -195,6 +208,29 @@ impl Scripts {
             .start_script(code, self.limits.wall_ms, conversation, from)
             .await;
         let (stubs, names) = calls.script_tools().await;
+        // EXE-005: checked against the same stubs before a worker runs it.
+        if let Some(checks) = &self.type_checks {
+            let request = CheckRequest {
+                script: code.to_owned(),
+                stubs: stubs.clone(),
+                callable: calls.callable_from_code(&names).await,
+            };
+            match checks.check(&request).await {
+                Checked::Clean => {}
+                Checked::Refused { findings, total } => {
+                    let error = type_error(&run_id, &findings, total, calls.secrets());
+                    let answer = error_result(&error);
+                    calls.refuse_script(&run_id, &answer, &error.text()).await;
+                    return answer;
+                }
+                // Fail open (the rulings on #228): the script runs, and the
+                // journal says why it was not checked.
+                Checked::Unchecked(cause) => {
+                    calls.type_check_skipped(&run_id, cause.as_str()).await;
+                    checks.note_unchecked(&Scope::of(from), cause);
+                }
+            }
+        }
         let request = self.limits.apply(
             RunRequest::new(&run_id, Language::Python, code)
                 .tools(stubs, names)

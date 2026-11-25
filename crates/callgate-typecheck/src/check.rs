@@ -1,0 +1,651 @@
+//! One check (EXE-005; the rulings on #228): the script against the stubs
+//! the worker gets for its run, answered with the mistakes at tool call
+//! sites only (OQ2).
+//!
+//! - **Bounds first.** The token pre-scan (`callgate_proto::prescan`)
+//!   refuses a script that nests or chains past [`Bounds::TYPE_CHECK`]
+//!   before anything recurses over it: the checker would overflow its stack
+//!   or run for minutes. Such a script is not checked, and runs unchecked.
+//! - **One script at a time.** The checker's database keeps the stubs while
+//!   they stay the same (a new database for new stubs), and the script is
+//!   always written to the same path, so no earlier script can be resolved
+//!   or show in a later diagnostic (condition 4 of the ruling on the spike).
+//! - **Only tool call sites.** `ty`'s diagnostics are read as JSON, and each
+//!   is kept only when it falls in a call to a tool and is one of: an unknown
+//!   tool, an unknown, missing or mistyped argument, a positional argument,
+//!   or a tool called by its bare name. The call sites come from parsing the
+//!   script, under every name the worker binds.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use callgate_proto::prescan::{Bounds, prescan};
+use callgate_proto::python::{HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, stub_sections};
+use callgate_proto::typecheck::{
+    CheckRequest, CheckerMessage, Finding, FindingKind, MAX_CANDIDATES, MAX_EXPECTED, MAX_FINDINGS,
+    MAX_NAME_BYTES, Unchecked,
+};
+use monty_type_checking::{SourceFile, TypeCheckContext, TypeChecker};
+use monty_types::{ModuleStub, TypeCheckingConfig, TypeCheckingFormat};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
+use ruff_python_ast::{Expr, Stmt};
+use ruff_text_size::{Ranged, TextRange, TextSize};
+use serde_json::Value;
+
+/// The script's file in the checker's database: always this one, and a name
+/// no server's module can take (identifiers have no `-`).
+const SCRIPT_FILE: &str = "callgate-script.py";
+
+/// The stubs file that binds every name the worker binds before a script
+/// runs, star-imported into the script. A server module of this name is
+/// left out.
+const BOUND_MODULE: &str = "_callgate_bound";
+
+/// The module of every server's module, as `tools.<server>`.
+const TOOLS_MODULE: &str = "tools";
+
+/// The checker, with its database.
+#[derive(Default)]
+pub struct Checker {
+    checker: TypeChecker,
+    /// The stubs its database holds.
+    stubs: Option<String>,
+}
+
+impl std::fmt::Debug for Checker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checker").finish_non_exhaustive()
+    }
+}
+
+impl Checker {
+    /// The answer to `request`.
+    pub fn check(&mut self, request: &CheckRequest) -> CheckerMessage {
+        if prescan(&request.script, &Bounds::TYPE_CHECK).is_err() {
+            return CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds,
+            };
+        }
+        // A script that does not parse is the worker's to report, with its
+        // line, as a `script_error`: no call site of it can be checked.
+        let Ok(parsed) = ruff_python_parser::parse_module(&request.script) else {
+            return checked(Vec::new());
+        };
+        let stubs = Stubs::new(&request.stubs);
+        if self.stubs.as_deref() != Some(request.stubs.as_str()) {
+            // New stubs, a new database: no module of earlier stubs stays.
+            self.checker = TypeChecker::default();
+            self.stubs = Some(request.stubs.clone());
+        }
+        let module_stubs = stubs.module_stubs();
+        let bound_source = stubs.bound_source();
+        let bound_path = format!("{BOUND_MODULE}.pyi");
+        let bound = SourceFile::new(&bound_source, &bound_path);
+        let context = TypeCheckContext {
+            stubs: Some(&bound),
+            module_stubs: &module_stubs,
+            prelude: "",
+        };
+        let config = TypeCheckingConfig {
+            format: TypeCheckingFormat::Json,
+            color: false,
+        };
+        let script = SourceFile::new(&request.script, SCRIPT_FILE);
+        let rendered = match self.checker.run_with(&script, &context, config) {
+            Ok(None) => return checked(Vec::new()),
+            Ok(Some(found)) => found.to_string(),
+            Err(_) => {
+                return CheckerMessage::Unchecked {
+                    cause: Unchecked::Error,
+                };
+            }
+        };
+        let Ok(Value::Array(diagnostics)) = serde_json::from_str::<Value>(&rendered) else {
+            return CheckerMessage::Unchecked {
+                cause: Unchecked::Error,
+            };
+        };
+        let sites = Sites::of(parsed.syntax(), &stubs);
+        let callable = Callable::new(&request.callable);
+        let lines = Lines::new(&request.script);
+        let mut findings = Vec::new();
+        for diagnostic in &diagnostics {
+            findings.extend(classify(diagnostic, &sites, &stubs, &callable, &lines));
+        }
+        // By line; on a line, the cause before its consequences: a misnamed
+        // argument (`repository=`) also leaves the right one (`repo`)
+        // missing, and the text names the first.
+        findings.sort_by_key(|finding| (finding.line, rank(finding.kind), finding.column));
+        findings.dedup();
+        checked(findings)
+    }
+}
+
+/// Which of a line's findings the text names first.
+fn rank(kind: FindingKind) -> u8 {
+    match kind {
+        FindingKind::UnknownTool | FindingKind::BareName => 0,
+        FindingKind::UnknownArgument => 1,
+        FindingKind::PositionalArgument => 2,
+        FindingKind::ArgumentType => 3,
+        FindingKind::MissingArgument => 4,
+    }
+}
+
+fn checked(mut findings: Vec<Finding>) -> CheckerMessage {
+    let findings_total = u32::try_from(findings.len()).unwrap_or(u32::MAX);
+    findings.truncate(MAX_FINDINGS);
+    CheckerMessage::Checked {
+        findings,
+        findings_total,
+    }
+}
+
+// --- the stubs ------------------------------------------------------------------------
+
+/// A run's stubs, as the checker reads them.
+struct Stubs {
+    sections: Vec<StubSection>,
+    /// Each module's functions: their parameters, in order, and each one's
+    /// annotation as written.
+    functions: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
+}
+
+impl Stubs {
+    fn new(text: &str) -> Stubs {
+        let sections: Vec<StubSection> = stub_sections(text)
+            .into_iter()
+            .filter(|section| section.module != BOUND_MODULE && section.module != TOOLS_MODULE)
+            .collect();
+        let mut functions = BTreeMap::new();
+        for section in &sections {
+            functions.insert(section.module.clone(), signatures(&section.source));
+        }
+        Stubs {
+            sections,
+            functions,
+        }
+    }
+
+    fn has_module(&self, module: &str) -> bool {
+        self.functions.contains_key(module)
+    }
+
+    fn parameters(&self, module: &str, function: &str) -> Option<&Vec<(String, Option<String>)>> {
+        self.functions.get(module)?.get(function)
+    }
+
+    /// Each server's module as `<server>` and `tools.<server>`, `tools`
+    /// itself, and `callgate`, as the worker binds them. A module the
+    /// checker cannot take (a reserved name) is left out, and its calls go
+    /// unchecked.
+    fn module_stubs(&self) -> Vec<ModuleStub> {
+        let mut stubs = Vec::new();
+        let mut package = String::new();
+        for section in &self.sections {
+            let module = &section.module;
+            if let Ok(stub) = ModuleStub::new(module.clone(), section.source.clone()) {
+                stubs.push(stub);
+            }
+            if let Ok(stub) =
+                ModuleStub::new(format!("{TOOLS_MODULE}.{module}"), section.source.clone())
+            {
+                stubs.push(stub);
+                package.push_str(&format!("from . import {module} as {module}\n"));
+            }
+        }
+        if let Ok(stub) = ModuleStub::new(TOOLS_MODULE, package) {
+            stubs.push(stub);
+        }
+        let host = format!(
+            "def read_output(handle: str, offset: int = 0, limit: int = {READ_OUTPUT_LIMIT}) -> str: ...\n"
+        );
+        if let Ok(stub) = ModuleStub::new(HOST_MODULE, host) {
+            stubs.push(stub);
+        }
+        stubs
+    }
+
+    /// The stubs file that binds `tools`, `callgate` and each server's
+    /// module, as the worker binds them before a script runs.
+    fn bound_source(&self) -> String {
+        let mut source = format!(
+            "import {TOOLS_MODULE} as {TOOLS_MODULE}\nimport {HOST_MODULE} as {HOST_MODULE}\n"
+        );
+        for section in &self.sections {
+            source.push_str(&format!("import {0} as {0}\n", section.module));
+        }
+        source
+    }
+}
+
+/// The functions a stub section defines at its top level: each one's
+/// parameters, in order, with their annotations as written.
+fn signatures(source: &str) -> BTreeMap<String, Vec<(String, Option<String>)>> {
+    let mut functions = BTreeMap::new();
+    let Ok(parsed) = ruff_python_parser::parse_module(source) else {
+        return functions;
+    };
+    for statement in &parsed.syntax().body {
+        let Stmt::FunctionDef(function) = statement else {
+            continue;
+        };
+        let parameters = &function.parameters;
+        let named = parameters
+            .posonlyargs
+            .iter()
+            .chain(&parameters.args)
+            .chain(&parameters.kwonlyargs)
+            .map(|parameter| {
+                let annotation = parameter
+                    .parameter
+                    .annotation
+                    .as_ref()
+                    .and_then(|annotation| source.get(annotation.range().to_std_range()))
+                    .map(str::to_owned);
+                (parameter.parameter.name.to_string(), annotation)
+            })
+            .collect();
+        functions.insert(function.name.to_string(), named);
+    }
+    functions
+}
+
+// --- the script's call sites ----------------------------------------------------------
+
+/// What a name or an attribute refers to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ref {
+    Tools,
+    Module(String),
+    Tool(String, String),
+}
+
+/// What a call calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    /// A tool of a server's module.
+    Tool { module: String, function: String },
+    /// A name a server's module does not have.
+    UnknownTool { module: String, attribute: String },
+    /// A plain name, not bound to a tool.
+    Bare(String),
+}
+
+/// One call in the script.
+#[derive(Debug)]
+struct Site {
+    range: TextRange,
+    func: TextRange,
+    target: Target,
+    /// Each keyword argument: its name, and its whole range.
+    keywords: Vec<(String, TextRange)>,
+}
+
+/// The script's calls, under every name the worker binds.
+struct Sites {
+    sites: Vec<Site>,
+}
+
+impl Sites {
+    fn of(module: &ruff_python_ast::ModModule, stubs: &Stubs) -> Sites {
+        let mut names: HashMap<String, Ref> = HashMap::new();
+        names.insert(TOOLS_MODULE.to_owned(), Ref::Tools);
+        for section in &stubs.sections {
+            names.insert(section.module.clone(), Ref::Module(section.module.clone()));
+        }
+        // Names an import binds, wherever it is (flow-insensitive, as
+        // APP-001's extractor: more sites, never fewer).
+        let mut imports = Imports {
+            names: &mut names,
+            stubs,
+        };
+        for statement in &module.body {
+            imports.visit_stmt(statement);
+        }
+        let mut calls = Calls {
+            names: &names,
+            stubs,
+            sites: Vec::new(),
+        };
+        for statement in &module.body {
+            calls.visit_stmt(statement);
+        }
+        Sites { sites: calls.sites }
+    }
+
+    /// The innermost call to a tool, or by a bare name, around `offset`.
+    fn around(&self, offset: TextSize) -> Option<&Site> {
+        self.sites
+            .iter()
+            .filter(|site| site.range.contains_inclusive(offset))
+            .min_by_key(|site| site.range.len())
+    }
+}
+
+struct Imports<'a> {
+    names: &'a mut HashMap<String, Ref>,
+    stubs: &'a Stubs,
+}
+
+impl<'a> Visitor<'a> for Imports<'_> {
+    fn visit_stmt(&mut self, statement: &'a Stmt) {
+        match statement {
+            Stmt::Import(import) => {
+                for alias in &import.names {
+                    let dotted = alias.name.as_str();
+                    let target = match dotted.split_once('.') {
+                        None if dotted == TOOLS_MODULE => Some(Ref::Tools),
+                        None if self.stubs.has_module(dotted) => {
+                            Some(Ref::Module(dotted.to_owned()))
+                        }
+                        Some((TOOLS_MODULE, module)) if self.stubs.has_module(module) => {
+                            Some(Ref::Module(module.to_owned()))
+                        }
+                        _ => None,
+                    };
+                    match (&alias.asname, target) {
+                        (Some(asname), Some(target)) => {
+                            self.names.insert(asname.to_string(), target);
+                        }
+                        // `import tools.repo` binds `tools`.
+                        (None, Some(_)) => {
+                            let top = dotted.split('.').next().unwrap_or(dotted);
+                            if top == TOOLS_MODULE {
+                                self.names.insert(TOOLS_MODULE.to_owned(), Ref::Tools);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::ImportFrom(import) if import.level == 0 => {
+                let Some(from) = import.module.as_ref().map(|module| module.as_str()) else {
+                    return;
+                };
+                for alias in &import.names {
+                    let name = alias.name.as_str();
+                    let bound = alias.asname.as_ref().map_or(name, |asname| asname.as_str());
+                    let target = if from == TOOLS_MODULE && self.stubs.has_module(name) {
+                        Some(Ref::Module(name.to_owned()))
+                    } else if self.stubs.parameters(from, name).is_some() {
+                        Some(Ref::Tool(from.to_owned(), name.to_owned()))
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        self.names.insert(bound.to_owned(), target);
+                    }
+                }
+            }
+            _ => walk_stmt(self, statement),
+        }
+    }
+}
+
+struct Calls<'a> {
+    names: &'a HashMap<String, Ref>,
+    stubs: &'a Stubs,
+    sites: Vec<Site>,
+}
+
+impl Calls<'_> {
+    fn resolve(&self, expr: &Expr) -> Option<Ref> {
+        match expr {
+            Expr::Name(name) => self.names.get(name.id.as_str()).cloned(),
+            Expr::Attribute(attribute) => match self.resolve(&attribute.value)? {
+                Ref::Tools if self.stubs.has_module(attribute.attr.as_str()) => {
+                    Some(Ref::Module(attribute.attr.to_string()))
+                }
+                Ref::Module(module)
+                    if self
+                        .stubs
+                        .parameters(&module, attribute.attr.as_str())
+                        .is_some() =>
+                {
+                    Some(Ref::Tool(module, attribute.attr.to_string()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn target(&self, func: &Expr) -> Option<Target> {
+        if let Some(Ref::Tool(module, function)) = self.resolve(func) {
+            return Some(Target::Tool { module, function });
+        }
+        match func {
+            Expr::Attribute(attribute) => match self.resolve(&attribute.value)? {
+                Ref::Module(module) => Some(Target::UnknownTool {
+                    module,
+                    attribute: attribute.attr.to_string(),
+                }),
+                _ => None,
+            },
+            Expr::Name(name) if !self.names.contains_key(name.id.as_str()) => {
+                Some(Target::Bare(name.id.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Visitor<'a> for Calls<'_> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Call(call) = expr
+            && let Some(target) = self.target(&call.func)
+        {
+            let keywords = call
+                .arguments
+                .keywords
+                .iter()
+                .filter_map(|keyword| {
+                    let name = keyword.arg.as_ref()?;
+                    Some((name.to_string(), keyword.range()))
+                })
+                .collect();
+            self.sites.push(Site {
+                range: call.range(),
+                func: call.func.range(),
+                target,
+                keywords,
+            });
+        }
+        walk_expr(self, expr);
+    }
+}
+
+// --- the diagnostics ------------------------------------------------------------------
+
+/// The tools a script may call, as it names them, by bare name: what a bare
+/// name's finding may suggest, in the host's order.
+struct Callable {
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl Callable {
+    fn new(callable: &[String]) -> Callable {
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        for name in callable {
+            if let Some((_, function)) = name.split_once('.') {
+                let candidates = by_name.entry(function.to_owned()).or_default();
+                if candidates.len() < MAX_CANDIDATES && !candidates.contains(name) {
+                    candidates.push(name.clone());
+                }
+            }
+        }
+        Callable { by_name }
+    }
+}
+
+/// The script's lines, to turn a line and a column in characters into a
+/// byte offset.
+struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Lines<'a> {
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+        Lines { text, starts }
+    }
+
+    /// The offset of 1-based `line` and `column` (in characters).
+    fn offset(&self, line: usize, column: usize) -> Option<TextSize> {
+        let start = *self.starts.get(line.checked_sub(1)?)?;
+        let rest = self.text.get(start..)?;
+        let within: usize = rest
+            .chars()
+            .take(column.checked_sub(1)?)
+            .map(char::len_utf8)
+            .sum();
+        TextSize::try_from(start + within).ok()
+    }
+}
+
+/// The findings `diagnostic` makes, when it is at a tool call site.
+fn classify(
+    diagnostic: &Value,
+    sites: &Sites,
+    stubs: &Stubs,
+    callable: &Callable,
+    lines: &Lines<'_>,
+) -> Vec<Finding> {
+    let code = diagnostic["code"]
+        .as_str()
+        .or_else(|| diagnostic["name"].as_str())
+        .unwrap_or_default();
+    let message = diagnostic["message"].as_str().unwrap_or_default();
+    let location = &diagnostic["location"];
+    let (Some(row), Some(column)) = (
+        location["row"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()),
+        location["column"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()),
+    ) else {
+        return Vec::new();
+    };
+    let Some(offset) = lines.offset(row, column) else {
+        return Vec::new();
+    };
+    let Some(site) = sites.around(offset) else {
+        return Vec::new();
+    };
+    let at = |kind: FindingKind, tool: String| Finding {
+        line: u32::try_from(row).unwrap_or(u32::MAX),
+        column: u32::try_from(column).unwrap_or(u32::MAX),
+        kind,
+        tool: bounded(tool),
+        argument: None,
+        expected: Vec::new(),
+        expected_type: None,
+        candidates: Vec::new(),
+    };
+    match (&site.target, code) {
+        (Target::Tool { module, function }, _) => {
+            let Some(parameters) = stubs.parameters(module, function) else {
+                return Vec::new();
+            };
+            let tool = format!("{module}.{function}");
+            let expected: Vec<String> = parameters
+                .iter()
+                .take(MAX_EXPECTED)
+                .map(|(name, _)| bounded(name.clone()))
+                .collect();
+            let finding = |kind: FindingKind, argument: Option<String>| {
+                let expected_type = argument.as_ref().and_then(|argument| {
+                    parameters
+                        .iter()
+                        .find(|(name, _)| name == argument)
+                        .and_then(|(_, annotation)| annotation.clone())
+                        .map(bounded)
+                });
+                Finding {
+                    argument: argument.map(bounded),
+                    expected: expected.clone(),
+                    expected_type: if kind == FindingKind::ArgumentType {
+                        expected_type
+                    } else {
+                        None
+                    },
+                    ..at(kind, tool.clone())
+                }
+            };
+            // ty marks a keyword argument's whole range, from its name.
+            let keyword_at = || {
+                site.keywords
+                    .iter()
+                    .find(|(_, range)| range.contains_inclusive(offset))
+                    .map(|(name, _)| name.clone())
+            };
+            match code {
+                "unknown-argument" => keyword_at()
+                    .map(|argument| vec![finding(FindingKind::UnknownArgument, Some(argument))])
+                    .unwrap_or_default(),
+                "invalid-argument-type" => keyword_at()
+                    .map(|argument| vec![finding(FindingKind::ArgumentType, Some(argument))])
+                    .unwrap_or_default(),
+                "missing-argument" => backticked(message)
+                    .into_iter()
+                    .filter(|name| parameters.iter().any(|(parameter, _)| parameter == name))
+                    .map(|argument| finding(FindingKind::MissingArgument, Some(argument)))
+                    .collect(),
+                "too-many-positional-arguments" => {
+                    vec![finding(FindingKind::PositionalArgument, None)]
+                }
+                _ => Vec::new(),
+            }
+        }
+        (Target::UnknownTool { module, attribute }, "unresolved-attribute")
+            if site.func.contains_inclusive(offset) =>
+        {
+            vec![at(
+                FindingKind::UnknownTool,
+                format!("{module}.{attribute}"),
+            )]
+        }
+        (Target::Bare(name), "unresolved-reference") if site.func.contains_inclusive(offset) => {
+            match callable.by_name.get(name) {
+                Some(candidates) if !candidates.is_empty() => vec![Finding {
+                    candidates: candidates.iter().cloned().map(bounded).collect(),
+                    ..at(FindingKind::BareName, name.clone())
+                }],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The names in backticks in `message` but the last, the function's:
+/// "No arguments provided for required parameters `a`, `b` of function `f`".
+fn backticked(message: &str) -> Vec<String> {
+    let mut names: Vec<String> = message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
+    names.pop();
+    names
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// `text` within [`MAX_NAME_BYTES`], cut on a character boundary.
+fn bounded(mut text: String) -> String {
+    if text.len() > MAX_NAME_BYTES {
+        let mut end = MAX_NAME_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}

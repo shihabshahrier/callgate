@@ -31,6 +31,7 @@ use crate::redaction::{LoadedSecrets, Recording};
 use crate::script::Scripts;
 use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
+use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -198,9 +199,15 @@ impl Service {
                 let size = std::thread::available_parallelism().map_or(1, usize::from);
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
+                // EXE-005: one checker per worker at most, the first one
+                // started now, as the workers are.
+                let checks = Arc::new(TypeChecks::new(typecheck_path(), size));
+                let warming = checks.clone();
+                tokio::spawn(async move { warming.warm().await });
                 let scripts = Arc::new(
                     Scripts::new(worker_path(), size, limits, outputs)
-                        .redacting(calls.shared_secrets()),
+                        .redacting(calls.shared_secrets())
+                        .type_checking(checks),
                 );
                 scripts.warm();
                 if mode == ExposeMode::Hybrid {
@@ -596,6 +603,20 @@ pub(crate) fn worker_path() -> PathBuf {
         return PathBuf::from(path);
     }
     let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// The `callgate-typecheck` binary scripts are checked with (EXE-005):
+/// `CALLGATE_TYPECHECK` when it is set, otherwise the one next to this
+/// executable, as the worker's.
+pub(crate) fn typecheck_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CALLGATE_TYPECHECK") {
+        return PathBuf::from(path);
+    }
+    let name = format!("callgate-typecheck{}", std::env::consts::EXE_SUFFIX);
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))

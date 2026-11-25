@@ -16,6 +16,10 @@ base64.workspace = true
 # Which characters of untrusted text a view shows raw (`text::raw_chars`):
 # General Category and Default_Ignorable_Code_Point.
 icu_properties.workspace = true
+# The lexer the token pre-scan reads (`prescan`): Python's own, at the
+# version Monty and the type checker parse with (ADR-013).
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
 schemars.workspace = true
 serde.workspace = true
 # Exact numbers: floats decode to the f64 they were encoded from, and
