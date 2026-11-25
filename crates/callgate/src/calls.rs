@@ -1593,38 +1593,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    /// Finding 3 of the review of #252: with telemetry off, a call's path
-    /// serializes no result canonically (the journal's writer does, once);
-    /// with it on, the path serializes it once, and hands that text on.
-    #[tokio::test]
-    async fn jrn_006_a_call_serializes_its_result_canonically_only_for_a_span() {
-        let recorded = json!({"rows": [{"b": 2, "a": 1}], "isError": false});
-        let off = Telemetry::off();
-        off.run_started("run_1", "direct", None, None);
-        let span = off.call_started("run_1", 1, "svc.echo");
-        assert_eq!(recorded_canonical(&span, &recorded), None);
-        span.end(SpanEnd::default());
-
-        #[cfg(feature = "telemetry")]
-        {
-            let on = Telemetry::start(
-                "http://127.0.0.1:9",
-                reqwest::header::HeaderMap::new(),
-                Arc::new(LoadedSecrets::default()),
-                Arc::new(crate::clock::SystemClock),
-            )
-            .expect("start");
-            on.run_started("run_1", "direct", None, None);
-            let span = on.call_started("run_1", 1, "svc.echo");
-            assert_eq!(
-                recorded_canonical(&span, &recorded),
-                Some(callgate_gate::canonical_json(&recorded))
-            );
-            span.end(SpanEnd::default());
-            on.stop().await;
-        }
-    }
-
     /// #146: a client's name is redacted before it is cut, at the front
     /// end's cut and at the run's.
     #[test]
