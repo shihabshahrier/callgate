@@ -29,6 +29,11 @@ dev = [
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 xfail_strict = true
+# A failed test's temporary directory (its results, records and kept
+# attempt files) survives 30 later sessions; a passed test's is removed at
+# the end of its session (#295).
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 30
 
 [tool.ruff]
 line-length = 100

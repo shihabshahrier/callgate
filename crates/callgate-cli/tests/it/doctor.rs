@@ -1334,20 +1334,32 @@ async fn dx_005_every_server_is_checked_at_once() {
 }
 
 /// A stdio MCP server as a shell script: it refuses `server/discover`,
-/// answers `initialize`, then answers `tools/list` with an error whose
-/// message is `message`: the inside of a JSON string, in which the shell
-/// expands `$VARIABLES`.
+/// answers `initialize`, then answers any other request with an error
+/// whose message is `message`: the inside of a JSON string, in which the
+/// shell expands `$VARIABLES`. Each request is answered with its own id, as
+/// a JSON-RPC server must: callgate may probe more than once before
+/// `initialize` (#295).
 #[cfg(unix)]
 fn error_server(path: &Path, message: &str) {
-    executable(
-        path,
-        &format!(
-            "#!/bin/sh\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}'\n\
-             read -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"echo\",\"version\":\"1\"}}}}}}'\n\
-             read -r line\nread -r line\nprintf '%s\\n' \"{{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"error\\\":{{\\\"code\\\":-32001,\\\"message\\\":\\\"{message}\\\"}}}}\"\n\
-             cat > /dev/null\n"
-        ),
+    let answer = format!(
+        r#"    *) printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{{\"code\":-32001,\"message\":\"{message}\"}}}}" ;;"#
     );
+    let script = [
+        "#!/bin/sh",
+        "while read -r line; do",
+        r#"  id=$(printf '%s' "$line" | sed -nE 's/^\{"jsonrpc":"2\.0","id":("[^"]*"|[0-9]+).*/\1/p')"#,
+        r#"  method=$(printf '%s' "$line" | sed -nE 's/.*"method":"([^"]*)".*/\1/p')"#,
+        r#"  [ -z "$id" ] && continue"#,
+        r#"  case "$method" in"#,
+        r#"    server/discover) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" ;;"#,
+        r#"    initialize) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"echo\",\"version\":\"1\"}}}" ;;"#,
+        &answer,
+        "  esac",
+        "done",
+        "",
+    ]
+    .join("\n");
+    executable(path, &script);
 }
 
 /// [`error_server`] whose error quotes its credential (`$TOK`) among
