@@ -2351,3 +2351,78 @@ async fn app_006_replayed_calls_are_charged_once_to_a_run_budget() {
         "the server got other calls"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_replayed_tool_errors_count_toward_run_results_mb() {
+    // #311, criterion 1 ("every result a replay serves"), for a tool error:
+    // its text is a result the script got, so it counts toward
+    // `run_results_mb` live, and served again on resume it counts the same.
+    // Two 0.8 MiB tool errors around an approved refund pass
+    // `run_results_mb = 1` at the second, resumed or not.
+    let failing = || {
+        let tool = |name: &str| {
+            json!({"name": name, "description": format!("The {name} tool."),
+                   "inputSchema": {"type": "object"}})
+        };
+        Scenario::from_json(
+            &json!({
+                "name": "svc",
+                "tools": [tool("ping"), tool("refund"), tool("fetch")],
+                "responses": {"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                              "fetch": {"tool_error": "e".repeat(838_860)}}
+            })
+            .to_string(),
+        )
+        .expect("a valid scenario")
+    };
+    let configured = |short_wait: &str| {
+        let setup = Setup::with_scenario(&failing(), short_wait);
+        setup.write_config(short_wait, false, "[limits]\nrun_results_mb = 1\n", "ask");
+        setup
+    };
+    const ERRORS: &str = "try:\n    svc.fetch()\nexcept Exception as error:\n    a = len(str(error))\n\
+                          svc.refund(order='o-1')\n\
+                          try:\n    svc.fetch()\nexcept Exception as error:\n    b = len(str(error))\n\
+                          print('both', a > 0, b > 0)\n";
+    let live = configured("5m");
+    let (child, client) = live.serve(&[]).await;
+    let peer = client.peer().clone();
+    let run = tokio::spawn(async move { peer.call_tool(execute(ERRORS)).await });
+    let mut approved = false;
+    while !run.is_finished() {
+        if !approved && let [one] = live.pending().as_slice() {
+            live.approve(one["id"].as_str().expect("id"));
+            approved = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let uninterrupted =
+        serde_json::to_value(run.await.expect("task").expect("execute_code")).expect("json");
+    stop(child, client).await;
+    assert_eq!(
+        uninterrupted["structuredContent"]["code"], "limit_exceeded",
+        "the live run's tool errors did not count toward the limit: {uninterrupted}"
+    );
+
+    let resumed_setup = configured("0s");
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let waiting = call(&client, "execute_code", json!({"code": ERRORS})).await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = resumed_setup.one_pending().await;
+    stop(child, client).await;
+    resumed_setup.approve(&approval);
+    let (child, client) = resumed_setup.serve(&[]).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    assert_eq!(
+        resumed["structuredContent"]["code"], "limit_exceeded",
+        "the resumed run did not stop where the live one did: {resumed}"
+    );
+    assert!(!output(&resumed).contains("both"), "{resumed}");
+    assert_eq!(
+        resumed_setup.calls(),
+        live.calls(),
+        "the server got other calls"
+    );
+}
