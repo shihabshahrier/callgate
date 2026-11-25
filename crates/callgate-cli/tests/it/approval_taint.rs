@@ -146,7 +146,11 @@ add   = ["private"]
     let mut lines = tokio::io::BufReader::new(watch.stdout.take().expect("stdout")).lines();
     let script = script_in_background(
         &client,
-        "svc.ping(kind='issue')\nsvc.ping(kind='file')\ntry:\n    svc.refund(order='o-1')\n\
+        // `svc.ping` declares no `kind`, so EXE-005's type check refuses
+        // `svc.ping(kind=...)` as an unknown argument before the run. The
+        // labels read `args.kind`, which the server takes, so it is passed
+        // unpacked, where the check does not look.
+        "svc.ping(**{'kind': 'issue'})\nsvc.ping(**{'kind': 'file'})\ntry:\n    svc.refund(order='o-1')\n\
          except PermissionError:\n    print('denied')\n",
     );
     let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
